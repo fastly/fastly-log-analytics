@@ -1841,7 +1841,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(res.rows[0].bytes_deleted).toBe(8192);
   });
 
-  it("readIngestLifecycle fetches whole historical files < outputsFromMs and extracts output_keys_json in memory if needed", async () => {
+  it("readIngestLifecycle projects 7 raw columns for historical files < outputsFromMs, keeps <= 64 KiB whole, and falls back to output_keys_json only when parquet_deleted is present", async () => {
     clearOpsDecodedCache();
     const rowCount = 6_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
@@ -1877,13 +1877,29 @@ describe("tagged compact files (Rust parity)", () => {
     const historicalBuf = makeIngest(false);
     const deletedBuf = makeIngest(true);
     const recentBuf = makeIngest(false);
+    const tinyBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(baseTs + 1000)] },
+        { name: "raw_key", type: "STRING", data: ["raw/tiny.gz"] },
+        { name: "raw_size", type: "INT64", data: [BigInt(512)] },
+        { name: "status", type: "STRING", data: ["converted"] },
+        { name: "state_version", type: "INT64", data: [BigInt(1)] },
+        { name: "output_keys_json", type: "STRING", data: [JSON.stringify([{ key: "processed/request/tiny-out.parquet", bytes: 128 }])] },
+        { name: "raw_deleted", type: "BOOLEAN", data: [false] },
+        { name: "raw_deleted_at", type: "TIMESTAMP", data: [null] },
+      ],
+      codec: "SNAPPY",
+    });
     expect(historicalBuf.byteLength).toBeGreaterThan(128 * 1024);
+    expect(tinyBuf.byteLength).toBeLessThanOrEqual(64 * 1024);
 
     const histKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=100-150-c2-n${rowCount}.parquet`;
+    const tinyKey = "processed/ops/ingest_files/year=2026/month=10/day=29/window=50-51-ab-n1.parquet";
     const delKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=150-200-c2-n${rowCount}.parquet`;
     const recentKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=200-250-c2-n${rowCount}.parquet`;
     const files: Record<string, ArrayBuffer> = {
       [histKey]: historicalBuf,
+      [tinyKey]: tinyBuf,
       [delKey]: deletedBuf,
       [recentKey]: recentBuf,
     };
@@ -1893,6 +1909,7 @@ describe("tagged compact files (Rust parity)", () => {
       manifest: [{
         files: [
           { key: histKey, start: "2026-10-29T10:00:00Z", end: "2026-10-29T11:00:00Z", size: historicalBuf.byteLength, rows: rowCount },
+          { key: tinyKey, start: "2026-10-29T10:40:00Z", end: "2026-10-29T10:41:00Z", size: tinyBuf.byteLength, rows: 1 },
           { key: delKey, start: "2026-10-29T11:00:00Z", end: "2026-10-29T12:00:00Z", size: deletedBuf.byteLength, rows: rowCount },
           { key: recentKey, start: "2026-10-29T12:00:00Z", end: "2026-10-29T13:00:00Z", size: recentBuf.byteLength, rows: rowCount },
         ],
@@ -1914,10 +1931,12 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
 
-    expect(rangeCallsByKey.get(histKey) ?? 0).toBe(0);
-    expect(log.files).toContain(histKey);
-    expect(stitchedKeys.has(delKey)).toBe(false);
-    expect(log.files).toContain(delKey);
+    expect(rangeCallsByKey.get(histKey)).toBeGreaterThan(0);
+    expect(log.files).not.toContain(histKey);
+    expect(rangeCallsByKey.get(tinyKey)).toBeUndefined();
+    expect(log.files).toContain(tinyKey);
+    expect(stitchedKeys.has(delKey)).toBe(true);
+    expect(log.files).not.toContain(delKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/deleted-part.parquet"]);
     expect(rangeCallsByKey.get(recentKey)).toBeUndefined();
     expect(log.files).toContain(recentKey);
@@ -1957,7 +1976,7 @@ describe("tagged compact files (Rust parity)", () => {
     const key = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=600-660-c2-n${rowCount}.parquet`;
     const persistedWrites: string[] = [];
     const rangeCalls: number[] = [];
-    const { src, log } = source({
+    const { src } = source({
       live: noLive,
       manifest: [{
         files: [{
@@ -1987,8 +2006,7 @@ describe("tagged compact files (Rust parity)", () => {
       minimumBilledDays: 30,
       outputsFromMs: Date.parse("2026-10-29T10:50:00Z"),
     });
-    expect(rangeCalls.length).toBe(0);
-    expect(log.files).toContain(key);
+    expect(rangeCalls.length).toBeGreaterThan(0);
     expect(persistedWrites).toEqual([]);
   });
 
@@ -2020,7 +2038,7 @@ describe("tagged compact files (Rust parity)", () => {
     const key = `processed/ops/ingest_files/year=2026/month=10/day=29/hour=10/compact=600-660-c2-n${rowCount}.parquet`;
     const persisted = new Map<string, unknown>();
     let rangeOps = 0;
-    const { src, log } = source({
+    const { src } = source({
       live: noLive,
       manifest: [{
         files: [{
@@ -2051,8 +2069,8 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs: Date.parse("2026-10-29T10:50:00Z"),
     });
     const firstOps = rangeOps;
-    expect(firstOps).toBe(0);
-    expect([...persisted.keys()]).toEqual([key]);
+    expect(firstOps).toBeGreaterThan(0);
+    expect([...persisted.keys()]).toEqual([`${key}\0raw-only`]);
 
     // Shifting outputsFromMs must reuse the cached in-memory fold without more Range fetches.
     await readIngestLifecycle(src, {
@@ -2063,7 +2081,7 @@ describe("tagged compact files (Rust parity)", () => {
     });
     expect(rangeOps).toBe(firstOps);
 
-    // Clearing in-memory cache simulates a page reload: must hit persisted key with 0 network reads.
+    // Clearing in-memory cache simulates a page reload: must hit persisted `${key}\0raw-only` with 0 network reads.
     clearOpsDecodedCache();
     await readIngestLifecycle(src, {
       from: "2026-10-29T00:00:00Z",
@@ -2074,7 +2092,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(rangeOps).toBe(firstOps);
   });
 
-  it("readIngestLifecycle fetches whole historical files avoiding 2-pass reads when output stripping is negligible", async () => {
+  it("readIngestLifecycle skips output_keys_json whole-file fallback for files ending before deletedParquetSinceMs", async () => {
     clearOpsDecodedCache();
     const rowCount = 6_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
@@ -2139,9 +2157,9 @@ describe("tagged compact files (Rust parity)", () => {
       deletedParquetSinceMs: outputsFromMs - 3_600_000,
     });
 
-    expect(log.files).toContain(oldDeletedKey);
-    expect(stitchedKeys.has(recentDeletedKey)).toBe(false);
-    expect(log.files).toContain(recentDeletedKey);
+    expect(log.files).not.toContain(oldDeletedKey);
+    expect(stitchedKeys.has(recentDeletedKey)).toBe(true);
+    expect(log.files).not.toContain(recentDeletedKey);
     expect(result.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
     expect(result.intervals.length).toBeGreaterThan(0);
 
@@ -2182,11 +2200,11 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
       deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
     });
-    expect(filteredRes.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
-    await vi.waitFor(() => expect([...persisted.keys()]).toEqual([isolatedKey]));
+    expect(filteredRes.deletedParquetKeys).toEqual([]);
+    await vi.waitFor(() => expect([...persisted.keys()]).toEqual([`${isolatedKey}\0raw-no-del`]));
     const afterFilteredReads = singleReads;
 
-    // Without `deletedParquetSinceMs` on the same cacheScope, it reuses the same full fold.
+    // Without `deletedParquetSinceMs` on the same cacheScope, must NOT reuse `\0raw-no-del` in memory.
     const fullInMem = await readIngestLifecycle(singleSrc, {
       from: "2026-10-29T00:00:00Z",
       to: "2026-10-29T13:00:00Z",
@@ -2194,9 +2212,9 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
     expect(fullInMem.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
-    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(false);
-    expect(singleReads).toBe(afterFilteredReads);
-    expect(singleLog.files).toContain(isolatedKey);
+    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(true);
+    expect(singleReads).toBeGreaterThan(afterFilteredReads);
+    expect(singleLog.files).not.toContain(isolatedKey);
 
     // Without `deletedParquetSinceMs` after clearing memory cache, must NOT load persisted `\0raw-no-del`.
     clearOpsDecodedCache();
@@ -2211,9 +2229,9 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
     });
     expect(fullPersisted.deletedParquetKeys).toEqual(["processed/request/ancient-deleted.parquet"]);
-    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(false);
-    expect(singleLog.files).toContain(isolatedKey);
-    expect(singleReads).toBe(afterFilteredReads);
+    expect(stitchedKeys.has(`${isolatedKey}:head`)).toBe(true);
+    expect(singleLog.files).not.toContain(isolatedKey);
+    expect(singleReads).toBeGreaterThan(afterFilteredReads);
 
     // `deleteDecodedParquet` must evict `\0raw-no-del` from in-memory fold cache.
     singleSrc.readIngestFold = async () => null;
@@ -2241,7 +2259,7 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs,
       deletedParquetSinceMs: Date.parse("2026-10-29T12:00:00Z"),
     });
-    expect(singleReads).toBe(afterWarmFiltered);
+    expect(singleReads).toBeGreaterThan(afterWarmFiltered);
   });
 
   it("readFosDeletions projects multi-row-group files > OPS_PROJECTED_MIN_BYTES via Range reads without falling back to whole-file fetch", async () => {
@@ -2417,7 +2435,7 @@ describe("tagged compact files (Rust parity)", () => {
     expect(rangeBytes).toBeLessThan(multiRgFos.byteLength * 0.35);
   });
 
-  it("readIngestLifecycle fetches whole historical compacts without Range fallback since output stripping saves negligible network over small files", async () => {
+  it("readIngestLifecycle projects historical compacts via Range reads", async () => {
     clearOpsDecodedCache();
     const rowCount = 2_400;
     const baseTs = DAY_MS + 10 * 3_600_000;
@@ -2496,9 +2514,9 @@ describe("tagged compact files (Rust parity)", () => {
       minimumBilledDays: 30,
       outputsFromMs: Date.parse("2026-10-29T12:30:00Z"),
     });
-    expect(log.files).toEqual([medKey, ratioKey]);
-    expect(rangeCallsByKey.get(medKey) ?? 0).toBe(0);
-    expect(rangeCallsByKey.get(ratioKey) ?? 0).toBe(0);
+    expect(log.files).toEqual([]);
+    expect(rangeCallsByKey.get(medKey)).toBeGreaterThan(0);
+    expect(rangeCallsByKey.get(ratioKey)).toBeGreaterThan(0);
     expect(res.intervals.length).toBeGreaterThan(0);
   });
 
@@ -2583,7 +2601,7 @@ describe("tagged compact files (Rust parity)", () => {
       outputsFromMs: Date.parse("2026-10-29T12:30:00Z"),
       onProgress: (p) => updates.push(p),
     });
-    expect(log.files).toEqual([kNoOut, kTwoPass]);
+    expect(log.files).toEqual([]);
     expect(res.deletedParquetKeys).toContain("processed/request/deleted-out.parquet");
     // Raw rows from kNoOut were preserved instead of being dropped on empty output_keys_json projection.
     expect(res.intervals.some((iv) => iv.id === "raw_request:raw/no-out-1.gz")).toBe(true);

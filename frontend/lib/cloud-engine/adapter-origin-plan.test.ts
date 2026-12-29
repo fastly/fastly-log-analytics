@@ -788,7 +788,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         ngwaf_configured: true,
         ngwaf_verified_bots: [{ name: "GoodBot", request_count: 7 }],
       });
-      expect(fetchPaths).toContain("/api/security/ngwaf-bots");
+      expect(fetchPaths.filter((p) => p === "/api/security/ngwaf-bots")).toHaveLength(1);
       expect(vi.mocked(securityFromRollup).mock.calls[0][1]).toMatchObject({ mask_ips: true });
       expect(handleSecurityRequest).toHaveBeenCalledTimes(1);
       expect(handleSecurityRequestChunked).not.toHaveBeenCalled();
@@ -822,6 +822,7 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
         ngwaf_configured: true,
         ngwaf_verified_bots: [{ name: "GoodBot", request_count: 7 }],
       });
+      expect(fetchPaths.filter((p) => p === "/api/security/ngwaf-bots")).toHaveLength(1);
       expect(handleSecurityRequest).not.toHaveBeenCalled();
       expect(handleSecurityRequestChunked).toHaveBeenCalledTimes(1);
       expect(vi.mocked(handleSecurityRequestChunked).mock.calls[0][0].headers.get("x-mask-ips")).toBe("1");
@@ -831,6 +832,39 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
       });
     },
   );
+
+  it("forwards request.signal to NGWAF overlay when rollup preflight is ineligible", async () => {
+    servicesPayload = {
+      services: [{ ...servicesPayload.services[0], ngwaf_configured: true }],
+    };
+    const seenSignals: Array<AbortSignal | null | undefined> = [];
+    const origFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (input, init) => {
+      const pathname = new URL(requestUrl(input), "http://localhost").pathname;
+      if (pathname === "/api/security/ngwaf-bots") {
+        seenSignals.push(init?.signal);
+      }
+      return origFetch(input, init);
+    });
+    const controller = new AbortController();
+    const req = new Request("http://localhost/api/security/aggregates", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+      body: JSON.stringify({
+        ...RANGE,
+        sections: ["ngwaf_verified_bots"],
+        filters: { pop: { mode: "include", values: ["IAD"] } },
+      }),
+      signal: controller.signal,
+    });
+    const res = await handleCloudAnalyticalRequest(req);
+    expect(res?.status).toBe(200);
+    expect(securityFromRollup).not.toHaveBeenCalled();
+    expect(seenSignals).toHaveLength(1);
+    expect(seenSignals[0]?.aborted).toBe(false);
+    controller.abort();
+    expect(seenSignals[0]?.aborted).toBe(true);
+  });
 
   it("skips NGWAF overlay and supports chunked dispatch on /api/security/threat-intel", async () => {
     servicesPayload = {

@@ -583,14 +583,13 @@ async function enrichTopFlaggedRows(
   const timestamps = baseRows.map((row) => Number(row.ts_ms)).filter((ms) => Number.isFinite(ms));
   if (timestamps.length === 0) return { rows: finalizeRows(baseRows.map((row) => stripTsMs(row))), enrichmentPartial: false };
   const distinctTs = [...new Set(timestamps)].sort((a, b) => a - b);
-  const CLUSTER_GAP_MS = 60 * 60_000;
-  const HOUR_MS = 3_600_000;
+  const MAX_CLUSTER_SPAN_MS = 15 * 60_000;
   const clusters: { minTs: number; maxTs: number; tsList: number[] }[] = [];
   for (const ts of distinctTs) {
     const last = clusters[clusters.length - 1];
-    // Merge hits in the same UTC hour as well as <=1 hour gaps so multiple hourly compacts can be loaded at once,
-    // capped at 4 hours span. CloudBudgetError will split it if it exceeds DuckDB memory.
-    if (last && (ts - last.maxTs <= CLUSTER_GAP_MS || Math.floor(ts / HOUR_MS) === Math.floor(last.maxTs / HOUR_MS)) && (ts - last.minTs <= 4 * HOUR_MS)) {
+    // Cap each pass-2 cluster at a 15-minute span so hits across separate compacts do not
+    // coalesce into multi-hour reads; CloudBudgetError still splits oversized clusters.
+    if (last && ts - last.minTs <= MAX_CLUSTER_SPAN_MS) {
       last.maxTs = ts;
       last.tsList.push(ts);
     } else {

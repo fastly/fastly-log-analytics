@@ -354,29 +354,30 @@ describe("Cloud scoring reads", () => {
     });
   });
 
-  it("merges same-UTC-hour pass-2 clusters into one loadRange call with exact enrichment parity and splits on budget errors", async () => {
+  it("keeps pass-2 clusters within 15-minute spans so hits 45 minutes apart do not coalesce, while tight hits batch and split on budget errors", async () => {
     const hourBase = Date.parse("2026-11-01T10:00:00Z");
     const t1 = hourBase + 1 * 60_000;
+    const t1b = hourBase + 10 * 60_000;
     const t2 = hourBase + 19 * 60_000;
     const tMidUnselected = hourBase + 30 * 60_000;
-    const t3 = hourBase + 45 * 60_000;
+    const t3 = hourBase + 46 * 60_000;
     const tOther = hourBase + 4 * 3_600_000 + 5 * 60_000;
     const narrowBytes = parquetWriteBuffer({ columnData: [
-      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t1), new Date(t2), new Date(t2), new Date(t3), new Date(tOther)] },
-      { name: "edge", type: "BOOLEAN", data: [true, true, true, true, true] },
-      { name: "edge_score", type: "INT32", data: [91, 88, 88, 84, 96] },
-      { name: "edge_sid", type: "STRING", data: ["s1", "s2", "s2", "s3", "s4"] },
-      { name: "edge_score_reason", type: "STRING", data: ["r1", "r2a", "r2b", "r3", "r4"] },
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t1), new Date(t1b), new Date(t2), new Date(t2), new Date(t3), new Date(tOther)] },
+      { name: "edge", type: "BOOLEAN", data: [true, true, true, true, true, true] },
+      { name: "edge_score", type: "INT32", data: [91, 90, 88, 88, 84, 96] },
+      { name: "edge_sid", type: "STRING", data: ["s1", "s1b", "s2", "s2", "s3", "s4"] },
+      { name: "edge_score_reason", type: "STRING", data: ["r1", "r1b", "r2a", "r2b", "r3", "r4"] },
     ] });
     const fullBytes = parquetWriteBuffer({ columnData: [
-      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t1), new Date(t2), new Date(t2), new Date(tMidUnselected), new Date(t3), new Date(tOther)] },
-      { name: "edge_score", type: "INT32", data: [91, 88, 88, 77, 84, 96] },
-      { name: "edge_sid", type: "STRING", data: ["s1", "s2", "s2", "s-mid", "s3", "s4"] },
-      { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.2", "198.51.100.2", "198.51.100.99", "198.51.100.3", "198.51.100.4"] },
-      { name: "ua", type: "STRING", data: ["UA1", "UA2a", "UA2b", "UA-mid", "UA3", "UA4"] },
-      { name: "url", type: "STRING", data: ["/a", "/b1", "/b2", "/mid", "/c", "/d"] },
-      { name: "status", type: "INT32", data: [403, 403, 429, 200, 500, 401] },
-      { name: "country", type: "STRING", data: ["US", "CA", "CA", "ZZ", "DE", "GB"] },
+      { name: "timestamp", type: "TIMESTAMP", data: [new Date(t1), new Date(t1b), new Date(t2), new Date(t2), new Date(tMidUnselected), new Date(t3), new Date(tOther)] },
+      { name: "edge_score", type: "INT32", data: [91, 90, 88, 88, 77, 84, 96] },
+      { name: "edge_sid", type: "STRING", data: ["s1", "s1b", "s2", "s2", "s-mid", "s3", "s4"] },
+      { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.5", "198.51.100.2", "198.51.100.2", "198.51.100.99", "198.51.100.3", "198.51.100.4"] },
+      { name: "ua", type: "STRING", data: ["UA1", "UA1b", "UA2a", "UA2b", "UA-mid", "UA3", "UA4"] },
+      { name: "url", type: "STRING", data: ["/a", "/a2", "/b1", "/b2", "/mid", "/c", "/d"] },
+      { name: "status", type: "INT32", data: [403, 403, 403, 429, 200, 500, 401] },
+      { name: "country", type: "STRING", data: ["US", "FR", "CA", "CA", "ZZ", "DE", "GB"] },
     ] });
 
     await engine.syncWindow([{ key: "narrow-same-hour", bytes: narrowBytes }]);
@@ -396,31 +397,34 @@ describe("Cloud scoring reads", () => {
       enrichment_partial?: boolean;
     };
     expect(loads).toEqual([
-      { fromMs: t1, toMs: t3 + 2 },
+      { fromMs: t1, toMs: t1b + 2 },
+      { fromMs: t2, toMs: t2 + 2 },
+      { fromMs: t3, toMs: t3 + 2 },
       { fromMs: tOther, toMs: tOther + 2 },
     ]);
     expect(result.rows.map((r) => [r.edge_sid, r.edge_score])).toEqual([
-      ["s4", 96], ["s1", 91], ["s2", 88], ["s2", 88], ["s3", 84],
+      ["s4", 96], ["s1", 91], ["s1b", 90], ["s2", 88], ["s2", 88], ["s3", 84],
     ]);
     expect(result.rows[0]).toMatchObject({ ip: "198.51.100.4", ua: "UA4", url: "/d", status: 401, country: "GB" });
     expect(result.rows[1]).toMatchObject({ ip: "198.51.100.1", ua: "UA1", url: "/a", status: 403, country: "US" });
+    expect(result.rows[2]).toMatchObject({ ip: "198.51.100.5", ua: "UA1b", url: "/a2", status: 403, country: "FR" });
     expect(
-      result.rows.slice(2, 4).map((r) => ({ ip: r.ip, ua: r.ua, url: r.url, status: r.status, country: r.country }))
+      result.rows.slice(3, 5).map((r) => ({ ip: r.ip, ua: r.ua, url: r.url, status: r.status, country: r.country }))
         .sort((a, b) => String(a.url).localeCompare(String(b.url))),
     ).toEqual([
       { ip: "198.51.100.2", ua: "UA2a", url: "/b1", status: 403, country: "CA" },
       { ip: "198.51.100.2", ua: "UA2b", url: "/b2", status: 429, country: "CA" },
     ]);
-    expect(result.rows[4]).toMatchObject({ ip: "198.51.100.3", ua: "UA3", url: "/c", status: 500, country: "DE" });
+    expect(result.rows[5]).toMatchObject({ ip: "198.51.100.3", ua: "UA3", url: "/c", status: 500, country: "DE" });
     expect(result).not.toHaveProperty("enrichment_partial");
 
-    // When the merged same-hour cluster exceeds budget, binary split retries both halves cleanly.
+    // When a tight cluster exceeds budget, binary split retries both halves cleanly.
     await engine.reset();
     await engine.syncWindow([{ key: "narrow-same-hour", bytes: narrowBytes }]);
     const splitLoads: { fromMs: number; toMs: number }[] = [];
     const splitLoadRange = vi.fn(async (fromMs: number, toMs: number) => {
       splitLoads.push({ fromMs, toMs });
-      if (fromMs === t1 && toMs === t3 + 2) {
+      if (fromMs === t1 && toMs === t1b + 2) {
         throw new CloudBudgetError("over", { unit: "bytes", needed: 80 * 1024 * 1024, limit: 64 * 1024 * 1024 });
       }
       await engine.syncWindow([{ key: `enrich-s-${splitLoads.length}`, bytes: fullBytes }]);
@@ -435,16 +439,18 @@ describe("Cloud scoring reads", () => {
       enrichment_partial?: boolean;
     };
     expect(splitLoads).toEqual([
-      { fromMs: t1, toMs: t3 + 2 },
+      { fromMs: t1, toMs: t1b + 2 },
       { fromMs: t1, toMs: t1 + 2 },
-      { fromMs: t2, toMs: t3 + 2 },
+      { fromMs: t1b, toMs: t1b + 2 },
+      { fromMs: t2, toMs: t2 + 2 },
+      { fromMs: t3, toMs: t3 + 2 },
       { fromMs: tOther, toMs: tOther + 2 },
     ]);
     expect(splitResult).not.toHaveProperty("enrichment_partial");
     expect(splitResult.rows.map((r) => [r.edge_sid, r.edge_score])).toEqual([
-      ["s4", 96], ["s1", 91], ["s2", 88], ["s2", 88], ["s3", 84],
+      ["s4", 96], ["s1", 91], ["s1b", 90], ["s2", 88], ["s2", 88], ["s3", 84],
     ]);
-    expect(splitResult.rows.map((r) => r.url).sort()).toEqual(["/a", "/b1", "/b2", "/c", "/d"]);
+    expect(splitResult.rows.map((r) => r.url).sort()).toEqual(["/a", "/a2", "/b1", "/b2", "/c", "/d"]);
   });
 
   it("includes evaluation, evaluation_per_reason buckets, curves, and labeled threshold-preview", async () => {

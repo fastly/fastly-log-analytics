@@ -994,24 +994,33 @@ async function dispatchSecurity({
       ? handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
       : handleSecurityRequest(secRequest, pathname, url, read);
   }
-  const secParams = await readRequestParams(secRequest);
-  assertAdapterEpoch(secRequest, entryMetaEpoch);
-  const secTokenWindow = resolveRangeTokenWindow(secParams.range_token, secParams.anchor);
-  let end = secTokenWindow?.end ?? String(secParams.end_time ?? secParams.end ?? "");
-  if (!end) {
-    const extentsRes = await fetchCloudMetadata("/api/log-extents", secRequest.signal).catch(() => null);
-    assertAdapterEpoch(secRequest, entryMetaEpoch);
-    const extents = extentsRes?.ok
-      ? ((await extentsRes.json().catch(() => null)) as { latest_log_at?: string | null } | null)
-      : null;
-    end = extents?.latest_log_at ?? new Date().toISOString();
-  }
-  const { start } = secTokenWindow ?? queryRange({ ...secParams, end }, 24);
-  const secServiceId = bodyQueryOrHeaderServiceId(secRequest, secParams, searchParams);
-  const finishNgwaf = securityNgwafBotsDecorator(start, end, {
-    ...secParams,
-    ...(secServiceId ? { service_id: secServiceId } : {}),
-  });
+  const finishNgwaf =
+    pendingSectionDecorators.get(request) ??
+    (await (async () => {
+      const secParams = await readRequestParams(secRequest);
+      assertAdapterEpoch(secRequest, entryMetaEpoch);
+      const secTokenWindow = resolveRangeTokenWindow(secParams.range_token, secParams.anchor);
+      let end = secTokenWindow?.end ?? String(secParams.end_time ?? secParams.end ?? "");
+      if (!end) {
+        const extentsRes = await fetchCloudMetadata("/api/log-extents", secRequest.signal).catch(() => null);
+        assertAdapterEpoch(secRequest, entryMetaEpoch);
+        const extents = extentsRes?.ok
+          ? ((await extentsRes.json().catch(() => null)) as { latest_log_at?: string | null } | null)
+          : null;
+        end = extents?.latest_log_at ?? new Date().toISOString();
+      }
+      const { start } = secTokenWindow ?? queryRange({ ...secParams, end }, 24);
+      const secServiceId = bodyQueryOrHeaderServiceId(secRequest, secParams, searchParams);
+      return securityNgwafBotsDecorator(
+        start,
+        end,
+        {
+          ...secParams,
+          ...(secServiceId ? { service_id: secServiceId } : {}),
+        },
+        request.signal,
+      );
+    })());
   const rawRes = chunkPlan
     ? await handleSecurityRequestChunked(secRequest, (onChunk) => runChunkedPlan(chunkPlan, request.signal, onChunk), pathname, url)
     : await handleSecurityRequest(secRequest, pathname, url, read);
@@ -1302,6 +1311,9 @@ async function cloudSectionRollup(
     { ...params, ...serviceId ? { service_id: serviceId } : {} },
     request.signal,
   );
+  if (finish && route.dispatch === dispatchSecurity) {
+    pendingSectionDecorators.set(request, finish);
+  }
   try {
     let rawManifest: Manifest | undefined;
     let rawPrefetched: { dataset: string; from: string; to: string; manifest: Manifest } | undefined;
@@ -1473,6 +1485,12 @@ type ChunkedScanPlan = {
 };
 const chunkedScans = new WeakMap<Request, ChunkedScanPlan>();
 const oomChunkPlans = new WeakMap<Request, Omit<ChunkedScanPlan, "initialError" | "initialSplit">>();
+const pendingSectionDecorators = new WeakMap<Request, (answer: unknown) => Promise<unknown>>();
+
+function copyPendingSectionDecorator(from: Request, to: Request): void {
+  const finish = pendingSectionDecorators.get(from);
+  if (finish) pendingSectionDecorators.set(to, finish);
+}
 
 function createEmptyReadContext(signal: AbortSignal): DuckDBReadContext {
   return {
@@ -2433,6 +2451,7 @@ async function handleCloudRequestInner(
         }
         const { insightBudget } = insightsPrepared;
         let prepared = insightsPrepared.prepared;
+        copyPendingSectionDecorator(request, prepared);
         assertAdapterEpoch(request, entryMetaEpoch);
         read = cloudReadContext(prepared);
         let activePlan: ChunkedScanPlan | undefined = chunkedScans.get(prepared);
@@ -2511,6 +2530,7 @@ async function handleCloudRequestInner(
               copySessionScan(prepared, retryReq);
               copyScoringScan(prepared, retryReq);
               copyRumRequestEdgesScan(prepared, retryReq);
+              copyPendingSectionDecorator(prepared, retryReq);
               const baseOptions = (activePlan ?? oomPlan).options ?? {};
               const retryChunkPlan: ChunkedScanPlan = {
                 ...(activePlan ?? oomPlan),
