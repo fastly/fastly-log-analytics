@@ -3414,4 +3414,138 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
     expect(telemetry[0]!.decodeMs).toBeGreaterThanOrEqual(30);
     expect(telemetry[0]!.fetchWaitMs).toBeLessThan(20);
   });
+
+  it("fetchSummaryFirstManifest records empty fetchedRawIntervals and clears them on catalogGeneration change", async () => {
+    const startMs = Date.UTC(2026, 11, 20, 0, 0, 0);
+    const midMs = startMs + 24 * HOUR;
+    const endMs = startMs + 2 * 24 * HOUR;
+    const day0: ManifestFile = {
+      key: "processed/summary_bundle/request/day_bundle=20.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(midMs).toISOString(),
+      size: 1024,
+      rows: 10,
+      kind: "day",
+    };
+
+    // Uncovered day with empty raw listing records the empty interval.
+    clearManifestCache();
+    const emptyManifest = await fetchSummaryFirstManifest(
+      async (url) => {
+        if (url.includes("view=summary")) {
+          return { files: [day0], next_cursor: null, complete: true, catalog_generation: 5 };
+        }
+        return { files: [], next_cursor: null, complete: true, catalog_generation: 5 };
+      },
+      startMs,
+      endMs,
+    );
+    expect(emptyManifest?.raw.files).toEqual([]);
+    expect(emptyManifest?.fetchedRawIntervals).toEqual([{ startMs: midMs, endMs }]);
+
+    // Generation mismatch between summary and raw clears fetchedRawIntervals.
+    clearManifestCache();
+    const mismatchManifest = await fetchSummaryFirstManifest(
+      async (url) => {
+        if (url.includes("view=summary")) {
+          return { files: [day0], next_cursor: null, complete: true, catalog_generation: 5 };
+        }
+        return { files: [], next_cursor: null, complete: true, catalog_generation: 6 };
+      },
+      startMs,
+      endMs,
+    );
+    expect(mismatchManifest?.fetchedRawIntervals).toBeUndefined();
+
+    // Generation mismatch across raw day chunks clears fetchedRawIntervals.
+    clearManifestCache();
+    const chunkMismatch = await fetchSummaryFirstManifest(
+      async (url) => {
+        if (url.includes("view=summary")) {
+          return { files: [], next_cursor: null, complete: true };
+        }
+        const parsed = new URL(`http://localhost${url}`);
+        const gen = parsed.searchParams.get("from")?.includes("2026-12-20") ? 7 : 8;
+        return { files: [], next_cursor: null, complete: true, catalog_generation: gen };
+      },
+      startMs,
+      endMs,
+    );
+    expect(chunkMismatch?.fetchedRawIntervals).toBeUndefined();
+  });
+
+  it("reports rejectReason from readDashboardSummaryViaRollup for decode_null, bounds, missing_custom, and slice_bounds", async () => {
+    const makeBuf = (
+      version: string,
+      rows: { bundle: string; bucket: bigint | null; field: string; value: string | null; pivot?: string | null; pivot_value?: string | null; requests?: bigint | null; count?: bigint | null }[],
+    ) =>
+      parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: version }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+          { name: "bucket", type: "INT64", data: rows.map((r) => r.bucket) },
+          { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+          { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+          { name: "truncated", type: "BOOLEAN", data: rows.map(() => false) },
+          { name: "pivot", type: "STRING", data: rows.map((r) => r.pivot ?? null) },
+          { name: "pivot_value", type: "STRING", data: rows.map((r) => r.pivot_value ?? null) },
+          { name: "requests", type: "INT64", data: rows.map((r) => r.requests ?? null) },
+          { name: "count", type: "INT64", data: rows.map((r) => r.count ?? null) },
+        ],
+      });
+
+    const bufs: Record<string, ArrayBuffer> = {
+      v2: makeBuf("2", [{ bundle: "overview", bucket: null, field: "all", value: "all", requests: BigInt(1) }]),
+      bounds: makeBuf("3", [{ bundle: "time_series", bucket: BigInt(T0 - 60_000), field: "all", value: "all", requests: BigInt(1) }]),
+      custom: makeBuf("3", [{ bundle: "time_series", bucket: BigInt(T0), field: "all", value: "all", requests: BigInt(1) }]),
+      sliceBounds: makeBuf("3", [{ bundle: "slice_ts", bucket: BigInt(T0 - 60_000), field: "all", value: "all", pivot: "status", pivot_value: "200", requests: BigInt(1) }]),
+    };
+    const fileFor = (k: string): ManifestFile => ({
+      key: k,
+      start: new Date(T0).toISOString(),
+      end: new Date(T0 + 300_000).toISOString(),
+      size: bufs[k].byteLength,
+      rows: 1,
+      etag: `"${k}-etag"`,
+    });
+    const source = {
+      cacheScope: `reject-reason-${Math.random().toString(36).slice(2)}`,
+      fetchJson: async () => ({ files: [], next_cursor: null, complete: true }),
+      fetchFile: async (key: string) => ({ bytes: bufs[key].slice(0), cached: false }),
+      hasFile: async () => false,
+    };
+    const { DASHBOARD_FILTERED_SUMMARY_SPEC } = await import("./engine");
+
+    const rV2 = await readDashboardSummaryViaRollup(source, fileFor("v2"), DASHBOARD_SUMMARY_SPEC, T0, T0 + 300_000);
+    expect(rV2.decoded).toBeNull();
+    expect(rV2.rejectReason).toBe("decode_null");
+
+    const rBounds = await readDashboardSummaryViaRollup(source, fileFor("bounds"), DASHBOARD_SUMMARY_SPEC, T0, T0 + 300_000);
+    expect(rBounds.decoded).toBeNull();
+    expect(rBounds.rejectReason).toBe("bounds");
+
+    const rCustom = await readDashboardSummaryViaRollup(
+      source,
+      fileFor("custom"),
+      DASHBOARD_SUMMARY_SPEC,
+      T0,
+      T0 + 300_000,
+      [{ id: "tenant_id", type: "string" }],
+    );
+    expect(rCustom.decoded).toBeNull();
+    expect(rCustom.rejectReason).toBe("missing_custom");
+
+    const rSlice = await readDashboardSummaryViaRollup(
+      source,
+      fileFor("sliceBounds"),
+      DASHBOARD_FILTERED_SUMMARY_SPEC,
+      T0,
+      T0 + 300_000,
+      [],
+      undefined,
+      { slices: true },
+    );
+    expect(rSlice.decoded).toBeNull();
+    expect(rSlice.rejectReason).toBe("slice_bounds");
+  });
 });

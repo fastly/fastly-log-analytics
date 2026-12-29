@@ -2788,3 +2788,140 @@ describe("query beacon", () => {
     expect(totalEntries).toBeLessThanOrEqual(150_000);
   });
 });
+
+describe("readSummary rejection telemetry and sampled supplement tolerance", () => {
+  it("records read_error, decode_null, and bounds without leaking raw error messages", async () => {
+    clearDashboardMemo();
+    const { files, buffers } = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
+    const raw08 = files("raw", (e) => e.key.includes("/hour=08/"));
+    const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
+    const from = hour08.start;
+    const to = hour08.end;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const errSource = fixtureSource(
+        [{ files: raw08, next_cursor: null, complete: true }],
+        Object.fromEntries(raw08.map((f) => [f.key, buffers[f.key]])),
+        { json: [], files: [] },
+        [{ files: [hour08], next_cursor: null, complete: true }],
+      );
+      const resErr = await runDashboard(
+        {
+          ...errSource,
+          fetchFile: async (key, signal, mode) => {
+            if (key === hour08.key) throw new Error("secret-sentinel-payload");
+            return errSource.fetchFile(key, signal, mode);
+          },
+        },
+        { from, to, concurrency: 1 },
+      );
+      expect(resErr.stats.summaryRejections).toEqual({ read_error: 1 });
+      expect(resErr.totalRequests).toBeGreaterThan(0);
+      const warnText = warnSpy.mock.calls.map((c) => c.join(" ")).join("\n");
+      expect(warnText).toContain("reasons=read_error=1");
+      expect(warnText).not.toContain("secret-sentinel-payload");
+
+      clearDashboardMemo();
+      warnSpy.mockClear();
+      const v2Buf = parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "2" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["overview"] },
+          { name: "bucket", type: "INT64", data: [null] },
+          { name: "field", type: "STRING", data: ["all"] },
+          { name: "value", type: "STRING", data: ["all"] },
+          { name: "truncated", type: "BOOLEAN", data: [false] },
+          { name: "requests", type: "INT64", data: [BigInt(1)] },
+        ],
+      });
+      const v2Hour = { ...hour08, size: v2Buf.byteLength, etag: '"v2-rej-etag"' };
+      const resV2 = await runDashboard(
+        fixtureSource(
+          [{ files: raw08, next_cursor: null, complete: true }],
+          { ...Object.fromEntries(raw08.map((f) => [f.key, buffers[f.key]])), [v2Hour.key]: v2Buf },
+          { json: [], files: [] },
+          [{ files: [v2Hour], next_cursor: null, complete: true }],
+        ),
+        { from, to, concurrency: 1 },
+      );
+      expect(resV2.stats.summaryRejections).toEqual({ decode_null: 1 });
+      expect(resV2.totalRequests).toBeGreaterThan(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("accepts a sampled supplement whose float total matches within countsEqual tolerance", async () => {
+    clearDashboardMemo();
+    const { files } = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
+    const raw08 = files("raw", (e) => e.key.includes("/hour=08/"));
+    const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
+    const startMs = Date.parse(hour08.start);
+    const endMs = Date.parse(hour08.end);
+    // 3 rows with sample_prob=0.3: JS sum is 10.000000000000002 while summary reports 10.
+    const rawSampled = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(startMs + 10_000), new Date(startMs + 20_000), new Date(startMs + 30_000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [0.3, 0.3, 0.3] },
+        { name: "status", type: "INT32", data: [200, 200, 200] },
+        { name: "cache", type: "STRING", data: ["HIT", "HIT", "HIT"] },
+        { name: "resp_bytes", type: "INT32", data: [100, 100, 100] },
+        { name: "tenant_tag", type: "STRING", data: ["acme", "acme", "beta"] },
+      ],
+    });
+    const rawFile = {
+      ...raw08[0],
+      key: raw08[0].key.replace(/-n\d+\.parquet$/, "-n3.parquet"),
+      start: new Date(startMs + 10_000).toISOString(),
+      end: new Date(startMs + 30_000).toISOString(),
+      size: rawSampled.byteLength,
+      rows: 3,
+      etag: '"sampled-raw-1"',
+    };
+    const sumBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "4" }, { key: "flp_summary_weights_exact", value: "1" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["time_series"] },
+        { name: "bucket", type: "INT64", data: [BigInt(startMs)] },
+        { name: "field", type: "STRING", data: ["all"] },
+        { name: "value", type: "STRING", data: ["all"] },
+        { name: "truncated", type: "BOOLEAN", data: [false] },
+        { name: "requests", type: "DOUBLE", data: [10] },
+        { name: "cache_state_v2_requests", type: "DOUBLE", data: [10] },
+        { name: "status_4xx", type: "DOUBLE", data: [0] },
+        { name: "status_5xx", type: "DOUBLE", data: [0] },
+        { name: "hits", type: "DOUBLE", data: [10] },
+        { name: "miss_requests", type: "DOUBLE", data: [0] },
+        { name: "cache_total", type: "DOUBLE", data: [10] },
+        { name: "resp_bytes_sum", type: "DOUBLE", data: [1000] },
+      ],
+    });
+    const sumFile = {
+      ...hour08,
+      key: rawFile.key.replace("/processed/request/", "/processed/summary/request/").replace("/window=", "/summary="),
+      size: sumBuf.byteLength,
+      rows: 3,
+      etag: '"sampled-sum-1"',
+    };
+    const res = await runDashboard(
+      fixtureSource(
+        [{ files: [rawFile], next_cursor: null, complete: true }],
+        { [rawFile.key]: rawSampled, [sumFile.key]: sumBuf },
+        { json: [], files: [] },
+        [{ files: [sumFile], next_cursor: null, complete: true }],
+      ),
+      {
+        from: new Date(startMs).toISOString(),
+        to: new Date(endMs).toISOString(),
+        customFields: [{ id: "tenant_tag", type: "string" }],
+        builtinFields: [],
+        concurrency: 1,
+      },
+    );
+    expect(res.stats.summaryRejections).toBeUndefined();
+    expect(res.cards.tenant_tag.top).toEqual([
+      { value: "acme", count: expect.closeTo(2 / 0.3, 9) },
+      { value: "beta", count: expect.closeTo(1 / 0.3, 9) },
+    ]);
+  });
+});

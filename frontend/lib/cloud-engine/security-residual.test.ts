@@ -7,7 +7,9 @@ import type { SummaryProjectionSource } from "./dashboard/summary-projection";
 import { LARGE_WHOLE_MIN_BYTES } from "./fetch-lanes";
 import { toFiniteNumber } from "./residual-primitives";
 import {
+  matchesStatus,
   readBreakdownFieldsForEntries,
+  readFilteredSecurityEntries,
   readSecurityResidual,
   readTlsPopulatedForIntervals,
   SECURITY_RESIDUAL_MAX_BYTES,
@@ -330,5 +332,216 @@ describe("SECURITY_RESIDUAL_MAX_BYTES", () => {
       { residualBytes: SECURITY_RESIDUAL_MAX_BYTES },
     );
     expect(overBudget).toBeNull();
+  });
+});
+
+describe("security-residual filtered status recovery", () => {
+  const t0 = Date.UTC(2026, 11, 22, 10, 0, 0);
+  const t1 = t0 + 3_600_000;
+
+  it("matches exact integer status values across bigint, number, and string inputs", () => {
+    expect(matchesStatus(BigInt(200), "200")).toBe(true);
+    expect(matchesStatus(200, "200")).toBe(true);
+    expect(matchesStatus("200", "200")).toBe(true);
+    expect(matchesStatus(BigInt(404), "200")).toBe(false);
+    expect(matchesStatus(200.5, "200")).toBe(false);
+    expect(matchesStatus(null, "200")).toBe(false);
+    expect(matchesStatus(undefined, "200")).toBe(false);
+    expect(matchesStatus("200x", "200")).toBe(false);
+  });
+
+  it("pushes statusFilter down in readTlsPopulatedForIntervals and readBreakdownFieldsForEntries", async () => {
+    const rawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1_000), new Date(t0 + 2_000), new Date(t0 + 3_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 1_000), BigInt(t0 + 2_000), BigInt(t0 + 3_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(404), BigInt(200)] },
+        { name: "ip", type: "STRING", data: ["1.1.1.1", "2.2.2.2", "3.3.3.3"] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["sha-200", "sha-404", ""] },
+      ],
+    });
+    const rawFile: ManifestFile = {
+      key: "raw/status-push.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: rawBuf.byteLength,
+      rows: 3,
+    };
+    const source: SummaryProjectionSource = {
+      cacheScope: "sec-res-status-push",
+      fetchFile: async () => ({ bytes: rawBuf.slice(0), cached: false }),
+    };
+
+    const tlsPopulated = await readTlsPopulatedForIntervals(
+      source,
+      [{ covers: [rawFile] }],
+      [rawFile],
+      t0,
+      t1,
+      "tls_ciphers_sha",
+      new AbortController().signal,
+      "200",
+    );
+    expect(tlsPopulated).toBe(1);
+
+    const bd = await readBreakdownFieldsForEntries(
+      source,
+      [{ entry: { covers: [rawFile] }, fields: ["tls_ciphers_sha"] }],
+      [rawFile],
+      t0,
+      t1,
+      new AbortController().signal,
+      "200",
+    );
+    const patch = bd!.get(0)!;
+    expect(patch.totals.get("tls_ciphers_sha")).toEqual({ count: 2, truncated: false });
+    expect(patch.fields.get("tls_ciphers_sha")?.get("sha-200")).toBe(1);
+    expect(patch.fields.get("tls_ciphers_sha")?.get("")).toBe(1);
+    expect(patch.fields.get("tls_ciphers_sha")?.has("sha-404")).toBe(false);
+    expect(patch.ipSketches.get("tls_ciphers_sha")?.get("sha-200")?.count()).toBe(1);
+
+    const noStatusBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 1_000)] },
+        { name: "ip", type: "STRING", data: ["1.1.1.1"] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["sha-200"] },
+      ],
+    });
+    const noStatusSource: SummaryProjectionSource = {
+      cacheScope: "sec-res-no-status",
+      fetchFile: async () => ({ bytes: noStatusBuf.slice(0), cached: false }),
+    };
+    expect(
+      await readTlsPopulatedForIntervals(
+        noStatusSource,
+        [{ covers: [rawFile] }],
+        [rawFile],
+        t0,
+        t1,
+        "tls_ciphers_sha",
+        new AbortController().signal,
+        "200",
+      ),
+    ).toBe(0);
+  });
+
+  it("rebuilds filtered security entries with exact buckets, custom column flags, missing-ip refusal, and residual covers", async () => {
+    const rawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 60_000), new Date(t0 + 120_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 60_000), BigInt(t0 + 120_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(500)] },
+        { name: "ip", type: "STRING", data: ["10.0.0.1", "10.0.0.9"] },
+        { name: "resp_bytes", type: "INT64", data: [BigInt(400), BigInt(999)] },
+        { name: "req_header_bytes", type: "INT64", data: [BigInt(0), BigInt(4096)] },
+        { name: "conn_requests", type: "INT64", data: [BigInt(0), BigInt(5)] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0", "BadBot/1.0"] },
+        { name: "referer", type: "STRING", data: ["https://www.google.com/search?q=x", null] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["sha-200", "sha-500"] },
+        { name: "tls_cipher", type: "STRING", data: ["TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"] },
+        { name: "p_type", type: "STRING", data: ["vpn", "tor"] },
+        { name: "is_ipv6", type: "BOOLEAN", data: [true, false] },
+      ],
+    });
+    const rawFile: ManifestFile = {
+      key: "raw/filtered-entry.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(t1).toISOString(),
+      size: rawBuf.byteLength,
+      rows: 2,
+    };
+    const source: SummaryProjectionSource = {
+      cacheScope: "sec-res-filtered-entry",
+      fetchFile: async () => ({ bytes: rawBuf.slice(0), cached: false }),
+    };
+
+    const residual = await readSecurityResidual(
+      source,
+      [rawFile],
+      t0,
+      t1,
+      undefined,
+      new AbortController().signal,
+      () => {},
+    );
+    expect(residual[0].covers).toHaveLength(1);
+    expect(residual[0].covers?.[0].key).toBe(rawFile.key);
+
+    const sections = new Set([
+      "tls_fingerprints",
+      "tls_ciphers",
+      "fingerprint_coverage",
+      "req_size_dist",
+      "conn_reuse_dist",
+      "top_ips_header",
+      "wellknown_bots",
+      "bot_efficiency",
+      "proxy_dist",
+      "top_bots",
+      "ipv6_adoption",
+    ] as const);
+    const recovered = await readFilteredSecurityEntries(
+      source,
+      [{ key: "hour_bundle=10.parquet", covers: [rawFile], summary: residual[0].summary }],
+      [rawFile],
+      t0,
+      t1,
+      "200",
+      sections,
+      new AbortController().signal,
+    );
+    const s = recovered!.get(0)!.summary;
+    expect(s.requests).toBe(1);
+    expect(s.bandwidth).toBe(400);
+    expect(s.bins.get("req_header_size")?.get("0-256B")?.get(0)).toBe(1);
+    expect(s.bins.has("conn_reuse")).toBe(false);
+    expect(s.headerIp.get("10.0.0.1")).toBe(0);
+    expect(s.ipSketches.get("tls_ciphers_sha")?.get("sha-200")?.count()).toBe(1);
+    expect(s.ipSketches.get("tls_cipher")?.get("TLS_AES_128_GCM_SHA256")?.count()).toBe(1);
+    expect(s.ipSketches.get("_ref_stem")?.get("google")?.count()).toBe(1);
+    expect(s.fields.get("p_type")?.get("vpn")).toBe(1);
+    expect(s.fields.get("is_ipv6")?.get("true")).toBe(1);
+
+    const customProxyBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 60_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 60_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200)] },
+        { name: "p_type", type: "STRING", data: ["vpn"] },
+        { name: "proxy_type", type: "STRING", data: ["custom"] },
+      ],
+    });
+    const proxyFlagged = await readFilteredSecurityEntries(
+      { cacheScope: "sec-res-proxy-custom", fetchFile: async () => ({ bytes: customProxyBuf.slice(0), cached: false }) },
+      [{ key: "hour_bundle=10.parquet", covers: [rawFile], summary: residual[0].summary }],
+      [rawFile],
+      t0,
+      t1,
+      "200",
+      new Set(["proxy_dist"] as const),
+      new AbortController().signal,
+    );
+    expect(proxyFlagged!.get(0)!.summary.totals.has("proxy_type")).toBe(true);
+
+    const noIpBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 60_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + 60_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200)] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["sha-200"] },
+      ],
+    });
+    const refused = await readFilteredSecurityEntries(
+      { cacheScope: "sec-res-no-ip", fetchFile: async () => ({ bytes: noIpBuf.slice(0), cached: false }) },
+      [{ key: "hour_bundle=10.parquet", covers: [rawFile], summary: residual[0].summary }],
+      [rawFile],
+      t0,
+      t1,
+      "200",
+      new Set(["tls_fingerprints"] as const),
+      new AbortController().signal,
+    );
+    expect(refused).toBeNull();
   });
 });

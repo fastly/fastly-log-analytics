@@ -2,7 +2,8 @@
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetAsnNamesForTest, setAsnNamesForTest } from "./asn-names";
-import { emptyCmcdAggregates } from "./cmcd";
+import { emptyCmcdAggregates, queryCmcdAggregates } from "./cmcd";
+import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import {
   clearCmcdRollupCache,
   cmcdFromRollup,
@@ -1535,5 +1536,301 @@ describe("cmcdFromRollup status pivot", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("recovers missing and truncated status_pivot bundles from raw Parquet with full-raw parity while keeping valid summaries", async () => {
+    setAsnNamesForTest([[13335, "Cloudflare"]]);
+    const h0 = T0;
+    const h1 = T0 + HOUR;
+    const h2 = T0 + 2 * HOUR;
+    const h3 = T0 + 26 * HOUR;
+    const marker = "0000000000000000000000000000000000000000000000000000000000000000:cmcd_sid";
+    type RawCmcdRow = {
+      ts: number;
+      status: number;
+      sid: string;
+      cid: string;
+      br: number;
+      tb: number;
+      bl: number;
+      bs: boolean | null;
+      mtp: number;
+      ot: string;
+      sf: string;
+      st: string;
+      su: boolean | null;
+      country: string;
+      asn: number;
+      asName: string;
+      ttfbMs: number | null;
+      sampleProb?: number;
+      marker?: string;
+    };
+    const writeRaw = (rows: RawCmcdRow[]) => parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: rows.map((r) => new Date(r.ts)) },
+        { name: "ts_ms", type: "INT64", data: rows.map((r) => BigInt(r.ts)) },
+        { name: "status", type: "INT64", data: rows.map((r) => BigInt(r.status)) },
+        { name: "sample_prob", type: "DOUBLE", data: rows.map((r) => r.sampleProb ?? 1) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: rows.map((r) => r.marker ?? marker) },
+        { name: "cmcd_sid", type: "STRING", data: rows.map((r) => r.sid) },
+        { name: "cmcd_cid", type: "STRING", data: rows.map((r) => r.cid) },
+        { name: "cmcd_br", type: "DOUBLE", data: rows.map((r) => r.br) },
+        { name: "cmcd_tb", type: "DOUBLE", data: rows.map((r) => r.tb) },
+        { name: "cmcd_bl", type: "DOUBLE", data: rows.map((r) => r.bl) },
+        { name: "cmcd_bs", type: "BOOLEAN", data: rows.map((r) => r.bs) },
+        { name: "cmcd_mtp", type: "DOUBLE", data: rows.map((r) => r.mtp) },
+        { name: "cmcd_ot", type: "STRING", data: rows.map((r) => r.ot) },
+        { name: "cmcd_sf", type: "STRING", data: rows.map((r) => r.sf) },
+        { name: "cmcd_st", type: "STRING", data: rows.map((r) => r.st) },
+        { name: "cmcd_su", type: "BOOLEAN", data: rows.map((r) => r.su) },
+        { name: "geo_country", type: "STRING", data: rows.map((r) => r.country) },
+        { name: "client_asn", type: "INT64", data: rows.map((r) => BigInt(r.asn)) },
+        { name: "as_name", type: "STRING", data: rows.map((r) => r.asName) },
+        { name: "ttfb_ms", type: "DOUBLE", data: rows.map((r) => r.ttfbMs) },
+      ],
+    });
+    const h0Rows: RawCmcdRow[] = [
+      { ts: h0 + 10_000, status: 200, sid: "span-1", cid: "show-a", br: 2000, tb: 4000, bl: 3000, bs: false, mtp: 6000, ot: "v", sf: "h", st: "v", su: true, country: "US", asn: 13335, asName: "Cloudflare", ttfbMs: 40 },
+      { ts: h0 + 20_000, status: 404, sid: "drop-0", cid: "show-x", br: 9999, tb: 9999, bl: 100, bs: true, mtp: 500, ot: "v", sf: "h", st: "v", su: false, country: "DE", asn: 99999, asName: "DropNet", ttfbMs: null },
+    ];
+    const h1Rows: RawCmcdRow[] = [
+      { ts: h1 + 10_000, status: 200, sid: "span-1", cid: "show-a", br: 2500, tb: 5000, bl: 2000, bs: true, mtp: 4000, ot: "v", sf: "h", st: "v", su: false, country: "US", asn: 13335, asName: "Cloudflare", ttfbMs: null },
+      { ts: h1 + 15_000, status: 200, sid: "span-1", cid: "show-a", br: 2500, tb: 5000, bl: 2500, bs: false, mtp: 5000, ot: "v", sf: "h", st: "v", su: false, country: "US", asn: 13335, asName: "Cloudflare", ttfbMs: null },
+      { ts: h1 + 20_000, status: 200, sid: "only-h1", cid: "show-b", br: 1500, tb: 3000, bl: 5000, bs: false, mtp: 8000, ot: "v", sf: "d", st: "l", su: true, country: "CA", asn: 15169, asName: "Google", ttfbMs: 60 },
+      { ts: h1 + 30_000, status: 500, sid: "drop-1", cid: "show-y", br: 9999, tb: 9999, bl: 50, bs: true, mtp: 100, ot: "v", sf: "h", st: "v", su: false, country: "FR", asn: 88888, asName: "ErrNet", ttfbMs: null },
+    ];
+    const h2Rows: RawCmcdRow[] = [
+      { ts: h2 + 10_000, status: 200, sid: "only-h2", cid: "show-b", br: 3000, tb: 6000, bl: 4000, bs: false, mtp: 10000, ot: "v", sf: "d", st: "l", su: false, country: "CA", asn: 15169, asName: "Google", ttfbMs: null },
+      { ts: h2 + 15_000, status: 200, sid: "only-h2", cid: "show-b", br: 3000, tb: 6000, bl: 4000, bs: false, mtp: 9000, ot: "v", sf: "d", st: "l", su: false, country: "CA", asn: 15169, asName: "Google", ttfbMs: null },
+      { ts: h2 + 25_000, status: 200, sid: "only-h2", cid: "show-b", br: 3000, tb: 6000, bl: 4000, bs: false, mtp: 11000, ot: "v", sf: "d", st: "l", su: false, country: "GB", asn: 15169, asName: "Google", ttfbMs: null },
+      { ts: h2 + 20_000, status: 206, sid: "drop-2", cid: "show-z", br: 1000, tb: 2000, bl: 1000, bs: false, mtp: 2000, ot: "a", sf: "h", st: "v", su: false, country: "GB", asn: 77777, asName: "Other", ttfbMs: null },
+    ];
+
+    const raw0 = writeRaw(h0Rows);
+    const raw1 = writeRaw(h1Rows);
+    const raw2 = writeRaw(h2Rows);
+    const rawFiles: ManifestFile[] = [
+      makeFile("processed/request/raw/h0.parquet", h0, h1, { size: raw0.byteLength, rows: h0Rows.length }),
+      makeFile("processed/request/raw/h1.parquet", h1, h2, { size: raw1.byteLength, rows: h1Rows.length }),
+      makeFile("processed/request/raw/h2.parquet", h2, h3, { size: raw2.byteLength, rows: h2Rows.length }),
+    ];
+    const rawBuffers: Record<string, ArrayBuffer> = {
+      "processed/request/raw/h0.parquet": raw0,
+      "processed/request/raw/h1.parquet": raw1,
+      "processed/request/raw/h2.parquet": raw2,
+    };
+
+    const engine = new DuckDBAnalyticalEngine();
+    const lease = engine.lease([]);
+    let expected: Awaited<ReturnType<typeof queryCmcdAggregates>>;
+    try {
+      for (const rf of rawFiles) {
+        await lease.ingestFile(rf.key, `${rf.key}.parquet`, rawBuffers[rf.key], undefined, undefined, "request", { deferView: true });
+      }
+      await lease.publishView();
+      expected = await queryCmcdAggregates({
+        ...rangeParams(h0, h3, { filters: status200Filter }),
+        engine: lease.readContext(),
+        available: true,
+      });
+    } finally {
+      lease.release();
+      await engine.reset();
+    }
+
+    const sum0Key = "processed/request/cmcd_summary/hour_bundle=00.parquet";
+    const sum1Key = "processed/request/cmcd_summary/hour_bundle=01.parquet";
+    const sum2Key = "processed/request/cmcd_summary/day_bundle=02.parquet";
+    const sumFiles: ManifestFile[] = [
+      makeFile(sum0Key, h0, h1, { kind: "hour", rows: h0Rows.length }),
+      makeFile(sum1Key, h1, h2, { kind: "hour", rows: h1Rows.length }),
+      makeFile(sum2Key, h2, h3, { kind: "day", rows: h2Rows.length }),
+    ];
+    const sumBuffers: Record<string, ArrayBuffer> = {
+      [sum0Key]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        { kind: "dim_totals", key: "bitrate_ladder", reqs: 1 },
+        { kind: "dim_totals", key: "stream_type_dist", reqs: 1 },
+        { kind: "dim_totals", key: "status_pivot", reqs: 2 },
+        { kind: "totals", key: "status_pivot", reqs: 2, truncated: false },
+        {
+          kind: "s_bucket", bucket: h0, key: sKey("200", ""), reqs: 1, sid_hll: hllBytes(["span-1"]),
+          has_bs: 1, has_su: 1, has_ot: 1, has_bl: 1, has_br: 1, has_mtp: 1, has_cid: 1,
+          br_sum: 2000, br_n: 1, tb_sum: 4000, tb_n: 1, bl_sum: 3000, bl_n: 1, mtp_sum: 6000, mtp_n: 1,
+          v_br_sum: 2000, v_br_n: 1, v_tb_sum: 4000, v_tb_n: 1, v_bl_sum: 3000, v_bl_n: 1,
+          util_sum: 0.5, util_n: 1, util_all_sum: 0.5, util_all_n: 1,
+          startup_requests: 1, su_bl_sum: 3000, su_bl_n: 1, su_ttfb_sum: 40, su_ttfb_n: 1,
+          bl_hist: histBytes([3000]), v_bl_hist: histBytes([3000]),
+          mtp_hist: histBytes([6000]), v_mtp_hist: histBytes([6000]),
+          min_ts: h0 + 10_000, max_ts: h0 + 10_000,
+        },
+        { kind: "s_session", key: sKey("200", "span-1"), reqs: 1, first_ts: h0 + 10_000, last_ts: h0 + 10_000 },
+        { kind: "s_content", key: sKey("200", "show-a"), reqs: 1, sid_hll: hllBytes(["span-1"]), has_bs: 1, br_sum: 2000, br_n: 1, v_br_sum: 2000, v_br_n: 1, bl_sum: 3000, bl_n: 1, v_bl_sum: 3000, v_bl_n: 1 },
+        { kind: "s_country", key: sKey("200", "US"), reqs: 1, sid_hll: hllBytes(["span-1"]), has_bs: 1, mtp_hist: histBytes([6000]), v_mtp_hist: histBytes([6000]) },
+        { kind: "s_asn", key: sKey("200", "13335"), label: "Cloudflare", reqs: 1, sid_hll: hllBytes(["span-1"]), has_bs: 1, br_sum: 2000, br_n: 1, v_br_sum: 2000, v_br_n: 1, bl_sum: 3000, bl_n: 1, v_bl_sum: 3000, v_bl_n: 1, mtp_sum: 6000, mtp_n: 1 },
+        { kind: "s_ot", key: sKey("200", "v"), reqs: 1 },
+        { kind: "s_sf", key: sKey("200", "h"), reqs: 1, sid_hll: hllBytes(["span-1"]) },
+        { kind: "s_dim_totals", key: sKey("200", "bitrate_ladder"), reqs: 1 },
+        { kind: "s_dim_totals", key: sKey("200", "stream_type_dist"), reqs: 1 },
+      ]),
+      // h1 lacks status_pivot completely.
+      [sum1Key]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 3 },
+        simpleBucketRow(h1, 3),
+      ]),
+      // h2 day bundle reports status_pivot truncated.
+      [sum2Key]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 2 },
+        { kind: "dim_totals", key: "status_pivot", reqs: 17 },
+        { kind: "totals", key: "status_pivot", reqs: 17, truncated: true },
+      ]),
+    };
+
+    const fetchedRaw: string[] = [];
+    const rangeCalls: string[] = [];
+    const telemetry: RollupTelemetry[] = [];
+    const mixedSource: CmcdRollupSource = {
+      cacheScope: "r24-cmcd-mixed",
+      onRollupTelemetry: (sample) => telemetry.push(sample),
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "raw") {
+          return { files: rawFiles, next_cursor: null, complete: true };
+        }
+        return { files: sumFiles, next_cursor: null, complete: true };
+      },
+      async fetchFile(key: string) {
+        if (key.includes("/raw/")) fetchedRaw.push(key);
+        const buf = sumBuffers[key] ?? rawBuffers[key];
+        if (!buf) throw new MissingCloudFileError(key);
+        return { bytes: buf.slice(0), cached: false };
+      },
+      async fetchRange(file: ManifestFile, start: number, end: number) {
+        rangeCalls.push(file.key);
+        const buf = rawBuffers[file.key];
+        if (!buf) throw new MissingCloudFileError(file.key);
+        return buf.slice(start, end);
+      },
+    };
+
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const actual = await cmcdFromRollup(
+        rangeParams(h0, h3, { filters: status200Filter }),
+        mixedSource,
+      );
+      expect(actual).not.toBeNull();
+      // Healthy h0 raw file must never be downloaded or ranged.
+      expect(fetchedRaw).not.toContain("processed/request/raw/h0.parquet");
+      expect(rangeCalls).not.toContain("processed/request/raw/h0.parquet");
+      expect([...new Set([...fetchedRaw, ...rangeCalls])].sort()).toEqual([
+        "processed/request/raw/h1.parquet",
+        "processed/request/raw/h2.parquet",
+      ]);
+
+      expect(actual!.summary).toEqual(expected.summary);
+      expect(actual!.overview).toMatchObject({
+        active_sessions: expected.overview.active_sessions,
+        peak_viewers: expected.overview.peak_viewers,
+        avg_session_duration: expected.overview.avg_session_duration,
+        rebuffer_rate: expected.overview.rebuffer_rate,
+        avg_bitrate: expected.overview.avg_bitrate,
+        avg_buffer_length: expected.overview.avg_buffer_length,
+      });
+      // Histogram bucket width is ~2%, matching expected median_throughput on odd sample counts.
+      expect(actual!.overview.median_throughput).toBeGreaterThanOrEqual(expected.overview.median_throughput! * 0.98);
+      expect(actual!.overview.median_throughput).toBeLessThanOrEqual(expected.overview.median_throughput! * 1.02);
+      expect(actual!.top_content).toEqual(expected.top_content);
+      expect(actual!.rebuffer_by_country.map(({ median_throughput: _m, ...rest }) => rest)).toEqual(
+        expected.rebuffer_by_country.map(({ median_throughput: _m, ...rest }) => rest),
+      );
+      for (const countryRow of actual!.rebuffer_by_country) {
+        const wantRow = expected.rebuffer_by_country.find((r) => r.country === countryRow.country)!;
+        const wantMedian = Number(wantRow.median_throughput);
+        expect(countryRow.median_throughput).toBeGreaterThanOrEqual(wantMedian * 0.98);
+        expect(countryRow.median_throughput).toBeLessThanOrEqual(wantMedian * 1.02);
+      }
+      expect(actual!.rebuffer_by_asn).toEqual(expected.rebuffer_by_asn);
+      expect(actual!.object_type_dist).toEqual(expected.object_type_dist);
+      expect(actual!.streaming_format_dist).toEqual(expected.streaming_format_dist);
+      expect(actual!.session_duration_dist).toEqual(expected.session_duration_dist);
+      expect(getCmcdResidualSections(actual)).toEqual(["bitrate_ladder", "stream_type_dist"]);
+      expect(telemetry).toHaveLength(1);
+      expect(telemetry[0].rejectedCount).toBe(2);
+      expect(telemetry[0].rejectedReason).toBe("missing_parts");
+      expect(telemetry[0].rejectedKinds).toEqual({ hour: 1, day: 1 });
+      expect(telemetry[0].replanCount).toBe(1);
+    } finally {
+      warn.mockRestore();
+    }
+
+    // Raw file carrying flp_cmcd_summary metadata is refused cleanly.
+    const badRaw = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_cmcd_summary", value: "1" }],
+      columnData: [{ name: "kind", type: "STRING", data: ["bucket"] }],
+    });
+    const badSource: CmcdRollupSource = {
+      cacheScope: "r24-cmcd-bad-raw",
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "raw") {
+          return { files: [makeFile("processed/request/raw/fake.parquet", h1, h2)], next_cursor: null, complete: true };
+        }
+        return { files: [sumFiles[1]], next_cursor: null, complete: true };
+      },
+      async fetchFile(key: string) {
+        return { bytes: (key === sum1Key ? sumBuffers[sum1Key] : badRaw).slice(0), cached: false };
+      },
+    };
+    expect(await cmcdFromRollup(rangeParams(h1, h2, { filters: status200Filter }), badSource)).toBeNull();
+
+    // Missing cmcd_sid marker and sample_prob weighting propagate accurately from raw residual.
+    const sampledRaw = writeRaw([
+      { ts: h1 + 10_000, status: 200, sid: "", cid: "show-s", br: 2000, tb: 4000, bl: 3000, bs: false, mtp: 5000, ot: "v", sf: "h", st: "v", su: false, country: "US", asn: 13335, asName: "Cloudflare", ttfbMs: null, sampleProb: 0.5, marker: "0000000000000000000000000000000000000000000000000000000000000000:" },
+    ]);
+    const sampledSource: CmcdRollupSource = {
+      cacheScope: "r24-cmcd-sampled",
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "raw") {
+          return { files: [makeFile("processed/request/raw/sampled.parquet", h1, h2, { size: sampledRaw.byteLength })], next_cursor: null, complete: true };
+        }
+        return { files: [sumFiles[1]], next_cursor: null, complete: true };
+      },
+      async fetchFile(key: string) {
+        return { bytes: (key === sum1Key ? sumBuffers[sum1Key] : sampledRaw).slice(0), cached: false };
+      },
+    };
+    const sampledOut = await cmcdFromRollup(rangeParams(h1, h2, { filters: status200Filter }), sampledSource);
+    expect(sampledOut?.summary.total_requests).toBe(2);
+    expect(sampledOut?.overview.active_sessions).toBeNull();
+    expect(sampledOut?.sessions_ts).toEqual([]);
+    expect(sampledOut).toMatchObject({ sampling: { weighted: true, min_sample_prob: 0.5 } });
+
+    // Raw file lacking status column contributes zero matching rows.
+    const noStatusRaw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(h1 + 10_000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(h1 + 10_000)] },
+        { name: "cmcd_sid", type: "STRING", data: ["s-no-status"] },
+      ],
+    });
+    const noStatusSource: CmcdRollupSource = {
+      cacheScope: "r24-cmcd-no-status",
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "raw") {
+          return { files: [makeFile("processed/request/raw/nostatus.parquet", h1, h2, { size: noStatusRaw.byteLength })], next_cursor: null, complete: true };
+        }
+        return { files: [sumFiles[1]], next_cursor: null, complete: true };
+      },
+      async fetchFile(key: string) {
+        return { bytes: (key === sum1Key ? sumBuffers[sum1Key] : noStatusRaw).slice(0), cached: false };
+      },
+    };
+    expect(await cmcdFromRollup(rangeParams(h1, h2, { filters: status200Filter, available: true }), noStatusSource)).toEqual(
+      emptyCmcdAggregates(true),
+    );
   });
 });

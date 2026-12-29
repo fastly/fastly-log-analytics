@@ -489,6 +489,7 @@ function shouldPromoteFromLedger(
 const VERY_WIDE_PROJECTION_MIN_COLUMNS = 25;
 const WIDE_PROJECTION_MIN_OVERLAP = 0.5;
 const WIDE_PROJECTION_MAX_BYTES = 32 * 1024 * 1024;
+const WIDE_PROJECTION_WHOLE_MAX_BYTES = 6 * 1024 * 1024;
 
 const LEGACY_PROJECTED_ALIAS_GROUPS: readonly (readonly string[])[] = [
   ["timestamp", "ts_ms"],
@@ -605,11 +606,10 @@ export function isPartialCompactWindow(
 }
 
 /**
- * Wide projections (dashboard cards, security residual) covering most of a multi-row-group
- * compact's span coalesce past `shouldFallbackToWhole` anyway. Fetching whole-first skips
- * the 1–2 serial footer probes and shares one `fetchFile` across concurrent callers.
- * Multi-hour day-level compacts queried on partial windows/gaps must probe footers first
- * so unbundled gaps don't download whole files covering bundled hours.
+ * Wide projections (dashboard cards, security residual) covering most of a compact's
+ * span up to `WIDE_PROJECTION_WHOLE_MAX_BYTES` fetch whole-first to skip serial footer
+ * probes. Larger (>6 MiB) compacts probe the footer first so `planParquetProjection`
+ * measures the actual column footprint before `shouldFallbackToWhole` decides to promote.
  */
 export function prefersWholeForWideProjection(
   file: Pick<ManifestFile, "size" | "start" | "end"> & { key?: string },
@@ -619,7 +619,7 @@ export function prefersWholeForWideProjection(
   if (wholeReadLimits.closedHourUpToBytes <= 0) return false;
   if (columnCount < WIDE_PROJECTION_MIN_COLUMNS) return false;
   const minBytes = columnCount >= VERY_WIDE_PROJECTION_MIN_COLUMNS ? 0 : wholeReadLimits.closedHourUpToBytes;
-  if (!(Number.isSafeInteger(file.size) && file.size > minBytes && file.size <= WIDE_PROJECTION_MAX_BYTES)) {
+  if (!(Number.isSafeInteger(file.size) && file.size > minBytes && file.size <= WIDE_PROJECTION_WHOLE_MAX_BYTES)) {
     return false;
   }
   if (!window) return true;

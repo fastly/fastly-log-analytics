@@ -36,6 +36,7 @@ import { canonicalSampleProb } from "./sampling";
 import {
   CARD_FIELDS,
   capCompactWindowFanout,
+  countsEqual,
   customFieldsKey,
   integerScalar,
   isDayCompactKey,
@@ -61,8 +62,10 @@ import {
   planBundleCoverage,
   planSummaryFirstRollup,
   readDashboardSummaryViaRollup,
+  type DashboardSummaryRejectReason,
   type TimeInterval,
 } from "./rollup-query";
+import { MissingCloudFileError } from "./file-errors";
 import {
   defineSummarySpec,
   hasSummaryProjection,
@@ -168,6 +171,16 @@ function topNMetadata(counts: ReadonlyMap<Scalar, number>, top: CardResult["top"
   };
 }
 
+export type SummaryRejectionReason =
+  | DashboardSummaryRejectReason
+  | "missing_fields"
+  | "source_coverage"
+  | "truncated_fields"
+  | "read_error"
+  | "missing_file"
+  | "supplement_error"
+  | "supplement_mismatch";
+
 export type FetchStats = {
   listed: number;
   fetched: number;
@@ -182,6 +195,8 @@ export type FetchStats = {
   summaryListing?: "inline" | "listed" | "incomplete" | "failed";
   /** Summary files planned in place of raw windows. */
   summaryFiles?: number;
+  /** Exact rejection counts when `readSummary` falls back from summaries to raw files. */
+  summaryRejections?: Partial<Record<SummaryRejectionReason, number>>;
 };
 
 export type DashboardResult = {
@@ -2619,10 +2634,48 @@ async function collectAggregator(
     maybeReportProgress(false);
   };
 
+  const summaryRejections: Partial<Record<SummaryRejectionReason, number>> = {};
+  const summaryRejectKinds: Partial<Record<string, number>> = {};
+  const summaryRejectErrors = new Set<string>();
+  const summaryKindOf = (key: string) =>
+    key.includes("/day_bundle=")
+      ? "day"
+      : key.includes("/open_bundle=")
+        ? "open"
+        : key.includes("/hour_bundle=")
+          ? "hour"
+          : "summary";
+  const recordSummaryRejection = (
+    reason: SummaryRejectionReason,
+    key: string,
+    error?: unknown,
+  ) => {
+    summaryRejections[reason] = (summaryRejections[reason] ?? 0) + 1;
+    const kind = summaryKindOf(key);
+    summaryRejectKinds[kind] = (summaryRejectKinds[kind] ?? 0) + 1;
+    if (error !== undefined) {
+      summaryRejectErrors.add(error instanceof Error ? error.name || "Error" : typeof error);
+    }
+  };
+  const classifySummaryUnusable = (
+    summary: Pick<DecodedSummary, "truncated" | "sourceFields" | "missingFields">,
+    allowMissingSupplement = false,
+  ): SummaryRejectionReason => {
+    if (!allowMissingSupplement && summary.missingFields?.some((field) => fields.includes(field))) {
+      return "missing_fields";
+    }
+    if (searchQuery !== undefined && !sourceCoverageFields.every((field) => summary.sourceFields?.has(field))) {
+      return "source_coverage";
+    }
+    return "truncated_fields";
+  };
+
   const readSummary = async (summary: SummaryUse) => {
     assertActive();
     let decoded: DecodedSummary | null = null;
     let summaryBytes = 0;
+    let stage: "read" | "supplement" = "read";
+    let rejectedRecorded = false;
     try {
       const tailSpec = summarySpecForCount(
         DASHBOARD_SUMMARY_SPEC,
@@ -2646,11 +2699,15 @@ async function collectAggregator(
       else stats.fetched++;
       if (isCdnHit(read.cdn)) stats.cdnHits++;
       decoded = read.decoded;
-      if (decoded && isSummaryUsableForFields(decoded, canSupplementMissing)) {
+      if (!decoded) {
+        recordSummaryRejection(read.rejectReason ?? "decode_null", summary.file.key);
+        rejectedRecorded = true;
+      } else if (isSummaryUsableForFields(decoded, canSupplementMissing)) {
         const missing = canSupplementMissing
           ? (decoded.missingFields?.filter((f) => fields.includes(f)) ?? [])
           : [];
         if (missing.length > 0 && summary.covers.length > 0) {
+          stage = "supplement";
           const clipIv = summaryFallbackIntervals.get(summary.file.key);
           const suppFrom = clipIv?.startMs ?? fromMs;
           const suppTo = clipIv?.endMs ?? toMs;
@@ -2714,7 +2771,7 @@ async function collectAggregator(
           );
           assertActive();
           const suppRollup = suppAgg.toRollupData();
-          if (suppRollup.totalRequests !== decoded.rollup.totalRequests) {
+          if (!countsEqual(suppRollup.totalRequests, decoded.rollup.totalRequests)) {
             throw new Error("Dashboard supplement does not cover the summary");
           }
           const counts = { ...decoded.rollup.counts };
@@ -2734,8 +2791,18 @@ async function collectAggregator(
           };
         }
       }
-    } catch {
+    } catch (error) {
       assertActive();
+      const reason: SummaryRejectionReason =
+        stage === "supplement"
+          ? error instanceof Error && error.message === "Dashboard supplement does not cover the summary"
+            ? "supplement_mismatch"
+            : "supplement_error"
+          : error instanceof MissingCloudFileError
+            ? "missing_file"
+            : "read_error";
+      recordSummaryRejection(reason, summary.file.key, error);
+      rejectedRecorded = true;
       decoded = null;
     }
     assertActive();
@@ -2754,6 +2821,9 @@ async function collectAggregator(
         byteLength: summaryBytes,
       });
     } else {
+      if (decoded && !rejectedRecorded) {
+        recordSummaryRejection(classifySummaryUnusable(decoded), summary.file.key);
+      }
       // Unreadable, retired, truncated, or another version: read its windows instead.
       const clipIv = summaryFallbackIntervals.get(summary.file.key);
       if (clipIv) usedClippedFallback = true;
@@ -3349,6 +3419,18 @@ async function collectAggregator(
       if (memos.size <= MEMO_SCOPES) break;
       memos.delete(key);
     }
+  }
+  if (Object.keys(summaryRejections).length > 0) {
+    stats.summaryRejections = summaryRejections;
+    const formatCounts = (counts: Partial<Record<string, number>>) =>
+      Object.entries(counts)
+        .filter(([, count]) => typeof count === "number" && count > 0)
+        .map(([k, count]) => `${k}=${count}`)
+        .join(",");
+    const errors = summaryRejectErrors.size ? ` errors=${[...summaryRejectErrors].join(",")}` : "";
+    console.warn(
+      `fla: dashboard summary rejected reasons=${formatCounts(summaryRejections)} kinds=${formatCounts(summaryRejectKinds)}${errors}`,
+    );
   }
   return { aggregator, stats, started, now };
 }

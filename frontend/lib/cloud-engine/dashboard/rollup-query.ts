@@ -60,6 +60,11 @@ export type PrefetchedRollupManifest = {
    * `view=raw` only for newly uncovered intervals.
    */
   allowRawRecovery?: boolean;
+  /**
+   * Intervals successfully listed via `view=raw` (including empty intervals),
+   * omitted/empty when a catalog generation change occurred during discovery.
+   */
+  fetchedRawIntervals?: TimeInterval[];
 };
 
 const isoFloor = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
@@ -107,9 +112,9 @@ async function fetchRawIntervals(
   fetchJson: FetchJson,
   intervals: readonly TimeInterval[],
   signal?: AbortSignal,
-): Promise<ManifestFile[] | null> {
+): Promise<{ files: ManifestFile[]; intervals: TimeInterval[]; catalogGeneration?: number } | null> {
   const chunks = splitIntervalsByDay(intervals);
-  if (!chunks.length) return [];
+  if (!chunks.length) return { files: [], intervals: [] };
   const results = await Promise.all(
     chunks.map(async (chunk) => {
       try {
@@ -119,19 +124,33 @@ async function fetchRawIntervals(
           isoCeil(chunk.endMs),
           signal,
         );
-        return raw.complete ? raw.files : null;
+        return raw.complete
+          ? { files: raw.files, chunk, catalogGeneration: raw.catalogGeneration }
+          : null;
       } catch (error) {
         if (error instanceof IncompleteManifestError) return null;
         throw error;
       }
     }),
   );
-  if (results.some((files) => files === null)) return null;
+  if (results.some((entry) => entry === null)) return null;
   const rawByKey = new Map<string, ManifestFile>();
-  for (const files of results) {
-    for (const file of files!) rawByKey.set(file.key, file);
+  const listedIntervals: TimeInterval[] = [];
+  const generations = new Set<number>();
+  for (const entry of results) {
+    for (const file of entry!.files) rawByKey.set(file.key, file);
+    listedIntervals.push(entry!.chunk);
+    if (entry!.catalogGeneration !== undefined) generations.add(entry!.catalogGeneration);
   }
-  return [...rawByKey.values()];
+  if (generations.size > 1) {
+    return { files: [...rawByKey.values()], intervals: [] };
+  }
+  const [catalogGeneration] = generations;
+  return {
+    files: [...rawByKey.values()],
+    intervals: mergeTimeIntervals(listedIntervals),
+    ...(catalogGeneration !== undefined ? { catalogGeneration } : {}),
+  };
 }
 
 /**
@@ -147,6 +166,7 @@ export async function fetchSummaryFirstManifest(
   options?: { allowRawRecovery?: boolean },
 ): Promise<PrefetchedRollupManifest | null> {
   let summaryFiles: ManifestFile[];
+  let summaryGeneration: number | undefined;
   try {
     const sum = await fetchManifest(
       fetchJson,
@@ -158,19 +178,26 @@ export async function fetchSummaryFirstManifest(
     );
     if (!sum.complete) return null;
     summaryFiles = sum.files;
+    summaryGeneration = sum.catalogGeneration;
   } catch (error) {
     if (error instanceof IncompleteManifestError) return null;
     throw error;
   }
   const coverage = planBundleCoverage(summaryFiles, fromMs, toMs);
-  const rawFiles = coverage.uncovered.length
+  const rawResult = coverage.uncovered.length
     ? await fetchRawIntervals(fetchJson, coverage.uncovered, signal)
-    : [];
-  if (!rawFiles) return null;
+    : { files: [] as ManifestFile[], intervals: [] as TimeInterval[] };
+  if (!rawResult) return null;
+  const generationChanged =
+    summaryGeneration !== undefined &&
+    rawResult.catalogGeneration !== undefined &&
+    summaryGeneration !== rawResult.catalogGeneration;
+  const fetchedRawIntervals = generationChanged ? [] : rawResult.intervals;
   return {
-    raw: { files: filesOverlapping(rawFiles, fromMs, toMs), complete: true },
+    raw: { files: filesOverlapping(rawResult.files, fromMs, toMs), complete: true },
     summaries: { files: summaryFiles, complete: true },
     summaryFirst: true,
+    ...(fetchedRawIntervals.length ? { fetchedRawIntervals } : {}),
     ...(options?.allowRawRecovery ? { allowRawRecovery: true } : {}),
   };
 }
@@ -3021,16 +3048,29 @@ export function decodeCached(
  * Dashboard `DecodedSummary`, preserving `PIVOT_FIELDS` slices for older summaries
  * and checking bucket bounds + custom-field completeness.
  */
+export type DashboardSummaryRejectReason = "decode_null" | "bounds" | "missing_custom" | "slice_bounds";
+
 export function rollupToDecodedSummary(
   rollup: Rollup,
   fromMs: number,
   toMs: number,
   custom: readonly CustomField[] = [],
-  { slices: withSlices = false, allowMissingCustom = false }: { slices?: boolean; allowMissingCustom?: boolean } = {},
+  {
+    slices: withSlices = false,
+    allowMissingCustom = false,
+    onReject,
+  }: {
+    slices?: boolean;
+    allowMissingCustom?: boolean;
+    onReject?: (reason: Exclude<DashboardSummaryRejectReason, "decode_null">) => void;
+  } = {},
 ): DecodedSummary | null {
   const ownTimeSeries = own(rollup, "timeSeries") ?? [];
   for (const b of ownTimeSeries) {
-    if (b.t < fromMs || b.t + 60_000 > toMs) return null;
+    if (b.t < fromMs || b.t + 60_000 > toMs) {
+      onReject?.("bounds");
+      return null;
+    }
   }
   const cards = new Set<string>(CARD_FIELDS);
   const types = new Map(custom.map((f) => [f.id, f.type]));
@@ -3038,7 +3078,10 @@ export function rollupToDecodedSummary(
 
   const ownFieldTotals = own(rollup, "fieldTotals") ?? new Map<string, number>();
   const missingCustom = custom.filter((f) => !ownFieldTotals.has(f.id));
-  if (missingCustom.length && (!allowMissingCustom || withSlices)) return null;
+  if (missingCustom.length && (!allowMissingCustom || withSlices)) {
+    onReject?.("missing_custom");
+    return null;
+  }
 
   const convertCounts = (fieldsMap: Map<string, Map<string, number>>) => {
     const out: Record<string, [Scalar, number][]> = {};
@@ -3099,7 +3142,10 @@ export function rollupToDecodedSummary(
       const valMap = new Map<string, DecodedSummary>();
       for (const [pVal, slice] of pEntry.values) {
         for (const b of slice.buckets) {
-          if (b.t < fromMs || b.t + 60_000 > toMs) return null;
+          if (b.t < fromMs || b.t + 60_000 > toMs) {
+            onReject?.("slice_bounds");
+            return null;
+          }
         }
         const sliceNonNull: Record<string, number> = {};
         for (const [f, n] of slice.fieldTotals) {
@@ -3175,6 +3221,7 @@ export async function readDashboardSummaryViaRollup(
   cached: boolean;
   downloadedBytes: number;
   cdn?: string | null;
+  rejectReason?: DashboardSummaryRejectReason;
 }> {
   file = { ...file };
   const key = decodedRollupIdentity(source, file, spec);
@@ -3185,15 +3232,20 @@ export async function readDashboardSummaryViaRollup(
   const cached = wasCached || (meta?.cached ?? false);
   const downloadedBytes = wasCached ? 0 : (meta?.downloadedBytes ?? 0);
   if (!rollup) {
-    return { decoded: null, byteLength, cached, downloadedBytes, cdn: meta?.cdn };
+    return { decoded: null, byteLength, cached, downloadedBytes, cdn: meta?.cdn, rejectReason: "decode_null" };
   }
-  const converted = rollupToDecodedSummary(rollup, fromMs, toMs, customFields, options);
+  let rejectReason: DashboardSummaryRejectReason | undefined;
+  const converted = rollupToDecodedSummary(rollup, fromMs, toMs, customFields, {
+    ...options,
+    onReject: (reason) => { rejectReason = reason; },
+  });
   return {
     decoded: converted,
     byteLength,
     cached,
     downloadedBytes: wasCached ? 0 : downloadedBytes,
     cdn: meta?.cdn,
+    ...(!converted && rejectReason ? { rejectReason } : {}),
   };
 }
 
@@ -3722,7 +3774,7 @@ async function runRollup(
             const fetched = await fetchRawIntervals(source.fetchJson, toFetch, signal);
             assertRollupActive();
             if (fetched === null) return null;
-            for (const file of filesOverlapping(fetched, fromMs, toMs)) activeRaw.set(file.key, file);
+            for (const file of filesOverlapping(fetched.files, fromMs, toMs)) activeRaw.set(file.key, file);
             fetchedIntervals = mergeTimeIntervals([...fetchedIntervals, ...toFetch]);
           }
         }

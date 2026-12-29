@@ -711,9 +711,15 @@ def test_hybrid_dim_percentile_batch_two_stage_eligible_parity_chdb(
     assert [{k: v for k, v in r.items() if k != "dimension"} for r in batch["asn"]] == ref_asn
     assert [r["value"] for r in batch["url"]] == ["/proj-only", "/split-ok"]
     assert [r["value"] for r in batch["asn"]] == ["64500"]
+    elig_sql = next(sql for sql in calls if "perf:top_dims_eligible" in sql)
     batch_sql = next(sql for sql in calls if "perf:top_dims_fallback" in sql)
+    assert "GROUP BY dimension, value HAVING sum(latency_count) >" in elig_sql
     assert "WITH CAST([" in batch_sql
-    assert "AS _hist_bounds, eligible AS (" in batch_sql
+    assert "AS _hist_bounds," in batch_sql
+    assert "eligible AS (" not in batch_sql
+    assert "AS _elig_url" in batch_sql
+    assert "AS _elig_asn" in batch_sql
     assert "PREWHERE service_id={service_id:String}" in batch_sql
     assert "dimension IN (" in batch_sql
-    assert "AND (dimension, value) IN (SELECT dimension, value FROM eligible)" in batch_sql
+    assert "value IN _elig_url" in batch_sql
+    assert "value IN _elig_asn" in batch_sql

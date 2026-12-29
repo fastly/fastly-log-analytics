@@ -600,15 +600,60 @@ function hasTrustedSampling(rollup: Rollup): boolean {
 
 const INSIGHTS_BASELINE_DERIVED_VERSION = 2;
 const INSIGHTS_BASELINE_DERIVED_KEY = "processed/summary_bundle/request/insights-baseline.bin";
-const baselineRollupCache = new Map<string, { expiresAt: number; revision: string; result: RollupResult }>();
 
 type BaselineFileDigest = [key: string, size: number, etag: string, schemaVersion: string];
+
+type BaselineRecoveryCacheMeta = {
+  recoveredIntervals: TimeInterval[];
+  excludedSummaryKeys: string[];
+  remainingSummariesDigest: string;
+  verifiedRawDigest: string;
+  resolvedRaw: BaselineFileDigest[];
+};
+
+const baselineRollupCache = new Map<
+  string,
+  { expiresAt: number; revision: string; result: RollupResult; recovery?: BaselineRecoveryCacheMeta }
+>();
 
 type BaselineRecoveryMeta = {
   recoveredIntervals: TimeInterval[];
   excludedSummaryKeys: string[];
   resolvedRawFiles?: readonly ManifestFile[];
 };
+
+function fnv1aHashDigests(digests: readonly BaselineFileDigest[]): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (const d of digests) {
+    const token = `${d[0]}\0${d[1]}\0${d[2]}\0${d[3]}\n`;
+    for (let i = 0; i < token.length; i++) {
+      const code = token.charCodeAt(i);
+      h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+      h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+    }
+  }
+  return `${digests.length}:${h1.toString(16)}-${h2.toString(16)}`;
+}
+
+function buildRecoveryCacheMeta(
+  fromMs: number,
+  toMs: number,
+  manifest: PrefetchedRollupManifest,
+  recoveredIntervals: readonly TimeInterval[],
+  excludedSummaryKeys: readonly string[],
+  resolvedRaw: readonly BaselineFileDigest[],
+): BaselineRecoveryCacheMeta {
+  const excludedSet = new Set(excludedSummaryKeys);
+  const remainingSummaries = manifest.summaries.files.filter((f) => !excludedSet.has(f.key));
+  return {
+    recoveredIntervals: mergeTimeIntervals(recoveredIntervals),
+    excludedSummaryKeys: [...new Set(excludedSummaryKeys)].sort(),
+    remainingSummariesDigest: fnv1aHashManifest(filesOverlapping(remainingSummaries, fromMs, toMs)),
+    verifiedRawDigest: fnv1aHashDigests(resolvedRaw),
+    resolvedRaw: resolvedRaw.map((d) => [...d] as BaselineFileDigest),
+  };
+}
 
 function baselineRawDigests(files: readonly ManifestFile[]): BaselineFileDigest[] {
   return [...files]
@@ -673,6 +718,36 @@ type PersistedBaselineMeta = {
   resolvedRaw?: BaselineFileDigest[];
 };
 
+async function verifyRecoveredBaseline(
+  source: Parameters<typeof queryRollup>[0],
+  fromMs: number,
+  toMs: number,
+  manifest: PrefetchedRollupManifest,
+  recoveredIntervals: readonly TimeInterval[],
+  excludedSummaryKeys: readonly string[],
+  expectedRaw: readonly BaselineFileDigest[],
+  signal?: AbortSignal,
+): Promise<BaselineRecoveryCacheMeta | null> {
+  const validIntervals = recoveredIntervals.every(
+    (iv) => iv && Number.isFinite(iv.startMs) && Number.isFinite(iv.endMs) && iv.endMs > iv.startMs,
+  );
+  if (!validIntervals) return null;
+  const excludedSet = new Set(excludedSummaryKeys);
+  const remainingSummaries = manifest.summaries.files.filter((f) => !excludedSet.has(f.key));
+  const verifiedRaw = await fetchUncoveredRawFiles(
+    source,
+    recoveredIntervals,
+    signal,
+    bundleIntervals(planBundleCoverage(remainingSummaries, fromMs, toMs).bundles),
+  );
+  if (!verifiedRaw) return null;
+  const mergedRaw = new Map(manifest.raw.files.map((f) => [f.key, f]));
+  for (const f of verifiedRaw) mergedRaw.set(f.key, f);
+  const actualDigests = baselineRawDigests(filesOverlapping([...mergedRaw.values()], fromMs, toMs));
+  if (!baselineDigestsEqual(actualDigests, expectedRaw)) return null;
+  return buildRecoveryCacheMeta(fromMs, toMs, manifest, recoveredIntervals, excludedSummaryKeys, actualDigests);
+}
+
 async function readDerivedBaselineRollup(
   source: Parameters<typeof queryRollup>[0],
   fromMs: number,
@@ -680,7 +755,7 @@ async function readDerivedBaselineRollup(
   spec: SummarySpec | null,
   manifest: PrefetchedRollupManifest,
   signal?: AbortSignal,
-): Promise<{ result: RollupResult; verifiedRecovered: boolean } | null> {
+): Promise<{ result: RollupResult; verifiedRecovered: boolean; recovery?: BaselineRecoveryCacheMeta } | null> {
   if (!source.readDerivedFile) return null;
   try {
     const identity = baselineDerivedIdentity(source.cacheScope, fromMs, toMs, spec, manifest);
@@ -697,26 +772,23 @@ async function readDerivedBaselineRollup(
       return null;
     }
     let verifiedRecovered = false;
+    let recovery: BaselineRecoveryCacheMeta | undefined;
     if (meta.recoveredIntervals && meta.recoveredIntervals.length > 0) {
       if (!Array.isArray(meta.resolvedRaw)) return null;
-      const validIntervals = meta.recoveredIntervals.every(
-        (iv) => iv && Number.isFinite(iv.startMs) && Number.isFinite(iv.endMs) && iv.endMs > iv.startMs,
-      );
-      if (!validIntervals) return null;
-      const excludedSet = new Set(Array.isArray(meta.excludedSummaryKeys) ? meta.excludedSummaryKeys : []);
-      const remainingSummaries = manifest.summaries.files.filter((f) => !excludedSet.has(f.key));
-      const verifiedRaw = await fetchUncoveredRawFiles(
+      const excludedSummaryKeys = Array.isArray(meta.excludedSummaryKeys) ? meta.excludedSummaryKeys : [];
+      const verified = await verifyRecoveredBaseline(
         source,
+        fromMs,
+        toMs,
+        manifest,
         meta.recoveredIntervals,
+        excludedSummaryKeys,
+        meta.resolvedRaw,
         signal,
-        bundleIntervals(planBundleCoverage(remainingSummaries, fromMs, toMs).bundles),
       );
-      if (!verifiedRaw) return null;
-      const mergedRaw = new Map(manifest.raw.files.map((f) => [f.key, f]));
-      for (const f of verifiedRaw) mergedRaw.set(f.key, f);
-      const actualDigests = baselineRawDigests(filesOverlapping([...mergedRaw.values()], fromMs, toMs));
-      if (!baselineDigestsEqual(actualDigests, meta.resolvedRaw)) return null;
+      if (!verified) return null;
       verifiedRecovered = true;
+      recovery = verified;
     }
     const bytes = await hit.bytes();
     const rollup = deserializeDecodedRollup(bytes, spec ?? undefined);
@@ -730,6 +802,7 @@ async function readDerivedBaselineRollup(
         ...(missingRanges ? { missingRanges } : {}),
       },
       verifiedRecovered,
+      ...(recovery ? { recovery } : {}),
     };
   } catch {
     return null;
@@ -779,7 +852,12 @@ function baselineCacheKey(
 function getCachedBaselineRollup(key: string, expectedRevision?: string): RollupResult | null {
   const hit = baselineRollupCache.get(key);
   if (!hit) return null;
-  if (Date.now() >= hit.expiresAt || (expectedRevision !== undefined && hit.revision !== expectedRevision)) {
+  if (Date.now() >= hit.expiresAt) {
+    baselineRollupCache.delete(key);
+    return null;
+  }
+  if (hit.recovery) return null;
+  if (expectedRevision !== undefined && hit.revision !== expectedRevision) {
     baselineRollupCache.delete(key);
     return null;
   }
@@ -788,10 +866,70 @@ function getCachedBaselineRollup(key: string, expectedRevision?: string): Rollup
   return hit.result;
 }
 
-function setCachedBaselineRollup(key: string, result: RollupResult | null, revision: string): void {
+async function getVerifiedCachedBaselineRollup(
+  source: Parameters<typeof queryRollup>[0],
+  key: string,
+  fromMs: number,
+  toMs: number,
+  manifest: PrefetchedRollupManifest,
+  signal?: AbortSignal,
+): Promise<{ result: RollupResult; recovery?: BaselineRecoveryCacheMeta } | null> {
+  const hit = baselineRollupCache.get(key);
+  if (!hit) return null;
+  if (Date.now() >= hit.expiresAt) {
+    baselineRollupCache.delete(key);
+    return null;
+  }
+  if (!hit.recovery) {
+    const revision = baselineManifestRevision(fromMs, toMs, manifest);
+    if (hit.revision !== revision) {
+      baselineRollupCache.delete(key);
+      return null;
+    }
+    baselineRollupCache.delete(key);
+    baselineRollupCache.set(key, hit);
+    return { result: hit.result };
+  }
+  const excludedSet = new Set(hit.recovery.excludedSummaryKeys);
+  const remainingSummaries = manifest.summaries.files.filter((f) => !excludedSet.has(f.key));
+  const currentRemainingDigest = fnv1aHashManifest(filesOverlapping(remainingSummaries, fromMs, toMs));
+  if (currentRemainingDigest !== hit.recovery.remainingSummariesDigest) {
+    baselineRollupCache.delete(key);
+    return null;
+  }
+  const verified = await verifyRecoveredBaseline(
+    source,
+    fromMs,
+    toMs,
+    manifest,
+    hit.recovery.recoveredIntervals,
+    hit.recovery.excludedSummaryKeys,
+    hit.recovery.resolvedRaw,
+    signal,
+  );
+  if (!verified || verified.verifiedRawDigest !== hit.recovery.verifiedRawDigest) {
+    baselineRollupCache.delete(key);
+    return null;
+  }
+  baselineRollupCache.delete(key);
+  baselineRollupCache.set(key, hit);
+  return { result: hit.result, recovery: verified };
+}
+
+function setCachedBaselineRollup(
+  key: string,
+  result: RollupResult | null,
+  revision: string,
+  recovery?: BaselineRecoveryCacheMeta,
+): void {
   if (!result) return;
   if (baselineRollupCache.has(key)) baselineRollupCache.delete(key);
-  baselineRollupCache.set(key, { expiresAt: Date.now() + BASELINE_ROLLUP_CACHE_TTL_MS, revision, result });
+  baselineRollupCache.set(key, {
+    expiresAt: Date.now() + BASELINE_ROLLUP_CACHE_TTL_MS,
+    revision,
+    result,
+    ...(recovery ? { recovery } : {}),
+  });
   while (baselineRollupCache.size > BASELINE_ROLLUP_CACHE_MAX) {
     baselineRollupCache.delete(baselineRollupCache.keys().next().value!);
   }
@@ -1203,11 +1341,13 @@ export async function insightsBaselineFromRollup(
   );
   if (!manifest) return null;
   const manifestRevision = expectedRevision ?? baselineManifestRevision(start, windowStart, manifest);
+  const memVerifiedHit = await getVerifiedCachedBaselineRollup(source, key, start, windowStart, manifest, signal);
+  if (memVerifiedHit) {
+    return memVerifiedHit.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? memVerifiedHit.result : null;
+  }
   const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest, signal);
   if (derivedHit) {
-    if (!derivedHit.verifiedRecovered) {
-      setCachedBaselineRollup(key, derivedHit.result, manifestRevision);
-    }
+    setCachedBaselineRollup(key, derivedHit.result, manifestRevision, derivedHit.recovery);
     return derivedHit.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? derivedHit.result : null;
   }
   const initial = manifest.summaryFirst
@@ -1267,9 +1407,17 @@ export async function insightsBaselineFromRollup(
       excludedSummaryKeys,
       resolvedRawFiles: usedManifest.raw.files,
     }));
-  if (recoveredIntervals.length === 0) {
-    setCachedBaselineRollup(key, result, manifestRevision);
-  }
+  const recoveryCacheMeta = recoveredIntervals.length > 0
+    ? buildRecoveryCacheMeta(
+        start,
+        windowStart,
+        manifest,
+        recoveredIntervals,
+        excludedSummaryKeys,
+        baselineRawDigests(filesOverlapping([...usedManifest.raw.files], start, windowStart)),
+      )
+    : undefined;
+  setCachedBaselineRollup(key, result, manifestRevision, recoveryCacheMeta);
   return result?.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? result : null;
 }
 
@@ -2388,9 +2536,16 @@ export async function insightsFromRollup(
       ? baselineManifestRevision(fromStart, fromWindow, coveredBaselineManifest)
       : undefined;
     let cachedBaseline = coveredBaselineManifest
-      ? getCachedBaselineRollup(bInMemKey, coveredRevision)
+      ? (await getVerifiedCachedBaselineRollup(
+          source,
+          bInMemKey,
+          fromStart,
+          fromWindow,
+          coveredBaselineManifest,
+          signal,
+        ))?.result ?? null
       : null;
-    let cachedBaselineVerifiedRecovered = false;
+    let cachedBaselineFromDerived = false;
     if (!cachedBaseline && coveredBaselineManifest) {
       const derivedHit = await readDerivedBaselineRollup(
         source,
@@ -2402,7 +2557,8 @@ export async function insightsFromRollup(
       );
       if (derivedHit) {
         cachedBaseline = derivedHit.result;
-        cachedBaselineVerifiedRecovered = derivedHit.verifiedRecovered;
+        cachedBaselineFromDerived = true;
+        setCachedBaselineRollup(bInMemKey, derivedHit.result, coveredRevision!, derivedHit.recovery);
       }
     }
     const uncovered = [...bUncovered, ...wUncovered];
@@ -2441,7 +2597,14 @@ export async function insightsFromRollup(
     };
     const baselineRevision = coveredRevision ?? baselineManifestRevision(fromStart, fromWindow, baselineManifest);
     if (!cachedBaseline && !coveredBaselineManifest) {
-      cachedBaseline = getCachedBaselineRollup(bInMemKey, baselineRevision);
+      cachedBaseline = (await getVerifiedCachedBaselineRollup(
+        source,
+        bInMemKey,
+        fromStart,
+        fromWindow,
+        baselineManifest,
+        signal,
+      ))?.result ?? null;
     }
 
     let persistedBaseline: RollupResult | null = null;
@@ -2459,7 +2622,8 @@ export async function insightsFromRollup(
         );
         if (derivedHit) {
           persistedBaseline = derivedHit.result;
-          cachedBaselineVerifiedRecovered = derivedHit.verifiedRecovered;
+          cachedBaselineFromDerived = true;
+          setCachedBaselineRollup(bInMemKey, derivedHit.result, baselineRevision, derivedHit.recovery);
         }
       }
     }
@@ -2597,8 +2761,18 @@ export async function insightsFromRollup(
           },
         ));
     }
-    if (!emptyBaseline && !cachedBaselineVerifiedRecovered && bOutcome.recoveredIntervals.length === 0) {
-      setCachedBaselineRollup(bInMemKey, computedBaseline, baselineRevision);
+    if (!emptyBaseline && !cachedBaselineFromDerived && !persistedBaseline) {
+      const recoveryCacheMeta = bOutcome.recoveredIntervals.length > 0
+        ? buildRecoveryCacheMeta(
+            fromStart,
+            fromWindow,
+            baselineManifest,
+            bOutcome.recoveredIntervals,
+            bOutcome.excludedSummaryKeys,
+            baselineRawDigests(filesOverlapping([...usedBaselineManifest.raw.files], fromStart, fromWindow)),
+          )
+        : undefined;
+      setCachedBaselineRollup(bInMemKey, computedBaseline, baselineRevision, recoveryCacheMeta);
     }
     return { wRes, bRes: computedBaseline };
   };

@@ -18,6 +18,7 @@ import {
   bucketOf,
   SECURITY_REQ_HEADER_BUCKETS,
   SECURITY_REQ_HEADER_LAST,
+  type SecuritySectionName,
 } from "./security";
 import type { SecurityFilteredSec, SecuritySummary } from "./security-rollup";
 
@@ -71,7 +72,7 @@ async function fetchResidualFile(
 }
 
 let securityResidualEpoch = 0;
-type ResidualResult = { key: string; summary: SecuritySummary }[];
+type ResidualResult = { key: string; summary: SecuritySummary; covers?: ManifestFile[] }[];
 type InflightResidual = {
   epoch: number;
   wanted: ReadonlySet<string>;
@@ -277,10 +278,20 @@ function addFilteredSecIpSketch(
   hll.add(ip);
 }
 
+export function matchesStatus(rawStatus: unknown, statusFilter: string): boolean {
+  if (rawStatus == null) return false;
+  if (typeof rawStatus === "bigint") return rawStatus.toString() === statusFilter;
+  if (typeof rawStatus === "number") {
+    return Number.isFinite(rawStatus) && Number.isInteger(rawStatus) && String(rawStatus) === statusFilter;
+  }
+  return String(rawStatus) === statusFilter;
+}
+
 type HourAcc = {
   summary: SecuritySummary;
   minuteSet: Set<number>;
   proxyTotal: number;
+  covers: Map<string, ManifestFile>;
 };
 
 function createHourAcc(trackFilteredSec: boolean): HourAcc {
@@ -312,6 +323,7 @@ function createHourAcc(trackFilteredSec: boolean): HourAcc {
     },
     minuteSet: new Set(),
     proxyTotal: 0,
+    covers: new Map(),
   };
 }
 
@@ -547,7 +559,12 @@ async function executeReadSecurityResidual(
   let next = 0;
   let fileSeq = 0;
 
-  const accumulate = async (bytes: ArrayBuffer, seq: number, intervals: readonly TimeInterval[]) => {
+  const accumulate = async (
+    bytes: ArrayBuffer,
+    seq: number,
+    intervals: readonly TimeInterval[],
+    file: ManifestFile,
+  ) => {
     const schemaNames = new Set(parquetMetadata(bytes).schema.map((s) => s.name));
     const presentCustom = CUSTOM_FALLBACK_COLUMNS.filter((c) => schemaNames.has(c));
     const colsToRead = wanted.filter((c) => schemaNames.has(c));
@@ -751,6 +768,23 @@ async function executeReadSecurityResidual(
         acc.summary.totals.set(custom, prev);
       }
     }
+    for (const [hourMs, acc] of byHour) {
+      if (!touchedHours.has(acc)) continue;
+      for (const iv of intervals) {
+        const clippedStart = Math.max(iv.startMs, hourMs);
+        const clippedEnd = Math.min(iv.endMs, hourMs + HOUR_MS);
+        if (clippedEnd <= clippedStart) continue;
+        const coverKey = `${file.key}\0${clippedStart}\0${clippedEnd}`;
+        if (!acc.covers.has(coverKey)) {
+          acc.covers.set(coverKey, {
+            ...file,
+            start: new Date(clippedStart).toISOString(),
+            end: new Date(clippedEnd).toISOString(),
+            row_group_spans: undefined,
+          });
+        }
+      }
+    }
   };
 
   const worker = async () => {
@@ -778,7 +812,7 @@ async function executeReadSecurityResidual(
       assertActive();
       const add = added.then(() => {
         assertActive();
-        return accumulate(bytes, seq, intervals);
+        return accumulate(bytes, seq, intervals, file);
       });
       added = add;
       await add;
@@ -798,7 +832,11 @@ async function executeReadSecurityResidual(
       if (acc.summary.filteredSec && acc.summary.filteredSec.overview.size > FILTERED_SEC_STATUS_K) {
         for (const key of FILTERED_SEC_GROUP_KEYS) acc.summary.groupsCut.add(key);
       }
-      return { key: `residual:${hourMs}`, summary: acc.summary };
+      return {
+        key: `residual:${hourMs}`,
+        summary: acc.summary,
+        covers: [...acc.covers.values()],
+      };
     });
 }
 
@@ -989,6 +1027,7 @@ export async function readTlsPopulatedForIntervals(
   toMs: number,
   tlsField: string,
   signal?: AbortSignal,
+  statusFilter?: string | null,
 ): Promise<number | null> {
   if (!truncatedEntries.length) return 0;
   const abortController = signal ? null : new AbortController();
@@ -1010,7 +1049,7 @@ export async function readTlsPopulatedForIntervals(
   }));
   if (!work.length) return 0;
 
-  const wanted = ["timestamp", "ts_ms", tlsField];
+  const wanted = statusFilter != null ? ["timestamp", "ts_ms", "status", tlsField] : ["timestamp", "ts_ms", tlsField];
   let populated = 0;
   let next = 0;
 
@@ -1039,15 +1078,18 @@ export async function readTlsPopulatedForIntervals(
       effectiveSignal.throwIfAborted();
       const schemaNames = new Set(parquetMetadata(bytes).schema.map((s) => s.name));
       if (!schemaNames.has(tlsField)) continue;
+      if (statusFilter != null && !schemaNames.has("status")) continue;
       const colsToRead = wanted.filter((c) => schemaNames.has(c));
       const { rows, columns } = await readColumns(bytes, colsToRead);
       const tsCol = columns.get("timestamp");
       const tsMsCol = columns.get("ts_ms");
+      const statusCol = statusFilter != null ? columns.get("status") : undefined;
       const tlsCol = columns.get(tlsField);
       if (!tlsCol) continue;
       for (let i = 0; i < rows; i++) {
         const ts = toNum(tsCol?.[i]) ?? toNum(tsMsCol?.[i]);
         if (ts === null || !intervals.some((iv) => ts >= iv.startMs && ts < iv.endMs)) continue;
+        if (statusFilter != null && !matchesStatus(statusCol?.[i], statusFilter)) continue;
         const val = toStr(tlsCol[i]);
         if (val !== null && val !== "") populated += 1;
       }
@@ -1081,6 +1123,7 @@ export async function readBreakdownFieldsForEntries(
   fromMs: number,
   toMs: number,
   signal?: AbortSignal,
+  statusFilter?: string | null,
 ): Promise<Map<number, RawBreakdownRecovery> | null> {
   if (!requests.length) return new Map();
   const abortController = signal ? null : new AbortController();
@@ -1143,7 +1186,10 @@ export async function readBreakdownFieldsForEntries(
       effectiveSignal.throwIfAborted();
       const allIntervals = mergeTimeIntervals(task.consumers.flatMap((c) => c.intervals));
       if (!allIntervals.length) continue;
-      const wanted = ["timestamp", "ts_ms", "ip", "client_ip", ...task.wantedFields];
+      const wanted =
+        statusFilter != null
+          ? ["timestamp", "ts_ms", "status", "ip", "client_ip", ...task.wantedFields]
+          : ["timestamp", "ts_ms", "ip", "client_ip", ...task.wantedFields];
       let bytes: ArrayBuffer;
       if (source.fetchRange && task.file.size > 0) {
         const project = projectedReader(source, wanted, effectiveSignal, {
@@ -1168,21 +1214,28 @@ export async function readBreakdownFieldsForEntries(
         unsupported = true;
         return;
       }
+      if (statusFilter != null && !schemaNames.has("status")) continue;
       const presentFields = [...task.wantedFields].filter((f) => schemaNames.has(f));
       if (!presentFields.length) continue;
       if (!schemaNames.has("ip")) {
         unsupported = true;
         return;
       }
-      const colsToRead = ["timestamp", "ts_ms", "ip", ...presentFields].filter((c) => schemaNames.has(c));
+      const colsToRead = (
+        statusFilter != null
+          ? ["timestamp", "ts_ms", "status", "ip", ...presentFields]
+          : ["timestamp", "ts_ms", "ip", ...presentFields]
+      ).filter((c) => schemaNames.has(c));
       const { rows, columns } = await readColumns(bytes, colsToRead);
       const tsCol = columns.get("timestamp");
       const tsMsCol = columns.get("ts_ms");
+      const statusCol = statusFilter != null ? columns.get("status") : undefined;
       const ipCol = columns.get("ip");
       const fieldCols = new Map(presentFields.map((f) => [f, columns.get(f)]));
       for (let i = 0; i < rows; i++) {
         const ts = toNum(tsCol?.[i]) ?? toNum(tsMsCol?.[i]);
         if (ts === null) continue;
+        if (statusFilter != null && !matchesStatus(statusCol?.[i], statusFilter)) continue;
         const ip = toStr(ipCol?.[i]) ?? "";
         for (const consumer of task.consumers) {
           if (!consumer.intervals.some((iv) => ts >= iv.startMs && ts < iv.endMs)) continue;
@@ -1216,4 +1269,271 @@ export async function readBreakdownFieldsForEntries(
     Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, work.length) }, worker),
   );
   return unsupported ? null : out;
+}
+
+/**
+ * Rebuilds exact filtered `SecuritySummary` entries for only the offending
+ * summary or residual entries when `statusFilter` is active, projecting only
+ * the columns required by `sections` and pushing `statusFilter` down before
+ * accumulating into the same structures `statusSliceRollup` emits.
+ */
+export async function readFilteredSecurityEntries(
+  source: RawSource,
+  entries: readonly { key: string; covers?: readonly ManifestFile[]; summary: SecuritySummary }[],
+  rawFiles: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  statusFilter: string,
+  sections: ReadonlySet<SecuritySectionName>,
+  signal?: AbortSignal,
+): Promise<Map<number, { key: string; covers?: readonly ManifestFile[]; summary: SecuritySummary }> | null> {
+  if (!entries.length) return new Map();
+  const abortController = signal ? null : new AbortController();
+  const effectiveSignal = signal ?? abortController!.signal;
+  const resolved = await resolveRawWorkForCovers(source, entries, rawFiles, fromMs, toMs, effectiveSignal);
+  if (!resolved) return null;
+
+  const needTlsSha = sections.has("tls_fingerprints") || sections.has("fingerprint_coverage");
+  const needTlsFp = sections.has("tls_fingerprints");
+  const needTlsCipher = sections.has("tls_ciphers");
+  const needReqSize = sections.has("req_size_dist");
+  const needConnReuse = sections.has("conn_reuse_dist");
+  const needTopIpsHeader = sections.has("top_ips_header");
+  const needWellknown = sections.has("wellknown_bots");
+  const needBotEff = sections.has("bot_efficiency");
+  const needProxyDist = sections.has("proxy_dist");
+  const needTopBots = sections.has("top_bots");
+  const needIpv6 = sections.has("ipv6_adoption");
+  const needRespBytes = needWellknown || needBotEff;
+  const needUa = needWellknown || needBotEff || needTopBots;
+  const needIp = needTlsFp || needTlsCipher || needTopIpsHeader || needWellknown || needBotEff;
+  const needClientIpCheck =
+    needTopIpsHeader || needWellknown || needBotEff || needTlsFp || needTlsCipher;
+
+  const wantedSet = new Set<string>(["timestamp", "ts_ms", "status"]);
+  if (needTlsSha) wantedSet.add("tls_ciphers_sha");
+  if (needTlsCipher) wantedSet.add("tls_cipher");
+  if (needReqSize || needTopIpsHeader) wantedSet.add("req_header_bytes");
+  if (needConnReuse) wantedSet.add("conn_requests");
+  if (needRespBytes) wantedSet.add("resp_bytes");
+  if (needUa) wantedSet.add("ua");
+  if (needBotEff) wantedSet.add("referer");
+  if (needIp) wantedSet.add("ip");
+  if (needProxyDist) {
+    wantedSet.add("p_type");
+    wantedSet.add("proxy_type");
+  }
+  if (needIpv6) wantedSet.add("is_ipv6");
+  if (needClientIpCheck) wantedSet.add("client_ip");
+  const wanted = [...wantedSet];
+
+  const makeEntryAcc = (minSampleProb?: number) => {
+    const groups = new Set<string>();
+    const ipCoverage = new Map<string, boolean>();
+    const totals = new Map<string, { count: number; truncated: boolean }>();
+    if (needReqSize) groups.add("bins/req_header_size");
+    if (needConnReuse) groups.add("bins/conn_reuse");
+    if (needTopIpsHeader) groups.add("header_ip/ip");
+    if (needWellknown || needBotEff) groups.add("bot_ua/ua");
+    if (needTlsFp) ipCoverage.set("tls_ciphers_sha", true);
+    if (needTlsCipher) ipCoverage.set("tls_cipher", true);
+    if (needBotEff) {
+      groups.add("filtered_sec/status:ref_stem_ip");
+      totals.set("_ref_stem", { count: 0, truncated: false });
+    }
+    const summary: SecuritySummary = {
+      ...(minSampleProb !== undefined ? { minSampleProb } : {}),
+      requests: 0,
+      minutes: [],
+      bins: new Map(),
+      binsCut: new Set(),
+      fields: new Map(),
+      totals,
+      ipSketches: new Map(),
+      hasFieldIpTotals: true,
+      ipTotals: new Map(),
+      ipCoverage,
+      groups,
+      groupsCut: new Set(),
+      bandwidth: 0,
+      headerIp: new Map(),
+      botUa: new Map(),
+      fp: new Map(),
+      fpCountry: new Map(),
+      proxy: new Map(),
+    };
+    return { summary, minuteSet: new Set<number>() };
+  };
+
+  const accs = entries.map((entry) => makeEntryAcc(entry.summary.minSampleProb));
+  const fileTasks = new Map<
+    string,
+    { file: ManifestFile; consumers: Array<{ idx: number; intervals: TimeInterval[] }> }
+  >();
+  for (let idx = 0; idx < entries.length; idx++) {
+    for (const { file, intervals } of resolved.get(idx) ?? []) {
+      let task = fileTasks.get(file.key);
+      if (!task) {
+        task = { file, consumers: [] };
+        fileTasks.set(file.key, task);
+      }
+      task.consumers.push({ idx, intervals });
+    }
+  }
+
+  const work = [...fileTasks.values()];
+  let unsupported = false;
+  let next = 0;
+
+  const worker = async () => {
+    while (next < work.length && !unsupported) {
+      const task = work[next++];
+      effectiveSignal.throwIfAborted();
+      const allIntervals = mergeTimeIntervals(task.consumers.flatMap((c) => c.intervals));
+      if (!allIntervals.length) continue;
+      let bytes: ArrayBuffer;
+      if (source.fetchRange && task.file.size > 0) {
+        const project = projectedReader(source, wanted, effectiveSignal, {
+          fromMs: allIntervals[0].startMs,
+          toMs: allIntervals[allIntervals.length - 1].endMs,
+          intervals: allIntervals,
+        });
+        const projected = await project(task.file);
+        if (projected.empty) continue;
+        bytes = (await projected.read()).bytes;
+      } else {
+        bytes = await fetchResidualFile(
+          source,
+          task.file,
+          effectiveSignal,
+          () => effectiveSignal.throwIfAborted(),
+        );
+      }
+      effectiveSignal.throwIfAborted();
+      const schemaNames = new Set(parquetMetadata(bytes).schema.map((s) => s.name));
+      const hasClientIp = needClientIpCheck && schemaNames.has("client_ip");
+      const hasProxyType = needProxyDist && schemaNames.has("proxy_type");
+      if (hasClientIp || hasProxyType) {
+        for (const consumer of task.consumers) {
+          const { totals } = accs[consumer.idx].summary;
+          if (hasClientIp && !totals.has("client_ip")) {
+            totals.set("client_ip", { count: 0, truncated: false });
+          }
+          if (hasProxyType && !totals.has("proxy_type")) {
+            totals.set("proxy_type", { count: 0, truncated: false });
+          }
+        }
+        if (hasClientIp || hasProxyType) continue;
+      }
+      if (!schemaNames.has("status")) continue;
+      if ((needTlsFp && schemaNames.has("tls_ciphers_sha") && !schemaNames.has("ip"))
+        || (needTlsCipher && schemaNames.has("tls_cipher") && !schemaNames.has("ip"))) {
+        unsupported = true;
+        return;
+      }
+      const colsToRead = wanted.filter((c) => schemaNames.has(c));
+      const { rows, columns } = await readColumns(bytes, colsToRead);
+      const tsCol = columns.get("timestamp");
+      const tsMsCol = columns.get("ts_ms");
+      const statusCol = columns.get("status");
+      const ipCol = columns.get("ip");
+      const tlsShaCol = columns.get("tls_ciphers_sha");
+      const tlsCipherCol = columns.get("tls_cipher");
+      const reqHdrCol = columns.get("req_header_bytes");
+      const connCol = columns.get("conn_requests");
+      const respBytesCol = columns.get("resp_bytes");
+      const uaCol = columns.get("ua");
+      const refCol = columns.get("referer");
+      const pTypeCol = columns.get("p_type");
+      const ipv6Col = columns.get("is_ipv6");
+
+      for (let i = 0; i < rows; i++) {
+        const ts = toNum(tsCol?.[i]) ?? toNum(tsMsCol?.[i]);
+        if (ts === null) continue;
+        if (!matchesStatus(statusCol?.[i], statusFilter)) continue;
+        const ip = toStr(ipCol?.[i]) ?? "";
+        const respBytes = needRespBytes ? (toNum(respBytesCol?.[i]) ?? 0) : 0;
+        const reqHdr = needReqSize || needTopIpsHeader ? toNum(reqHdrCol?.[i]) : null;
+        const conn = needConnReuse ? toNum(connCol?.[i]) : null;
+        const ua = needUa ? toStr(uaCol?.[i]) : null;
+        const tlsSha = needTlsSha ? toStr(tlsShaCol?.[i]) : null;
+        const tlsCipher = needTlsCipher ? toStr(tlsCipherCol?.[i]) : null;
+        const pType = needProxyDist ? toStr(pTypeCol?.[i]) : null;
+        const isIpv6 = needIpv6 ? toStr(ipv6Col?.[i]) : null;
+        const stem = needBotEff ? refStem(ip, ua ?? "", toStr(refCol?.[i]) ?? "", unicodeLower) : null;
+        const minuteMs = Math.floor(ts / MINUTE_MS) * MINUTE_MS;
+
+        for (const consumer of task.consumers) {
+          if (!consumer.intervals.some((iv) => ts >= iv.startMs && ts < iv.endMs)) continue;
+          const acc = accs[consumer.idx];
+          const s = acc.summary;
+          s.requests += 1;
+          s.bandwidth += respBytes;
+          acc.minuteSet.add(minuteMs);
+          if (tlsSha !== null) {
+            incField(s, "tls_ciphers_sha", tlsSha);
+            if (needTlsFp && tlsSha !== "" && ip !== "") {
+              addIpSketch(s, "tls_ciphers_sha", tlsSha, ip);
+              s.ipTotals.set("tls_ciphers_sha", (s.ipTotals.get("tls_ciphers_sha") ?? 0) + 1);
+            }
+          }
+          if (tlsCipher !== null) {
+            incField(s, "tls_cipher", tlsCipher);
+            if (tlsCipher !== "" && ip !== "") {
+              addIpSketch(s, "tls_cipher", tlsCipher, ip);
+              s.ipTotals.set("tls_cipher", (s.ipTotals.get("tls_cipher") ?? 0) + 1);
+            }
+          }
+          if (reqHdr !== null) {
+            if (needReqSize) {
+              incBin(s, "req_header_size", bucketOf(reqHdr, SECURITY_REQ_HEADER_BUCKETS, SECURITY_REQ_HEADER_LAST), 0);
+            }
+            if (needTopIpsHeader && ip !== "") {
+              s.headerIp.set(ip, Math.max(s.headerIp.get(ip) ?? -Infinity, reqHdr));
+            }
+          }
+          if (needConnReuse && conn !== null && conn > 0) {
+            incBin(s, "conn_reuse", bucketOf(conn, SECURITY_CONN_REUSE_BUCKETS, SECURITY_CONN_REUSE_LAST), 0);
+          }
+          if (needTopBots && ua !== null) {
+            incField(s, "ua", ua);
+          }
+          if ((needWellknown || needBotEff) && ua !== null && ua !== "") {
+            const entry = s.botUa.get(ua) ?? { bytes: 0, requests: 0, withIp: 0 };
+            entry.bytes += respBytes;
+            entry.requests += 1;
+            if (ip !== "") entry.withIp += 1;
+            s.botUa.set(ua, entry);
+          }
+          if (needBotEff && stem !== null) {
+            incField(s, "_ref_stem", stem);
+            addIpSketch(s, "_ref_stem", stem, ip);
+          }
+          if (needProxyDist && pType !== null) {
+            incField(s, "p_type", pType);
+          }
+          if (needIpv6 && isIpv6 !== null) {
+            incField(s, "is_ipv6", isIpv6);
+          }
+        }
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, work.length) }, worker),
+  );
+  if (unsupported) return null;
+
+  const out = new Map<number, { key: string; covers?: readonly ManifestFile[]; summary: SecuritySummary }>();
+  for (let idx = 0; idx < entries.length; idx++) {
+    const acc = accs[idx];
+    acc.summary.minutes = [...acc.minuteSet].sort((a, b) => a - b);
+    out.set(idx, {
+      key: entries[idx].key,
+      covers: entries[idx].covers,
+      summary: acc.summary,
+    });
+  }
+  return out;
 }

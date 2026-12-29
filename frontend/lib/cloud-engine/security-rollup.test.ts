@@ -1873,10 +1873,16 @@ describe("security +status:<val> PIVOT_FIELDS slices", () => {
       await securityAggregatesFromRollup(
         await mk({ fieldTruncated: { tls_ciphers_sha: true }, dropEmptyTls: true }),
         { ...baseReq, sections: ["fingerprint_coverage"] },
-        rawTlsFallback,
       ),
     ).toBeNull();
-    expect(rawTlsFallback).not.toHaveBeenCalled();
+    const recoveredTls = await securityAggregatesFromRollup(
+      await mk({ fieldTruncated: { tls_ciphers_sha: true }, dropEmptyTls: true }),
+      { ...baseReq, sections: ["fingerprint_coverage"] },
+      rawTlsFallback,
+    );
+    expect(recoveredTls?.fingerprint_coverage).toEqual({ tls_ciphers_sha: 0.5 });
+    expect(rawTlsFallback).toHaveBeenCalledTimes(1);
+    expect(rawTlsFallback).toHaveBeenCalledWith(expect.any(Array), "200");
 
     const tlsWithEmpty = await securityAggregatesFromRollup(
       await mk({ fieldTruncated: { tls_ciphers_sha: true }, dropEmptyTls: false }),
@@ -2437,26 +2443,140 @@ describe("security +status:<val> filtered_sec rollups", () => {
     ]);
     expect(got!.rollup.lower_bound).toEqual([]);
 
-    // Older summary lacking filtered_sec falls back to null.
+    // Missing filtered_sec or truncated no-overflow fields recover only the offending hour from raw.
+    const mkTrackedSource = (s0: ArrayBuffer, s1: ArrayBuffer, fetchedRaw: string[], telemetry: RollupTelemetry[]) => {
+      const base = mkSource(s0, s1);
+      return {
+        ...base,
+        onRollupTelemetry: (sample: RollupTelemetry) => telemetry.push(sample),
+        async fetchFile(key: string, signal?: AbortSignal, mode?: Parameters<typeof base.fetchFile>[2]) {
+          if (key.startsWith("raw/")) fetchedRaw.push(key);
+          return base.fetchFile(key, signal, mode);
+        },
+      };
+    };
     const oldBuf = writeFilteredSecSummary(h1Rows, h1, { omitFilteredSec: true });
-    expect(await securityFromRollup(
+    const oldFetchedRaw: string[] = [];
+    const oldTelemetry: RollupTelemetry[] = [];
+    const oldRecovered = (await securityFromRollup(
       PATH,
       { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
-      mkSource(sum0, oldBuf),
-    )).toBeNull();
+      mkTrackedSource(sum0, oldBuf, oldFetchedRaw, oldTelemetry),
+    )) as (SecurityAggregatesResponse & { rollup: { approximate: string[]; lower_bound: string[] } }) | null;
+    expect(oldRecovered).not.toBeNull();
+    expect(oldFetchedRaw).toEqual(["raw/h1.parquet"]);
+    expect(oldRecovered!.tls_fingerprints).toEqual(rawOut.tls_fingerprints);
+    expect(oldRecovered!.tls_ciphers).toEqual(rawOut.tls_ciphers);
+    expect(oldRecovered!.fingerprint_coverage).toEqual(rawOut.fingerprint_coverage);
+    expect(oldRecovered!.req_size_dist).toEqual(rawOut.req_size_dist);
+    expect(oldRecovered!.conn_reuse_dist).toEqual(rawOut.conn_reuse_dist);
+    expect(oldRecovered!.top_ips_header).toEqual(rawOut.top_ips_header);
+    expect(oldRecovered!.wellknown_bots).toEqual(rawOut.wellknown_bots);
+    expect(oldRecovered!.bot_efficiency).toEqual(rawOut.bot_efficiency);
+    expect(oldRecovered!.proxy_dist).toEqual(rawOut.proxy_dist);
+    expect(oldRecovered!.ipv6_adoption).toEqual(rawOut.ipv6_adoption);
+    expect(oldRecovered!.bots).toEqual(rawOut.bots);
+    expect(oldTelemetry.some((t) => t.rejectedCount === 1 && t.rejectedReason === "missing_parts" && t.rejectedKinds?.hour === 1 && t.replanCount === 1)).toBe(true);
 
-    // Truncated no-overflow fields fall back cleanly.
     for (const cutField of ["status:overview_bw", "status:req_header_size", "status:conn_reuse", "status:tls_ciphers_sha_ip", "status:tls_cipher_ip"]) {
       const cutBuf = writeFilteredSecSummary(h1Rows, h1, { cutFields: [cutField] });
-      expect(
-        await securityFromRollup(
-          PATH,
-          { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
-          mkSource(sum0, cutBuf),
-        ),
-        cutField,
-      ).toBeNull();
+      const fetchedRaw: string[] = [];
+      const telemetry: RollupTelemetry[] = [];
+      const cutRecovered = (await securityFromRollup(
+        PATH,
+        { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+        mkTrackedSource(sum0, cutBuf, fetchedRaw, telemetry),
+      )) as SecurityAggregatesResponse | null;
+      expect(cutRecovered, cutField).not.toBeNull();
+      expect(fetchedRaw, cutField).toEqual(["raw/h1.parquet"]);
+      expect(cutRecovered!.tls_fingerprints, cutField).toEqual(rawOut.tls_fingerprints);
+      expect(cutRecovered!.tls_ciphers, cutField).toEqual(rawOut.tls_ciphers);
+      expect(cutRecovered!.req_size_dist, cutField).toEqual(rawOut.req_size_dist);
+      expect(cutRecovered!.conn_reuse_dist, cutField).toEqual(rawOut.conn_reuse_dist);
+      expect(cutRecovered!.top_ips_header, cutField).toEqual(rawOut.top_ips_header);
+      expect(cutRecovered!.wellknown_bots, cutField).toEqual(rawOut.wellknown_bots);
+      expect(cutRecovered!.bot_efficiency, cutField).toEqual(rawOut.bot_efficiency);
+      expect(cutRecovered!.proxy_dist, cutField).toEqual(rawOut.proxy_dist);
+      expect(cutRecovered!.ipv6_adoption, cutField).toEqual(rawOut.ipv6_adoption);
+      expect(cutRecovered!.bots, cutField).toEqual(rawOut.bots);
+      expect(telemetry.some((t) => t.rejectedCount === 1 && t.rejectedReason === "missing_parts" && t.rejectedKinds?.hour === 1 && t.replanCount === 1), cutField).toBe(true);
     }
+
+    // Without raw coverage, missing filtered_sec falls back to null and emits telemetry.
+    const noRawTelemetry: RollupTelemetry[] = [];
+    const noRawBase = mkSource(sum0, oldBuf);
+    const noRawOut = await securityFromRollup(
+      PATH,
+      { start_time: start, end_time: end, filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+      {
+        ...noRawBase,
+        onRollupTelemetry: (sample) => noRawTelemetry.push(sample),
+        async fetchFile(key, signal, mode) {
+          if (key.startsWith("raw/")) throw new MissingCloudFileError(key);
+          return noRawBase.fetchFile(key, signal, mode);
+        },
+      },
+    ).catch(() => null);
+    expect(noRawOut).toBeNull();
+    expect(noRawTelemetry.some((t) => t.rejectedCount === 1 && t.rejectedReason === "missing_parts" && t.rejectedKinds?.hour === 1)).toBe(true);
+
+    // 3-hour mixed fixture: valid h0 + missing filtered_sec h1 + cut status:tls_ciphers_sha_ip h2.
+    const h3 = h2 + HOUR;
+    const h2Rows: SecFullRow[] = [
+      { ts: h2 + 60_000, status: 200, ip: "10.0.0.5", resp_bytes: 600, hdr: 512, conn: 3, ua: "Mozilla/5.0", referer: "https://www.google.com/search?q=3", tls: "sha-1", cipher: "TLS_AES_128_GCM_SHA256", ptype: "hosting", v6: true },
+      { ts: h2 + 120_000, status: 403, ip: "10.7.7.7", resp_bytes: 333, hdr: 12000, conn: 22, ua: "EvilBot/1.0", referer: null, tls: "sha-403", cipher: "TLS_AES_256_GCM_SHA384", ptype: "tor", v6: false },
+    ];
+    const raw2 = writeFullRaw(h2Rows);
+    const mixedRawFiles: ManifestFile[] = [
+      ...rawFiles,
+      { key: "raw/h2.parquet", start: new Date(h2).toISOString(), end: new Date(h3).toISOString(), size: raw2.byteLength, rows: h2Rows.length },
+    ];
+    const mixedBuffers = { ...buffers, "raw/h2.parquet": raw2 };
+    const mixedRawOut = await withRaw(mixedBuffers, mixedRawFiles, (read) =>
+      executeSecurityAggregates(
+        { start_time: start, end_time: new Date(h3).toISOString(), filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+        read,
+      ),
+    );
+    const sum2Cut = writeFilteredSecSummary(h2Rows, h2, { cutFields: ["status:tls_ciphers_sha_ip"] });
+    const mixedSumFiles: ManifestFile[] = [
+      ...sumFiles,
+      { key: "processed/summary_bundle/request/year=2027/month=01/day=18/hour_bundle=02-c1-n2-h1.parquet", start: new Date(h2).toISOString(), end: new Date(h3).toISOString(), size: sum2Cut.byteLength, rows: h2Rows.length, kind: "hour", sources: 1 },
+    ];
+    const mixedFetchedRaw: string[] = [];
+    const mixedTelemetry: RollupTelemetry[] = [];
+    const mixedBase = fixtureSource(
+      [fixturePage(mixedRawFiles)],
+      { ...mixedBuffers, [mixedSumFiles[0].key]: sum0, [mixedSumFiles[1].key]: oldBuf, [mixedSumFiles[2].key]: sum2Cut },
+      { json: [], files: [] },
+      [fixturePage(mixedSumFiles)],
+    );
+    const mixedGot = (await securityFromRollup(
+      PATH,
+      { start_time: start, end_time: new Date(h3).toISOString(), filters: STATUS_200, sections: WAF_PLUS_CIPHERS },
+      {
+        ...mixedBase,
+        onRollupTelemetry: (sample) => mixedTelemetry.push(sample),
+        async fetchFile(key, signal, mode) {
+          if (key.startsWith("raw/")) mixedFetchedRaw.push(key);
+          return mixedBase.fetchFile(key, signal, mode);
+        },
+      },
+    )) as SecurityAggregatesResponse | null;
+    expect(mixedGot).not.toBeNull();
+    expect(mixedFetchedRaw.sort()).toEqual(["raw/h1.parquet", "raw/h2.parquet"]);
+    expect(mixedGot!.tls_fingerprints).toEqual(mixedRawOut.tls_fingerprints);
+    expect(mixedGot!.tls_ciphers).toEqual(mixedRawOut.tls_ciphers);
+    expect(mixedGot!.fingerprint_coverage).toEqual(mixedRawOut.fingerprint_coverage);
+    expect(mixedGot!.req_size_dist).toEqual(mixedRawOut.req_size_dist);
+    expect(mixedGot!.conn_reuse_dist).toEqual(mixedRawOut.conn_reuse_dist);
+    expect(mixedGot!.top_ips_header).toEqual(mixedRawOut.top_ips_header);
+    expect(mixedGot!.wellknown_bots).toEqual(mixedRawOut.wellknown_bots);
+    expect(mixedGot!.bot_efficiency).toEqual(mixedRawOut.bot_efficiency);
+    expect(mixedGot!.proxy_dist).toEqual(mixedRawOut.proxy_dist);
+    expect(mixedGot!.ipv6_adoption).toEqual(mixedRawOut.ipv6_adoption);
+    expect(mixedGot!.bots).toEqual(mixedRawOut.bots);
+    expect(mixedTelemetry.some((t) => t.rejectedCount === 2 && t.rejectedReason === "missing_parts" && t.rejectedKinds?.hour === 2 && t.replanCount === 1)).toBe(true);
 
     // Truncated status:bot_ua marks lower_bound; truncated status:header_ip stays exact.
     const botCutBuf = writeFilteredSecSummary(h1Rows, h1, { cutFields: ["status:bot_ua", "status:header_ip"] });
@@ -3234,5 +3354,79 @@ describe("r17 security preflight, single-pass decode, and rollup telemetry", () 
     } finally {
       warn.mockRestore();
     }
+  });
+
+  it("records rollup telemetry on invalid_range, manifest_incomplete, and filtered breakdown recovery", async () => {
+    clearSecurityRollupCache();
+    const invalidTelemetry: RollupTelemetry[] = [];
+    const invalidOut = await securityFromRollup(
+      PATH,
+      { start_time: "bad", end_time: "worse", sections: ["req_size_dist"] },
+      {
+        fetchJson: async () => fixturePage([]),
+        fetchFile: async () => ({ bytes: new ArrayBuffer(0), cached: false }),
+        onRollupTelemetry: (sample) => invalidTelemetry.push(sample),
+      },
+    );
+    expect(invalidOut).toBeNull();
+    expect(invalidTelemetry).toHaveLength(1);
+    expect(invalidTelemetry[0].rejectedCount).toBe(1);
+    expect(invalidTelemetry[0].rejectedReason).toBe("missing_parts");
+
+    const incompleteTelemetry: RollupTelemetry[] = [];
+    const incompleteOut = await securityFromRollup(
+      PATH,
+      body({ sections: ["req_size_dist"] }),
+      {
+        cacheScope: "r24-incomplete",
+        fetchJson: async () => ({ files: [], next_cursor: null, complete: true }),
+        fetchFile: async () => ({ bytes: new ArrayBuffer(0), cached: false }),
+        onRollupTelemetry: (sample) => incompleteTelemetry.push(sample),
+      },
+      undefined,
+      undefined,
+      {
+        rollupManifest: {
+          raw: { files: [], complete: false },
+          summaries: { files: [], complete: true },
+        },
+      },
+    );
+    expect(incompleteOut).toBeNull();
+    expect(incompleteTelemetry.some((s) => s.rejectedCount === 1 && s.rejectedReason === "missing_parts")).toBe(true);
+
+    const h0 = Date.UTC(2027, 0, 22, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const rawFallback = vi.fn(async () => new Map([[0, {
+      fields: new Map([["tls_cipher", new Map([["TLS_AES_128_GCM_SHA256", 2], ["TLS_CHACHA20_POLY1305_SHA256", 1]])]]),
+      totals: new Map([["tls_cipher", { count: 3, truncated: false }]]),
+      ipSketches: new Map([["tls_cipher", new Map([["TLS_AES_128_GCM_SHA256", new Hll()], ["TLS_CHACHA20_POLY1305_SHA256", new Hll()]])]]),
+      ipCoverage: new Map([["tls_cipher", true]]),
+    }]]));
+    const truncatedBuf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["pivot_totals", "slice_overview", "slice_totals", "slice_fields", "dim_totals", "dim_totals"] },
+        { name: "bucket", type: "TIMESTAMP", data: Array(6).fill(new Date(h0)) },
+        { name: "pivot", type: "STRING", data: ["status", "status", "status", "status", null, null] },
+        { name: "pivot_value", type: "STRING", data: [null, "200", "200", "200", null, null] },
+        { name: "field", type: "STRING", data: [null, null, "tls_cipher", "tls_cipher", "status:overview_bw", "status:tls_cipher_ip"] },
+        { name: "value", type: "STRING", data: [null, null, null, "TLS_AES_128_GCM_SHA256", "filtered_sec", "filtered_sec"] },
+        { name: "truncated", type: "BOOLEAN", data: [false, null, true, null, false, false] },
+        { name: "count", type: "INT64", data: [BigInt(3), null, BigInt(3), BigInt(2), null, null] },
+        { name: "requests", type: "INT64", data: [null, BigInt(3), null, null, BigInt(3), BigInt(1)] },
+      ],
+    });
+    const decodedTrunc = (await decodeSecuritySummary(truncatedBuf))!;
+    const bdOut = await securityAggregatesFromRollup(
+      { files: [{ key: "hour_bundle=00.parquet", summary: decodedTrunc }], dataFromMs: h0, dataThroughMs: h1 },
+      { start_time: new Date(h0).toISOString(), end_time: new Date(h1).toISOString(), filters: STATUS_200, sections: ["tls_ciphers"] },
+      undefined,
+      rawFallback,
+    );
+    expect(bdOut).not.toBeNull();
+    expect(rawFallback).toHaveBeenCalledTimes(1);
+    expect(rawFallback).toHaveBeenCalledWith(expect.any(Array), "200");
+    expect(bdOut!.tls_ciphers?.[0].share_pct).toBe(66.67);
   });
 });

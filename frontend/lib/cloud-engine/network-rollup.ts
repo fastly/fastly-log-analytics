@@ -1411,16 +1411,21 @@ async function standaloneShielding(
     };
     let rawFiles = manifest.raw.files;
     let summaries = manifest.summaries.files;
+    const fetchedRawIntervals: TimeInterval[] = [...(prefetched?.fetchedRawIntervals ?? [])];
     let { start: checkFromMs, end: checkToMs } = resolveCheckBounds(rawFiles);
     if (isSummaryFirst) {
       const coverage = planBundleCoverage(summaries, checkFromMs, checkToMs);
-      const missingRaw = subtractShieldIntervals(coverage.uncovered, rawCoveredIntervals(rawFiles));
+      const missingRaw = subtractShieldIntervals(
+        coverage.uncovered,
+        mergeTimeIntervals([...rawCoveredIntervals(rawFiles), ...fetchedRawIntervals]),
+      );
       if (missingRaw.length) {
         const fetchRawStart = telemetry ? perfNow() : 0;
         const fetched = await fetchShieldRawIntervals(source.fetchJson, missingRaw, signal);
         if (telemetry) recordInterval(telemetry.fetchIntervals, fetchRawStart, perfNow());
         if (!fetched) return null;
         rawFiles = mergeManifestFiles(rawFiles, fetched);
+        fetchedRawIntervals.push(...missingRaw);
         ({ start: checkFromMs, end: checkToMs } = resolveCheckBounds(rawFiles));
       }
     }
@@ -1448,13 +1453,17 @@ async function standaloneShielding(
       summaries = summaries.filter(file => !rejectedBundles.has(file.key));
       if (isSummaryFirst) {
         const afterCoverage = planBundleCoverage(summaries, checkFromMs, checkToMs);
-        const missingRaw = subtractShieldIntervals(afterCoverage.uncovered, rawCoveredIntervals(rawFiles));
+        const missingRaw = subtractShieldIntervals(
+          afterCoverage.uncovered,
+          mergeTimeIntervals([...rawCoveredIntervals(rawFiles), ...fetchedRawIntervals]),
+        );
         if (missingRaw.length) {
           const fetchRawStart = telemetry ? perfNow() : 0;
           const fetched = await fetchShieldRawIntervals(source.fetchJson, missingRaw, signal);
           if (telemetry) recordInterval(telemetry.fetchIntervals, fetchRawStart, perfNow());
           if (!fetched) return null;
           rawFiles = mergeManifestFiles(rawFiles, fetched);
+          fetchedRawIntervals.push(...missingRaw);
           ({ start: checkFromMs, end: checkToMs } = resolveCheckBounds(rawFiles));
         }
       }

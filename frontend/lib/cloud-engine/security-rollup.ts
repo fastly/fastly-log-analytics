@@ -52,6 +52,7 @@ import { loadAsnNames } from "./asn-names";
 import {
   clearSecurityResidualCache,
   readBreakdownFieldsForEntries,
+  readFilteredSecurityEntries,
   readSecurityResidual,
   readTlsPopulatedForIntervals,
   SECURITY_RESIDUAL_MAX_BYTES,
@@ -1153,6 +1154,20 @@ function noteSecurityRejection(
   }
 }
 
+function noteSecurityFallback(
+  telemetry: SecurityTelemetryState | undefined,
+  keys?: readonly string[],
+  reason: RollupRejectedReason = "missing_parts",
+): void {
+  if (!telemetry) return;
+  if (keys && keys.length > 0) {
+    noteSecurityRejection(telemetry, reason, keys);
+    return;
+  }
+  telemetry.rejectedCount += 1;
+  telemetry.rejectedReason ??= reason;
+  telemetry.rejectedCounts[reason] = (telemetry.rejectedCounts[reason] ?? 0) + 1;
+}
 function emitSecurityTelemetry(
   source: Source,
   telemetry: SecurityTelemetryState,
@@ -1380,6 +1395,7 @@ async function executeSecurityRollupQuery(
     if (callEpoch !== securityRollupEpoch) throw abortError();
     if (!raw.complete || !summaries.complete) {
       warnSecurityFallback("manifest_incomplete", `raw=${raw.complete},summaries=${summaries.complete}`);
+      if (telemetry && telemetry.rejectedCount === 0) noteSecurityFallback(telemetry);
       return null;
     }
     const assertActive = () => {
@@ -1402,10 +1418,12 @@ async function executeSecurityRollupQuery(
         } else {
           warnSecurityFallback("plan_null");
         }
+        if (telemetry && telemetry.rejectedCount === 0) noteSecurityFallback(telemetry);
         return null;
       }
       if (plan.files.length === 0) {
         warnSecurityFallback("plan_empty");
+        if (telemetry && telemetry.rejectedCount === 0) noteSecurityFallback(telemetry);
         return null;
       }
       const unbundledCount = plan.files.filter(
@@ -1835,11 +1853,16 @@ function proxySample(rollup: SecurityRollup) {
   return { rows: keys.slice(0, PROXY_ROW_LIMIT).map((key) => rows.get(key)!), exact };
 }
 
+type StatusSliceResult = {
+  rollup: SecurityRollup;
+  failing: Array<{ idx: number; entry: SecurityRollup["files"][number]; reason: string }>;
+};
+
 function statusSliceRollup(
   rollup: SecurityRollup,
   statusValue: string,
   sections: ReadonlySet<SecuritySectionName>,
-): SecurityRollup | null {
+): StatusSliceResult {
   let needSlice = false;
   const requiredSecFields = new Set<string>();
   for (const section of sections) {
@@ -1850,15 +1873,33 @@ function statusSliceRollup(
     }
   }
   const files: SecurityRollup["files"] = [];
-  for (const entry of rollup.files) {
+  const failing: StatusSliceResult["failing"] = [];
+  for (let idx = 0; idx < rollup.files.length; idx++) {
+    const entry = rollup.files[idx];
     const s = entry.summary;
     const pivot = s.slices?.get("status");
     // A truncated pivot cannot prove whether a slice value was dropped in any merged source.
-    if (needSlice && (!pivot || pivot.truncated)) return null;
+    if (needSlice && (!pivot || pivot.truncated)) {
+      failing.push({ idx, entry, reason: pivot ? "status_pivot_truncated" : "status_pivot_missing" });
+      files.push(entry);
+      continue;
+    }
+    let badFieldReason: string | null = null;
     for (const field of requiredSecFields) {
       const groupKey = `filtered_sec/${field}`;
-      if (!s.groups.has(groupKey)) return null;
-      if (FILTERED_SEC_NO_OVERFLOW.has(field) && s.groupsCut.has(groupKey)) return null;
+      if (!s.groups.has(groupKey)) {
+        badFieldReason = "filtered_sec_missing";
+        break;
+      }
+      if (FILTERED_SEC_NO_OVERFLOW.has(field) && s.groupsCut.has(groupKey)) {
+        badFieldReason = "filtered_sec_cut";
+        break;
+      }
+    }
+    if (badFieldReason) {
+      failing.push({ idx, entry, reason: badFieldReason });
+      files.push(entry);
+      continue;
     }
     const slice = needSlice ? pivot?.values.get(statusValue) : undefined;
     const fs = s.filteredSec;
@@ -1932,7 +1973,7 @@ function statusSliceRollup(
       },
     });
   }
-  return { ...rollup, files };
+  return { rollup: { ...rollup, files }, failing };
 }
 
 /**
@@ -1945,32 +1986,80 @@ function statusSliceRollup(
 export async function securityAggregatesFromRollup(
   rollup: SecurityRollup,
   body: SecurityRollupBody,
-  rawTlsFallback?: (truncated: SecurityRollup["files"]) => Promise<number | null>,
+  rawTlsFallback?: (truncated: SecurityRollup["files"], statusFilter: string | null) => Promise<number | null>,
   rawBreakdownFallback?: (
     requests: readonly { entry: SecurityRollup["files"][number]; fields: readonly string[] }[],
+    statusFilter: string | null,
   ) => Promise<Map<number, RawBreakdownRecovery> | null>,
+  rawStatusSliceFallback?: (
+    entries: SecurityRollup["files"],
+    statusValue: string,
+    sections: ReadonlySet<SecuritySectionName>,
+  ) => Promise<Map<number, SecurityRollup["files"][number]> | null>,
+  onFallback?: (gate: string, keys?: readonly string[], recovered?: boolean) => void,
 ): Promise<(SecurityAggregatesResponse & { rollup: NetworkRollupMeta; sampling?: { weighted: true; min_sample_prob: number } }) | null> {
+  const reportFallback = (gate: string, info?: string, keys?: readonly string[], recovered?: boolean) => {
+    warnSecurityFallback(gate, info);
+    onFallback?.(gate, keys, recovered);
+  };
   const sections = expandSecuritySections(body.sections);
   const statusFilter = statusPivotFilter(body);
   if (hasFilterValues(body.filters, body.custom_filters)) {
     if (statusFilter === null) {
-      warnSecurityFallback("unsupported_filter");
+      reportFallback("unsupported_filter");
       return null;
     }
     if ([...sections].some((section) => !STATUS_PIVOT_SECTIONS.has(section))) {
-      warnSecurityFallback("status_pivot_section");
+      reportFallback("status_pivot_section");
       return null;
     }
   }
   // Raw prefers a custom `client_ip` over `ip` and `proxy_type` over `p_type`; summaries hold only the latter.
-  const hasCustomField = (field: string) => rollup.files.some(({ summary }) => summary.totals.has(field));
-  let dataRollup = statusFilter === null ? rollup : statusSliceRollup(rollup, statusFilter, sections);
-  if (!dataRollup) {
-    warnSecurityFallback("status_slice");
-    return null;
+  const rowSections = ["top_ips_header", "wellknown_bots", "bot_efficiency", "proxies"] as const;
+  const hasCustomFieldIn = (target: SecurityRollup, field: string) =>
+    target.files.some(({ summary }) => summary.totals.has(field));
+  let dataRollup: SecurityRollup;
+  if (statusFilter === null) {
+    dataRollup = rollup;
+  } else {
+    const sliced = statusSliceRollup(rollup, statusFilter, sections);
+    if (sliced.failing.length > 0) {
+      const failingKeys = sliced.failing.map((f) => f.entry.key);
+      const reasons = [...new Set(sliced.failing.map((f) => f.reason))].join(",");
+      if (rowSections.some((section) => sections.has(section)) && hasCustomFieldIn(rollup, "client_ip")) {
+        reportFallback("custom_field:client_ip", undefined, failingKeys);
+        return null;
+      }
+      if (sections.has("proxy_dist") && hasCustomFieldIn(rollup, "proxy_type")) {
+        reportFallback("custom_field:proxy_type", undefined, failingKeys);
+        return null;
+      }
+      if (!rawStatusSliceFallback) {
+        reportFallback("status_slice", `${sliced.failing.length}/${rollup.files.length}:${reasons}`, failingKeys);
+        return null;
+      }
+      reportFallback("status_slice", `${sliced.failing.length}/${rollup.files.length}:${reasons}`, failingKeys, true);
+      const recovered = await rawStatusSliceFallback(
+        sliced.failing.map((f) => f.entry),
+        statusFilter,
+        sections,
+      );
+      if (!recovered) return null;
+      const patchedFiles = sliced.rollup.files.slice();
+      for (let reqIdx = 0; reqIdx < sliced.failing.length; reqIdx++) {
+        const patch = recovered.get(reqIdx);
+        if (!patch) return null;
+        patchedFiles[sliced.failing[reqIdx].idx] = patch;
+      }
+      dataRollup = { ...sliced.rollup, files: patchedFiles };
+    } else {
+      dataRollup = sliced.rollup;
+    }
   }
-  const effectiveTlsFallback = statusFilter === null ? rawTlsFallback : undefined;
-  const effectiveBreakdownFallback = statusFilter === null ? rawBreakdownFallback : undefined;
+  const hasCustomField = (field: string) =>
+    hasCustomFieldIn(rollup, field) || hasCustomFieldIn(dataRollup, field);
+  const effectiveTlsFallback = rawTlsFallback;
+  const effectiveBreakdownFallback = rawBreakdownFallback;
   const out: SecurityAggregatesResponse = {
     rdns_verification_available: false,
   };
@@ -1978,9 +2067,8 @@ export async function securityAggregatesFromRollup(
   const lowerBound: string[] = [];
   const requests = dataRollup.files.reduce((n, { summary }) => n + summary.requests, 0);
   const maskIps = Boolean(body.mask_ips);
-  const rowSections = ["top_ips_header", "wellknown_bots", "bot_efficiency", "proxies"] as const;
   if (rowSections.some((section) => sections.has(section)) && hasCustomField("client_ip")) {
-    warnSecurityFallback("custom_field:client_ip");
+    reportFallback("custom_field:client_ip");
     return null;
   }
 
@@ -2011,7 +2099,7 @@ export async function securityAggregatesFromRollup(
     );
     if (rows === null) {
       if (typedSpec.rejectOnCustomClientIp && hasCustomField("client_ip")) {
-        warnSecurityFallback(`breakdown:${typedSpec.section}`, "client_ip");
+        reportFallback(`breakdown:${typedSpec.section}`, "client_ip");
         return null;
       }
       const missingEmpty =
@@ -2022,7 +2110,7 @@ export async function securityAggregatesFromRollup(
         });
       const reason = missingEmpty ? "empty_truncated" : "ip_coverage";
       if (!effectiveBreakdownFallback) {
-        warnSecurityFallback(`breakdown:${typedSpec.section}`, reason);
+        reportFallback(`breakdown:${typedSpec.section}`, reason);
         return null;
       }
       failedSpecs.push({ spec: typedSpec, reason });
@@ -2060,17 +2148,18 @@ export async function securityAggregatesFromRollup(
     }
     const currentRollup = dataRollup;
     const recoveryIndices = [...fieldsByEntryIdx.keys()].sort((a, b) => a - b);
+    const recoveryKeys = recoveryIndices.map((idx) => currentRollup.files[idx].key);
     const recoveryRequests = recoveryIndices.map((idx) => ({
       entry: currentRollup.files[idx],
       fields: [...fieldsByEntryIdx.get(idx)!],
     }));
     const recovered =
       recoveryRequests.length > 0
-        ? await effectiveBreakdownFallback!(recoveryRequests)
+        ? await effectiveBreakdownFallback!(recoveryRequests, statusFilter)
         : null;
     if (!recovered) {
       for (const { spec, reason } of failedSpecs) {
-        warnSecurityFallback(`breakdown:${spec.section}`, reason);
+        reportFallback(`breakdown:${spec.section}`, reason, recoveryKeys);
       }
       return null;
     }
@@ -2103,7 +2192,7 @@ export async function securityAggregatesFromRollup(
         makeBreakdownHelpers(dataRollup, specApprox, specLowerBound),
       );
       if (rows === null) {
-        warnSecurityFallback(`breakdown:${spec.section}`, reason);
+        reportFallback(`breakdown:${spec.section}`, reason, recoveryKeys);
         return null;
       }
       approximate.push(...specApprox);
@@ -2127,9 +2216,9 @@ export async function securityAggregatesFromRollup(
       populated += total.count - (empty ?? 0);
     }
     if (truncatedEntries.length > 0) {
-      const recovered = await effectiveTlsFallback?.(truncatedEntries);
+      const recovered = await effectiveTlsFallback?.(truncatedEntries, statusFilter);
       if (recovered === null || recovered === undefined) {
-        warnSecurityFallback("tls_populated");
+        reportFallback("tls_populated", undefined, truncatedEntries.map((entry) => entry.key));
         return null;
       }
       populated += recovered;
@@ -2145,7 +2234,7 @@ export async function securityAggregatesFromRollup(
   if (sections.has("conn_reuse_dist")) {
     const dist = connReuseDist(dataRollup);
     if (!dist) {
-      warnSecurityFallback("conn_reuse");
+      reportFallback("conn_reuse");
       return null;
     }
     out.conn_reuse_dist = dist.items;
@@ -2155,7 +2244,7 @@ export async function securityAggregatesFromRollup(
   if (sections.has("ipv6_adoption")) {
     const points = ipv6Adoption(dataRollup);
     if (!points) {
-      warnSecurityFallback("ipv6");
+      reportFallback("ipv6");
       return null;
     }
     out.ipv6_adoption = points;
@@ -2163,7 +2252,7 @@ export async function securityAggregatesFromRollup(
 
   if (sections.has("proxy_dist")) {
     if (hasCustomField("proxy_type")) {
-      warnSecurityFallback("custom_field:proxy_type");
+      reportFallback("custom_field:proxy_type");
       return null;
     }
     const merged = new Map<string, number>();
@@ -2181,7 +2270,7 @@ export async function securityAggregatesFromRollup(
   if (sections.has("verified_bots_ts")) {
     const points = verifiedBotsTs(dataRollup, body.bucket_seconds);
     if (!points) {
-      warnSecurityFallback("verified_bots");
+      reportFallback("verified_bots");
       return null;
     }
     out.verified_bots_ts = points;
@@ -2192,7 +2281,7 @@ export async function securityAggregatesFromRollup(
   // overall top 10 is in the top of the file holding its largest header.
   if (sections.has("top_ips_header")) {
     if (!everyGroup(dataRollup, "header_ip/ip")) {
-      warnSecurityFallback("header_ip");
+      reportFallback("header_ip");
       return null;
     }
     out.top_ips_header = topIpsHeader(dataRollup, maskIps);
@@ -2200,7 +2289,7 @@ export async function securityAggregatesFromRollup(
 
   const needsUa = sections.has("wellknown_bots") || sections.has("bot_efficiency");
   if (needsUa && !everyGroup(dataRollup, "bot_ua/ua")) {
-    warnSecurityFallback("bot_ua");
+    reportFallback("bot_ua");
     return null;
   }
   const botUa = needsUa ? mergedBotUa(dataRollup) : new Map();
@@ -2215,7 +2304,7 @@ export async function securityAggregatesFromRollup(
 
   if (sections.has("bot_efficiency")) {
     if (!dataRollup.files.every(({ summary }) => summary.totals.has(REF_STEM))) {
-      warnSecurityFallback("ref_stem");
+      reportFallback("ref_stem");
       return null;
     }
     out.bot_efficiency = await botEfficiency(dataRollup, botUa, await getBots());
@@ -2233,13 +2322,13 @@ export async function securityAggregatesFromRollup(
 
   if (sections.has("proxies")) {
     if (!everyGroup(dataRollup, "proxy/sample")) {
-      warnSecurityFallback("proxy_sample:missing_group");
+      reportFallback("proxy_sample:missing_group");
       return null;
     }
     const { rows, exact } = proxySample(dataRollup);
     if (!exact) {
       if (sections.size === 1) {
-        warnSecurityFallback("proxy_sample:truncated");
+        reportFallback("proxy_sample:truncated");
         return null;
       }
       approximate.push("proxies");
@@ -2365,6 +2454,11 @@ export async function securityFromRollup(
   const toMs = parseEpochMs(body.end_time ?? undefined);
   if (fromMs === null || toMs === null || fromMs >= toMs) {
     warnSecurityFallback("invalid_range");
+    if (source.onRollupTelemetry && !signal?.aborted) {
+      const telemetry = createSecurityTelemetryState();
+      noteSecurityFallback(telemetry);
+      emitSecurityTelemetry(source, telemetry);
+    }
     return null;
   }
   const threatIntel = THREAT_INTEL_PATH.test(path);
@@ -2381,15 +2475,16 @@ export async function securityFromRollup(
   ]);
   if (!rollup) return null;
   const mergeT0 = source.onRollupTelemetry ? secPerfNow() : 0;
+  const mergeTelemetry = source.onRollupTelemetry ? createSecurityTelemetryState() : undefined;
   try {
     return threatIntel
       ? threatIntelFromRollup(rollup)
       : await securityAggregatesFromRollup(
           rollup,
           body,
-          (truncated) =>
-            readTlsPopulatedForIntervals(source, truncated, rollup.rawFiles ?? [], fromMs, toMs, TLS, signal),
-          (requests) =>
+          (truncated, statusFilter) =>
+            readTlsPopulatedForIntervals(source, truncated, rollup.rawFiles ?? [], fromMs, toMs, TLS, signal, statusFilter),
+          (requests, statusFilter) =>
             readBreakdownFieldsForEntries(
               source,
               requests.map(({ entry, fields }) => ({ entry, fields })),
@@ -2397,20 +2492,27 @@ export async function securityFromRollup(
               fromMs,
               toMs,
               signal,
+              statusFilter,
             ),
+          (entries, statusValue, sections) =>
+            readFilteredSecurityEntries(
+              source,
+              entries,
+              rollup.rawFiles ?? [],
+              fromMs,
+              toMs,
+              statusValue,
+              sections,
+              signal,
+            ),
+          (_gate, keys, recovered) => {
+            noteSecurityFallback(mergeTelemetry, keys);
+            if (recovered && mergeTelemetry) mergeTelemetry.replanCount += 1;
+          },
         );
   } finally {
-    if (source.onRollupTelemetry && !signal?.aborted) {
-      source.onRollupTelemetry({
-        planMs: 0,
-        cacheLookupMs: 0,
-        fetchWaitMs: 0,
-        decodeMs: 0,
-        mergeMs: roundSecMs(secPerfNow() - mergeT0),
-        replanCount: 0,
-        rejectedCount: 0,
-        rejectedReason: null,
-      });
+    if (mergeTelemetry && !signal?.aborted) {
+      emitSecurityTelemetry(source, mergeTelemetry, secPerfNow() - mergeT0);
     }
   }
 }

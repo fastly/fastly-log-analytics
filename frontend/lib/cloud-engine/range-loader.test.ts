@@ -2776,8 +2776,10 @@ describe("Cloud first-page analytical range loading", () => {
       { projection: { columns: wideColumns, maxBytes: byteLimit } },
     )).rejects.toBeInstanceOf(CloudBudgetError);
     expect(source.fetchFile).not.toHaveBeenCalled();
-    expect(source.fetchRange).not.toHaveBeenCalled();
+    // >6 MiB compacts probe footers instead of skipping projection on columnCount >= 16.
+    expect(source.fetchRange).toHaveBeenCalledTimes(olderEntries.length);
 
+    source.fetchRange.mockClear();
     vi.mocked(fetchManifest).mockResolvedValueOnce({ files: [bigEntry], complete: true });
     const narrowRead = await ensureCloudRange(recentFrom, recentTo, signal, ["request"], {
       projection: { columns: wideColumns, maxBytes: byteLimit },

@@ -23,11 +23,18 @@ from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     clickhouse_string_literal,
     is_real_clickhouse_client,
+    normalize_cache_bound,
     pk_range_or_expr,
     v2_typed_cf_string_expr,
     visible_publication_fence_sql,
     visible_rollup_publication_fence_sql,
 )
+from backend.repositories.utils.response_cache import (
+    client_cache_token,
+    coalesce,
+    register_service_cache_invalidator,
+)
+from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
 
 if TYPE_CHECKING:
@@ -239,6 +246,27 @@ _CLIENT_IP_PIGEONHOLE_MAX_CANDIDATES = 2000
 _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE = 500
 
 
+_PLAN_UNSET: Any = object()
+_agg_hourly_plan_cache: BoundedTTLCache[tuple[Any, ...], Any] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=30.0, name="high_scale.aggregate_query.hourly_plan"
+)
+CacheRegistry.register("high_scale.aggregate_query.hourly_plan", _agg_hourly_plan_cache)
+
+
+def _invalidate_agg_hourly_plan_cache(service_id: str) -> int:
+    if not service_id:
+        cleared = len(_agg_hourly_plan_cache)
+        _agg_hourly_plan_cache.clear()
+        return cleared
+    plan_keys = [k for k in _agg_hourly_plan_cache.keys() if k[0] == service_id]
+    for pk in plan_keys:
+        _agg_hourly_plan_cache.pop(pk, None)
+    return len(plan_keys)
+
+
+register_service_cache_invalidator(_invalidate_agg_hourly_plan_cache, on_ingest=True)
+
+
 @dataclass(frozen=True)
 class _HourlyRollupPlan:
     clean_pairs: tuple[tuple[int, int], ...]
@@ -272,21 +300,31 @@ def _pinned_clean_pairs_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
 
 
 def _pinned_clean_pairs_predicate_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str | None:
-    if not clean_pairs or len(clean_pairs) > _MAX_INLINE_CLEAN_PAIRS:
+    if not clean_pairs:
         return None
-    hours_by_gen: dict[int, set[int]] = {}
+    gen_by_hour: dict[int, int] = {}
     for hour_ts, gen in clean_pairs:
-        hours_by_gen.setdefault(gen, set()).add(hour_ts)
-    if len(hours_by_gen) > _MAX_INLINE_CLEAN_PAIRS_GENS:
+        prev = gen_by_hour.get(hour_ts)
+        gen_by_hour[hour_ts] = gen if prev is None else max(prev, gen)
+    ranges: list[tuple[int, int, int]] = []
+    for hour_ts, gen in sorted(gen_by_hour.items()):
+        if ranges and ranges[-1][2] == gen and hour_ts == ranges[-1][1]:
+            ranges[-1] = (ranges[-1][0], hour_ts + 3600, gen)
+        else:
+            ranges.append((hour_ts, hour_ts + 3600, gen))
+    if len(ranges) > _MAX_INLINE_CLEAN_PAIRS:
+        return None
+    if len({gen for _, _, gen in ranges}) > _MAX_INLINE_CLEAN_PAIRS_GENS:
         return None
     clauses: list[str] = []
-    for gen in sorted(hours_by_gen):
-        hours = sorted(hours_by_gen[gen])
-        if len(hours) == 1:
-            hour_pred = f"bucket_start = toDateTime({hours[0]}, 'UTC')"
+    for lo, hi, gen in ranges:
+        if hi - lo == 3600:
+            hour_pred = f"bucket_start = toDateTime({lo}, 'UTC')"
         else:
-            hour_lits = ", ".join(f"toDateTime({h}, 'UTC')" for h in hours)
-            hour_pred = f"bucket_start IN ({hour_lits})"
+            hour_pred = (
+                f"bucket_start >= toDateTime({lo}, 'UTC') AND bucket_start < toDateTime({hi}, 'UTC') "
+                "AND toStartOfHour(bucket_start) = bucket_start"
+            )
         clauses.append(f"{hour_pred} AND generation = toUInt64({gen})")
     if len(clauses) == 1:
         return clauses[0]
@@ -314,51 +352,71 @@ def _resolve_hourly_rollup_plan(
     h_e = h_end.astimezone(UTC)
     if h_s >= h_e or any(dt.minute or dt.second or dt.microsecond for dt in (h_s, h_e)):
         return None
+    cache_key = (
+        service_id,
+        client_cache_token(client),
+        request_aggregates_read_table(),
+        normalize_cache_bound(h_s),
+        normalize_cache_bound(h_e),
+    )
+    cached = _agg_hourly_plan_cache.get(cache_key)
+    if isinstance(cached, _HourlyRollupPlan):
+        return cached
     start_sec = int(h_s.timestamp())
     end_sec = int(h_e.timestamp())
-    sql = (
-        "SELECT toUInt64(toUnixTimestamp(bucket_start)) AS hour_ts, max_generation "
-        f"FROM ({_hourly_rollup_clean_pairs_sql()}) ORDER BY hour_ts"
-    )
-    try:
-        rows = client.execute(
-            sql,
-            {"service_id": service_id, "h_start": h_s, "h_end": h_e},
+
+    def _fetch() -> _HourlyRollupPlan | None:
+        inner = _agg_hourly_plan_cache.get(cache_key)
+        if isinstance(inner, _HourlyRollupPlan):
+            return inner
+        sql = (
+            "SELECT toUInt64(toUnixTimestamp(bucket_start)) AS hour_ts, max_generation "
+            f"FROM ({_hourly_rollup_clean_pairs_sql()}) ORDER BY hour_ts"
         )
-    except ClickHouseError as exc:
-        if _is_clickhouse_timeout(exc):
-            raise
-        return None
-    clean_by_hour: dict[int, int] = {}
-    for row in rows or ():
-        if not isinstance(row, Mapping):
-            return None
         try:
-            raw_ts = row.get("hour_ts")
-            raw_gen = row.get("max_generation")
-            if raw_ts is None or raw_gen is None:
+            rows = client.execute(
+                sql,
+                {"service_id": service_id, "h_start": h_s, "h_end": h_e},
+            )
+        except ClickHouseError as exc:
+            if _is_clickhouse_timeout(exc):
+                raise
+            return None
+        clean_by_hour: dict[int, int] = {}
+        for row in rows or ():
+            if not isinstance(row, Mapping):
                 return None
-            h_ts = int(raw_ts)
-            gen = int(raw_gen)
-        except (TypeError, ValueError):
+            try:
+                raw_ts = row.get("hour_ts")
+                raw_gen = row.get("max_generation")
+                if raw_ts is None or raw_gen is None:
+                    return None
+                h_ts = int(raw_ts)
+                gen = int(raw_gen)
+            except (TypeError, ValueError):
+                return None
+            if gen <= 0:
+                continue
+            if h_ts < start_sec or h_ts >= end_sec or h_ts % 3600 != 0:
+                return None
+            clean_by_hour[h_ts] = max(clean_by_hour.get(h_ts, 0), gen)
+        clean_pairs = tuple(sorted(clean_by_hour.items()))
+        spans: list[tuple[int, int]] = []
+        cursor = start_sec
+        for hour_ts, _ in clean_pairs:
+            if cursor < hour_ts:
+                spans.append((cursor, hour_ts))
+            cursor = hour_ts + 3600
+        if cursor < end_sec:
+            spans.append((cursor, end_sec))
+        if len(clean_pairs) > _MAX_PINNED_CLEAN_HOURS or len(spans) > _MAX_PINNED_DIRTY_SPANS:
             return None
-        if gen <= 0:
-            continue
-        if h_ts < start_sec or h_ts >= end_sec or h_ts % 3600 != 0:
-            return None
-        clean_by_hour[h_ts] = max(clean_by_hour.get(h_ts, 0), gen)
-    clean_pairs = tuple(sorted(clean_by_hour.items()))
-    spans: list[tuple[int, int]] = []
-    cursor = start_sec
-    for hour_ts, _ in clean_pairs:
-        if cursor < hour_ts:
-            spans.append((cursor, hour_ts))
-        cursor = hour_ts + 3600
-    if cursor < end_sec:
-        spans.append((cursor, end_sec))
-    if len(clean_pairs) > _MAX_PINNED_CLEAN_HOURS or len(spans) > _MAX_PINNED_DIRTY_SPANS:
-        return None
-    return _HourlyRollupPlan(clean_pairs=clean_pairs, dirty_spans=tuple(spans))
+        plan = _HourlyRollupPlan(clean_pairs=clean_pairs, dirty_spans=tuple(spans))
+        _agg_hourly_plan_cache[cache_key] = plan
+        return plan
+
+    fetched, _ = coalesce(f"hs_agg_hourly:{cache_key}", _fetch)
+    return fetched if isinstance(fetched, _HourlyRollupPlan) else None
 
 
 def hourly_rollup_params(h_start: datetime, h_end: datetime) -> dict[str, Any]:
@@ -748,6 +806,7 @@ def query_clickhouse_aggregate(
     watermark: ServingWatermark,
     now: datetime | None = None,
     limit: int = 10,
+    hourly_plan: _HourlyRollupPlan | None = _PLAN_UNSET,
 ) -> AggregateResponse:
     """Read visible aggregate rows while preserving the aggregate contract."""
     request.validate()
@@ -799,7 +858,11 @@ def query_clickhouse_aggregate(
                 h_params = {**params, **hourly_rollup_params(h_start, h_end)}
                 edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
                 fence = visible_publication_fence_sql("request_aggregate")
-                plan = _resolve_hourly_rollup_plan(client, request.service_id, h_start, h_end)
+                plan = (
+                    _resolve_hourly_rollup_plan(client, request.service_id, h_start, h_end)
+                    if hourly_plan is _PLAN_UNSET
+                    else hourly_plan
+                )
                 cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
                 if plan is not None:
                     pair_ref = _CLEAN_PAIRS_REF if plan.clean_pairs else None
@@ -908,6 +971,7 @@ def query_clickhouse_aggregates_batch(
     watermark: ServingWatermark,
     now: datetime | None = None,
     limits: Mapping[str, int] | None = None,
+    hourly_plan: _HourlyRollupPlan | None = _PLAN_UNSET,
 ) -> dict[str, AggregateResponse]:
     """Read visible aggregate rows for multiple dimensions in batched ClickHouse queries."""
     unique_dims = list(dict.fromkeys(dimensions))
@@ -1086,7 +1150,11 @@ def query_clickhouse_aggregates_batch(
                 h_params = {**params, **hourly_rollup_params(h_start, h_end)}
                 edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
                 fence = visible_publication_fence_sql("request_aggregate")
-                plan = _resolve_hourly_rollup_plan(client, service_id, h_start, h_end)
+                plan = (
+                    _resolve_hourly_rollup_plan(client, service_id, h_start, h_end)
+                    if hourly_plan is _PLAN_UNSET
+                    else hourly_plan
+                )
 
                 def _build_hourly_fast_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
                     sub_placeholders, sub_params = _dimension_query_params(h_params, dims_subset)

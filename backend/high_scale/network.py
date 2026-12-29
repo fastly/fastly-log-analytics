@@ -107,6 +107,7 @@ CacheRegistry.register("high_scale.network.window_rows", _window_rows_cache)
 _bucket_rows_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
 CacheRegistry.register("high_scale.network.bucket_rows", _bucket_rows_cache)
 _WINDOW_ROWS_MISS: object = object()
+_NET_UNSET: Any = object()
 _network_v2_cov_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
 CacheRegistry.register("high_scale.network.v2_coverage", _network_v2_cov_cache)
 _network_v2_plan_cache: BoundedTTLCache = BoundedTTLCache(maxsize=256, ttl_seconds=30.0)
@@ -1331,6 +1332,8 @@ def _shield_edge_rollup_windows(
     service_id: str,
     start: datetime | None,
     end: datetime | None,
+    *,
+    window_rows: float | None = _NET_UNSET,
 ) -> tuple[bool, tuple[tuple[int, int], ...] | None]:
     """Return ``(no_shields, active_windows)`` from ``dimension IN ('cache', 'edge')`` rollups.
 
@@ -1347,10 +1350,12 @@ def _shield_edge_rollup_windows(
     start_utc, end_utc = ensure_utc(start), ensure_utc(end)
     if start_utc >= end_utc:
         return False, None
-    window_rows = _hs_window_rows_from_aggregates(client, service_id, start, end)
-    if window_rows is None or window_rows <= 0:
+    resolved_window_rows = (
+        _hs_window_rows_from_aggregates(client, service_id, start, end) if window_rows is _NET_UNSET else window_rows
+    )
+    if resolved_window_rows is None or resolved_window_rows <= 0:
         return False, None
-    expected_total = int(window_rows)
+    expected_total = int(resolved_window_rows)
     counts_sql = (
         "sumIf(request_count, dimension = 'cache') AS cache_rows, "
         "sumIf(request_count, dimension = 'edge' AND value = 'true') AS edge_true_rows, "
@@ -1452,11 +1457,16 @@ def _hs_estimated_window_rows(
     end: datetime | None,
     *,
     query_aggregates: bool = False,
+    window_rows_fn: Callable[[], float | None] | None = None,
 ) -> float | None:
     if start is None or end is None:
         return None
     if query_aggregates and service_id and is_real_clickhouse_client(client):
-        rollup_rows = _hs_window_rows_from_aggregates(client, service_id, start, end)
+        rollup_rows = (
+            window_rows_fn()
+            if window_rows_fn is not None
+            else _hs_window_rows_from_aggregates(client, service_id, start, end)
+        )
         if rollup_rows is not None:
             return rollup_rows
     try:
@@ -1487,12 +1497,15 @@ def _hs_effective_network_stride(
     end: datetime | None,
     *,
     respect_pytest: bool = False,
+    window_rows_fn: Callable[[], float | None] | None = None,
 ) -> int:
     span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
     stride = _network_sample_stride(span_s) if (not respect_pytest or not os.getenv("PYTEST_CURRENT_TEST")) else 1
     if stride >= _NETWORK_ROW_SAMPLE_TIERS[-1] and span_s > 86400.0:
         return stride
-    est_rows = _hs_estimated_window_rows(client, service_id, start, end, query_aggregates=True)
+    est_rows = _hs_estimated_window_rows(
+        client, service_id, start, end, query_aggregates=True, window_rows_fn=window_rows_fn
+    )
     if est_rows is not None:
         row_stride = _network_row_count_stride(est_rows)
         if row_stride > 1:
@@ -2487,7 +2500,14 @@ def _intersect_windows(left: list[tuple[int, int]], right: list[tuple[int, int]]
     return out
 
 
-def _shielding_analysis(service: HighScaleService, start: datetime, end: datetime, filters: Any) -> ShieldingAnalysis:
+def _shielding_analysis(
+    service: HighScaleService,
+    start: datetime,
+    end: datetime,
+    filters: Any,
+    *,
+    window_rows_fn: Callable[[], float | None] | None = None,
+) -> ShieldingAnalysis:
     if _is_service_edge_only(service.service_id):
         return ShieldingAnalysis(
             **cache_result({}, state="bypass", prewarmer=False), has_data=False, edge_only=True, rows=[]
@@ -2561,7 +2581,13 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 sh_span_s > 604800
                 or (shield_active is not True and cached_win_rows is not None and cached_win_rows > 0)
             ):
-                no_shields, rollup_windows = _shield_edge_rollup_windows(service.client, service.service_id, start, end)
+                no_shields, rollup_windows = _shield_edge_rollup_windows(
+                    service.client,
+                    service.service_id,
+                    start,
+                    end,
+                    window_rows=window_rows_fn() if window_rows_fn is not None else _NET_UNSET,
+                )
                 if no_shields:
                     if use_shield_cache and shield_win_key is not None:
                         _SHIELD_ACTIVE_CACHE[shield_win_key] = False
@@ -2727,7 +2753,7 @@ def _shielding_analysis(service: HighScaleService, start: datetime, end: datetim
                 sampled_s = sum(hi - lo for lo, hi in shield_windows)
                 if shield_windows and span_s > 0 and sampled_s > 0 and span_s / sampled_s <= sh_join_stride * 2:
                     edge_windows = _pad_and_merge_windows(
-                        shield_windows, pad_s=_SHIELD_EDGE_PAD_SECONDS, min_ts=start_ts, max_ts=end_ts
+                        shield_windows, pad_s=_SHIELD_EDGE_PAD_SECONDS, min_ts=start_ts, max_ts=end_ceil_ts
                     )
                     shield_time_filter = _pk_range_or_clause(shield_windows)
                     edge_time_filter = _pk_range_or_clause(edge_windows)
@@ -2838,6 +2864,9 @@ def network_health(
     end_time: str | None,
     *,
     top_asn_fut: Future[list[int] | None] | None = None,
+    v2_plan: _NetworkV2Plan = _NET_UNSET,
+    hourly_plan_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = None,
+    window_rows_fn: Callable[[], float | None] | None = None,
 ) -> NetworkHealthResponse:
     start, end = parse_time_window(start_time, end_time, utc=True)
     bs = int(getattr(req, "bucket_seconds", 300) or 300)
@@ -2881,7 +2910,9 @@ def network_health(
             shielding_only = (
                 trace.run(
                     "shielding_analysis",
-                    lambda: _shielding_analysis(service, start, end, getattr(req, "filters", None)),
+                    lambda: _shielding_analysis(
+                        service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                    ),
                     source="fact",
                 )
                 if _want_shielding(sections)
@@ -2924,7 +2955,11 @@ def network_health(
         err_pct_expr = f"countIf({status_expr} >= 500) * 100.0 / count() AS error_pct"
         map_only = sections is not None and len(sections) > 0 and set(sections) <= {"buckets", "cities", "map_buckets"}
         health_v2_plan = (
-            _resolve_network_v2_plan(service.client, service.service_id, start, end)
+            (
+                _resolve_network_v2_plan(service.client, service.service_id, start, end)
+                if v2_plan is _NET_UNSET
+                else v2_plan
+            )
             if (is_real_ch and not filter_sql and map_asn == "all" and bs >= 60 and bs % 60 == 0)
             else _NetworkV2Plan("unavailable")
         )
@@ -2940,8 +2975,12 @@ def network_health(
             )
             raw_spans = health_v2_plan.raw_spans
             v2_gap_excl = _network_v2_gap_exclude_sql(health_v2_plan.gap_spans)
-            health_hourly_plan = _resolve_network_hourly_plan(
-                service.client, service.service_id, start, end, health_v2_plan.gap_spans
+            health_hourly_plan = (
+                hourly_plan_fn(health_v2_plan.gap_spans)
+                if hourly_plan_fn is not None
+                else _resolve_network_hourly_plan(
+                    service.client, service.service_id, start, end, health_v2_plan.gap_spans
+                )
             )
             hourly_for_buckets = health_hourly_plan is not None and bs >= 3600 and bs % 3600 == 0
             split_whole_hourly = health_hourly_plan is not None and not hourly_for_buckets
@@ -3874,7 +3913,9 @@ def network_health(
                 v2_tasks.append(
                     (
                         "shielding_analysis",
-                        lambda: _shielding_analysis(service, start, end, getattr(req, "filters", None)),
+                        lambda: _shielding_analysis(
+                            service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                        ),
                     )
                 )
             v2_results = trace.run_parallel(
@@ -4194,7 +4235,9 @@ def network_health(
                 parallel_tasks.append(
                     (
                         "shielding_analysis",
-                        lambda: _shielding_analysis(service, start, end, getattr(req, "filters", None)),
+                        lambda: _shielding_analysis(
+                            service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                        ),
                     )
                 )
             q_results = trace.run_parallel(
@@ -4547,7 +4590,9 @@ def network_health(
                 parallel_tasks.append(
                     (
                         "shielding_analysis",
-                        lambda: _shielding_analysis(service, start, end, getattr(req, "filters", None)),
+                        lambda: _shielding_analysis(
+                            service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                        ),
                     )
                 )
             q_results = trace.run_parallel(
@@ -4846,6 +4891,9 @@ def network_quality(
     pop_rollup_sink: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = None,
     top_asn_sink: Future[list[int] | None] | None = None,
     active_minutes_fn: Callable[[], str] | None = None,
+    v2_plan: _NetworkV2Plan = _NET_UNSET,
+    hourly_plan_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = None,
+    window_rows_fn: Callable[[], float | None] | None = None,
 ) -> NetworkQualityResponse:
     start, end = parse_time_window(start_time, end_time, utc=True)
     region_country = getattr(req, "region_country", "US") or "US"
@@ -4971,7 +5019,11 @@ def network_quality(
 
             trace = HighScaleSections(service.service_id, "network.quality")
             quality_v2_plan = (
-                _resolve_network_v2_plan(service.client, service.service_id, start, end)
+                (
+                    _resolve_network_v2_plan(service.client, service.service_id, start, end)
+                    if v2_plan is _NET_UNSET
+                    else v2_plan
+                )
                 if (is_real_ch and not filter_sql)
                 else _NetworkV2Plan("unavailable")
             )
@@ -4984,7 +5036,11 @@ def network_quality(
             q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
             if not use_v2_quality:
                 region_scale = (
-                    _hs_effective_network_stride(service.client, service.service_id, start, end) if is_real_ch else 1
+                    _hs_effective_network_stride(
+                        service.client, service.service_id, start, end, window_rows_fn=window_rows_fn
+                    )
+                    if is_real_ch
+                    else 1
                 )
                 region_hash = _network_time_sample_clause(region_scale, start=start, end=end)
                 if not region_hash:
@@ -5175,8 +5231,10 @@ def network_quality(
                     q_gap_spans = quality_v2_plan.stitch_gap_spans
                     q_raw_spans = quality_v2_plan.stitch_raw_spans
                     q_gap_excl = _network_v2_gap_exclude_sql(q_gap_spans)
-                    q_hourly_plan = _resolve_network_hourly_plan(
-                        service.client, service.service_id, start, end, q_gap_spans
+                    q_hourly_plan = (
+                        hourly_plan_fn(q_gap_spans)
+                        if hourly_plan_fn is not None
+                        else _resolve_network_hourly_plan(service.client, service.service_id, start, end, q_gap_spans)
                     )
                     q_params = dict(params)
                     q_dim_prewhere = "dimension IN ('country', 'asn', 'pop', 'geo') AND value != ''"
@@ -5499,6 +5557,8 @@ def get_pop_health(
     filters: Any = None,
     pop_rollup_fut: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = None,
     pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
+    v2_plan: _NetworkV2Plan = _NET_UNSET,
+    hourly_plan_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = None,
 ) -> PopHealthListResponse:
     table = request_facts_read_table()
     end = end_time or datetime.now(UTC)
@@ -5534,7 +5594,11 @@ def get_pop_health(
         resp_bytes_i64 = _resp_bytes_i64_expr(table)
         approx_meta: dict[str, Any] = {"_approx": False}
         pop_v2_plan = (
-            _resolve_network_v2_plan(service.client, service.service_id, start, end)
+            (
+                _resolve_network_v2_plan(service.client, service.service_id, start, end)
+                if v2_plan is _NET_UNSET
+                else v2_plan
+            )
             if (is_real_ch and not filter_sql)
             else _NetworkV2Plan("unavailable")
         )
@@ -5545,8 +5609,10 @@ def get_pop_health(
             )
             pop_gap_spans = pop_v2_plan.stitch_gap_spans
             pop_raw_spans = pop_v2_plan.stitch_raw_spans
-            pop_hourly_plan = _resolve_network_hourly_plan(
-                service.client, service.service_id, start, end, pop_gap_spans
+            pop_hourly_plan = (
+                hourly_plan_fn(pop_gap_spans)
+                if hourly_plan_fn is not None
+                else _resolve_network_hourly_plan(service.client, service.service_id, start, end, pop_gap_spans)
             )
             pop_v3_only = not pop_v2_plan.has_pre_v3
             pop_params = dict(params)
@@ -6138,6 +6204,8 @@ def get_transport_metrics(
     *,
     pop_fact_sink: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
     active_minutes_fn: Callable[[], str] | None = None,
+    v2_plan: _NetworkV2Plan = _NET_UNSET,
+    hourly_plan_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = None,
 ) -> TransportMetrics:
     start, end = parse_time_window(start_time, end_time, utc=True)
     table = request_facts_read_table()
@@ -6192,7 +6260,11 @@ def get_transport_metrics(
             )
             scale_factor = 1
             tr_v2_plan = (
-                _resolve_network_v2_plan(service.client, service.service_id, start, end)
+                (
+                    _resolve_network_v2_plan(service.client, service.service_id, start, end)
+                    if v2_plan is _NET_UNSET
+                    else v2_plan
+                )
                 if (is_real_ch and not filter_sql)
                 else _NetworkV2Plan("unavailable")
             )
@@ -6203,7 +6275,11 @@ def get_transport_metrics(
                     "network_dimensions", client=service.client, service_id=service.service_id
                 )
                 tr_edges = tr_v2_plan.edges
-                tr_hourly_plan = _resolve_network_hourly_plan(service.client, service.service_id, start, end)
+                tr_hourly_plan = (
+                    hourly_plan_fn(())
+                    if hourly_plan_fn is not None
+                    else _resolve_network_hourly_plan(service.client, service.service_id, start, end)
+                )
                 tr_v3_only = not tr_v2_plan.has_pre_v3
                 tr_params = dict(params)
                 tr_pure_hourly = tr_hourly_plan is not None and not tr_edges and not tr_hourly_plan.minute_spans
@@ -6684,9 +6760,15 @@ def network_bundle(
         want_pop = sections is None or "pop_health" in sections
         want_transport = sections is None or "transport" in sections
         share_pop_rollup = is_real_ch and want_quality and want_pop and not getattr(req, "filters", None)
+        bundle_unfiltered = is_real_ch and not getattr(req, "filters", None)
+        eff_start, eff_end = (
+            (bundle_start, bundle_end)
+            if (bundle_start is not None and bundle_end is not None)
+            else parse_time_window(start_time, end_time, utc=True)
+        )
         bundle_v2_plan = (
-            _resolve_network_v2_plan(service.client, service.service_id, bundle_start, bundle_end)
-            if (share_pop_rollup and bundle_start is not None and bundle_end is not None)
+            _resolve_network_v2_plan(service.client, service.service_id, eff_start, eff_end)
+            if (bundle_unfiltered and eff_start is not None and eff_end is not None)
             else _NetworkV2Plan("unavailable")
         )
         bundle_can_stitch = bundle_v2_plan.can_stitch_v2
@@ -6723,14 +6805,78 @@ def network_bundle(
             fut.set_result(res)
             return res
 
+        window_rows_lock = threading.Lock()
+        window_rows_slot: list[Future[float | None]] = []
+
+        def _shared_window_rows() -> float | None:
+            if eff_start is None or eff_end is None:
+                return None
+            with window_rows_lock:
+                if window_rows_slot:
+                    fut = window_rows_slot[0]
+                    owner = False
+                else:
+                    fut = Future()
+                    window_rows_slot.append(fut)
+                    owner = True
+            if not owner:
+                return fut.result()
+            try:
+                res = _hs_window_rows_from_aggregates(service.client, service.service_id, eff_start, eff_end)
+            except Exception as exc:
+                fut.set_exception(exc)
+                raise
+            fut.set_result(res)
+            return res
+
+        hourly_plan_lock = threading.Lock()
+        hourly_plan_slots: dict[tuple[tuple[datetime, datetime], ...], Future[_NetworkHourlyPlan | None]] = {}
+
+        def _shared_hourly_plan(gap_spans: tuple[tuple[datetime, datetime], ...] = ()) -> _NetworkHourlyPlan | None:
+            key = tuple(gap_spans)
+            with hourly_plan_lock:
+                existing = hourly_plan_slots.get(key)
+                if existing is not None:
+                    fut = existing
+                    owner = False
+                else:
+                    fut = Future()
+                    hourly_plan_slots[key] = fut
+                    owner = True
+            if not owner:
+                return fut.result()
+            try:
+                res = _resolve_network_hourly_plan(service.client, service.service_id, eff_start, eff_end, key)
+            except Exception as exc:
+                fut.set_exception(exc)
+                raise
+            fut.set_result(res)
+            return res
+
         shared_active_fn: Callable[[], str] | None = (
             _shared_active_minutes if (is_real_ch and want_quality and want_transport) else None
+        )
+        shared_v2_plan: _NetworkV2Plan = bundle_v2_plan if bundle_unfiltered else _NET_UNSET
+        shared_hourly_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = (
+            _shared_hourly_plan if (bundle_unfiltered and eff_start is not None and eff_end is not None) else None
+        )
+        shared_window_rows_fn: Callable[[], float | None] | None = (
+            _shared_window_rows if (bundle_unfiltered and eff_start is not None and eff_end is not None) else None
         )
         bundle_specs: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
             (
                 "health",
                 want_health,
-                lambda: network_health(service, req, start_time, end_time, top_asn_fut=top_asn_fut),
+                lambda: network_health(
+                    service,
+                    req,
+                    start_time,
+                    end_time,
+                    top_asn_fut=top_asn_fut,
+                    v2_plan=shared_v2_plan,
+                    hourly_plan_fn=shared_hourly_fn,
+                    window_rows_fn=shared_window_rows_fn,
+                ),
             ),
             (
                 "quality",
@@ -6743,6 +6889,9 @@ def network_bundle(
                     pop_rollup_sink=pop_rollup_fut,
                     top_asn_sink=top_asn_fut,
                     active_minutes_fn=shared_active_fn,
+                    v2_plan=shared_v2_plan,
+                    hourly_plan_fn=shared_hourly_fn,
+                    window_rows_fn=shared_window_rows_fn,
                 ),
             ),
             (
@@ -6755,6 +6904,8 @@ def network_bundle(
                     filters=req.filters,
                     pop_rollup_fut=pop_rollup_fut,
                     pop_fact_fut=pop_fact_fut,
+                    v2_plan=shared_v2_plan,
+                    hourly_plan_fn=shared_hourly_fn,
                 ),
             ),
             (
@@ -6767,6 +6918,8 @@ def network_bundle(
                     req.filters,
                     pop_fact_sink=pop_fact_fut,
                     active_minutes_fn=shared_active_fn,
+                    v2_plan=shared_v2_plan,
+                    hourly_plan_fn=shared_hourly_fn,
                 ),
             ),
         )
