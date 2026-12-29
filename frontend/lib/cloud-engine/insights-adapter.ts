@@ -25,7 +25,8 @@ import {
   queryCloudCacheCollapse,
   queryCloudInsights,
 } from "./insight-scans";
-import { insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors } from "./insights-rollup";
+import { UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
+import { insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, isExactWeightedRollup } from "./insights-rollup";
 import type { LoadingStage } from "./loading-progress";
 import { isCatalogHeadBehindError } from "./manifest-error";
 import { fetchCloudMetadata } from "./metadata-cache";
@@ -179,6 +180,65 @@ function needsRawFingerprintBaseline(
 ): boolean {
   if (!baseline || !detectors) return false;
   return detectors.some((id) => fingerprintBaselineNeedsRaw(id, baseline, enabledFields));
+}
+
+const SAMPLED_BASELINE_UNEVALUATED = new Set([
+  "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression",
+  "region_latency", "metro_delivery_degradation", "asn_metro_performance", "connection_abuse",
+  "shield_path_degradation", "origin_latency_spike", "timeout_split", "repeated_patterns", "repeated_patterns_fp",
+  "crawler_disparity", "low_and_slow",
+]);
+
+function applySampledBaselineGuard<
+  T extends {
+    insights: InsightCard[];
+    sampling?: { weighted: boolean; min_sample_prob: number };
+    _approx_note?: string;
+    unevaluated_detectors?: Array<{ id: string } & Record<string, unknown>>;
+  },
+>(data: T, baseline: RollupResult | undefined): T {
+  if (!baseline || baseline.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true) return data;
+  if (!isExactWeightedRollup(baseline.rollup) || baseline.rollup.minSampleProb! >= 1) return data;
+  if (data._approx_note?.includes("capture sampling is unknown")) return data;
+  const baselineMin = baseline.rollup.minSampleProb!;
+  const insights = data.insights.map((card) => {
+    const needsBaseline = !CURRENT_WINDOW_INSIGHT_DETECTORS.has(card.id) || card.id === "content_discovery";
+    if (!needsBaseline || card.placeholder || card.not_evaluated) return card;
+    if (SAMPLED_BASELINE_UNEVALUATED.has(card.id)) {
+      return {
+        ...card,
+        severity: "info" as const,
+        summary: "Not evaluated: this detector requires statistics that are not weighted for sampled requests.",
+        items: [],
+        placeholder: false,
+        not_evaluated: { reason: "sampling" as const },
+      };
+    }
+    if (card.severity === "clean") {
+      return {
+        ...card,
+        severity: "info" as const,
+        summary: "Not evaluated: sampled observations cannot rule out this detector.",
+        items: [],
+        placeholder: false,
+        not_evaluated: { reason: "sampling" as const },
+      };
+    }
+    return card;
+  });
+  const unevaluated = insights
+    .filter((card): card is InsightCard & { not_evaluated: NonNullable<InsightCard["not_evaluated"]> } =>
+      card.not_evaluated !== undefined)
+    .map((card) => ({ id: card.id, ...card.not_evaluated }));
+  return {
+    ...data,
+    insights,
+    sampling: {
+      weighted: true,
+      min_sample_prob: Math.min(data.sampling?.min_sample_prob ?? 1, baselineMin),
+    },
+    ...(unevaluated.length ? { unevaluated_detectors: unevaluated } : {}),
+  };
 }
 
 export function isBoundedInsightsRequest(
@@ -836,7 +896,7 @@ async function insightsFollowUpOverBudget(
   }
   const evaluated: FollowUpEnvelope[] = [];
   const skipped: ReturnType<typeof insightsOverBudget>[] = [];
-  const failedColSets: Array<{ windowOnly: boolean; cols: Set<string>; detail: CloudBudgetDetail }> = [];
+  const failedColSets: Array<{ windowScoped: boolean; cols: Set<string>; detail: CloudBudgetDetail }> = [];
   const initialUsedBaseline = baselineResult !== null
     && !needsRawFingerprintBaseline(detectorIds, baselineResult, enabledFields)
     && !detectorIds.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id));
@@ -863,8 +923,9 @@ async function insightsFollowUpOverBudget(
       continue;
     }
     const chunkCols = colInfoFor(chunk.ids).set;
+    const chunkWindowScoped = chunk.windowOnly || chunkBaseline !== null;
     const supersetFailure = failedColSets.find(
-      (f) => (!chunk.windowOnly || f.windowOnly) && [...f.cols].every((col) => chunkCols.has(col)),
+      (f) => (!chunkWindowScoped || f.windowScoped) && [...f.cols].every((col) => chunkCols.has(col)),
     );
     if (supersetFailure) {
       if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1 && supersetFailure.detail.unit !== "files") {
@@ -918,7 +979,7 @@ async function insightsFollowUpOverBudget(
         }
         chargeBudget = false;
         if (chunkError instanceof CloudBudgetError && chunkError.detail) {
-          failedColSets.push({ windowOnly: chunk.windowOnly, cols: chunkCols, detail: chunkError.detail });
+          failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail: chunkError.detail });
         }
         queue.unshift(...chunk.fallbackChunks);
         continue;
@@ -932,7 +993,7 @@ async function insightsFollowUpOverBudget(
         }
         : budgetError.detail ?? detail;
       if (chunkError instanceof CloudBudgetError && detail) {
-        failedColSets.push({ windowOnly: chunk.windowOnly, cols: chunkCols, detail });
+        failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail });
       }
     } finally {
       read?.release?.();
@@ -1017,16 +1078,17 @@ export async function dispatchInsightsRequest(
       const parsed = extents?.earliest_log_at ? Date.parse(extents.earliest_log_at) : Number.NaN;
       if (Number.isFinite(parsed)) earliestLogAtMs = parsed;
     }
-    const data = await queryCloudInsights(params as unknown as InsightsRequest, {
+    const baseline = insightBaselines.get(request);
+    const data = applySampledBaselineGuard(await queryCloudInsights(params as unknown as InsightsRequest, {
       signal: request.signal,
       maskIps,
       edgeOnly: insightFlags.edge_only,
       filters: filtersPayloadToPredicates(params.filters as Parameters<typeof filtersPayloadToPredicates>[0], undefined),
       engine: read,
-      baseline: insightBaselines.get(request),
+      baseline,
       earliestLogAtMs,
       windowOnly: request.headers.get("x-fla-insights-window-only") === "1",
-    });
+    }), baseline);
     return deps.jsonResponse(data, request);
   }
 

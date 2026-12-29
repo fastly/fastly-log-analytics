@@ -585,7 +585,7 @@ function sumTotalBytes(rollup: Rollup): number {
 
 const BASELINE_ROLLUP_CACHE_TTL_MS = 30_000;
 const BASELINE_ROLLUP_CACHE_MAX = 8;
-function isExactWeightedRollup(rollup: Rollup): boolean {
+export function isExactWeightedRollup(rollup: Rollup): boolean {
   return rollup.weightsExact === true
     && rollup.minSampleProb !== undefined
     && Number.isFinite(rollup.minSampleProb)
@@ -1334,7 +1334,7 @@ export async function insightsBaselineFromRollup(
     ? baselineManifestRevision(start, windowStart, options.rollupManifest)
     : undefined;
   const cached = getCachedBaselineRollup(key, expectedRevision);
-  if (cached) return cached.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? cached : null;
+  if (cached) return hasTrustedSampling(cached.rollup) ? cached : null;
   const manifest = options?.rollupManifest ?? await buildSummaryFirstManifest(
     source,
     start,
@@ -1347,12 +1347,12 @@ export async function insightsBaselineFromRollup(
   const manifestRevision = expectedRevision ?? baselineManifestRevision(start, windowStart, manifest);
   const memVerifiedHit = await getVerifiedCachedBaselineRollup(source, key, start, windowStart, manifest, signal);
   if (memVerifiedHit) {
-    return memVerifiedHit.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? memVerifiedHit.result : null;
+    return hasTrustedSampling(memVerifiedHit.result.rollup) ? memVerifiedHit.result : null;
   }
   const derivedHit = await readDerivedBaselineRollup(source, start, windowStart, spec, manifest, signal);
   if (derivedHit) {
     setCachedBaselineRollup(key, derivedHit.result, manifestRevision, derivedHit.recovery);
-    return derivedHit.result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? derivedHit.result : null;
+    return hasTrustedSampling(derivedHit.result.rollup) ? derivedHit.result : null;
   }
   const initial = manifest.summaryFirst
     ? await querySummaryFirstWithRecovery(source, start, windowStart, spec, manifest, signal, {
@@ -1375,34 +1375,45 @@ export async function insightsBaselineFromRollup(
   let usedManifest = initial.manifest;
   let recoveredIntervals = initial.recoveredIntervals;
   let excludedSummaryKeys = initial.excludedSummaryKeys;
-  if (result && !result.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE)
-    && result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE)) {
-    const acceptUnsampled = (part: Rollup) => part.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true;
-    const certified = usedManifest.summaryFirst
-      ? await querySummaryFirstWithRecovery(source, start, windowStart, spec, usedManifest, signal, {
-          acceptPart: acceptUnsampled,
-          acceptPartId: "ins-unsampled-v2",
-        })
-      : {
-          result: await queryRollup(source, {
-            fromMs: start,
-            toMs: windowStart,
-            signal,
-            spec: spec ?? undefined,
-            residual: INSIGHTS_ROLLUP_RESIDUAL,
+  if (result && !hasTrustedSampling(result.rollup)) {
+    const hasMissingUnsampled = result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE) === true;
+    const canHaveMixedExact =
+      result.rollup.weightsExact === false &&
+      usedManifest.summaries.files.length > 0;
+    if (hasMissingUnsampled || canHaveMixedExact) {
+      const acceptTrusted = (part: Rollup) => hasTrustedSampling(part);
+      const describeUntrusted = (part: Rollup): RollupRejectedReason | null =>
+        hasTrustedSampling(part) ? null : "sampling_untrusted";
+      const certified = usedManifest.summaryFirst
+        ? await querySummaryFirstWithRecovery(source, start, windowStart, spec, usedManifest, signal, {
+            acceptPart: acceptTrusted,
+            acceptPartId: "ins-trusted-sampling-v1",
+            describeRejection: describeUntrusted,
+            onRawManifest: options?.onRawManifest,
+            abortIfNoRemainingSummaries: true,
+          })
+        : {
+            result: await queryRollup(source, {
+              fromMs: start,
+              toMs: windowStart,
+              signal,
+              spec: spec ?? undefined,
+              residual: INSIGHTS_ROLLUP_RESIDUAL,
+              manifest: usedManifest,
+              acceptPart: acceptTrusted,
+              acceptPartId: "ins-trusted-sampling-v1",
+              describeRejection: describeUntrusted,
+            }),
             manifest: usedManifest,
-            acceptPart: acceptUnsampled,
-            acceptPartId: "ins-unsampled-v2",
-          }),
-          manifest: usedManifest,
-          recoveredIntervals: [] as TimeInterval[],
-          excludedSummaryKeys: [] as string[],
-        };
-    if (certified.result) {
-      result = certified.result;
-      usedManifest = certified.manifest;
-      recoveredIntervals = mergeTimeIntervals([...recoveredIntervals, ...certified.recoveredIntervals]);
-      excludedSummaryKeys = [...new Set([...excludedSummaryKeys, ...certified.excludedSummaryKeys])];
+            recoveredIntervals: [] as TimeInterval[],
+            excludedSummaryKeys: [] as string[],
+          };
+      if (certified.result) {
+        result = certified.result;
+        usedManifest = certified.manifest;
+        recoveredIntervals = mergeTimeIntervals([...recoveredIntervals, ...certified.recoveredIntervals]);
+        excludedSummaryKeys = [...new Set([...excludedSummaryKeys, ...certified.excludedSummaryKeys])];
+      }
     }
   }
   writeWhenIdle(() =>
@@ -1422,7 +1433,7 @@ export async function insightsBaselineFromRollup(
       )
     : undefined;
   setCachedBaselineRollup(key, result, manifestRevision, recoveryCacheMeta);
-  return result?.rollup.present?.has(UNSAMPLED_INSIGHT_COVERAGE) ? result : null;
+  return result && hasTrustedSampling(result.rollup) ? result : null;
 }
 
 type Row = Record<string, unknown>;
@@ -1657,6 +1668,8 @@ export function insightsBaselineRollup(result: RollupResult): RollupResult {
   return {
     ...result,
     rollup: {
+      ...(rollup.minSampleProb !== undefined ? { minSampleProb: rollup.minSampleProb } : {}),
+      ...(rollup.weightsExact !== undefined ? { weightsExact: rollup.weightsExact } : {}),
       dims,
       series: new Map(overall ? [["overall", new Map([["", bare(overall)]])]] : []),
       seriesStepMs: rollup.seriesStepMs,
@@ -2673,7 +2686,7 @@ export async function insightsFromRollup(
         initialFetchedIntervals: mergeTimeIntervals([...initialFetched, ...initial.recoveredIntervals]),
         rawListing,
         onRawManifest: options?.onRawManifest,
-        abortIfNoRemainingSummaries: !hasMissingUnsampled,
+        abortIfNoRemainingSummaries: true,
       });
       if (!certified.result) return initial;
       return {
