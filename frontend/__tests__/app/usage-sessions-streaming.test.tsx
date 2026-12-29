@@ -915,7 +915,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
-  test('renders non-skeleton Streaming toolbar heading and reserves approxNote slot while query is pending', () => {
+  test('renders non-skeleton Streaming toolbar heading and static rollup disclosure while query is pending', () => {
     mockPost.mockReturnValue(new Promise(() => {}) as never)
     renderWithQuery(<StreamingClient />, { queryClient })
     const heading = screen.getByRole('heading', { name: 'Streaming Quality Overview' })
@@ -923,7 +923,8 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     const toolbar = heading.closest('div.space-y-2')
     expect(toolbar).not.toBeNull()
     expect(toolbar!.querySelector('.min-h-8')).not.toBeNull()
-    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+    expect(screen.getByRole('note')).toHaveTextContent(/HLL sketches and rollup histograms/i)
+    expect(screen.getAllByText('Approximate').length).toBeGreaterThan(0)
     expect(screen.queryByText(/≈/)).not.toBeInTheDocument()
     expect(screen.getByText('Loading Active Viewers...')).toBeInTheDocument()
   })
@@ -950,6 +951,7 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(await screen.findByText('Total Sessions')).toBeInTheDocument()
     await waitFor(() => expect(mockPost).toHaveBeenCalled())
     expect(screen.getAllByText('—').length).toBeGreaterThan(0)
+    await waitFor(() => expect(screen.queryByRole('note')).not.toBeInTheDocument())
   })
 
   test('formats Top Content metrics cleanly without raw floats, shows em-dash for null rebuffer_rate, and clamps Starvation Rate y-axis non-negative', async () => {
@@ -1099,10 +1101,10 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       },
     } as never)
     const { unmount } = renderWithQuery(<StreamingClient />, { queryClient })
-    expect(await screen.findByText(/HLL sketches and rollup histograms/i)).toBeInTheDocument()
+    expect(await screen.findByText('≈1,234')).toBeInTheDocument()
+    expect(screen.getByText(/HLL sketches and rollup histograms/i)).toBeInTheDocument()
     expect(screen.getByText(/rebuffer_session_pct/i)).toBeInTheDocument()
     expect(screen.getByText(/country median throughput/i)).toBeInTheDocument()
-    expect(screen.getByText('≈1,234')).toBeInTheDocument()
     expect(screen.getByText('≈4.2%')).toBeInTheDocument()
     unmount()
     queryClient.clear()

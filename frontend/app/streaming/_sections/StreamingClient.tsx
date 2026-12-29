@@ -40,6 +40,9 @@ export {
 } from './StreamingConstants'
 
 const CMCD_CANCEL_KEYS: ReadonlyArray<readonly unknown[]> = [queryKeys.cmcdAll()]
+const ROLLUP_APPROX_DETAIL =
+  'Session counts (Total Sessions, Peak Viewers, Top Content, Streaming Formats, Rebuffer by Country, Rebuffer by ASN), rebuffer rates (rebuffer_rate, rebuffer_session_pct), buffer percentiles (p10/p50/p95), and country median throughput are estimated from HLL sketches and rollup histograms.'
+const DEFAULT_ROLLUP_APPROX_NOTE = `Throughput percentiles are reconstructed from rollup histograms. ${ROLLUP_APPROX_DETAIL}`
 
 interface StreamingBodyProps {
   activeServiceId: string | null
@@ -279,13 +282,18 @@ function StreamingBody({
     )
   }
 
-  const isApprox = data?._approx === true
-  const isRollupApprox = isApprox && Boolean(data?._approx_note?.includes('rollup histograms'))
-  const approxNote = isApprox
-    ? isRollupApprox
-      ? `${data?._approx_note} Session counts (Total Sessions, Peak Viewers, Top Content, Streaming Formats, Rebuffer by Country, Rebuffer by ASN), rebuffer rates (rebuffer_rate, rebuffer_session_pct), buffer percentiles (p10/p50/p95), and country median throughput are estimated from HLL sketches and rollup histograms.`
-      : (data?._approx_note || 'Throughput percentiles use approximate quantiles.')
-    : null
+  const showInitialApprox = !data && !cmcdQuery.isError
+  const isApprox = showInitialApprox || data?._approx === true
+  const isRollupApprox =
+    data?._approx === true && Boolean(data?._approx_note?.includes('rollup histograms'))
+  const showRollupApproxBadges = showInitialApprox || isRollupApprox
+  const approxNote = showInitialApprox
+    ? DEFAULT_ROLLUP_APPROX_NOTE
+    : data?._approx === true
+      ? isRollupApprox
+        ? `${data?._approx_note} ${ROLLUP_APPROX_DETAIL}`
+        : (data?._approx_note || 'Throughput percentiles use approximate quantiles.')
+      : null
   const approxPrefix = isRollupApprox ? '≈' : ''
 
   const statItems = [
@@ -333,7 +341,7 @@ function StreamingBody({
         </Link>
       </div>
       <div className="min-h-8">
-        {hasStreamingData && isApprox && approxNote && (
+        {(showInitialApprox || (hasStreamingData && isApprox)) && approxNote && (
           <p className="text-xs text-muted-foreground leading-4" role="note">
             {approxNote}
           </p>
@@ -384,7 +392,7 @@ function StreamingBody({
         bitrateLadderRows={bitrateLadderRows}
         streamTypeRows={streamTypeRows}
         isApprox={isApprox}
-        isRollupApprox={isRollupApprox}
+        isRollupApprox={showRollupApproxBadges}
         approxNote={approxNote}
       />
     </>

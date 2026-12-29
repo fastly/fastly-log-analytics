@@ -152,6 +152,9 @@ describe('Cloud CLS stability across report routes', () => {
     const { rerender } = render(<ScoringControls {...base} cmcdEnabled={false} />)
     const controls = screen.getByTestId('sessions-scoring-controls')
     expect(controls.className).toContain('min-h-[58px]')
+    expect(controls.className).toContain('h-[58px]')
+    expect(controls.className).toContain('flex-nowrap')
+    expect(controls.className).toContain('overflow-x-auto')
     expect(screen.queryByTestId('streaming-only-switch')).toBeNull()
 
     rerender(<ScoringControls {...base} cmcdEnabled={true} flaggedOnly={true} />)
@@ -227,6 +230,67 @@ describe('Cloud CLS stability across report routes', () => {
     expect(loadedHeaders).not.toContain('Med. RTT')
     expect(loadedHeaders).not.toContain('Edge / Shield')
     expect(loadedHeaders).not.toContain('Flag')
+  })
+
+  it('keeps /sessions optional columns stable across warm reload gaps and matches fixed row height and intrinsic size', () => {
+    const baseProps = {
+      activeServiceId: 'svc-1',
+      labelBySid: new Map(),
+      idBySid: new Map(),
+      onFlagged: () => {},
+      onRowClick: () => {},
+    }
+    const { rerender } = render(
+      <SessionsTable
+        {...baseProps}
+        data={{
+          _is_cached: false,
+          asn_names: {},
+          sessions: [],
+          total: 0,
+          page: 1,
+          limit: 100,
+          has_rtt: true,
+          has_ja4: true,
+          has_edge: false,
+          has_edge_sid: true,
+          has_cmcd: false,
+        }}
+        isLoadingInitial={false}
+        isFetching={false}
+      />,
+    )
+    const container = screen.getByTestId('sessions-table-container')
+    expect(container.className).toContain('[contain-intrinsic-size:774px]')
+    expect(container.querySelector('table')?.className).toContain('[&_tbody_tr[tabindex]]:h-[48px]')
+
+    // Warm reload without expectedColumns preserves previously resolved columns on the same service.
+    rerender(
+      <SessionsTable
+        {...baseProps}
+        data={undefined}
+        isLoadingInitial={true}
+        isFetching={true}
+      />,
+    )
+    const warmHeaders = Array.from(container.querySelectorAll('thead th')).map((th) => th.textContent?.trim())
+    expect(warmHeaders).toEqual(expect.arrayContaining(['Med. RTT', 'JA4', 'Flag']))
+    expect(warmHeaders).not.toContain('Edge / Shield')
+
+    // Switching service resets cached optional columns.
+    rerender(
+      <SessionsTable
+        {...baseProps}
+        activeServiceId="svc-2"
+        data={undefined}
+        isLoadingInitial={true}
+        isFetching={true}
+      />,
+    )
+    const switchedHeaders = Array.from(container.querySelectorAll('thead th')).map((th) => th.textContent?.trim())
+    expect(switchedHeaders).not.toContain('Med. RTT')
+    expect(switchedHeaders).not.toContain('JA4')
+    expect(switchedHeaders).not.toContain('Flag')
   })
 
   it('renders session-shaped skeleton matching controls, table, and pagination slots during loading', () => {

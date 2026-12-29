@@ -47,10 +47,33 @@ export function SessionsTable({
   data, activeServiceId, isLoadingInitial, isFetching, expectedColumns, error = null, onRetry, labelBySid, idBySid, onFlagged, onRowClick,
 }: SessionsTableProps) {
   const { full, relative, abbr } = useDateFormat()
-  const showRtt = data ? Boolean(data.has_rtt) : Boolean(expectedColumns?.hasRtt)
-  const showJa4 = data ? Boolean(data.has_ja4) : Boolean(expectedColumns?.hasJa4)
-  const showEdge = data ? Boolean(data.has_edge) : Boolean(expectedColumns?.hasEdge)
-  const showEdgeSid = data ? Boolean(data.has_edge_sid) : Boolean(expectedColumns?.hasEdgeSid)
+  const [resolvedFlags, setResolvedFlags] = React.useState<{
+    serviceId: string | null
+    flags: SessionsExpectedColumns
+  } | null>(null)
+  const dataFlags: SessionsExpectedColumns | null = data
+    ? {
+        hasRtt: Boolean(data.has_rtt),
+        hasJa4: Boolean(data.has_ja4),
+        hasEdge: Boolean(data.has_edge),
+        hasEdgeSid: Boolean(data.has_edge_sid),
+      }
+    : null
+  if (
+    dataFlags &&
+    (resolvedFlags?.serviceId !== activeServiceId ||
+      resolvedFlags.flags.hasRtt !== dataFlags.hasRtt ||
+      resolvedFlags.flags.hasJa4 !== dataFlags.hasJa4 ||
+      resolvedFlags.flags.hasEdge !== dataFlags.hasEdge ||
+      resolvedFlags.flags.hasEdgeSid !== dataFlags.hasEdgeSid)
+  ) {
+    setResolvedFlags({ serviceId: activeServiceId, flags: dataFlags })
+  }
+  const fallbackFlags = expectedColumns ?? (resolvedFlags?.serviceId === activeServiceId ? resolvedFlags.flags : undefined)
+  const showRtt = data ? Boolean(data.has_rtt) : Boolean(fallbackFlags?.hasRtt)
+  const showJa4 = data ? Boolean(data.has_ja4) : Boolean(fallbackFlags?.hasJa4)
+  const showEdge = data ? Boolean(data.has_edge) : Boolean(fallbackFlags?.hasEdge)
+  const showEdgeSid = data ? Boolean(data.has_edge_sid) : Boolean(fallbackFlags?.hasEdgeSid)
 
   const columns: ColumnDef<Session>[] = React.useMemo(() => {
     const cols: ColumnDef<Session>[] = [
@@ -183,17 +206,17 @@ export function SessionsTable({
     <div
       data-testid="sessions-table-container"
       className={cn(
-        'flex flex-col border rounded-lg transition-opacity duration-100 min-h-[min(774px,calc(100dvh-26px))] [contain-intrinsic-size:500px]',
+        'flex flex-col border rounded-lg transition-opacity duration-100 min-h-[min(774px,calc(100dvh-26px))] [contain-intrinsic-size:774px]',
         isFetching && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
-      <div className="flex items-center justify-between min-h-[45px] px-4 py-2 border-b bg-muted/20">
-        <div className="flex items-center gap-2">
-          <span className="text-sm font-medium">Sessions</span>
+      <div className="flex items-center justify-between h-[45px] min-h-[45px] px-4 py-2 border-b bg-muted/20">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="text-sm font-medium whitespace-nowrap">Sessions</span>
           {totalScope === 'loaded_slice' && data && (
             <span
               data-testid="sessions-loaded-slice-badge"
-              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+              className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-amber-700 dark:text-amber-300"
             >
               {formatCount(data.total)} in loaded slice
             </span>
@@ -240,7 +263,8 @@ export function SessionsTable({
             isLoading={isLoadingInitial}
             searchKey="ip"
             onRowClick={onRowClick}
-            tableContainerClassName="min-h-[min(600px,calc(100dvh-200px))] max-h-[min(600px,calc(100dvh-200px))]"
+            tableClassName="[&_tbody_tr[tabindex]]:h-[48px]"
+            tableContainerClassName="min-h-[min(596px,calc(100dvh-204px))] max-h-[min(596px,calc(100dvh-204px))]"
             headerRowClassName={isLoadingInitial ? 'invisible' : undefined}
           />
         </div>
@@ -273,18 +297,18 @@ export function ScoringControls({
     <div
       data-testid="sessions-scoring-controls"
       className={cn(
-        'flex flex-wrap items-center gap-x-3 gap-y-2 p-3 border rounded-lg bg-muted/30 min-h-[58px] transition-opacity duration-100',
+        'flex flex-nowrap overflow-x-auto items-center gap-x-3 gap-y-2 p-3 border rounded-lg bg-muted/30 min-h-[58px] h-[58px] transition-opacity duration-100',
         isFetching && !isLoadingInitial && 'opacity-40 pointer-events-none',
       )}
     >
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 shrink-0">
         <Switch id="flagged-only" data-testid="flagged-only-switch" checked={flaggedOnly} onCheckedChange={setFlaggedOnly} />
         <Label htmlFor="flagged-only" className="text-sm cursor-pointer flex items-center gap-1 whitespace-nowrap">
           <AlertTriangle className="h-3.5 w-3.5 text-yellow-500" /> Flagged only
         </Label>
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 shrink-0">
         <Label className="text-xs text-muted-foreground whitespace-nowrap">Min. requests</Label>
         <Input
           type="number" min={0} value={minReqs}
@@ -293,7 +317,7 @@ export function ScoringControls({
         />
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex items-center gap-2 shrink-0">
         <Label className="text-xs text-muted-foreground whitespace-nowrap">Min. 4xx%</Label>
         <Input
           type="number" min={0} max={100} value={min4xxPct}
@@ -303,7 +327,7 @@ export function ScoringControls({
       </div>
 
       {cmcdEnabled && (
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <Switch id="streaming-only" data-testid="streaming-only-switch" checked={streamingOnly} onCheckedChange={setStreamingOnly} />
           <Label htmlFor="streaming-only" className="text-sm cursor-pointer flex items-center gap-1 whitespace-nowrap">
             <Film className="h-3.5 w-3.5 text-blue-500" /> Streaming sessions
@@ -311,7 +335,7 @@ export function ScoringControls({
         </div>
       )}
 
-      <div className="flex items-center gap-1.5 ml-auto">
+      <div className="flex items-center gap-1.5 ml-auto shrink-0">
         {(flaggedOnly || streamingOnly || minReqs !== '' || min4xxPct !== '') && (
           <Button
             variant="ghost" size="sm" className="h-8 text-xs whitespace-nowrap"
