@@ -205,8 +205,15 @@ def test_fingerprint_spread_hashes_ip_once_and_tightens_candidates() -> None:
     active = {"botnet_grouping", "cipher_spread", "residential_fingerprint_dispersion"}
 
     cand_sql = _build_fingerprint_spread_candidates(active, present=present, rollup_span=None, filter_clause="")
-    assert cand_sql.count("HAVING uniqCombined(client_ip) >= 5 LIMIT 2001") == 2
+    assert "UNION ALL" not in cand_sql
+    assert "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p" in cand_sql
+    assert "HAVING uniqCombined(_ip) >= 5 LIMIT 2001 BY kind" in cand_sql
     assert ">= 4" not in cand_sql
+    single_cand_sql = _build_fingerprint_spread_candidates(
+        {"cipher_spread"}, present=present, rollup_span=None, filter_clause=""
+    )
+    assert "UNION ALL" not in single_cand_sql
+    assert "HAVING uniqCombined(client_ip) >= 5 LIMIT 2001" in single_cand_sql
 
     batch = next(b for b in DETECTION_BATCHES if b.name == "fingerprint_spread")
     assert batch.parse_candidates is not None

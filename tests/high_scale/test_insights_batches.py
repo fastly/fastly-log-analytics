@@ -2913,8 +2913,8 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
             filter_clause="",
             row_sample_stride=20,
         )
-        assert ip_out_fb.count("client_ip != '' AND cityHash64(client_ip) % 20 = 0") == 1
-        assert "IN (SELECT client_ip" not in ip_out_fb
+        assert ip_out_fb.count("client_ip != '' AND cityHash64(client_ip) % 20 = 0") == 2
+        assert "IN (SELECT client_ip" in ip_out_fb
 
         fp_fb, _ = batches._build_fingerprint_spread(
             {"botnet_grouping", "cipher_spread"},

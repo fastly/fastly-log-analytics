@@ -134,6 +134,8 @@ logger = logging.getLogger(__name__)
 _MAX_WORKERS = 2
 _BACKGROUND_MAX_WORKERS = 2
 _BACKGROUND_QUERY_MAX_THREADS = str(max(1, int(os.getenv("INSIGHTS_BG_MAX_THREADS", "3") or "3")))
+_MAX_CONCURRENT_SCANS = max(1, int(os.getenv("INSIGHTS_MAX_CONCURRENT_SCANS", "2") or "2"))
+_HEAVY_SCAN_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_SCANS)
 _INSIGHT_MARKER_RE = re.compile(r"^\s*/\*\s*insight:\w+\s*\*/\s*")
 _MULTIPLEX_GROUPS: tuple[tuple[str, frozenset[str]], ...] = ()
 # Re-exported by the query_service compatibility facade.
@@ -193,10 +195,13 @@ _COLD_WAIT_SECONDS = 1.3
 _META_WAIT_SECONDS = 0.4
 # A failed scan is raised to the next page request only while it is this recent; after that, retry.
 _FAILURE_REPLAY_SECONDS = 60.0
+_REFRESH_TIMEOUT_COOLDOWN_SECONDS = _FAILURE_REPLAY_SECONDS
 _INSIGHTS_LAST_RESULT: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=_STALE_MAX_SECONDS)
 _INSIGHTS_REFRESH_FAILURES: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=_STALE_MAX_SECONDS)
+_INSIGHTS_REFRESH_COOLDOWNS: BoundedTTLCache = BoundedTTLCache(maxsize=200, ttl_seconds=_STALE_MAX_SECONDS)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_LAST_RESULT", _INSIGHTS_LAST_RESULT)
 _CacheRegistry.register("high_scale.insights._INSIGHTS_REFRESH_FAILURES", _INSIGHTS_REFRESH_FAILURES)
+_CacheRegistry.register("high_scale.insights._INSIGHTS_REFRESH_COOLDOWNS", _INSIGHTS_REFRESH_COOLDOWNS)
 # Shapes with no result yet (a page is waiting) get their own pool, so prewarms and stale refreshes
 # queued in _REFRESH_POOL never hold them back.
 _COLD_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hs-insights-cold")
@@ -246,8 +251,14 @@ def _has_url_is_probe(client: Any, *, table: str) -> bool:
     return ready
 
 
+class _InsightsDeferredError(RuntimeError):
+    """Raised internally when a background evaluation defers to active API requests."""
+
+
 def _failure_message(exc: Exception) -> str:
-    return str(exc) if isinstance(exc, ClickHouseError) else type(exc).__name__
+    if isinstance(exc, (ClickHouseError, _InsightsDeferredError)):
+        return str(exc)
+    return type(exc).__name__
 
 
 def _is_row_limit_overflow(exc: Exception) -> bool:
@@ -518,6 +529,7 @@ def _evaluate(
     max_workers: int = _MAX_WORKERS,
     query_settings: Mapping[str, str] | None = None,
     bypass_history_cache: bool = False,
+    should_defer: Callable[[], bool] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Run every detection once; returns the envelope and whether any card is an error card.
 
@@ -528,9 +540,10 @@ def _evaluate(
 
     def _exec(sql: str, q_params: dict[str, Any], settings: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
         merged_settings = {**(query_settings or {}), **(settings or {})}
-        if accepts_settings and merged_settings:
-            return service.client.execute(sql, q_params, settings=merged_settings)
-        return service.client.execute(sql, q_params)
+        with _HEAVY_SCAN_SEMAPHORE:
+            if accepts_settings and merged_settings:
+                return service.client.execute(sql, q_params, settings=merged_settings)
+            return service.client.execute(sql, q_params)
 
     from backend import config as svcconfig
 
@@ -2798,6 +2811,8 @@ def _evaluate(
         return unit.finish(raw_rows), None
 
     def _run_unit(unit: _QueryUnit) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+        if should_defer is not None and should_defer():
+            return unit.on_error(_InsightsDeferredError("Deferred: active API requests in flight")), None
         if unit.run_fn_with_meta is not None:
             return unit.run_fn_with_meta()
         if unit.run_fn is not None:
@@ -2815,6 +2830,11 @@ def _evaluate(
     ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
         if len(group_units) == 1:
             return _run_unit(group_units[0])
+        if should_defer is not None and should_defer():
+            out_deferred: list[tuple[str, dict[str, Any]]] = []
+            for unit in group_units:
+                out_deferred.extend(unit.on_error(_InsightsDeferredError("Deferred: active API requests in flight")))
+            return out_deferred, None
         if any(unit.settings for unit in group_units) or (
             group_name.startswith("group_rollup_") and not all(unit.source == "mixed" for unit in group_units)
         ):
@@ -3083,14 +3103,33 @@ def _preserve_prior_non_error_cards(cache_key: tuple[Any, ...], payload: dict[st
     return {**payload, "insights": merged_cards}
 
 
-def _store(cache_key: tuple[Any, ...], payload: dict[str, Any], partial: bool, queries: list[Any]) -> None:
+def _has_timeout_error_card(payload: dict[str, Any]) -> bool:
+    for card in payload.get("insights", []):
+        if isinstance(card, dict) and card.get("severity") == "error":
+            summary = str(card.get("summary") or "").lower()
+            if "timeout" in summary or "timed out" in summary:
+                return True
+    return False
+
+
+def _store(
+    cache_key: tuple[Any, ...],
+    payload: dict[str, Any],
+    partial: bool,
+    queries: list[Any],
+    *,
+    timed_out: bool = False,
+) -> None:
     cached_queries = [{**q, "is_cached": True} if isinstance(q, dict) else q for q in queries]
     if partial:
         _INSIGHTS_PARTIAL_CACHE[cache_key] = (payload, cached_queries)
+        if timed_out:
+            _INSIGHTS_REFRESH_COOLDOWNS[cache_key] = time.monotonic()
     else:
         _INSIGHTS_CACHE[cache_key] = payload
         _INSIGHTS_TELEMETRY_CACHE[cache_key] = cached_queries
         _INSIGHTS_PARTIAL_CACHE.pop(cache_key, None)
+        _INSIGHTS_REFRESH_COOLDOWNS.pop(cache_key, None)
     _INSIGHTS_LAST_RESULT[cache_key] = (payload, cached_queries, time.monotonic())
     _INSIGHTS_REFRESH_FAILURES.pop(cache_key, None)
 
@@ -3125,9 +3164,13 @@ def _start_or_join(
         try:
             payload, partial = evaluate(on_meta=publish)
             queries = list(get_queries())
+            timed_out = partial and _has_timeout_error_card(payload)
             if partial and current_workload() == BACKGROUND_WORKLOAD:
                 payload = _preserve_prior_non_error_cards(cache_key, payload)
-            _store(cache_key, payload, partial, queries)
+            if timed_out:
+                _store(cache_key, payload, partial, queries, timed_out=True)
+            else:
+                _store(cache_key, payload, partial, queries)
             job.future.set_result((payload, queries))
         except BaseException as exc:
             _INSIGHTS_REFRESH_FAILURES[cache_key] = (exc, time.monotonic())
@@ -3180,6 +3223,7 @@ def insights_endpoint(
     clamp_cache_key: str | None = None,
     force_refresh: bool = False,
     keep_finished_hours: bool = False,
+    should_defer: Callable[[], bool] | None = None,
 ) -> InsightsResponse:
     """The Insights cards for a window, from the last evaluation or a new one.
 
@@ -3241,6 +3285,7 @@ def insights_endpoint(
             max_workers=max_workers,
             query_settings=query_settings,
             bypass_history_cache=force_refresh and not keep_finished_hours,
+            should_defer=should_defer,
         )
 
     def evaluate_bg(on_meta: Callable[[dict[str, Any]], None] | None = None) -> tuple[dict[str, Any], bool]:
@@ -3268,13 +3313,19 @@ def insights_endpoint(
         )
     if (last := _INSIGHTS_LAST_RESULT.get(cache_key)) is not None:
         payload, last_queries, stored_at = last
-        failure, _ = _INSIGHTS_REFRESH_FAILURES.get(cache_key) or (None, 0.0)
-        _start_or_join(cache_key, evaluate_bg, interactive=False, workload=BACKGROUND_WORKLOAD)
+        failure, failed_at = _INSIGHTS_REFRESH_FAILURES.get(cache_key) or (None, 0.0)
+        cooldown_at = _INSIGHTS_REFRESH_COOLDOWNS.get(cache_key)
+        now_mono = time.monotonic()
+        in_cooldown = (failure is not None and (now_mono - failed_at) < _REFRESH_TIMEOUT_COOLDOWN_SECONDS) or (
+            cooldown_at is not None and (now_mono - cooldown_at) < _REFRESH_TIMEOUT_COOLDOWN_SECONDS
+        )
+        if not in_cooldown:
+            _start_or_join(cache_key, evaluate_bg, interactive=False, workload=BACKGROUND_WORKLOAD)
         return InsightsResponse.with_telemetry(
             **payload,
             is_cached=True,
-            cache_age_seconds=int(time.monotonic() - stored_at),
-            refreshing=True,
+            cache_age_seconds=int(now_mono - stored_at),
+            refreshing=not in_cooldown,
             refresh_error=_failure_message(failure) if isinstance(failure, Exception) else None,
             debug_queries=[q.copy() if isinstance(q, dict) else q for q in last_queries],
         )

@@ -120,6 +120,13 @@ def _active_analyst_shapes(
     return ordered
 
 
+def _response_has_error_card(resp: object) -> bool:
+    cards = getattr(resp, "insights", None)
+    if not cards:
+        return False
+    return any(getattr(c, "severity", None) == "error" for c in cards)
+
+
 @cron_task("insights_prewarmer", job_name="insights_prewarmer")
 def _run_insights_prewarmer(service_id: str) -> None:
     from backend import config as svcconfig
@@ -173,7 +180,11 @@ def _run_insights_prewarmer(service_id: str) -> None:
             force_refresh=True,
         )
         yield_to_api(max_wait_secs=1.0)
-        hs_insights(
+
+        def _should_defer() -> bool:
+            return should_defer_cron("insights_prewarmer", service_id)
+
+        admin_resp = hs_insights(
             hs_service,
             hs_req,
             None,
@@ -182,11 +193,12 @@ def _run_insights_prewarmer(service_id: str) -> None:
             clamp_cache_key=None,
             force_refresh=True,
             keep_finished_hours=True,
+            should_defer=_should_defer,
         )
         analyst_warmed = 0
         stopped_for: str | None = None
-        complete = True
-        if _analyst_prewarm_enabled() and get_tunnel_manager().is_sharing_active():
+        complete = not _response_has_error_card(admin_resp)
+        if complete and _analyst_prewarm_enabled() and get_tunnel_manager().is_sharing_active():
             for qs, qe, qwh, mask in _active_analyst_shapes(service_id, idle_minutes=idle_mins):
                 if not must_run and (stopped_for := _running_ingest(service_id)) is not None:
                     logger.info(
@@ -208,7 +220,7 @@ def _run_insights_prewarmer(service_id: str) -> None:
                     )
                 except ValueError:
                     continue
-                hs_insights(
+                analyst_resp = hs_insights(
                     hs_service,
                     hs_req,
                     cs,
@@ -217,7 +229,11 @@ def _run_insights_prewarmer(service_id: str) -> None:
                     clamp_cache_key=ck,
                     force_refresh=True,
                     keep_finished_hours=True,
+                    should_defer=_should_defer,
                 )
+                if _response_has_error_card(analyst_resp):
+                    complete = False
+                    break
                 analyst_warmed += 1
         duration = run.elapsed()
         summary = (
