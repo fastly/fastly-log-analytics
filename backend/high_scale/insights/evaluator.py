@@ -598,7 +598,12 @@ def _evaluate(
     if not skip_shield_path and is_real_ch and not os.getenv("PYTEST_CURRENT_TEST"):
         from backend.high_scale.network import _SHIELD_ACTIVE_CACHE
 
-        skip_shield_path = _SHIELD_ACTIVE_CACHE.get((service.service_id, client_cache_token(service.client))) is False
+        shield_cache_key: tuple[Any, ...] = (
+            (service.service_id, client_cache_token(service.client), table)
+            if is_v2
+            else (service.service_id, client_cache_token(service.client))
+        )
+        skip_shield_path = _SHIELD_ACTIVE_CACHE.get(shield_cache_key) is False
     baseline_start, window_start, now = _window(window_hours, baseline_hours, clamp_start, clamp_end)
     est_window_rows: float | None = None
     row_sample_stride = 1

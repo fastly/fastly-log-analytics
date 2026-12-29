@@ -94,6 +94,66 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
     assert _has_shield_query(client.calls)
 
 
+def test_shield_path_degradation_uses_v2_shield_cache_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(evaluator, "request_facts_read_table", lambda: "request_facts_v2")
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* insight:history */" in sql:
+            return [complete_insight_history()]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    svc = _service(client, "svc-ch-edge-only-v2")
+    tok = client_cache_token(client)
+    v2_key = (svc.service_id, tok, "request_facts_v2")
+    v1_key = (svc.service_id, tok)
+
+    def _has_shield_query(calls: list[tuple[str, Any, Any]]) -> bool:
+        return any(
+            "/* insight:shield_path_degradation */" in q
+            or ("/* insight:group_fact_baseline */" in q and "SELECT 'shield_path_degradation' AS _q" in q)
+            for q, _, _ in calls
+        )
+
+    hs_network._SHIELD_ACTIVE_CACHE[v2_key] = False
+    resp = evaluator.insights_endpoint(
+        svc,
+        InsightsRequest(window_size_hrs=24, baseline_hours=168),
+        None,
+        None,
+        force_refresh=True,
+    )
+    assert not _has_shield_query(client.calls)
+    cards = {c["id"]: c for c in resp.model_dump()["insights"]}
+    assert cards["shield_path_degradation"]["items"] == []
+    assert cards["shield_path_degradation"]["severity"] != "error"
+
+    hs_network._SHIELD_ACTIVE_CACHE.clear()
+    client.calls.clear()
+    hs_network._SHIELD_ACTIVE_CACHE[v1_key] = False
+    evaluator.insights_endpoint(
+        svc,
+        InsightsRequest(window_size_hrs=24, baseline_hours=168),
+        None,
+        None,
+        force_refresh=True,
+    )
+    assert _has_shield_query(client.calls)
+
+    hs_network._SHIELD_ACTIVE_CACHE.clear()
+    client.calls.clear()
+    hs_network._SHIELD_ACTIVE_CACHE[v2_key] = True
+    evaluator.insights_endpoint(
+        svc,
+        InsightsRequest(window_size_hrs=24, baseline_hours=168),
+        None,
+        None,
+        force_refresh=True,
+    )
+    assert _has_shield_query(client.calls)
+
+
 def test_probe_prewhere_excludes_pcre_and_keeps_match_in_row_filter() -> None:
     assert _PROBE_PREWHERE.startswith("multiSearchAnyCaseInsensitive(url, [")
     assert _PROBE_PREWHERE.endswith("])")

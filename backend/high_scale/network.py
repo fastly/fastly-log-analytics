@@ -2924,6 +2924,19 @@ def network_health(
     if (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
         return NetworkHealthResponse.with_telemetry(**cached)
     is_real_ch = is_real_clickhouse_client(service.client)
+    eff_window_rows_fn = window_rows_fn
+    if (
+        eff_window_rows_fn is None
+        and is_real_ch
+        and start is not None
+        and end is not None
+        and not getattr(req, "filters", None)
+    ):
+
+        def _eff_window_rows() -> float | None:
+            return _hs_window_rows_from_aggregates(service.client, service.service_id, start, end)
+
+        eff_window_rows_fn = _eff_window_rows
 
     def _compute_health() -> NetworkHealthResponse:
         if (inner_hit := _fast_model_hit(memo_key)) is not None:
@@ -2933,7 +2946,7 @@ def network_health(
                 trace.run(
                     "shielding_analysis",
                     lambda: _shielding_analysis(
-                        service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                        service, start, end, getattr(req, "filters", None), window_rows_fn=eff_window_rows_fn
                     ),
                     source="fact",
                 )
@@ -4144,7 +4157,7 @@ def network_health(
                     (
                         "shielding_analysis",
                         lambda: _shielding_analysis(
-                            service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                            service, start, end, getattr(req, "filters", None), window_rows_fn=eff_window_rows_fn
                         ),
                     )
                 )
@@ -4466,7 +4479,7 @@ def network_health(
                     (
                         "shielding_analysis",
                         lambda: _shielding_analysis(
-                            service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                            service, start, end, getattr(req, "filters", None), window_rows_fn=eff_window_rows_fn
                         ),
                     )
                 )
@@ -4821,7 +4834,7 @@ def network_health(
                     (
                         "shielding_analysis",
                         lambda: _shielding_analysis(
-                            service, start, end, getattr(req, "filters", None), window_rows_fn=window_rows_fn
+                            service, start, end, getattr(req, "filters", None), window_rows_fn=eff_window_rows_fn
                         ),
                     )
                 )
