@@ -939,7 +939,11 @@ def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.
         )
         rewritten = fake_ch.rewrite_publication_fence(bt_sql, {"service_id": _SERVICE_ID}, rewrite_cf=False)
         assert rewritten.count("toUUID('") == 100
-        assert rewritten.count("toUUID(batch_id)") == 1 + sum(1 for s in slots if s.kind == "raw")
+        # Leading/trailing partial edges resolve to the single live session_gap_buckets scan; only interior raw gaps (7, 18) stay raw.
+        assert bt_sql.count("FROM request_facts_v2 ") == 2
+        assert "toInt32(7) AS slot_idx" in bt_sql and "toInt32(18) AS slot_idx" in bt_sql
+        assert "toInt32(0) AS slot_idx" not in bt_sql and "toInt32(21) AS slot_idx" not in bt_sql
+        assert rewritten.count("toUUID(batch_id)") == 3
         assert len(rewritten) < 12_000
 
         # Verify scattered live slots (alternating settled/live), isolated live slot (no edges),
@@ -1012,3 +1016,313 @@ def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.
         assert len(client.calls) == 1
         assert not re.search(rf"\b{SESSION_GAP_BUCKETS_TABLE}\b", client.calls[0])
         assert "toInt64(0) - toInt64(countIf(" in client.calls[0]
+
+
+def test_r27b_boundary_totals_partial_edges_use_covering_buckets(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b_lead = datetime(2026, 12, 26, 4, 30, tzinfo=UTC)
+    b_mid = datetime(2026, 12, 26, 5, 0, tzinfo=UTC)
+    b_trail = datetime(2026, 12, 26, 5, 30, tzinfo=UTC)
+    lead_start = datetime(2026, 12, 26, 4, 42, 0, tzinfo=UTC)
+    trail_end = datetime(2026, 12, 26, 5, 45, 0, tzinfo=UTC)
+
+    def _raw_total(
+        svc: HighScaleService, start_dt: datetime, end_dt: datetime, *, table: str = "request_facts_v2"
+    ) -> int:
+        req_ts_sql = sessions.request_timestamp_sql(table)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1" if table == "request_facts_v2" else "0")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        _clear_caches()
+        res = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50),
+            start_dt.isoformat(),
+            end_dt.isoformat(),
+        )
+        assert req_ts_sql
+        return int(res["total"])
+
+    # (a) Leading settled edge + (b) trailing settled edge + (d) single-bucket raw fallback + (e) analyzer=0/1.
+    with _isolated_chdb() as (db, _):
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-settled-lead",
+            [
+                # Excluded: strictly before lead_start, including start_ms - 1ms.
+                {"ts": b_lead + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "pre"},
+                {
+                    "ts": lead_start - timedelta(milliseconds=1),
+                    "client_ip": "198.51.100.2",
+                    "ja4": "pre1ms",
+                },
+                # Included: exact start_ms.
+                {"ts": lead_start, "client_ip": "198.51.100.3", "ja4": "eq"},
+                # Straddling start_ms and continuing into b_mid (04:55 -> 05:10 = 900s <= 1800s).
+                {"ts": b_lead + timedelta(minutes=5), "client_ip": "198.51.100.4", "ja4": "strad_cont"},
+                {"ts": b_lead + timedelta(minutes=25), "client_ip": "198.51.100.4", "ja4": "strad_cont"},
+                # Straddling start_ms and NOT continuing into b_mid (04:43 -> 05:15 = 1920s > 1800s).
+                {"ts": b_lead + timedelta(minutes=5), "client_ip": "198.51.100.5", "ja4": "strad_split"},
+                {"ts": b_lead + timedelta(minutes=13), "client_ip": "198.51.100.5", "ja4": "strad_split"},
+                # After-start only, plus NULL IP vs '::' IP distinction.
+                {"ts": b_lead + timedelta(minutes=20), "client_ip": None, "ja4": ""},
+                {"ts": b_lead + timedelta(minutes=21), "client_ip": "::", "ja4": ""},
+                # Key for single-bucket test: events < 04:40 and >= 04:50 with zero events in [04:40, 04:50).
+                {"ts": b_lead + timedelta(minutes=6), "client_ip": "198.51.100.9", "ja4": "bridge_out"},
+                {"ts": b_lead + timedelta(minutes=24), "client_ip": "198.51.100.9", "ja4": "bridge_out"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-settled-mid",
+            [
+                {"ts": b_mid + timedelta(minutes=10), "client_ip": "198.51.100.4", "ja4": "strad_cont"},
+                {"ts": b_mid + timedelta(minutes=15), "client_ip": "198.51.100.5", "ja4": "strad_split"},
+                {"ts": b_mid + timedelta(minutes=20), "client_ip": "198.51.100.20", "ja4": "mid_cont"},
+                {"ts": b_mid + timedelta(minutes=5), "client_ip": "198.51.100.21", "ja4": "mid_split"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-settled-trail",
+            [
+                # Included: before trail_end, exact end_ms - 1ms.
+                {"ts": b_trail + timedelta(minutes=5), "client_ip": "198.51.100.30", "ja4": "tb"},
+                {
+                    "ts": trail_end - timedelta(milliseconds=1),
+                    "client_ip": "198.51.100.31",
+                    "ja4": "tb1ms",
+                },
+                # Excluded: exact end_ms and strictly after end_ms.
+                {"ts": trail_end, "client_ip": "198.51.100.32", "ja4": "teq"},
+                {"ts": b_trail + timedelta(minutes=25), "client_ip": "198.51.100.33", "ja4": "taft"},
+                # Straddling trail_end and continued from b_mid (05:20 -> 05:32 = 720s <= 1800s).
+                {"ts": b_trail + timedelta(minutes=2), "client_ip": "198.51.100.20", "ja4": "mid_cont"},
+                {"ts": b_trail + timedelta(minutes=25), "client_ip": "198.51.100.20", "ja4": "mid_cont"},
+                # Straddling trail_end and NOT continued from b_mid (05:05 -> 05:42 = 2220s > 1800s).
+                {"ts": b_trail + timedelta(minutes=12), "client_ip": "198.51.100.21", "ja4": "mid_split"},
+                {"ts": b_trail + timedelta(minutes=26), "client_ip": "198.51.100.21", "ja4": "mid_split"},
+            ],
+        )
+        svc, client = _make_service(db)
+        for bkt in (b_lead, b_mid, b_trail):
+            assert (
+                session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, bkt, now=now).status
+                == "compacted"
+            )
+        m_mid = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_mid)
+        assert m_mid is not None
+        joins = session_settled_rollup.read_settled_session_bucket_joins(client, _SERVICE_ID, b_mid, b_trail)
+        assert joins is not None
+
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+
+        expected_full = _raw_total(svc, lead_start, trail_end)
+        slots_both = (
+            sessions._SessionSlot(lead_start, b_mid, "raw"),
+            sessions._SessionSlot(b_mid, b_trail, "settled", generation=m_mid.generation),
+            sessions._SessionSlot(b_trail, trail_end, "raw"),
+        )
+        # Single-bucket raw window [04:40, 04:50): only strad_split (04:43) is inside; bridge_out must NOT match!
+        sb_start = datetime(2026, 12, 26, 4, 40, 0, tzinfo=UTC)
+        sb_end = datetime(2026, 12, 26, 4, 50, 0, tzinfo=UTC)
+        expected_sb = _raw_total(svc, sb_start, sb_end)
+        assert expected_sb == 3  # strad_split, eq (04:42), bridge_out excluded!
+        slots_single = (sessions._SessionSlot(sb_start, sb_end, "raw"),)
+        # Overlapping tuple returned by _split_30m_window(sb_start, sb_end) must also stay raw.
+        assert (
+            sessions._partial_edge_info(
+                (sessions._SessionSlot(sb_start, b_mid, "raw"), sessions._SessionSlot(b_lead, sb_end, "raw")), 0
+            )
+            is None
+        )
+        assert (
+            sessions._partial_edge_info(
+                (sessions._SessionSlot(sb_start, b_mid, "raw"), sessions._SessionSlot(b_lead, sb_end, "raw")), 1
+            )
+            is None
+        )
+        # Sub-millisecond bound must fall back to raw.
+        sub_ms_slots = (
+            sessions._SessionSlot(lead_start.replace(microsecond=123), b_mid, "raw"),
+            sessions._SessionSlot(b_mid, b_trail, "settled", generation=m_mid.generation),
+        )
+        assert sessions._partial_edge_info(sub_ms_slots, 0) is None
+
+        for analyzer in (0, 1):
+            for nulls in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                db.query(f"SET join_use_nulls = {nulls}")
+                _clear_caches()
+                client.calls.clear()
+                got_both = sessions._compute_boundary_total_sessions(
+                    svc,
+                    slots_both,
+                    joins,
+                    table="request_facts_v2",
+                    req_ts_sql="event_timestamp",
+                    is_real_ch=True,
+                )
+                assert got_both == expected_full, (analyzer, nulls)
+                bt_both = next(q for q in client.calls if "/* sessions:boundary_totals */" in q)
+                assert "FROM request_facts_v2" not in bt_both
+                assert f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} " in bt_both
+                assert f"FROM {SESSION_GAP_BUCKETS_TABLE} " not in bt_both
+
+                # Empty settled leading/trailing edges skip data queries entirely.
+                empty_lead_b = b_lead - timedelta(minutes=30)
+                assert session_settled_rollup.compact_settled_session_bucket(
+                    client, _SERVICE_ID, empty_lead_b, now=now
+                ).status in ("compacted", "clean")
+                empty_slots = (
+                    sessions._SessionSlot(empty_lead_b + timedelta(minutes=10), b_lead, "raw"),
+                    sessions._SessionSlot(b_mid, b_trail, "settled", generation=m_mid.generation),
+                )
+                client.calls.clear()
+                assert (
+                    sessions._compute_boundary_total_sessions(
+                        svc,
+                        empty_slots,
+                        joins,
+                        table="request_facts_v2",
+                        req_ts_sql="event_timestamp",
+                        is_real_ch=True,
+                    )
+                    == 4
+                )
+                assert not any("/* sessions:boundary_totals */" in q for q in client.calls)
+
+                # Single-bucket MUST fall back to raw request_facts_v2.
+                client.calls.clear()
+                got_sb = sessions._compute_boundary_total_sessions(
+                    svc,
+                    slots_single,
+                    {},
+                    table="request_facts_v2",
+                    req_ts_sql="event_timestamp",
+                    is_real_ch=True,
+                )
+                assert got_sb == expected_sb, (analyzer, nulls)
+                bt_sb = next(q for q in client.calls if "/* sessions:boundary_totals */" in q)
+                assert "FROM request_facts_v2" in bt_sb
+                assert sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE not in bt_sb
+
+        # Dirtying a settled leading edge routes to live session_gap_buckets (not stale settled).
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-lead-late",
+            [{"ts": b_lead + timedelta(minutes=28), "client_ip": "198.51.100.88", "ja4": "late"}],
+        )
+        session_settled_rollup.mark_session_buckets_dirty(client, _SERVICE_ID, [b_lead], now=now + timedelta(seconds=5))
+        expected_dirty = _raw_total(svc, lead_start, trail_end)
+        assert expected_dirty == expected_full + 1
+        _clear_caches()
+        client.calls.clear()
+        got_dirty = sessions._compute_boundary_total_sessions(
+            svc, slots_both, joins, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert got_dirty == expected_dirty
+        bt_dirty = next(q for q in client.calls if "/* sessions:boundary_totals */" in q)
+        assert f"FROM {SESSION_GAP_BUCKETS_TABLE} " in bt_dirty
+        assert "FROM request_facts_v2" not in bt_dirty
+
+    # (c) Live multi-batch partial edge buckets (one batch < start_ms, another >= start_ms; incomplete falls back to raw).
+    with _isolated_chdb() as (db, _):
+        # Leading live edge: same key across two batches (batch 1 < lead_start, batch 2 >= lead_start).
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-live-l1",
+            [
+                {"ts": b_lead + timedelta(minutes=2), "client_ip": "198.51.100.40", "ja4": "mb_lead_in"},
+                {"ts": b_lead + timedelta(minutes=3), "client_ip": "198.51.100.41", "ja4": "mb_lead_out"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-live-l2",
+            [
+                {"ts": b_lead + timedelta(minutes=26), "client_ip": "198.51.100.40", "ja4": "mb_lead_in"},
+                {"ts": b_lead + timedelta(minutes=11), "client_ip": "198.51.100.41", "ja4": "mb_lead_out"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-live-mid",
+            [
+                {"ts": b_mid + timedelta(minutes=10), "client_ip": "198.51.100.40", "ja4": "mb_lead_in"},
+                {"ts": b_mid + timedelta(minutes=20), "client_ip": "198.51.100.50", "ja4": "mb_trail_in"},
+            ],
+        )
+        # Trailing live edge: same key across two batches (batch 1 >= trail_end, batch 2 < trail_end).
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-live-t1",
+            [
+                {"ts": b_trail + timedelta(minutes=25), "client_ip": "198.51.100.50", "ja4": "mb_trail_in"},
+                {"ts": b_trail + timedelta(minutes=20), "client_ip": "198.51.100.51", "ja4": "mb_trail_out"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-live-t2",
+            [
+                {"ts": b_trail + timedelta(minutes=5), "client_ip": "198.51.100.50", "ja4": "mb_trail_in"},
+                {"ts": b_trail + timedelta(minutes=28), "client_ip": "198.51.100.51", "ja4": "mb_trail_out"},
+            ],
+        )
+        svc, client = _make_service(db)
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+
+        expected_live = _raw_total(svc, lead_start, trail_end)
+        assert expected_live == 2
+        slots_live = (
+            sessions._SessionSlot(lead_start, b_mid, "raw"),
+            sessions._SessionSlot(b_mid, b_trail, "live"),
+            sessions._SessionSlot(b_trail, trail_end, "raw"),
+        )
+        for analyzer in (0, 1):
+            db.query(f"SET enable_analyzer = {analyzer}")
+            _clear_caches()
+            client.calls.clear()
+            got_live = sessions._compute_boundary_total_sessions(
+                svc, slots_live, {}, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+            )
+            assert got_live == expected_live, analyzer
+            bt_live = next(q for q in client.calls if "/* sessions:boundary_totals */" in q)
+            assert "FROM request_facts_v2" not in bt_live
+            assert bt_live.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 1
+
+        # Incomplete live leading edge (missing session_gap_buckets row) MUST fall back to raw request_facts_v2.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r27b-live-gap",
+            [{"ts": b_lead + timedelta(minutes=22), "client_ip": "198.51.100.77", "ja4": "gap_only"}],
+            emit_session_rollup=False,
+        )
+        expected_gap = _raw_total(svc, lead_start, trail_end)
+        assert expected_gap == 3
+        _clear_caches()
+        client.calls.clear()
+        got_gap = sessions._compute_boundary_total_sessions(
+            svc, slots_live, {}, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert got_gap == expected_gap
+        bt_gap = next(q for q in client.calls if "/* sessions:boundary_totals */" in q)
+        assert "FROM request_facts_v2" in bt_gap
+        # Trailing edge stayed live in session_gap_buckets; only leading edge fell back to raw.
+        assert bt_gap.count("FROM request_facts_v2") == 1

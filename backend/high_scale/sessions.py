@@ -2817,6 +2817,44 @@ def _slot_keyed_sql_and_params(
     return sql, params
 
 
+def _partial_edge_info(slots: tuple[_SessionSlot, ...], idx: int) -> tuple[str, int, int] | None:
+    """Return ``(side, bucket_epoch_s, bound_ms)`` when ``slots[idx]`` is an untruncated partial raw edge."""
+    if len(slots) < 2:
+        return None
+    slot = slots[idx]
+    if slot.kind != "raw":
+        return None
+    start_utc = ensure_utc(slot.start_dt)
+    end_utc = ensure_utc(slot.end_dt)
+    if start_utc.microsecond % 1000 != 0 or end_utc.microsecond % 1000 != 0:
+        return None
+    start_ms = _row_ts_ms(start_utc)
+    end_ms = _row_ts_ms(end_utc)
+    if end_ms <= start_ms:
+        return None
+    if idx == 0:
+        end_s = int(end_utc.timestamp())
+        if end_s % _GAP_BUCKET_SECONDS != 0 or end_utc.microsecond != 0:
+            return None
+        bucket_s = end_s - _GAP_BUCKET_SECONDS
+        if not (bucket_s * 1000 < start_ms < end_s * 1000):
+            return None
+        if not all(ensure_utc(s.start_dt) >= end_utc for s in slots[1:]):
+            return None
+        return ("leading", bucket_s, start_ms)
+    if idx == len(slots) - 1:
+        start_s = int(start_utc.timestamp())
+        if start_s % _GAP_BUCKET_SECONDS != 0 or start_utc.microsecond != 0:
+            return None
+        bucket_s = start_s
+        if not (bucket_s * 1000 < end_ms < (bucket_s + _GAP_BUCKET_SECONDS) * 1000):
+            return None
+        if not all(ensure_utc(s.end_dt) <= start_utc for s in slots[:-1]):
+            return None
+        return ("trailing", bucket_s, end_ms)
+    return None
+
+
 def _compute_boundary_total_sessions(
     service: HighScaleService,
     slots: tuple[_SessionSlot, ...],
@@ -2866,17 +2904,60 @@ def _compute_boundary_total_sessions(
     need_slot_idxs = sorted(need_rows_set | {idx for pair in need_edges for idx in pair})
     need_slot_set = set(need_slot_idxs)
 
-    live_idxs = [idx for idx in need_slot_idxs if slots[idx].kind == "live"]
-    settled_idxs = [idx for idx in need_slot_idxs if slots[idx].kind == "settled"]
-    raw_idxs = [idx for idx in need_slot_idxs if slots[idx].kind == "raw"]
+    resolved_kinds: dict[int, str] = {idx: slots[idx].kind for idx in need_slot_idxs}
+    resolved_gens: dict[int, int] = {idx: slots[idx].generation for idx in need_slot_idxs}
+    bucket_epochs: dict[int, int] = {idx: int(slots[idx].start_dt.timestamp()) for idx in need_slot_idxs}
+    edge_clip_preds: dict[int, str] = {}
+    empty_edge_idxs: set[int] = set()
+
+    for idx in need_slot_idxs:
+        edge_info = _partial_edge_info(slots, idx)
+        if edge_info is None:
+            continue
+        side, bucket_s, bound_ms = edge_info
+        b_start = datetime.fromtimestamp(bucket_s, tz=UTC)
+        b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+        settled_edge = read_settled_session_buckets(service.client, service.service_id, b_start, b_end)
+        marker = settled_edge.get(bucket_s)
+        if marker is not None and marker.generation > 0:
+            if marker.source_rows == 0 and marker.source_requests == 0:
+                empty_edge_idxs.add(idx)
+                continue
+            resolved_kinds[idx] = "settled"
+            resolved_gens[idx] = marker.generation
+            bucket_epochs[idx] = bucket_s
+            edge_clip_preds[idx] = (
+                f"b_max_ms >= toInt64({bound_ms})" if side == "leading" else f"b_min_ms < toInt64({bound_ms})"
+            )
+            continue
+        live_cov = _fetch_session_rollup_coverage(service, b_start, b_end, include_settled=False)
+        if live_cov is not None and not live_cov[0]:
+            resolved_kinds[idx] = "live"
+            bucket_epochs[idx] = bucket_s
+            edge_clip_preds[idx] = (
+                f"b_max_ms >= toInt64({bound_ms})" if side == "leading" else f"b_min_ms < toInt64({bound_ms})"
+            )
+
+    if empty_edge_idxs:
+        need_rows_set -= empty_edge_idxs
+        need_edges = [(p, c) for p, c in need_edges if p not in empty_edge_idxs and c not in empty_edge_idxs]
+        if not need_rows_set and not need_edges:
+            return max(0, total_delta)
+        need_edge_cur_set = {c_idx for _p_idx, c_idx in need_edges}
+        need_slot_idxs = sorted(need_rows_set | {idx for pair in need_edges for idx in pair})
+        need_slot_set = set(need_slot_idxs)
+
+    live_idxs = [idx for idx in need_slot_idxs if resolved_kinds[idx] == "live"]
+    settled_idxs = [idx for idx in need_slot_idxs if resolved_kinds[idx] == "settled"]
+    raw_idxs = [idx for idx in need_slot_idxs if resolved_kinds[idx] == "raw"]
 
     def _slot_idx_expr(idxs: list[int]) -> str:
         if len(idxs) == 1:
             return f"toInt32({idxs[0]})"
-        b0 = int(slots[idxs[0]].start_dt.timestamp())
-        if all(int(slots[i].start_dt.timestamp()) == b0 + (i - idxs[0]) * _GAP_BUCKET_SECONDS for i in idxs):
+        b0 = bucket_epochs[idxs[0]]
+        if all(bucket_epochs[i] == b0 + (i - idxs[0]) * _GAP_BUCKET_SECONDS for i in idxs):
             return f"toInt32(intDiv(toInt64(toUnixTimestamp(gap_bucket)) - {b0}, {_GAP_BUCKET_SECONDS}) + {idxs[0]})"
-        keys = ", ".join(f"toInt64({int(slots[i].start_dt.timestamp())})" for i in idxs)
+        keys = ", ".join(f"toInt64({bucket_epochs[i]})" for i in idxs)
         vals = ", ".join(f"toInt32({i})" for i in idxs)
         return f"transform(toInt64(toUnixTimestamp(gap_bucket)), [{keys}], [{vals}], toInt32(-1))"
 
@@ -2886,11 +2967,11 @@ def _compute_boundary_total_sessions(
     if live_idxs:
         sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
         if len(live_idxs) == 1:
-            live_bucket_pred = f"gap_bucket = toDateTime({int(slots[live_idxs[0]].start_dt.timestamp())}, 'UTC')"
+            live_bucket_pred = f"gap_bucket = toDateTime({bucket_epochs[live_idxs[0]]}, 'UTC')"
         else:
-            bucket_lits = ", ".join(f"toDateTime({int(slots[idx].start_dt.timestamp())}, 'UTC')" for idx in live_idxs)
+            bucket_lits = ", ".join(f"toDateTime({bucket_epochs[idx]}, 'UTC')" for idx in live_idxs)
             live_bucket_pred = f"gap_bucket IN ({bucket_lits})"
-        branches.append(
+        live_inner = (
             f"SELECT {_slot_idx_expr(live_idxs)} AS slot_idx, has_ip, client_ip, ja4, "
             "toInt64(min(b_min_ms)) AS b_min_ms, toInt64(max(b_max_ms)) AS b_max_ms "
             f"FROM {SESSION_GAP_BUCKETS_TABLE} "
@@ -2898,25 +2979,44 @@ def _compute_boundary_total_sessions(
             f"AND publication_state='visible' AND {sess_fence} "
             "GROUP BY gap_bucket, has_ip, client_ip, ja4"
         )
+        live_clip_preds = [(idx, edge_clip_preds[idx]) for idx in live_idxs if idx in edge_clip_preds]
+        if live_clip_preds:
+            live_filter = " AND ".join(
+                f"(slot_idx != toInt32({i}) OR {cond})" if len(live_idxs) > 1 else cond for i, cond in live_clip_preds
+            )
+            branches.append(
+                f"SELECT slot_idx, has_ip, client_ip, ja4, b_min_ms, b_max_ms FROM ({live_inner}) WHERE {live_filter}"
+            )
+        else:
+            branches.append(live_inner)
 
     if settled_idxs:
         if len(settled_idxs) == 1:
             settled_idx = settled_idxs[0]
             settled_pred = (
-                f"gap_bucket = toDateTime({int(slots[settled_idx].start_dt.timestamp())}, 'UTC') "
-                f"AND generation = toUInt64({slots[settled_idx].generation})"
+                f"gap_bucket = toDateTime({bucket_epochs[settled_idx]}, 'UTC') "
+                f"AND generation = toUInt64({resolved_gens[settled_idx]})"
             )
         else:
             pair_lits = ", ".join(
-                f"(toDateTime({int(slots[idx].start_dt.timestamp())}, 'UTC'), toUInt64({slots[idx].generation}))"
-                for idx in settled_idxs
+                f"(toDateTime({bucket_epochs[idx]}, 'UTC'), toUInt64({resolved_gens[idx]}))" for idx in settled_idxs
             )
             settled_pred = f"(gap_bucket, generation) IN ({pair_lits})"
+        settled_clip_preds = [(idx, edge_clip_preds[idx]) for idx in settled_idxs if idx in edge_clip_preds]
+        settled_clip_sql = (
+            " AND "
+            + " AND ".join(
+                f"(gap_bucket != toDateTime({bucket_epochs[i]}, 'UTC') OR {cond})" if len(settled_idxs) > 1 else cond
+                for i, cond in settled_clip_preds
+            )
+            if settled_clip_preds
+            else ""
+        )
         branches.append(
             f"SELECT {_slot_idx_expr(settled_idxs)} AS slot_idx, has_ip, client_ip, toString(ja4) AS ja4, "
             "toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms "
             f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
-            f"WHERE service_id={{service_id:String}} AND {settled_pred}"
+            f"WHERE service_id={{service_id:String}} AND {settled_pred}{settled_clip_sql}"
         )
 
     for r_idx in raw_idxs:
