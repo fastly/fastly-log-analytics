@@ -105,9 +105,114 @@ def pytest_collection_modifyitems(config, items):  # noqa: ARG001 — pytest hoo
             item.add_marker(group)
 
 
+def _install_chdb_isolation() -> None:
+    """Route all chDB connections and ``chdb.query`` calls onto one worker directory.
+
+    chDB 4.5.x pins a process-global ``EmbeddedServer`` to the path of the first
+    live connection, so mixing ``:memory:`` and path-backed ``Session`` objects
+    raises ``Code: 36`` and concurrent ``:memory:`` sessions share ``default``.
+    Each connection therefore gets its own database inside the worker directory.
+    """
+    try:
+        import chdb
+        from chdb.state import sqlitelike
+    except ImportError:
+        return
+
+    if getattr(sqlitelike.Connection, "_fla_chdb_isolated", False):
+        return
+
+    import atexit
+    import itertools
+    import shutil
+    import tempfile
+    import threading
+    import weakref
+
+    global _chdb_cleanup_fn
+    lock = threading.Lock()
+    state: dict[str, str | None] = {"dir": None}
+    seq = itertools.count(1)
+    live_conns: weakref.WeakSet = weakref.WeakSet()
+
+    def _cleanup() -> None:
+        with lock:
+            conns = list(live_conns)
+            live_conns.clear()
+            path = state["dir"]
+            state["dir"] = None
+        for conn in conns:
+            conn.close()
+        if path is not None:
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _worker_path() -> str:
+        with lock:
+            path = state["dir"]
+            if path is None:
+                path = tempfile.mkdtemp(prefix=f"fla-chdb-{_os.getpid()}-")
+                state["dir"] = path
+                atexit.register(_cleanup)
+            return path
+
+    _chdb_cleanup_fn = _cleanup
+    orig_connection = sqlitelike.Connection
+
+    class _IsolatedChdbConnection(orig_connection):
+        _fla_chdb_isolated = True
+
+        def __init__(self, connection_string: str) -> None:
+            _, sep, query = connection_string.partition("?")
+            super().__init__(f"{_worker_path()}{sep}{query}")
+            self._fla_iso_db: str | None = None
+            with lock:
+                iso_db = f"t_iso_{next(seq)}"
+            try:
+                self._conn.query(f"CREATE DATABASE `{iso_db}`")
+                self._conn.query(f"USE `{iso_db}`")
+            except Exception:
+                super().close()
+                raise
+            self._fla_iso_db = iso_db
+            with lock:
+                live_conns.add(self)
+
+        def close(self) -> None:
+            iso_db = getattr(self, "_fla_iso_db", None)
+            if iso_db is not None and getattr(self, "_conn", None) is not None:
+                self._fla_iso_db = None
+                try:
+                    self._conn.query(f"DROP DATABASE IF EXISTS `{iso_db}`")
+                except (RuntimeError, chdb.ChdbError):
+                    pass
+            super().close()
+
+    sqlitelike.Connection = _IsolatedChdbConnection
+
+    orig_query = chdb.query
+
+    def _isolated_chdb_query(sql, output_format="CSV", path="", udf_path="", params=None, options=None):
+        resolved_path = _worker_path() if path in ("", ":memory:") else path
+        return orig_query(
+            sql,
+            output_format=output_format,
+            path=resolved_path,
+            udf_path=udf_path,
+            params=params,
+            options=options,
+        )
+
+    chdb.query = _isolated_chdb_query
+    chdb.sql = _isolated_chdb_query
+
+
+_chdb_cleanup_fn = None
+
+
 @_pytest_for_hooks.hookimpl(tryfirst=True)
 def pytest_configure(config):
-    """Stop at once, naming what is missing, when a required gate's Docker or Postgres is unreachable."""
+    """Install chDB isolation and fail fast when a required gate's Docker or Postgres is unreachable."""
+    _install_chdb_isolation()
     if hasattr(config, "workerinput"):
         return
     import uuid
@@ -130,7 +235,9 @@ def pytest_configure(config):
 
 
 def pytest_unconfigure(config):
-    """Remove containers a killed xdist worker left behind (it never ran its fixture teardown)."""
+    """Clean up the worker chDB dir and containers a killed xdist worker left behind."""
+    if _chdb_cleanup_fn is not None:
+        _chdb_cleanup_fn()
     session_id = _os.environ.get("FLA_PYTEST_SESSION")
     if hasattr(config, "workerinput") or not session_id:
         return
