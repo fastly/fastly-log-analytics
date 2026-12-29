@@ -1282,3 +1282,178 @@ def test_metro_whole_v2_limit_200_tie_breakers_and_valid_metro_filtering(
         assert [m.model_dump() for m in hr_resp.metro_leaderboard[:196]] == [
             m.model_dump() for m in base_resp.metro_leaderboard[:196]
         ]
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_heatmap_v2_single_stage_summap_raw_float_and_negative_rtt_cong_parity(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+    monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+
+    start_iso = "2026-12-25T09:59:30Z"
+    end_iso = "2026-12-25T13:00:30Z"
+    seal_now = datetime(2026, 12, 25, 12, 10, tzinfo=UTC)
+
+    with Session() as db:
+        _seed_chdb(db, ea=enable_analyzer)
+        # Inject events with tcp_rtt < rtt_min so rtt_cong_sk_v holds negative values in both hourly and minute rows.
+        neg_h10 = [
+            {
+                "timestamp": "2026-12-25T10:20:00Z",
+                "country": "US",
+                "city": "SF",
+                "region": "CA",
+                "metro": "807",
+                "asn": 13335,
+                "pop": "SJC",
+                "status": 200,
+                "cache": "HIT",
+                "tcp_rtt": 2000.0,
+                "rtt_min": 7500.0,
+                "rtt_var": 300.0,
+                "ttfb": 5000.0,
+                "ploss": 0.0,
+                "resp_bytes": 1000,
+                "elapsed": 1000.0,
+                "transport": "tcp",
+                "c_speed": "broadband",
+                "sample_prob": 1.0,
+            },
+            {
+                "timestamp": "2026-12-25T10:25:00Z",
+                "country": "US",
+                "city": "SF",
+                "region": "CA",
+                "metro": "807",
+                "asn": 13335,
+                "pop": "SJC",
+                "status": 200,
+                "cache": "HIT",
+                "tcp_rtt": 4000.0,
+                "rtt_min": 6000.0,
+                "rtt_var": 0.0,
+                "ttfb": 5000.0,
+                "ploss": 0.0,
+                "resp_bytes": 0,
+                "elapsed": 1000.0,
+                "transport": "tcp",
+                "c_speed": "mobile",
+                "sample_prob": 1.0,
+            },
+        ]
+        neg_h12 = [
+            {
+                **neg_h10[0],
+                "timestamp": "2026-12-25T12:20:00Z",
+                "tcp_rtt": 1500.0,
+                "rtt_min": 9000.0,
+            }
+        ]
+        extra_dims = [
+            *_build_dim_rows(neg_h10, batch_id=_BID_2, sem_ver=3),
+            *_build_dim_rows(neg_h12, batch_id=_BID_3, sem_ver=3),
+        ]
+        # Force -0.0 in rtt_min_sk_v and throughput_sk_v to verify raw_float zero normalization too.
+        for r in extra_dims:
+            if r["dimension"] == "asn" and r["value"] == "13335" and r["c_speed"] == "mobile":
+                r["throughput_sk_v"] = [-0.0 if v == 0.0 else v for v in r["throughput_sk_v"]]
+        db.query(
+            "INSERT INTO network_minute_dimensions FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in extra_dims)
+        )
+        # Keep request_aggregates in sync with extra_dims so _network_v2_coverage_plan sees complete v2 hours.
+        extra_agg_counts: dict[tuple[str, str, str], int] = defaultdict(int)
+        for ev in (*neg_h10, *neg_h12):
+            bkt = ev["timestamp"][:16] + ":00"
+            extra_agg_counts[(bkt, "status", str(ev["status"]))] += 1
+            extra_agg_counts[(bkt, "cache", str(ev["cache"]))] += 1
+        extra_agg_rows = [
+            {
+                "service_id": _SVC,
+                "bucket_start": bkt,
+                "dimension": dim,
+                "value": val,
+                "request_count": cnt,
+                "batch_id": _BID_2 if "T10:" in bkt else _BID_3,
+                "publication_state": "visible",
+            }
+            for (bkt, dim, val), cnt in sorted(extra_agg_counts.items())
+        ]
+        db.query(
+            "INSERT INTO request_aggregates FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in extra_agg_rows)
+        )
+        build_client = _ChdbClient(db)
+        report = nhr.backfill_network_hours(build_client, _SVC, days=2, apply=True, now=seal_now)
+        assert datetime(2026, 12, 25, 10, 0, tzinfo=UTC) in report.rebuilt
+
+        # Baseline: force hourly plan to None.
+        _clear_caches()
+        monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
+        base_resp = network_health(
+            _svc(_ChdbClient(db)),
+            NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["heatmap"]),
+            start_iso,
+            end_iso,
+        )
+
+        # Optimized hybrid path (sealed hourly + open minute + raw edges).
+        monkeypatch.undo()
+        monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+        monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+        monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+        _clear_caches()
+        hyb_client = _ChdbClient(db)
+        hyb_resp = network_health(
+            _svc(hyb_client),
+            NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["heatmap"]),
+            start_iso,
+            end_iso,
+        )
+        hm_sql = next(sql for sql, _ in hyb_client.calls if "/* hs_network:heatmap_v2 */" in sql)
+        assert nhr.NETWORK_HOURLY_V1_TABLE in hm_sql
+        assert "sumMapState(" not in hm_sql
+        assert "sumMapMerge(" not in hm_sql
+        assert "sumMap(" in hm_sql
+        for col in ("throughput_sk_v", "tcp_rtt_sk_v", "rtt_min_sk_v", "rtt_var_sk_v"):
+            assert f"9223372036854775808)))), {col})" not in hm_sql
+        assert "rtt_cong_sk_v" in hm_sql and "9223372036854775808)))), rtt_cong_sk_v)" in hm_sql
+        _assert_close(hyb_resp.model_dump(mode="json"), base_resp.model_dump(mode="json"))
+
+        # Confirm negative congestion values actually appeared in the response.
+        cong_vals = [
+            b.rtt_congestion_us for row in hyb_resp.heatmap for b in row.buckets if b.rtt_congestion_us is not None
+        ]
+        assert any(v < 0 for v in cong_vals), f"expected negative congestion in {cong_vals}"
+
+        # Pure hourly aligned window [10:00, 11:00) also uses raw_float on the 4 non-neg sketches and bit-hack on rtt_cong.
+        pure_s, pure_e = "2026-12-25T10:00:00Z", "2026-12-25T11:00:00Z"
+        _clear_caches()
+        monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
+        pure_base = network_health(
+            _svc(_ChdbClient(db)),
+            NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["heatmap"]),
+            pure_s,
+            pure_e,
+        )
+        monkeypatch.undo()
+        monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+        monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+        monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+        _clear_caches()
+        pure_client = _ChdbClient(db)
+        pure_resp = network_health(
+            _svc(pure_client),
+            NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["heatmap"]),
+            pure_s,
+            pure_e,
+        )
+        pure_hm_sql = next(sql for sql, _ in pure_client.calls if "/* hs_network:heatmap_v2 */" in sql)
+        assert "sumMapState(" not in pure_hm_sql
+        assert "sumMapMerge(" not in pure_hm_sql
+        for col in ("throughput_sk_v", "tcp_rtt_sk_v", "rtt_min_sk_v", "rtt_var_sk_v"):
+            assert f"9223372036854775808)))), {col})" not in pure_hm_sql
+        assert "9223372036854775808)))), rtt_cong_sk_v)" in pure_hm_sql
+        _assert_close(pure_resp.model_dump(mode="json"), pure_base.model_dump(mode="json"))
