@@ -4355,6 +4355,17 @@ fn bundle_datasets_inner<R: Runtime>(
     let mut stopped_with_unvisited = false;
     let mut idle_before_active: Vec<(&'static str, Option<String>, State)> = Vec::new();
     let now_s = runtime.now() as i64;
+    let today_s = now_s.div_euclid(DAY_S) * DAY_S;
+    let floor_for = |retention_days: i64| {
+        let lookback = if retention_days == 0 {
+            LOOKBACK_DAYS
+        } else {
+            retention_days.min(LOOKBACK_DAYS)
+        };
+        today_s - lookback * DAY_S
+    };
+    let cmcd_floor = floor_for(i64::from(store.service.log_retention_days));
+    let rum_floor = floor_for(i64::from(store.service.rum_retention_days));
     let has_pending_state = |kind: Kind,
                              req: &Option<Option<crate::admin::Record>>,
                              cmcd: &Option<Option<crate::admin::Record>>,
@@ -4409,6 +4420,32 @@ fn bundle_datasets_inner<R: Runtime>(
                             .any(|d| d + DAY_S <= nh)
                     })
             }
+            || (matches!(kind, Kind::Cmcd | Kind::Rum) && {
+                let floor = if matches!(kind, Kind::Rum) {
+                    rum_floor
+                } else {
+                    cmcd_floor
+                };
+                let nh = v
+                    .get("next_hour")
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(floor)
+                    .max(floor);
+                let sub_from = (nh - REVISIT_S).max(floor).max(now_s - REVISIT_S);
+                let checked: BTreeSet<i64> = v
+                    .get("sub_checked_hours")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| arr.iter().filter_map(|h| h.as_i64()).collect())
+                    .unwrap_or_default();
+                v.get("hours")
+                    .and_then(|x| x.as_object())
+                    .is_some_and(|hours| {
+                        hours
+                            .keys()
+                            .filter_map(|k| k.parse::<i64>().ok())
+                            .any(|h| h >= sub_from && h < nh && !checked.contains(&h))
+                    })
+            })
     };
     let mut pending_flags: Vec<bool> = order
         .iter()
@@ -5208,6 +5245,7 @@ pub(super) fn run<R: Runtime, A: Fold>(
                 }
             }
         }
+        let mut open_pending = false;
         if let (Some(settled), false) = (settled, held) {
             let mut open = next;
             while open <= now {
@@ -5231,9 +5269,24 @@ pub(super) fn run<R: Runtime, A: Fold>(
                     Ok(Step::Pending) => {
                         if ctx.publication.is_some() {
                             pub_origin = Some(PubOrigin::OpenHour(open));
+                            ctx.report.more_pending = true;
+                            return Ok(());
                         }
                         ctx.report.more_pending = true;
-                        return Ok(());
+                        if ctx.report.stopped.is_none() && ctx.memory_stop() {
+                            ctx.report.stopped = Some("heap");
+                        }
+                        if spec.catalog
+                            || !ctx.is_small_dataset()
+                            || stop_or_memory(ctx)
+                            || ctx.stop()
+                            || ctx.memory_stop()
+                            || !ctx.room(6)
+                        {
+                            return Ok(());
+                        }
+                        open_pending = true;
+                        break;
                     }
                     Err(error) => {
                         ctx.report.errors.push(error);
@@ -5336,34 +5389,48 @@ pub(super) fn run<R: Runtime, A: Fold>(
         }
         if !spec.catalog
             && ctx.is_small_dataset()
-            && state.revisit.is_none()
-            && now - state.revisited_at < REVISIT_INTERVAL_S
+            && (open_pending
+                || (state.revisit.is_none() && now - state.revisited_at < REVISIT_INTERVAL_S))
         {
             let sub_from = revisit_from.max(now - REVISIT_S);
-            let unchecked: Vec<i64> = state
-                .hours
-                .range(sub_from..next)
-                .map(|(&h, _)| h)
-                .filter(|h| !state.sub_checked_hours.contains(h))
-                .rev()
-                .collect();
-            for hour in unchecked {
-                if stop_or_memory(ctx) || ctx.stop() || ctx.memory_stop() || !ctx.room(6) {
-                    ctx.report.more_pending = true;
-                    return Ok(());
-                }
-                match ctx.backfill_hour_sub_bundles::<A>(state, hour) {
-                    Ok(Step::Done) => {}
-                    Ok(Step::Pending) => {
+            if sub_from < next {
+                // Seal the active 24h window oldest-first so H-24 completes before older history.
+                let active_from = (now.div_euclid(HOUR_S) * HOUR_S - DAY_S).clamp(sub_from, next);
+                let mut unchecked: Vec<i64> = state
+                    .hours
+                    .range(active_from..next)
+                    .map(|(&h, _)| h)
+                    .filter(|h| !state.sub_checked_hours.contains(h))
+                    .collect();
+                unchecked.extend(
+                    state
+                        .hours
+                        .range(sub_from..active_from)
+                        .map(|(&h, _)| h)
+                        .filter(|h| !state.sub_checked_hours.contains(h))
+                        .rev(),
+                );
+                for hour in unchecked {
+                    if stop_or_memory(ctx) || ctx.stop() || ctx.memory_stop() || !ctx.room(6) {
                         ctx.report.more_pending = true;
                         return Ok(());
                     }
-                    Err(error) => {
-                        ctx.report.errors.push(error);
-                        ctx.report.more_pending = true;
+                    match ctx.backfill_hour_sub_bundles::<A>(state, hour) {
+                        Ok(Step::Done) => {}
+                        Ok(Step::Pending) => {
+                            ctx.report.more_pending = true;
+                            return Ok(());
+                        }
+                        Err(error) => {
+                            ctx.report.errors.push(error);
+                            ctx.report.more_pending = true;
+                        }
                     }
                 }
             }
+        }
+        if open_pending {
+            return Ok(());
         }
         if state.revisit.is_some() || now - state.revisited_at >= REVISIT_INTERVAL_S {
             let mut hour = state.revisit.unwrap_or(revisit_from).max(revisit_from);
@@ -5945,6 +6012,7 @@ mod tests {
         kv_reads: RefCell<Vec<String>>,
         folder_lists: Cell<u32>,
         partial_lists: Cell<u32>,
+        listed_prefixes: RefCell<Vec<String>>,
         remaining: Cell<u32>,
         vcpu: Cell<u64>,
     }
@@ -5957,6 +6025,7 @@ mod tests {
                 kv_reads: RefCell::new(Vec::new()),
                 folder_lists: Cell::new(0),
                 partial_lists: Cell::new(0),
+                listed_prefixes: RefCell::new(Vec::new()),
                 remaining: Cell::new(remaining),
                 vcpu: Cell::new(0),
             }
@@ -6028,6 +6097,7 @@ mod tests {
             self.spend()?;
             if request.method == "GET" && request.query.contains("list-type=2") {
                 let prefix = query_param(request.query, "prefix").unwrap_or_default();
+                self.listed_prefixes.borrow_mut().push(prefix.clone());
                 if prefix.contains("partial=") {
                     self.partial_lists.set(self.partial_lists.get() + 1);
                 } else {
@@ -7053,6 +7123,7 @@ mod tests {
         objects: RefCell<BTreeMap<String, Vec<u8>>>,
         folder_lists: Cell<u32>,
         partial_lists: Cell<u32>,
+        listed_prefixes: RefCell<Vec<String>>,
         remaining: Cell<u32>,
         vcpu: Cell<u64>,
         vcpu_on_put: Cell<Option<u64>>,
@@ -7069,6 +7140,7 @@ mod tests {
                 objects: RefCell::new(BTreeMap::new()),
                 folder_lists: Cell::new(0),
                 partial_lists: Cell::new(0),
+                listed_prefixes: RefCell::new(Vec::new()),
                 remaining: Cell::new(remaining),
                 vcpu: Cell::new(0),
                 vcpu_on_put: Cell::new(None),
@@ -7176,6 +7248,7 @@ mod tests {
             self.spend()?;
             if request.method == "GET" && request.query.contains("list-type=2") {
                 let prefix = query_param(request.query, "prefix").unwrap_or_default();
+                self.listed_prefixes.borrow_mut().push(prefix.clone());
                 if prefix.contains("partial=") {
                     self.partial_lists.set(self.partial_lists.get() + 1);
                 } else {
@@ -14997,5 +15070,359 @@ mod tests {
             key.starts_with("fla-open-check:v2:"),
             "expected v2 key prefix, got {key}"
         );
+    }
+
+    #[test]
+    fn run_backfills_sub_bundles_oldest_in_24h_first_when_open_hour_is_pending_without_stop() {
+        let mut svc = test_service();
+        svc.log_period = 60;
+        svc.log_retention_days = 7;
+        let scope_prefix = scope(&svc);
+        let windows = cmcd_summary::cmcd_summary_prefix(&scope_prefix, TABLE);
+        let bundles = bundle_prefix(&scope_prefix, CMCD_TABLE);
+        let base = DAY + 2 * DAY_S;
+        let h_old = base + 10 * HOUR_S;
+        let h_left = base + 12 * HOUR_S;
+        let h_recent = base + 35 * HOUR_S;
+        let h_open = base + 36 * HOUR_S;
+        let now_s = h_open + 3300;
+        let raw_key = format!(
+            "{}{}minute=59/r.json.gz",
+            raw_prefix(&svc),
+            hour_dir(h_open)
+        );
+        let make_ws = |h: i64, count: i64| -> Vec<String> {
+            (0..count)
+                .map(|i| {
+                    format!(
+                        "{windows}{}window={}-{}-r1-n1.parquet",
+                        hour_dir(h),
+                        h + i * 60,
+                        h + (i + 1) * 60
+                    )
+                })
+                .collect()
+        };
+        let old_ws = make_ws(h_old, 15);
+        let left_ws = make_ws(h_left, 15);
+        let recent_ws = make_ws(h_recent, 15);
+        let open_ws = make_ws(h_open, 50);
+        let old_key = hour_bundle_key(&bundles, h_old, &old_ws);
+        let left_key = hour_bundle_key(&bundles, h_left, &left_ws);
+        let recent_key = hour_bundle_key(&bundles, h_recent, &recent_ws);
+        let make_rt = |vcpu_on_put: Option<u64>, remaining: u32| {
+            let rt = RunRt::new(now_s as u64, remaining);
+            rt.vcpu_on_put.set(vcpu_on_put);
+            for k in old_ws
+                .iter()
+                .chain(left_ws.iter())
+                .chain(recent_ws.iter())
+                .chain(open_ws.iter())
+            {
+                rt.objects.borrow_mut().insert(k.clone(), b"w".to_vec());
+            }
+            for (k, v) in [
+                (&old_key, b"old".as_slice()),
+                (&left_key, b"left".as_slice()),
+                (&recent_key, b"recent".as_slice()),
+            ] {
+                rt.objects.borrow_mut().insert(k.clone(), v.to_vec());
+            }
+            rt.kv.borrow_mut().insert(
+                WATERMARK_KEY.to_owned(),
+                (1, serde_json::json!({ "key": raw_key, "run_id": "r1" })),
+            );
+            rt.kv.borrow_mut().insert(
+                CMCD_STATE_KEY.to_owned(),
+                (
+                    1,
+                    serde_json::to_value(State {
+                        next_hour: Some(h_open),
+                        revisited_at: now_s,
+                        hours: BTreeMap::from([
+                            (h_old, old_key.clone()),
+                            (h_left, left_key.clone()),
+                            (h_recent, recent_key.clone()),
+                        ]),
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            );
+            rt
+        };
+        let spec = || Spec {
+            dataset: CMCD_TABLE,
+            state_key: CMCD_STATE_KEY,
+            windows: windows.clone(),
+            bundles: bundles.clone(),
+            marker: "window=",
+            caller: "test",
+            catalog: false,
+            pass: DatasetPass::default(),
+        };
+
+        // Open hour has 50 settled windows (> SMALL_MAX_SOURCES), returning non-stop Pending;
+        // backfill must still run, checking H-24 (h_left) first, then h_recent, then h_old.
+        let rt = make_rt(None, 256);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm_cache = None;
+        let report =
+            run::<_, SmallSubFold>(&store, "ck", 2, None, true, &mut wm_cache, spec()).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(report.more_pending);
+        let saved: State =
+            serde_json::from_value(rt.kv.borrow().get(CMCD_STATE_KEY).unwrap().1.clone()).unwrap();
+        assert_eq!(
+            saved.sub_checked_hours,
+            BTreeSet::from([h_old, h_left, h_recent])
+        );
+        for (h, ws) in [(h_left, &left_ws), (h_recent, &recent_ws), (h_old, &old_ws)] {
+            let sub_key = quarter_bundle_key(&bundles, h, ws);
+            assert_eq!(
+                saved.sub_bundles.get(&h).map(String::as_str),
+                Some(sub_key.as_str())
+            );
+        }
+        let closed_order: Vec<String> = rt
+            .listed_prefixes
+            .borrow()
+            .iter()
+            .filter(|p| {
+                p.ends_with(&hour_dir(h_left))
+                    || p.ends_with(&hour_dir(h_recent))
+                    || p.ends_with(&hour_dir(h_old))
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            closed_order,
+            vec![
+                format!("{windows}{}", hour_dir(h_left)),
+                format!("{windows}{}", hour_dir(h_recent)),
+                format!("{windows}{}", hour_dir(h_old)),
+            ]
+        );
+
+        // When stop() fires during open_hour_with_check, backfill must NOT run.
+        let rt_stop = make_rt(Some(VCPU_STOP_MS + 10), 256);
+        let store_stop = Store {
+            runtime: &rt_stop,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm_cache_stop = None;
+        let report_stop =
+            run::<_, SmallSubFold>(&store_stop, "ck", 2, None, true, &mut wm_cache_stop, spec())
+                .unwrap();
+        assert!(report_stop.more_pending);
+        let saved_stop: State =
+            serde_json::from_value(rt_stop.kv.borrow().get(CMCD_STATE_KEY).unwrap().1.clone())
+                .unwrap();
+        assert!(saved_stop.sub_checked_hours.is_empty());
+        assert!(!saved_stop.sub_bundles.contains_key(&h_left));
+        assert!(!saved_stop.sub_bundles.contains_key(&h_recent));
+        assert!(!saved_stop.sub_bundles.contains_key(&h_old));
+    }
+
+    #[test]
+    fn bundle_datasets_keeps_pending_and_rotates_for_unchecked_small_sub_checked_hours() {
+        let now_s = DAY + 3 * DAY_S;
+        let recent_h = now_s - HOUR_S;
+        let expired_h = now_s - REVISIT_S - HOUR_S;
+        let mut svc = test_service();
+        svc.log_retention_days = 7;
+        svc.rum_retention_days = 7;
+        svc.cmcd.enabled = false;
+        svc.rum.enabled = true;
+
+        let run_rum_case = |rum_state: State| -> (BundleReport, Vec<String>, i64) {
+            let rt = RunRt::new(now_s as u64, 9);
+            rt.kv.borrow_mut().insert(
+                WATERMARK_KEY.to_owned(),
+                (1, serde_json::json!({ "key": "" })),
+            );
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.to_owned(),
+                (
+                    1,
+                    serde_json::to_value(State {
+                        led: 0,
+                        next_hour: Some(now_s),
+                        revisited_at: now_s,
+                        healed: now_s,
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            );
+            rt.kv.borrow_mut().insert(
+                RUM_STATE_KEY.to_owned(),
+                (1, serde_json::to_value(rum_state).unwrap()),
+            );
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let reports = bundle_datasets(&store, "cdn", 1, 6).unwrap();
+            assert!(reports.rum.is_none());
+            let req = reports.request.unwrap().unwrap();
+            let cas_keys = rt.cas_keys.borrow().clone();
+            let req_led = rt.kv.borrow()[STATE_KEY].1["led"].as_i64().unwrap_or(0);
+            (req, cas_keys, req_led)
+        };
+
+        let mut svc_cmcd = test_service();
+        svc_cmcd.log_retention_days = 7;
+        svc_cmcd.cmcd.enabled = true;
+        svc_cmcd.rum.enabled = false;
+        let run_cmcd_case = |cmcd_state: State| -> (BundleReport, Vec<String>, i64) {
+            let rt = RunRt::new(now_s as u64, 9);
+            rt.kv.borrow_mut().insert(
+                WATERMARK_KEY.to_owned(),
+                (1, serde_json::json!({ "key": "" })),
+            );
+            rt.kv.borrow_mut().insert(
+                STATE_KEY.to_owned(),
+                (
+                    1,
+                    serde_json::to_value(State {
+                        led: 0,
+                        next_hour: Some(now_s),
+                        revisited_at: now_s,
+                        healed: now_s,
+                        ..State::default()
+                    })
+                    .unwrap(),
+                ),
+            );
+            rt.kv.borrow_mut().insert(
+                CMCD_STATE_KEY.to_owned(),
+                (1, serde_json::to_value(cmcd_state).unwrap()),
+            );
+            let store = Store {
+                runtime: &rt,
+                service: &svc_cmcd,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            };
+            let reports = bundle_datasets(&store, "cdn", 1, 6).unwrap();
+            assert!(reports.cmcd.is_none());
+            let req = reports.request.unwrap().unwrap();
+            let cas_keys = rt.cas_keys.borrow().clone();
+            let req_led = rt.kv.borrow()[STATE_KEY].1["led"].as_i64().unwrap_or(0);
+            (req, cas_keys, req_led)
+        };
+
+        let unchecked_state = State {
+            led: 100,
+            next_hour: Some(now_s),
+            revisited_at: now_s,
+            hours: BTreeMap::from([(recent_h, "h".to_owned())]),
+            ..State::default()
+        };
+        let checked_state = State {
+            sub_checked_hours: BTreeSet::from([recent_h]),
+            ..unchecked_state.clone()
+        };
+        let expired_state = State {
+            led: 100,
+            next_hour: Some(now_s),
+            revisited_at: now_s,
+            hours: BTreeMap::from([(expired_h, "h".to_owned())]),
+            ..State::default()
+        };
+
+        let (rum_req, rum_cas, rum_led) = run_rum_case(unchecked_state.clone());
+        assert!(rum_req.more_pending);
+        assert_eq!(rum_req.stopped, Some("call_budget"));
+        assert_eq!(rum_cas, vec![STATE_KEY.to_owned()]);
+        assert_eq!(rum_led, now_s);
+
+        let (rum_done, rum_done_cas, rum_done_led) = run_rum_case(checked_state.clone());
+        assert!(!rum_done.more_pending);
+        assert_eq!(rum_done.stopped, None);
+        assert!(rum_done_cas.is_empty());
+        assert_eq!(rum_done_led, 0);
+
+        let (rum_old, rum_old_cas, _) = run_rum_case(expired_state.clone());
+        assert!(!rum_old.more_pending);
+        assert!(rum_old_cas.is_empty());
+
+        let (cmcd_req, cmcd_cas, cmcd_led) = run_cmcd_case(unchecked_state);
+        assert!(cmcd_req.more_pending);
+        assert_eq!(cmcd_req.stopped, Some("call_budget"));
+        assert_eq!(cmcd_cas, vec![STATE_KEY.to_owned()]);
+        assert_eq!(cmcd_led, now_s);
+
+        let (cmcd_done, cmcd_done_cas, _) = run_cmcd_case(checked_state);
+        assert!(!cmcd_done.more_pending);
+        assert!(cmcd_done_cas.is_empty());
+
+        // Catalog dataset (request) with unchecked hours must NOT trigger small-dataset pending.
+        let mut svc_req = test_service();
+        svc_req.cmcd.enabled = true;
+        svc_req.rum.enabled = false;
+        let rt_req = RunRt::new(now_s as u64, 9);
+        rt_req.kv.borrow_mut().insert(
+            WATERMARK_KEY.to_owned(),
+            (1, serde_json::json!({ "key": "" })),
+        );
+        rt_req.kv.borrow_mut().insert(
+            CMCD_STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    led: 0,
+                    next_hour: Some(now_s),
+                    revisited_at: now_s,
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        rt_req.kv.borrow_mut().insert(
+            STATE_KEY.to_owned(),
+            (
+                1,
+                serde_json::to_value(State {
+                    led: 100,
+                    next_hour: Some(now_s),
+                    revisited_at: now_s,
+                    healed: now_s,
+                    hours: BTreeMap::from([(recent_h, "h".to_owned())]),
+                    ..State::default()
+                })
+                .unwrap(),
+            ),
+        );
+        let store_req = Store {
+            runtime: &rt_req,
+            service: &svc_req,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let reports_req = bundle_datasets(&store_req, "cdn", 1, 6).unwrap();
+        let cmcd_lead = reports_req.cmcd.unwrap().unwrap();
+        assert!(!cmcd_lead.more_pending);
+        assert!(rt_req.cas_keys.borrow().is_empty());
     }
 }
