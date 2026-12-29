@@ -15,6 +15,7 @@ from backend.high_scale.insights import evaluator
 from backend.high_scale.insights.batches import (
     _build_ip_outlier,
     _build_origin_perf,
+    _build_origin_perf_urls,
 )
 from backend.high_scale.insights.sql_queries import (
     DETECTIONS,
@@ -185,9 +186,12 @@ def test_origin_perf_orders_and_limits_to_11_rows() -> None:
         filter_clause="",
         baseline_hours=168.0,
     )
-    assert sql.endswith(
-        "HAVING w_reqs >= 10 ORDER BY url_p95_ms DESC LIMIT 10)) ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11"
-    )
+    assert "SELECT toUInt8(1) AS g_url, '' AS w_url," in sql
+    assert "GROUP BY url" not in sql
+    assert sql.endswith("FROM base")
+    url_sql, _ = _build_origin_perf_urls(filter_clause="")
+    assert "SELECT toUInt8(0) AS g_url, url AS w_url," in url_sql
+    assert url_sql.endswith("FROM base WHERE is_w GROUP BY url HAVING w_reqs >= 10 ORDER BY url_p95_ms DESC LIMIT 10")
 
 
 def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:

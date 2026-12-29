@@ -270,8 +270,8 @@ def test_url_cache_wraps_branches_and_scoped_rollup_uses_in_latest_markers() -> 
         columns=("country", "cf_city", "cf_region", "request_count"),
     )
     assert "FROM request_insight_hourly_v2_repair FINAL" in eff_sql
-    assert "INNER JOIN latest_markers" not in eff_sql
-    assert (
-        "(service_id, bucket_start, batch_id, repair_generation) IN (SELECT service_id, bucket_start, batch_id, repair_generation FROM latest_markers)"
-        in eff_sql
-    )
+    repair_branch = eff_sql.split("FROM request_insight_hourly_v2_repair FINAL ", 1)[1]
+    repair_pre, repair_after_pre = repair_branch.split(" WHERE ", 1)
+    assert "(bucket_start, batch_id) IN (SELECT bucket_start, batch_id FROM latest_markers)" in repair_pre
+    assert "INNER JOIN latest_markers AS m" in repair_after_pre
+    assert "r.repair_generation = m.repair_generation" in repair_after_pre

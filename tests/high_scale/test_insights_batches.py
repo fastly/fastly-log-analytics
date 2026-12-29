@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -4712,7 +4713,7 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.no_postgres
-def test_build_geo_branch_preagg_chdb_parity() -> None:
+def test_build_geo_branch_preagg_chdb_parity(tmp_path: Path, request: pytest.FixtureRequest) -> None:
     import json
 
     from chdb.session import Session
@@ -4721,7 +4722,8 @@ def test_build_geo_branch_preagg_chdb_parity() -> None:
     from backend.high_scale.insights.sql_queries import COLUMNS, _column_expr
     from tests.high_scale.conftest import clickhouse_single_node_ddl
 
-    session = Session()
+    session = Session(str(tmp_path / "t_geo_preagg"))
+    request.addfinalizer(session.close)
     session.query("CREATE DATABASE IF NOT EXISTS t_geo_preagg")
     session.query("USE t_geo_preagg")
     for stmt in clickhouse_single_node_ddl():
@@ -4945,7 +4947,8 @@ def test_build_geo_branch_preagg_chdb_parity() -> None:
     )
     session.query("SET enable_analyzer = 1")
     plan = session.query("EXPLAIN actions=1 " + _bind(full_sql), "TSV").bytes().decode()
-    assert plan.count("Prewhere filter column:") == 7, plan
+    assert plan.count("Prewhere filter column:") == 9, plan
+    assert plan.count("tuple(bucket_start, batch_id) IN") == 2, plan
     assert plan.count("FINAL: 1") == 2, plan
     assert len(_run(full_sql, 1, 0)) == 7
 

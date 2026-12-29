@@ -4261,23 +4261,29 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
             table=table,
         )
         if table == "request_facts_v2":
-            assert "uniqCombinedState(replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in refs_sql
+            assert "replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in refs_sql
         else:
-            assert "uniqCombinedState(client_ip) AS ip_state" in refs_sql
+            assert "client_ip AS _ip" in refs_sql
+        assert "uniqCombinedState(b._ip) AS ip_state" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, is_w)" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, NOT is_w)" in refs_sql
         assert "replaceRegexpAll(" not in refs_sql
         assert "ref_grp AS (" not in refs_sql
-        assert "AS _ref_stem) != ''" in refs_sql
+        assert "WITH ref_vals AS (" in refs_sql
+        assert "ua_vals AS (" in refs_sql
         assert "GROUP BY ref_stem, is_w" in refs_sql
         assert "GROUP BY bot_stem" in refs_sql
         assert "translate(ref_stem, 'aeiou', '')" in refs_sql
+        assert "multiSearchAny(_ref_dom, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
+        assert "multiSearchAny(_ua_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
+        assert "arrayStringConcat(JSONExtract({b3:String}, 'Array(String)'), char(0))" in refs_sql
         refs_pre, refs_where = refs_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert "multiSearchAny(_ref_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_pre
-        assert "arrayStringConcat(JSONExtract({b3:String}, 'Array(String)'), char(0))" in refs_pre
         assert "batch_id" not in refs_pre
         assert "batch_id" in refs_where or "high_scale_batch_publications" in refs_where
-        assert ("isNotNull(client_ip)" in refs_where) == (table == "request_facts_v2")
+        b_pre, b_where = refs_sql.split("AS b ", 1)[0].rsplit(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in b_pre
+        assert "batch_id" in b_where or "high_scale_batch_publications" in b_where
+        assert ("isNotNull(client_ip)" in b_where) == (table == "request_facts_v2")
 
     # Empty DDoS buckets short-circuit skips the count query; populated buckets push [b, b+300) PK ranges.
     empty_client = _InsightsClient()
