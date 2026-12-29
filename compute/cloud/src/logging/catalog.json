@@ -453,7 +453,7 @@
       "edge_capture_key": "conn_reqs",
       "vcl": "\"conn_requests\":%{if(req.http.x-fos-edge-data:conn_reqs ~ \"^[0-9]+$\", req.http.x-fos-edge-data:conn_reqs, if(client.requests > 0, \"\" + client.requests, \"null\"))}V",
       "vcl_format": "\"conn_requests\":%{if(req.http.x-fos-edge-data:conn_reqs ~ \"^[0-9]+$\", req.http.x-fos-edge-data:conn_reqs, if(client.requests > 0, \"\" + client.requests, \"null\"))}V",
-      "duckdb_type": "USMALLINT",
+      "duckdb_type": "UINTEGER",
       "typical_bytes": 20,
       "required_by": [
         "connection_abuse"
@@ -580,7 +580,7 @@
       "edge_capture_key": "metro",
       "vcl": "\"metro\":%{if(req.http.x-fos-edge-data:metro ~ \"^[0-9]+$\", req.http.x-fos-edge-data:metro, if(client.geo.metro_code > 0, \"\" + client.geo.metro_code, \"null\"))}V",
       "vcl_format": "\"metro\":%{if(req.http.x-fos-edge-data:metro ~ \"^[0-9]+$\", req.http.x-fos-edge-data:metro, if(client.geo.metro_code > 0, \"\" + client.geo.metro_code, \"null\"))}V",
-      "duckdb_type": "USMALLINT",
+      "duckdb_type": "UINTEGER",
       "typical_bytes": 14,
       "required_by": [
         "metro_delivery_degradation"
@@ -706,7 +706,7 @@
       "edge_capture_key": "retrans",
       "vcl": "\"retrans\":%{if(req.http.x-fla-log:rt, req.http.x-fla-log:rt, \"null\")}V",
       "vcl_format": "\"retrans\":%{if(req.http.x-fla-log:rt, req.http.x-fla-log:rt, \"null\")}V",
-      "duckdb_type": "UTINYINT",
+      "duckdb_type": "UBIGINT",
       "typical_bytes": 15,
       "required_by": [
         "network_asn_health"
@@ -1990,7 +1990,7 @@
       "group": "C",
       "label": "Conn. Request Count",
       "description": "Number of requests made on this TCP/QUIC connection. High values indicate HTTP/2 keep-alive multiplexing.",
-      "duckdb_type": "USMALLINT",
+      "duckdb_type": "UINTEGER",
       "typical_bytes": 20,
       "required_by": [
         "connection_abuse"
@@ -2094,7 +2094,7 @@
       "group": "E",
       "label": "CBSA Code",
       "description": "Census Core Based Statistical Area (CBSA) code from Fastly geo-IP (e.g. 35620 = New York-Newark-Jersey City). Empty when unavailable.",
-      "duckdb_type": "USMALLINT",
+      "duckdb_type": "UINTEGER",
       "typical_bytes": 14,
       "required_by": [
         "metro_delivery_degradation"
@@ -2197,7 +2197,7 @@
       "group": "G",
       "label": "TCP Retransmissions",
       "description": "Retransmitted TCP packets since request start, measured at log time on the direct edge. Multiplexed request attribution is approximate.",
-      "duckdb_type": "UTINYINT",
+      "duckdb_type": "UBIGINT",
       "typical_bytes": 15,
       "required_by": [
         "network_asn_health"

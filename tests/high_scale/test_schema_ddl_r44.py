@@ -585,3 +585,79 @@ def test_live_map_and_r44_bloom_drift_heals_idempotently_and_warns_on_failure(
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("Failed to update map serialization settings on request_facts: boom" in m for m in warnings)
     assert any("Failed to reset legacy map bucket settings on request_facts: boom" in m for m in warnings)
+
+
+def test_stale_publication_state_index_dropped_idempotently_and_warns_on_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    logger = logging.getLogger("test.pub_idx")
+    tables = ("request_facts", "rum_vitals_facts", "rum_error_facts")
+    with _isolated_chdb() as (db, db_name):
+        for table in tables:
+            db.query(f"""
+                CREATE TABLE {table} (
+                    service_id LowCardinality(String),
+                    event_timestamp DateTime64(3, 'UTC'),
+                    batch_id UUID,
+                    publication_state Enum8('pending' = 1, 'visible' = 2),
+                    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
+                    INDEX idx_publication_state publication_state TYPE minmax GRANULARITY 1
+                ) ENGINE = MergeTree()
+                PARTITION BY toYYYYMMDD(event_timestamp)
+                ORDER BY (service_id, event_timestamp)
+            """)
+            db.query(
+                f"INSERT INTO {table} VALUES ('svc', toDateTime64('2026-12-25 12:00:00', 3, 'UTC'), "
+                "generateUUIDv4(), 'visible')"
+            )
+
+        client = _ChdbClient(db)
+        clickhouse_batch._ensure_stale_publication_state_index_dropped(client, logger)  # type: ignore[arg-type]
+
+        drop_alters = [s for s in client.statements if s.startswith("ALTER")]
+        assert sorted(drop_alters) == [
+            f"ALTER TABLE {table} DROP INDEX IF EXISTS idx_publication_state" for table in sorted(tables)
+        ]
+        indices = _indices_by_table(db, db_name)
+        for table in tables:
+            assert "idx_publication_state" not in indices[table]
+            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+
+        client.statements.clear()
+        clickhouse_batch._ensure_stale_publication_state_index_dropped(client, logger)  # type: ignore[arg-type]
+        assert not [s for s in client.statements if s.startswith("ALTER")]
+
+    executed: list[str] = []
+
+    class _AllowlistClient:
+        def execute(self, sql: str) -> list[dict[str, Any]]:
+            executed.append(sql)
+            if "name = 'idx_publication_state'" in sql:
+                return [{"table": "request_facts"}, {"table": "not_allowed"}]
+            return []
+
+    clickhouse_batch.promote_cf_columns_and_mvs(_AllowlistClient(), logger)  # type: ignore[arg-type]
+    assert [s for s in executed if "DROP INDEX IF EXISTS idx_publication_state" in s] == [
+        "ALTER TABLE request_facts DROP INDEX IF EXISTS idx_publication_state"
+    ]
+
+    class _FailingInspectClient:
+        def execute(self, sql: str) -> list[dict[str, Any]]:
+            raise RuntimeError("inspect boom")
+
+    class _FailingDropClient:
+        def execute(self, sql: str) -> list[dict[str, Any]]:
+            if sql.startswith("SELECT"):
+                return [{"table": "rum_error_facts"}]
+            raise RuntimeError("drop boom")
+
+    caplog.set_level(logging.WARNING, logger="test.pub_idx")
+    clickhouse_batch._ensure_stale_publication_state_index_dropped(_FailingInspectClient(), logger)  # type: ignore[arg-type]
+    clickhouse_batch._ensure_stale_publication_state_index_dropped(_FailingDropClient(), logger)  # type: ignore[arg-type]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("Failed to inspect stale idx_publication_state indexes: inspect boom" in m for m in warnings)
+    assert any(
+        "Failed to drop stale idx_publication_state index from rum_error_facts: drop boom" in m for m in warnings
+    )
