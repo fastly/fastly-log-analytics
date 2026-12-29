@@ -212,7 +212,9 @@ def test_schema_has_111_columns_zero_drift_and_no_comment_semicolons() -> None:
         assert described["_cf__fla_encoding_captured_v1"] == "UInt8"
         assert described["_cf_retrans"] == "Nullable(UInt64)"
         assert described["_cf_edge_score_exec_us"] == "Nullable(Int64)"
+        assert described["_cf_metro"] == "Nullable(UInt32)"
         assert described["_cf_status"] == "Nullable(UInt16)"
+        assert {c: described[c] for c in mig.REQUEST_FACTS_V2_COLUMNS} == mig.REQUEST_FACTS_V2_COLUMN_TYPES
         assert described["_cf_oretries"] == "Nullable(UInt8)"
         assert described["_cf_is_bot"] == "Nullable(UInt8)"
         assert described["_cf_ttfb"] == "Nullable(Float64)"
@@ -1874,3 +1876,48 @@ def test_migration_disables_cf_rewrite_preserving_legacy_ts_ms_parity() -> None:
         assert all(rewrite_cf is False for _, rewrite_cf in client.calls)
         reloaded = _query_json(db, f"SELECT toUnixTimestamp64Milli(event_timestamp) AS ts_ms FROM {mig.TARGET_TABLE}")
         assert int(reloaded[0]["ts_ms"]) == base_ms + 456
+
+
+def test_cf_metro_uint32_backfill_parity_and_ready_type_check() -> None:
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
+
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
+        now = datetime(2026, 12, 25, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=1)
+        ts = h1.strftime("%Y-%m-%d %H:10:00.123")
+        _insert_v1_rows(
+            db,
+            [
+                _base_v1_row("svc-metro", _E1, ts, _B1, _cf_metro="826047", custom_fields={"metro": "826047"}),
+                _base_v1_row("svc-metro", _E2, ts, _B1, _cf_metro="4294967295", custom_fields={"metro": "4294967295"}),
+                _base_v1_row("svc-metro", _E3, ts, _B1, _cf_metro="", custom_fields={}),
+            ],
+        )
+        report = mig.backfill_request_facts_v2(client, start=h1, end=now, now=now, apply=True, verify=True)
+        assert report.ok is True
+        rows = {
+            r["event_id"]: r["_cf_metro"]
+            for r in _query_json(db, f"SELECT toString(event_id) AS event_id, `_cf_metro` FROM {mig.TARGET_TABLE}")
+        }
+        assert rows == {_E1: 826047, _E2: 4294967295, _E3: None}
+        assert ClickHouseBatchAdapter(client)._request_facts_v2_ready() is True
+
+    class _StaticColsClient:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def execute(self, _sql: str) -> list[dict[str, Any]]:
+            return self._rows
+
+    # Must fail closed when _cf_metro is still Nullable(UInt16) or type metadata is absent.
+    with _isolated_chdb() as db:
+        desc = _query_json(db, f"DESCRIBE TABLE {mig.TARGET_TABLE}")
+    valid_cols = [{"name": r["name"], "type": r["type"]} for r in desc if r["name"] != mig.URL_IS_PROBE_COLUMN]
+    stale_metro_cols = [
+        {"name": r["name"], "type": "Nullable(UInt16)" if r["name"] == "_cf_metro" else r["type"]} for r in valid_cols
+    ]
+    no_type_cols = [{"name": r["name"]} for r in valid_cols]
+    assert ClickHouseBatchAdapter(_StaticColsClient(valid_cols))._request_facts_v2_ready() is True
+    assert ClickHouseBatchAdapter(_StaticColsClient(stale_metro_cols))._request_facts_v2_ready() is False
+    assert ClickHouseBatchAdapter(_StaticColsClient(no_type_cols))._request_facts_v2_ready() is False

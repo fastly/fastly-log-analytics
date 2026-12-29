@@ -263,6 +263,114 @@ def test_request_facts_v2_encodes_all_111_columns_and_validates() -> None:
         encode_rowbinary("request_facts_v2", ["client_ip"], [("not-an-ip",)])
     with pytest.raises(ValueError, match="UInt16"):
         encode_rowbinary("request_facts_v2", ["_cf_status"], [(70000,)])
+    with pytest.raises(ValueError, match="UInt32"):
+        encode_rowbinary("request_facts_v2", ["_cf_metro"], [(1 << 32,)])
+
+
+def test_request_facts_v2_rowbinary_metro_uint32_roundtrip_chdb(tmp_path) -> None:
+    import ipaddress
+    import json
+    from pathlib import Path
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+    from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
+
+    chdb_session = pytest.importorskip("chdb.session")
+    ddl_path = Path(__file__).resolve().parents[2] / "backend/high_scale/sql/request_facts_v2_schema.sql"
+    ddl = prepare_schema_sql(ddl_path.read_text("utf-8"), replicated=False)
+    ts = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    bid = str(uuid.uuid4())
+    values_by_col = {
+        "service_id": "svc-metro",
+        "event_id": str(uuid.uuid4()),
+        "event_timestamp": ts,
+        "ingest_timestamp": ts,
+        "source_object_key": "k",
+        "source_object_version": "v1",
+        "line_ordinal": 1,
+        "transform_version": "t3",
+        "batch_id": bid,
+        "country": "US",
+        "client_ip": ipaddress.IPv4Address("1.2.3.4"),
+        "url": "/",
+        "custom_fields": {"metro": "826047"},
+        "cmcd": {},
+        "capture_v1": 0,
+        "_cf__fla_encoding_captured_v1": 0,
+        "_cf__fla_insight_capture_v1": 0,
+        "_cf_metro": 826047,
+    }
+    row = tuple(
+        values_by_col.get(
+            col,
+            None
+            if col
+            in {
+                "_cf_age",
+                "_cf_asn",
+                "_cf_bytes",
+                "_cf_conn_requests",
+                "_cf_data_segs_out",
+                "_cf_ddos_detected",
+                "_cf_delivery_rate",
+                "_cf_edge",
+                "_cf_edge_score",
+                "_cf_edge_score_exec_us",
+                "_cf_edge_score_l1",
+                "_cf_edge_score_l2",
+                "_cf_edge_score_rtt_us",
+                "_cf_elapsed",
+                "_cf_hits",
+                "_cf_ipv6",
+                "_cf_is_bot",
+                "_cf_is_ipv6",
+                "_cf_is_shield",
+                "_cf_is_ssl",
+                "_cf_lat",
+                "_cf_lon",
+                "_cf_obytes",
+                "_cf_oconnect_ms",
+                "_cf_oretries",
+                "_cf_ost",
+                "_cf_ottfb",
+                "_cf_ottlb",
+                "_cf_ploss",
+                "_cf_req_bytes",
+                "_cf_req_header_bytes",
+                "_cf_req_is_range",
+                "_cf_resp_bytes",
+                "_cf_retrans",
+                "_cf_rtt_min",
+                "_cf_rtt_var",
+                "_cf_sample_prob",
+                "_cf_status",
+                "_cf_tcp_rtt",
+                "_cf_ttfb",
+                "_cf_ttl",
+                "_cf_vcl_generation",
+                "_cf_waf",
+                "_cf_waf_ms",
+                "_cf_waf_resp",
+            }
+            else "",
+        )
+        for col in REQUEST_FACTS_V2_COLUMNS
+    )
+    body = encode_rowbinary("request_facts_v2", REQUEST_FACTS_V2_COLUMNS, [row])
+    rb_file = tmp_path / "rf_v2_metro.rb"
+    rb_file.write_bytes(body)
+    with chdb_session.Session() as db:
+        db_name = f"test_metro_rb_{uuid.uuid4().hex[:8]}"
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            db.query(ddl)
+            cols_sql = ", ".join(f"`{c}`" if c.startswith("_cf_") else c for c in REQUEST_FACTS_V2_COLUMNS)
+            db.query(f"INSERT INTO request_facts_v2 ({cols_sql}) FROM INFILE '{rb_file}' FORMAT RowBinary")
+            got = json.loads(str(db.query("SELECT `_cf_metro` FROM request_facts_v2", "JSONEachRow")))
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+    assert got == {"_cf_metro": 826047}
 
 
 def test_performance_minute_dimensions_v2_encodes_identically_to_v1() -> None:

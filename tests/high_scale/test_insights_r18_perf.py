@@ -154,7 +154,7 @@ def test_network_asn_baseline_combined_chdb_parity(monkeypatch: pytest.MonkeyPat
             "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
             "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
             "custom_fields Map(String, String), "
-            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt16), `_cf_ploss` Nullable(Float64), "
+            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt32), `_cf_ploss` Nullable(Float64), "
             "`_cf_rtt_var` Nullable(Float64), `_cf_retrans` Nullable(Float64), "
             "`_cf_tcp_rtt` Nullable(UInt32), `_cf_delivery_rate` Nullable(UInt32)"
             ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"

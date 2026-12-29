@@ -93,12 +93,13 @@ _CF_KEEP_LC: tuple[str, ...] = (
 _CF_UINT32_DEFAULT_ZERO: tuple[str, ...] = ("_cf__fla_insight_capture_v1",)
 _CF_BOOL_DEFAULT_ZERO: tuple[str, ...] = ("_cf__fla_encoding_captured_v1",)
 _CF_NULLABLE_UINT8: tuple[str, ...] = ("_cf_oretries",)
-_CF_NULLABLE_UINT16: tuple[str, ...] = ("_cf_metro", "_cf_ost", "_cf_status", "_cf_waf_resp")
+_CF_NULLABLE_UINT16: tuple[str, ...] = ("_cf_ost", "_cf_status", "_cf_waf_resp")
 _CF_NULLABLE_UINT32: tuple[str, ...] = (
     "_cf_asn",
     "_cf_conn_requests",
     "_cf_data_segs_out",
     "_cf_hits",
+    "_cf_metro",
     "_cf_oconnect_ms",
     "_cf_req_header_bytes",
     "_cf_rtt_min",
@@ -213,6 +214,46 @@ def _column_specs() -> tuple[tuple[str, str, str], ...]:
 
 _COLUMN_SPECS = _column_specs()
 REQUEST_FACTS_V2_COLUMNS: tuple[str, ...] = tuple(name for name, _, _ in _COLUMN_SPECS)
+
+
+def _column_types() -> dict[str, str]:
+    types: dict[str, str] = {
+        "service_id": "LowCardinality(String)",
+        "event_id": "UUID",
+        "event_timestamp": "DateTime64(3, 'UTC')",
+        "ingest_timestamp": "DateTime64(3, 'UTC')",
+        "source_object_key": "LowCardinality(String)",
+        "source_object_version": "LowCardinality(String)",
+        "line_ordinal": "UInt64",
+        "transform_version": "LowCardinality(String)",
+        "batch_id": "UUID",
+        "country": "LowCardinality(String)",
+        "client_ip": "Nullable(IPv6)",
+        "url": "String",
+        "custom_fields": "Map(String, String)",
+        "cmcd": "Map(String, String)",
+        "capture_v1": "UInt32",
+    }
+    for group, ch_type in (
+        (_CF_LC_TO_STRING, "String"),
+        (_CF_KEEP_STRING, "String"),
+        (_CF_KEEP_LC, "LowCardinality(String)"),
+        (_CF_UINT32_DEFAULT_ZERO, "UInt32"),
+        (_CF_BOOL_DEFAULT_ZERO, "UInt8"),
+        (_CF_NULLABLE_UINT8, "Nullable(UInt8)"),
+        (_CF_NULLABLE_UINT16, "Nullable(UInt16)"),
+        (_CF_NULLABLE_UINT32, "Nullable(UInt32)"),
+        (_CF_NULLABLE_UINT64, "Nullable(UInt64)"),
+        (_CF_NULLABLE_INT64, "Nullable(Int64)"),
+        (_CF_NULLABLE_BOOL, "Nullable(UInt8)"),
+        (_CF_NULLABLE_FLOAT64, "Nullable(Float64)"),
+    ):
+        for col in group:
+            types[col] = ch_type
+    return {name: types[name] for name in REQUEST_FACTS_V2_COLUMNS}
+
+
+REQUEST_FACTS_V2_COLUMN_TYPES: dict[str, str] = _column_types()
 _TARGET_COLUMNS_SQL = ", ".join(f"`{name}`" if name.startswith("_cf_") else name for name in REQUEST_FACTS_V2_COLUMNS)
 _INSERT_SELECT_SQL = ", ".join(expr for _, expr, _ in _COLUMN_SPECS)
 

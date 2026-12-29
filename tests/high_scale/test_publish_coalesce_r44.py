@@ -35,7 +35,10 @@ from backend.high_scale.ingest_controller.batch_coordinator import (
 )
 from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
 from backend.high_scale.postgres_control import PostgresControlPlane
-from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
+from backend.high_scale.request_facts_v2_migration import (
+    REQUEST_FACTS_V2_COLUMN_TYPES,
+    REQUEST_FACTS_V2_COLUMNS,
+)
 
 pytestmark = pytest.mark.no_postgres
 
@@ -233,7 +236,7 @@ class _SharedClickHouseClient:
         with self._lock:
             self.executed.append((sql, p))
         if "FROM system.columns" in sql and "table = 'request_facts_v2'" in sql:
-            return [{"name": col} for col in REQUEST_FACTS_V2_COLUMNS]
+            return [{"name": col, "type": REQUEST_FACTS_V2_COLUMN_TYPES[col]} for col in REQUEST_FACTS_V2_COLUMNS]
         if "FROM system.columns" in sql and "table = 'request_facts'" in sql:
             return [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS]
         if "FROM high_scale_batch_publications" in sql:

@@ -255,7 +255,7 @@ def test_network_asn_tail_count_phase2_and_nah_gating_chdb_parity(
                 "CREATE TABLE request_facts_v2 ("
                 "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
                 "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
-                "custom_fields Map(String, String), `_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt16), "
+                "custom_fields Map(String, String), `_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt32), "
                 "`_cf_ploss` Nullable(Float64), `_cf_rtt_var` Nullable(Int64), `_cf_retrans` Nullable(Int64), "
                 "`_cf_tcp_rtt` Nullable(Int64), `_cf_delivery_rate` Nullable(Int64)"
                 ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
