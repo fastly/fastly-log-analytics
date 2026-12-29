@@ -3542,8 +3542,141 @@ describe("Cloud first-page analytical range loading", () => {
       await getDuckDBEngine().evictUnpinned(signal);
     }
     expect(rows).toBe(fileCount * totalRows);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(source.fetchRange).toHaveBeenCalled();
+  });
+
+  it("projects chunked medium-narrow sessionsListColumns reads over wide compacts via HTTP 206 when projectedBytes < 0.6 * file.size", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    let seed = 101;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const rgRows = 250;
+    const totalRows = rgRows * 4;
+    const baseStartMs = Date.parse("2026-11-25T00:00:00Z");
+    const wideCols = Array.from({ length: 14 }, (_, i) => ({
+      name: `unused_wide_${i}`,
+      type: "STRING" as const,
+      data: Array.from({ length: totalRows }, () => randStr(260)),
+    }));
+    const compactBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(baseStartMs + i * 1000)) },
+        { name: "ts_ms", type: "INT64", data: Array.from({ length: totalRows }, (_, i) => BigInt(baseStartMs + i * 1000)) },
+        { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `198.51.100.${i % 100}`) },
+        { name: "ja4", type: "STRING", data: Array.from({ length: totalRows }, () => "t13d_a") },
+        { name: "cmcd_sid", type: "STRING", data: Array.from({ length: totalRows }, () => "") },
+        { name: "edge_sid", type: "STRING", data: Array.from({ length: totalRows }, () => "e1") },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: totalRows }, () => true) },
+        { name: "asn", type: "INT32", data: Array.from({ length: totalRows }, () => 64500) },
+        { name: "country", type: "STRING", data: Array.from({ length: totalRows }, () => "US") },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+        { name: "resp_bytes", type: "INT32", data: Array.from({ length: totalRows }, () => 512) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array.from({ length: totalRows }, () => "v1") },
+        ...wideCols,
+      ],
+    });
+    expect(compactBuf.byteLength).toBeGreaterThan(2.5 * 1024 * 1024);
+    expect(compactBuf.byteLength).toBeLessThan(6 * 1024 * 1024);
+
+    const sessionCols = [
+      "timestamp", "ts_ms", "ip", "ja4", "cmcd_sid", "edge_sid",
+      "edge", "asn", "country", "status", "resp_bytes", "_fla_source_fields_v1",
+    ];
+    const files: ManifestFile[] = Array.from({ length: 4 }, (_, i) => {
+      const startMs = baseStartMs + i * 3_600_000;
+      return {
+        key: `processed/request/year=2026/month=11/day=25/hour=0${i}/catalog1/sessions-proj-${i}.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 2_000_000).toISOString(),
+        size: compactBuf.byteLength,
+        rows: totalRows,
+        etag: `"etag-sessions-proj-${i}"`,
+      };
+    });
+    vi.mocked(fetchManifest).mockResolvedValue({ files, complete: true });
+    let downloadedBytes = 0;
+    source.fetchFile.mockImplementation(async () => ({ bytes: compactBuf.slice(0), cached: false }));
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) => {
+      downloadedBytes += end - start;
+      return compactBuf.slice(start, end);
+    });
+    const rangeFrom = new Date(baseStartMs).toISOString();
+    const rangeTo = new Date(baseStartMs + 4 * 3_600_000).toISOString();
+    const read = await ensureCloudRange(rangeFrom, rangeTo, signal, ["request"], {
+      fileKeys: new Set(files.map((f) => f.key)),
+      projection: { columns: sessionCols },
+    });
+    const [{ n }] = await read.executeSql("SELECT count(*)::INT AS n FROM requests") as [{ n: number }];
+    read.release?.();
+
+    expect(n).toBe(files.length * totalRows);
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(downloadedBytes).toBeLessThan(files.length * compactBuf.byteLength * 0.6);
+  });
+
+  it("caches the Parquet footer during a whole-first Pass 1 read so Pass 2 issues zero footer tail requests", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    const baseStartMs = Date.parse("2026-11-25T05:00:00Z");
+    const totalRows = 600;
+    let seed = 73;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 300,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(baseStartMs + i * 1000)) },
+        { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `198.51.100.${i % 50}`) },
+        { name: "ua", type: "STRING", data: Array.from({ length: totalRows }, () => `Agent/${randStr(700)}`) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, () => `/p/${randStr(700)}`) },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(256 * 1024);
+    expect(bytes.byteLength).toBeLessThan(6 * 1024 * 1024);
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=11/day=25/hour=05/catalog1/footer-reuse.parquet",
+      start: new Date(baseStartMs).toISOString(),
+      end: new Date(baseStartMs + 3_600_000).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-footer-reuse"',
+    };
+    const footerStart = bytes.byteLength - 8 - new DataView(bytes).getUint32(bytes.byteLength - 8, true);
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) =>
+      bytes.slice(start, end),
+    );
+    (source as unknown as { hasFile?: () => Promise<boolean> }).hasFile = async () => false;
+
+    const pass1 = await ensureCloudRange(entry.start, entry.end, signal, ["request"], {
+      projection: { columns: ["timestamp", "ip", "status"] },
+    });
+    pass1.release?.();
+    expect(source.fetchFile).toHaveBeenCalledTimes(1);
     expect(source.fetchRange).not.toHaveBeenCalled();
-    expect(source.fetchFile).toHaveBeenCalledTimes(fileCount);
+
+    // Evict DuckDB table and simulate Pass 2 reading a large-enough window (whole-first skipped).
+    await getDuckDBEngine().reset();
+    source.fetchFile.mockClear();
+    source.fetchRange.mockClear();
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+    const pass2 = await ensureCloudRange(entry.start, entry.end, signal, ["request"], {
+      projection: { columns: ["timestamp", "ip", "ua", "url"] },
+    });
+    const [{ n }] = await pass2.executeSql("SELECT count(*)::INT AS n FROM requests") as [{ n: number }];
+    pass2.release?.();
+    expect(n).toBe(totalRows);
+    const footerTailReads = source.fetchRange.mock.calls.filter(([, , end]) => (end as number) > footerStart);
+    expect(footerTailReads).toEqual([]);
   });
 
   it("skips wholeFirst downloads on >16-file over-budget scans and persists footers without aborting in-flight probes", async () => {
