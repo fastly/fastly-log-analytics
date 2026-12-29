@@ -30,8 +30,14 @@ describe('world.topo.json', () => {
 
   it.each([
     'US', 'GB', 'FR', 'DE', 'JP', 'BR', 'IN', 'AU', 'ZA', 'CZ', 'TR', 'CI', 'CD', 'MM',
-    'SG', 'HK', 'BH', 'MT', 'LU', 'RS', 'MK', 'GF', 'RE', 'PR', 'XK',
+    'SG', 'HK', 'BH', 'MT', 'LU', 'RS', 'MK', 'GF', 'RE', 'PR', 'XK', 'RU', 'KR', 'VN',
   ])('has a feature that %s traffic colours', (code) => {
     expect(names).toContain(mapName(code))
+  })
+
+  it('maps every NORMALIZE_COUNTRY target to a feature in world.topo.json', () => {
+    for (const target of Object.values(NORMALIZE_COUNTRY)) {
+      expect(names).toContain(target)
+    }
   })
 })
