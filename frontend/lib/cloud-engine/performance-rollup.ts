@@ -461,36 +461,61 @@ export async function performanceFromRollup(
     const overallKey = JSON.stringify([statusFilter, ""]);
     const effectiveSpec = spec === undefined ? FILTERED_PERFORMANCE_SUMMARY_SPEC : spec;
     const acceptPartId = `filtered-perf-v1:${statusFilter}:${[...sections].sort().join(",")}`;
+    const warnedReasons = new Set<string>();
     const acceptPart = (part: RollupResult["rollup"]) => {
-      if (!part.present?.size) return false;
-      if (part.loaded && (!part.loaded.has("filtered_perf") || (needWaterfall && !part.loaded.has("filtered_perf_series")))) {
-        return false;
-      }
-      for (const key of requiredKeys) {
-        if (!part.present.has(key)) return false;
-        if (FILTERED_PERF_NO_OVERFLOW_KEYS.has(key) && part.truncated.has(key)) return false;
-      }
-      if ((sections.has("top_urls") || sections.has("top_asns")) && part.truncated.has("filtered_perf/status:waterfall")) {
-        return false;
-      }
-      const cacheChecked: Array<[string, string]> = [
-        ["top_urls", "status:url"],
-        ["top_asns", "status:asn"],
-        ["ttl_dist", "status:ttl_bucket"],
-      ];
-      for (const [section, field] of cacheChecked) {
-        if (!sections.has(section)) continue;
-        const aggs = matchingFilteredPerfAggs(part.filteredPerf?.get(field), statusFilter);
-        if (!aggs || !allCacheOutcomesKnown(aggs)) return false;
-      }
-      if (needWaterfall) {
-        const wf = part.filteredPerfWaterfall?.get(overallKey);
-        if (wf && !cacheOutcomesKnown(wf)) return false;
-        for (const bw of part.filteredPerfSeries?.get(overallKey)?.values() ?? []) {
-          if (!cacheOutcomesKnown(bw)) return false;
+      const reasons: string[] = [];
+      if (!part.present?.size) reasons.push("present");
+      const hasFilteredPerf = !part.loaded || part.loaded.has("filtered_perf");
+      const hasFilteredPerfSeries = !part.loaded || part.loaded.has("filtered_perf_series");
+      if (!hasFilteredPerf) reasons.push("loaded:filtered_perf");
+      if (needWaterfall && !hasFilteredPerfSeries) reasons.push("loaded:filtered_perf_series");
+      if (part.present?.size) {
+        for (const key of requiredKeys) {
+          if (!part.present.has(key)) reasons.push(`missing:${key}`);
+          else if (FILTERED_PERF_NO_OVERFLOW_KEYS.has(key) && part.truncated.has(key)) {
+            reasons.push(`truncated:${key}`);
+          }
+        }
+        if (
+          (sections.has("top_urls") || sections.has("top_asns")) &&
+          part.truncated.has("filtered_perf/status:waterfall") &&
+          !reasons.includes("truncated:filtered_perf/status:waterfall")
+        ) {
+          reasons.push("truncated:filtered_perf/status:waterfall");
         }
       }
-      return true;
+      if (hasFilteredPerf) {
+        const cacheChecked: Array<[string, string]> = [
+          ["top_urls", "status:url"],
+          ["top_asns", "status:asn"],
+          ["ttl_dist", "status:ttl_bucket"],
+        ];
+        for (const [section, field] of cacheChecked) {
+          if (!sections.has(section)) continue;
+          const aggs = matchingFilteredPerfAggs(part.filteredPerf?.get(field), statusFilter);
+          if (!aggs) reasons.push(`invalid_key:${field}`);
+          else if (!allCacheOutcomesKnown(aggs)) reasons.push(`cache_unknown:${field}`);
+        }
+        if (needWaterfall) {
+          const wf = part.filteredPerfWaterfall?.get(overallKey);
+          if (wf && !cacheOutcomesKnown(wf)) reasons.push("cache_unknown:filtered_perf_waterfall");
+        }
+      }
+      if (needWaterfall && hasFilteredPerfSeries) {
+        for (const bw of part.filteredPerfSeries?.get(overallKey)?.values() ?? []) {
+          if (!cacheOutcomesKnown(bw)) {
+            reasons.push("cache_unknown:filtered_perf_series");
+            break;
+          }
+        }
+      }
+      if (reasons.length === 0) return true;
+      const reasonKey = reasons.join(",");
+      if (!warnedReasons.has(reasonKey) && warnedReasons.size < 5) {
+        warnedReasons.add(reasonKey);
+        console.warn(`fla: filtered_perf rejected part path=${path} reasons=${reasonKey}`);
+      }
+      return false;
     };
     const [result] = await Promise.all([
       queryRollup(source, {

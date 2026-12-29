@@ -322,10 +322,12 @@ def test_insights_baseline_sampling_pushed_pre_filters_and_standalone_fixes() ->
     ip_out_sql, _ = _build_ip_outlier(
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
-    assert "IN (SELECT client_ip" not in ip_out_sql
+    assert "AND client_ip IN (SELECT client_ip " in ip_out_sql
     assert "win_cands AS (" not in ip_out_sql
     assert "WITH base AS (" in ip_out_sql
-    assert ip_out_sql.count("FROM request_facts") == 1
+    assert ip_out_sql.count("FROM request_facts") == 2
+    assert ip_out_sql.count("toInt64OrZero(custom_fields['req_header_bytes'])") == 1
+    assert ip_out_sql.count("toInt64OrNull(custom_fields['conn_requests'])") == 1
     ip_out_pre, ip_out_where = ip_out_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "batch_id" not in ip_out_pre
     assert "batch_id" in ip_out_where or "high_scale_batch_publications" in ip_out_where

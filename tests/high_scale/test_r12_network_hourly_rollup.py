@@ -969,6 +969,9 @@ def test_network_hourly_v1_exact_parity_mixed_versions_dirty_open_edges_and_fail
         base_health_5m = network_health(
             _svc(base_client), NetworkHealthRequest(bucket_seconds=300, top_n=10), start_iso, end_iso
         )
+        base_health_15m = network_health(
+            _svc(base_client), NetworkHealthRequest(bucket_seconds=900, top_n=10), start_iso, end_iso
+        )
         base_quality = network_quality(_svc(base_client), NetworkQualityRequest(), start_iso, end_iso)
         base_pop = get_pop_health(_svc(base_client), start_dt, end_dt)
         base_tr = get_transport_metrics(_svc(base_client), start_iso, end_iso)
@@ -991,15 +994,48 @@ def test_network_hourly_v1_exact_parity_mixed_versions_dirty_open_edges_and_fail
         )
         _assert_close(hr_health_h.model_dump(mode="json"), base_health_h.model_dump(mode="json"))
 
-        # Sub-hour bucket resolution stays on network_minute_dimensions for heatmap/map buckets.
+        # Sub-hour bucket resolution keeps bucketed queries on minute dims while routing whole-window halves through hourly.
+        for bs, base_resp in ((300, base_health_5m), (900, base_health_15m)):
+            _clear_caches()
+            sub_client = _ChdbClient(db)
+            sub_resp = network_health(
+                _svc(sub_client), NetworkHealthRequest(bucket_seconds=bs, top_n=10), start_iso, end_iso
+            )
+            heatmap_calls = [sql for sql, _ in sub_client.calls if "/* hs_network:heatmap_v2 */" in sql]
+            map_calls = [sql for sql, _ in sub_client.calls if "/* hs_network:map_v2 */" in sql]
+            hm_whole_calls = [sql for sql, _ in sub_client.calls if "/* hs_network:heatmap_whole_v2 */" in sql]
+            metro_whole_calls = [sql for sql, _ in sub_client.calls if "/* hs_network:metro_whole_v2 */" in sql]
+            assert heatmap_calls and all(
+                nhr.NETWORK_HOURLY_V1_TABLE not in sql and "GROUPING SETS" not in sql for sql in heatmap_calls
+            )
+            assert map_calls and all(
+                nhr.NETWORK_HOURLY_V1_TABLE not in sql and "GROUPING SETS" not in sql for sql in map_calls
+            )
+            assert len(hm_whole_calls) == 1
+            assert nhr.NETWORK_HOURLY_V1_TABLE in hm_whole_calls[0]
+            assert "network_minute_dimensions" in hm_whole_calls[0]
+            assert "UNION ALL" in hm_whole_calls[0]
+            for unused in ("throughput_sk_", "rtt_min_sk_", "rtt_cong_sk_", "rtt_var_sk_", "c_speed", "bucket_ts"):
+                assert unused not in hm_whole_calls[0]
+            assert len(metro_whole_calls) == 1
+            assert nhr.NETWORK_HOURLY_V1_TABLE in metro_whole_calls[0]
+            assert "network_minute_dimensions" in metro_whole_calls[0]
+            assert "UNION ALL" in metro_whole_calls[0]
+            assert "bucket_ts" not in metro_whole_calls[0]
+            assert "i_lat" not in metro_whole_calls[0] and "i_lon" not in metro_whole_calls[0]
+            _assert_close(sub_resp.model_dump(mode="json"), base_resp.model_dump(mode="json"))
+
+        # map_only skips metro_whole_v2 when bs < 3600.
         _clear_caches()
-        hr_5m_client = _ChdbClient(db)
-        hr_health_5m = network_health(
-            _svc(hr_5m_client), NetworkHealthRequest(bucket_seconds=300, top_n=10), start_iso, end_iso
+        mo_client = _ChdbClient(db)
+        network_health(
+            _svc(mo_client),
+            NetworkHealthRequest(bucket_seconds=300, top_n=10, sections=["map_buckets"]),
+            start_iso,
+            end_iso,
         )
-        heatmap_calls = [sql for sql, _ in hr_5m_client.calls if "/* hs_network:heatmap_v2 */" in sql]
-        assert heatmap_calls and all(nhr.NETWORK_HOURLY_V1_TABLE not in sql for sql in heatmap_calls)
-        _assert_close(hr_health_5m.model_dump(mode="json"), base_health_5m.model_dump(mode="json"))
+        assert any("/* hs_network:map_v2 */" in sql for sql, _ in mo_client.calls)
+        assert not any("/* hs_network:metro_whole_v2 */" in sql for sql, _ in mo_client.calls)
 
         _clear_caches()
         hr_q_client = _ChdbClient(db)
@@ -1038,7 +1074,7 @@ def test_network_hourly_v1_exact_parity_mixed_versions_dirty_open_edges_and_fail
         )
         assert gap_plan is None  # 10:00 excluded due to gap; 11:00 is dirty; 12:00 is open.
 
-        # Fully sealed aligned hour [10:00, 11:00) scans ONLY network_hourly_dimensions_v1 (no minute table).
+        # Fully sealed aligned hour [10:00, 11:00) scans ONLY network_hourly_dimensions_v1 (no minute table or double sumMapState).
         _clear_caches()
         pure_client = _ChdbClient(db)
         pure_s, pure_e = "2026-12-25T10:00:00Z", "2026-12-25T11:00:00Z"
@@ -1048,6 +1084,70 @@ def test_network_hourly_v1_exact_parity_mixed_versions_dirty_open_edges_and_fail
         assert nhr.NETWORK_HOURLY_V1_TABLE in tr_calls[0]
         assert "FROM network_minute_dimensions" not in tr_calls[0]
         assert pure_tr.total_requests == 8  # 1+1 (sem_ver 2) + 2+4 (sem_ver 3 weighted)
+
+        for pure_bs in (300, 900, 3600):
+            _clear_caches()
+            monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
+            pure_base = network_health(
+                _svc(_ChdbClient(db)), NetworkHealthRequest(bucket_seconds=pure_bs, top_n=10), pure_s, pure_e
+            )
+            monkeypatch.undo()
+            monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+            monkeypatch.setattr(
+                hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns}
+            )
+            monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+            _clear_caches()
+            p_client = _ChdbClient(db)
+            pure_hr = network_health(
+                _svc(p_client), NetworkHealthRequest(bucket_seconds=pure_bs, top_n=10), pure_s, pure_e
+            )
+            if pure_bs >= 3600:
+                hm_sql = next(sql for sql, _ in p_client.calls if "/* hs_network:heatmap_v2 */" in sql)
+                mm_sql = next(sql for sql, _ in p_client.calls if "/* hs_network:map_metro_v2 */" in sql)
+                for q in (hm_sql, mm_sql):
+                    assert nhr.NETWORK_HOURLY_V1_TABLE in q
+                    assert "FROM network_minute_dimensions" not in q
+                    assert "sumMapState(" not in q
+                    assert "sumMapMerge(" not in q
+            else:
+                hm_sql = next(sql for sql, _ in p_client.calls if "/* hs_network:heatmap_v2 */" in sql)
+                map_sql = next(sql for sql, _ in p_client.calls if "/* hs_network:map_v2 */" in sql)
+                hm_w_sql = next(sql for sql, _ in p_client.calls if "/* hs_network:heatmap_whole_v2 */" in sql)
+                metro_w_sql = next(sql for sql, _ in p_client.calls if "/* hs_network:metro_whole_v2 */" in sql)
+                for q in (hm_sql, map_sql):
+                    assert nhr.NETWORK_HOURLY_V1_TABLE not in q
+                    assert "GROUPING SETS" not in q
+                    assert "sumMapState(" not in q
+                    assert "sumMapMerge(" not in q
+                for q in (hm_w_sql, metro_w_sql):
+                    assert nhr.NETWORK_HOURLY_V1_TABLE in q
+                    assert "FROM network_minute_dimensions" not in q
+                    assert "sumMapState(" not in q
+                    assert "sumMapMerge(" not in q
+            _assert_close(pure_hr.model_dump(mode="json"), pure_base.model_dump(mode="json"))
+
+        # Sealed hour [10:00, 11:00) with sub-minute raw edge [09:59:30, 10:00:00): minute_spans is empty, raw_spans non-empty.
+        edge_s, edge_e = "2026-12-25T09:59:30Z", "2026-12-25T11:00:00Z"
+        _clear_caches()
+        monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
+        edge_base = network_health(
+            _svc(_ChdbClient(db)), NetworkHealthRequest(bucket_seconds=300, top_n=10), edge_s, edge_e
+        )
+        monkeypatch.undo()
+        monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+        monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+        monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+        _clear_caches()
+        edge_client = _ChdbClient(db)
+        edge_hr = network_health(_svc(edge_client), NetworkHealthRequest(bucket_seconds=300, top_n=10), edge_s, edge_e)
+        hm_w_edge = next(sql for sql, _ in edge_client.calls if "/* hs_network:heatmap_whole_v2 */" in sql)
+        metro_w_edge = next(sql for sql, _ in edge_client.calls if "/* hs_network:metro_whole_v2 */" in sql)
+        for q in (hm_w_edge, metro_w_edge):
+            assert nhr.NETWORK_HOURLY_V1_TABLE in q
+            assert "FROM network_minute_dimensions" not in q
+            assert "request_facts" in q
+        _assert_close(edge_hr.model_dump(mode="json"), edge_base.model_dump(mode="json"))
 
         # Rolling deploy safety: dropping hourly tables fails closed to network_minute_dimensions cleanly.
         for tbl in (
@@ -1062,3 +1162,99 @@ def test_network_hourly_v1_exact_parity_mixed_versions_dirty_open_edges_and_fail
             _svc(fc_client), NetworkHealthRequest(bucket_seconds=3600, top_n=10), start_iso, end_iso
         )
         _assert_close(fc_health.model_dump(mode="json"), base_health_h.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_metro_whole_v2_limit_200_tie_breakers_and_valid_metro_filtering(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+    monkeypatch.setattr(hs_network, "_network_v2_coverage_status", lambda *_a, **_kw: "v2")
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+    monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+
+    start_iso, end_iso = "2026-12-25T10:00:00Z", "2026-12-25T11:00:00Z"
+    seal_now = datetime(2026, 12, 25, 12, 10, tzinfo=UTC)
+
+    with Session() as db:
+        _seed_chdb(db, ea=enable_analyzer)
+        # Reset minute table with 205 valid metros + invalid metro edge cases (including trailing-tab >3-tab key).
+        db.query("TRUNCATE TABLE network_minute_dimensions")
+        db.query(f"TRUNCATE TABLE {nhr.NETWORK_HOURLY_V1_TABLE}")
+        db.query(f"TRUNCATE TABLE {nhr.NETWORK_HOURLY_V1_MARKER_TABLE}")
+        db.query(f"TRUNCATE TABLE {nhr.NETWORK_HOURLY_V1_DIRTY_TABLE}")
+        rows: list[dict[str, Any]] = []
+        base_ev = _sample_events()[1][0]
+        for idx in range(205):
+            # Give distinct weights so top 200 is unambiguous; tie the last few only inside top 200 to verify determinism.
+            reqs = 500 - idx if idx < 195 else 50
+            ev = {
+                **base_ev,
+                "country": "US",
+                "region": "CA",
+                "city": f"City{idx:03d}",
+                "metro": str(10000 + idx),
+                "tcp_rtt": 15000.0 + idx * 10.0,
+                "sample_prob": 1.0,
+            }
+            for r in _build_dim_rows([ev], batch_id=_BID_1, sem_ver=3):
+                if r["dimension"] in ("geo", "summary", "asn"):
+                    r["requests"] = reqs
+                    r["w_requests"] = float(reqs)
+                    r["tcp_rtt_count"] = reqs
+                    r["w_tcp_rtt_count"] = float(reqs)
+                    rows.append(r)
+        # Add invalid metro strings and a 4-tab value whose 4th field is a valid metro.
+        for bad_val, reqs in (
+            ("US\tNoMetro\tCA\t", 9999),
+            ("US\tZero\tCA\t0", 9999),
+            ("US\tAlpha\tCA\tabc", 9999),
+            ("US\tFloat\tCA\t12.5", 9999),
+            ("US\tShort", 9999),
+            ("US\tExtraTab\tCA\t99999\t", 1000),
+        ):
+            r = _build_dim_rows([base_ev], batch_id=_BID_1, sem_ver=3)[0]
+            r.update(
+                {
+                    "dimension": "geo",
+                    "value": bad_val,
+                    "c_speed": "",
+                    "requests": reqs,
+                    "w_requests": float(reqs),
+                    "tcp_rtt_count": reqs,
+                    "w_tcp_rtt_count": float(reqs),
+                }
+            )
+            rows.append(r)
+        db.query("INSERT INTO network_minute_dimensions FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in rows))
+        build_client = _ChdbClient(db)
+        report = nhr.backfill_network_hours(build_client, _SVC, days=2, apply=True, now=seal_now)
+        assert report.rebuilt == [datetime(2026, 12, 25, 10, 0, tzinfo=UTC)]
+
+        _clear_caches()
+        hr_client = _ChdbClient(db)
+        hr_resp = network_health(_svc(hr_client), NetworkHealthRequest(bucket_seconds=300, top_n=5), start_iso, end_iso)
+        metro_sql = next(sql for sql, _ in hr_client.calls if "/* hs_network:metro_whole_v2 */" in sql)
+        assert "LIMIT 200" in metro_sql
+        assert "ORDER BY reqs DESC, country ASC, city ASC, region ASC, metro ASC" in metro_sql
+        cities = [m.city for m in hr_resp.metro_leaderboard]
+        assert len(cities) == 200
+        assert any("Extratab" in c for c in cities)
+        for bad_label in ("Nometro", "Zero", "Alpha", "Float", "Short"):
+            assert all(bad_label not in c for c in cities)
+        # Tied rows at reqs=50 must be ordered deterministically by city/metro.
+        tied = [m.city for m in hr_resp.metro_leaderboard if m.total_reqs == 50]
+        assert len(tied) == 4  # 1 (Extratab=1000) + 195 (500..306) + 4 tied at 50 = 200
+        assert tied == sorted(tied)
+
+        # Verify exact parity vs minute-level path across the non-tied top 196 metros.
+        _clear_caches()
+        monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
+        base_resp = network_health(
+            _svc(_ChdbClient(db)), NetworkHealthRequest(bucket_seconds=300, top_n=5), start_iso, end_iso
+        )
+        assert [m.model_dump() for m in hr_resp.metro_leaderboard[:196]] == [
+            m.model_dump() for m in base_resp.metro_leaderboard[:196]
+        ]

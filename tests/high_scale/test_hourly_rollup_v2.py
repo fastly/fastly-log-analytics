@@ -1309,8 +1309,12 @@ def test_hourly_rollup_plan_prunes_live_and_executes_exact_on_chdb() -> None:
             for sql in data_sqls:
                 assert "toStartOfHour(bucket_start) NOT IN" not in sql
                 assert expected_live_pred in sql
-                assert f"({h10}, 2)" in sql and f"({h13}, 1)" in sql and f"({h14}, 3)" in sql
-                assert "tupleElement(p, 1)" in sql
+                assert "WITH _clean_pairs AS (" not in sql
+                assert "arrayJoin" not in sql
+                assert "tupleElement(p, 1)" not in sql
+                assert f"bucket_start = toDateTime({h10}, 'UTC') AND generation = toUInt64(2)" in sql
+                assert f"bucket_start = toDateTime({h13}, 'UTC') AND generation = toUInt64(1)" in sql
+                assert f"bucket_start = toDateTime({h14}, 'UTC') AND generation = toUInt64(3)" in sql
 
             # Single clean hour tuple + all-clean window omits request_aggregates entirely.
             c_all_clean = _RealChdbClient()
@@ -1326,7 +1330,7 @@ def test_hourly_rollup_plan_prunes_live_and_executes_exact_on_chdb() -> None:
             assert r_all_clean["status"].request_count == 700
             assert not any("FROM request_aggregates " in s for s in c_all_clean.calls)
 
-            # Single clean hour + one dirty hour exercises 1-element tuple arrayJoin in chdb.
+            # Single clean hour + one dirty hour emits a direct WHERE predicate with no arrayJoin CTE.
             c_one_clean = _RealChdbClient()
             r_one_clean = aq.query_clickhouse_aggregates_batch(
                 c_one_clean,
@@ -1338,7 +1342,12 @@ def test_hourly_rollup_plan_prunes_live_and_executes_exact_on_chdb() -> None:
                 watermark=_wm(),
             )
             assert r_one_clean["status"].request_count == 120
-            assert any(f"arrayJoin([({h10}, 2)])" in s for s in c_one_clean.calls)
+            one_clean_sqls = [s for s in c_one_clean.calls if "FROM request_aggregates_1h_v2 " in s]
+            assert one_clean_sqls
+            for sql in one_clean_sqls:
+                assert "WITH _clean_pairs AS (" not in sql
+                assert "arrayJoin" not in sql
+                assert f"bucket_start = toDateTime({h10}, 'UTC') AND generation = toUInt64(2)" in sql
 
             # Zero clean hours omits request_aggregates_1h_v2 completely.
             c_none_clean = _RealChdbClient()
@@ -1412,3 +1421,112 @@ def test_hourly_rollup_plan_prunes_live_and_executes_exact_on_chdb() -> None:
         finally:
             db.query("USE default")
             db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_hourly_rollup_plan_inline_predicate_and_fallback_chdb_parity(enable_analyzer: int) -> None:
+    import json as _json
+    import re as _re
+    import uuid as _uuid
+
+    from chdb.session import Session
+
+    db = Session()
+    db_name = f"r17_clean_pairs_{_uuid.uuid4().hex[:10]}"
+    db.query(f"CREATE DATABASE {db_name}")
+    db.query(f"USE {db_name}")
+    try:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        db.query(
+            "CREATE TABLE request_aggregates_1h_v2 ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+            "dimension LowCardinality(String), value String, "
+            "request_count UInt64, generation UInt64, w_request_count Float64 DEFAULT 0"
+            ") ENGINE = MergeTree() ORDER BY (service_id, dimension, bucket_start, generation, value)"
+        )
+        base = datetime(2026, 12, 27, 0, 0, tzinfo=UTC)
+        hours = [int((base + timedelta(hours=h)).timestamp()) for h in range(6)]
+        # Hours 0..4 have distinct generations 10..14; hour 5 shares gen 10 with hour 0.
+        # Stale/wrong generations and a stray :30:00 sub-hour row must never match.
+        db.query(
+            "INSERT INTO request_aggregates_1h_v2 VALUES "
+            "('svc-1', '2026-12-27 00:00:00', 'pop', 'h0', 10, 10, 10.0), "
+            "('svc-1', '2026-12-27 00:00:00', 'pop', 'h0_stale', 900, 11, 900.0), "
+            "('svc-1', '2026-12-27 00:30:00', 'pop', 'sub_hour', 700, 10, 700.0), "
+            "('svc-1', '2026-12-27 01:00:00', 'pop', 'h1', 20, 10, 20.0), "
+            "('svc-1', '2026-12-27 01:00:00', 'pop', 'h1_alt', 21, 11, 21.0), "
+            "('svc-1', '2026-12-27 02:00:00', 'pop', 'h2', 30, 10, 30.0), "
+            "('svc-1', '2026-12-27 02:00:00', 'pop', 'h2_alt', 32, 12, 32.0), "
+            "('svc-1', '2026-12-27 03:00:00', 'pop', 'h3_alt', 43, 13, 43.0), "
+            "('svc-1', '2026-12-27 04:00:00', 'pop', 'h4_alt', 54, 14, 54.0), "
+            "('svc-1', '2026-12-27 05:00:00', 'pop', 'h5', 60, 10, 60.0)"
+        )
+
+        def _run_plan(
+            pairs: tuple[tuple[int, int], ...], h_start: datetime, h_end: datetime
+        ) -> tuple[str, dict[str, int]]:
+            plan = aq._HourlyRollupPlan(clean_pairs=pairs, dirty_spans=())
+            cte_prefix = aq._hourly_rollup_plan_cte(plan)
+            # Match dashboard.py's exact calling convention (passing _CLEAN_PAIRS_REF).
+            union_sql = aq._hourly_rollup_v2_sql(
+                select="value, sum(request_count) AS n",
+                where="dimension='pop'",
+                group_by="value",
+                plan=plan,
+                clean_pairs_sql=aq._CLEAN_PAIRS_REF if plan.clean_pairs else None,
+            )
+            sql = f"{cte_prefix}SELECT value, sum(n) AS total FROM ({union_sql}) GROUP BY value ORDER BY value"
+            rendered = sql
+            for key, val in {"service_id": "svc-1", **aq.hourly_rollup_params(h_start, h_end)}.items():
+                lit = (
+                    f"toDateTime64('{val.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+                    if isinstance(val, datetime)
+                    else "'" + str(val).replace("'", "\\'") + "'"
+                )
+                rendered = _re.sub(rf"\{{{key}:[^}}]+\}}", lit, rendered)
+            rows = list(_json.loads(str(db.query(rendered, "JSON")))["data"])
+            return sql, {str(r["value"]): int(r["total"]) for r in rows}
+
+        # Single generation, contiguous hours (0, 1, 2).
+        sql_contig, got_contig = _run_plan(
+            ((hours[0], 10), (hours[1], 10), (hours[2], 10)), base, base + timedelta(hours=3)
+        )
+        assert "WITH _clean_pairs AS (" not in sql_contig
+        assert "arrayJoin" not in sql_contig
+        assert "bucket_start IN (" in sql_contig and "generation = toUInt64(10)" in sql_contig
+        assert got_contig == {"h0": 10, "h1": 20, "h2": 30}
+
+        # Single generation, non-contiguous hours (0, 2, 5) — gap hours 1/3/4 and :30:00 excluded.
+        sql_noncontig, got_noncontig = _run_plan(
+            ((hours[0], 10), (hours[2], 10), (hours[5], 10)), base, base + timedelta(hours=6)
+        )
+        assert "WITH _clean_pairs AS (" not in sql_noncontig
+        assert "arrayJoin" not in sql_noncontig
+        assert got_noncontig == {"h0": 10, "h2": 30, "h5": 60}
+
+        # Four distinct generations -> grouped OR predicate, no CTE.
+        sql_4gen, got_4gen = _run_plan(
+            ((hours[0], 10), (hours[1], 11), (hours[2], 12), (hours[3], 13), (hours[5], 10)),
+            base,
+            base + timedelta(hours=6),
+        )
+        assert "WITH _clean_pairs AS (" not in sql_4gen
+        assert "arrayJoin" not in sql_4gen
+        assert " OR " in sql_4gen
+        assert got_4gen == {"h0": 10, "h1_alt": 21, "h2_alt": 32, "h3_alt": 43, "h5": 60}
+
+        # Five distinct generations -> falls back to _clean_pairs CTE cleanly.
+        sql_5gen, got_5gen = _run_plan(
+            ((hours[0], 10), (hours[1], 11), (hours[2], 12), (hours[3], 13), (hours[4], 14)),
+            base,
+            base + timedelta(hours=5),
+        )
+        assert sql_5gen.startswith("WITH _clean_pairs AS (")
+        assert "arrayJoin" in sql_5gen
+        assert got_5gen == {"h0": 10, "h1_alt": 21, "h2_alt": 32, "h3_alt": 43, "h4_alt": 54}
+
+        assert aq._hourly_rollup_plan_cte(aq._HourlyRollupPlan(clean_pairs=(), dirty_spans=())) == ""
+    finally:
+        db.query("USE default")
+        db.query(f"DROP DATABASE IF EXISTS {db_name}")

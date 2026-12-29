@@ -1411,6 +1411,9 @@ export async function networkFromRollup(
       acceptPart: (part: RollupResult["rollup"]) => mixedKeys.every((key) => part.present?.has(key) === true),
       acceptPartId: `net-req:${mixedKeys.join(",")}`,
     });
+    console.warn(
+      `fla: network mixed_keys replan path=${path} keys=${mixedKeys.join(",")} outcome=${replanned ? "replanned" : "kept_pass1"}`,
+    );
     if (replanned) result = replanned;
   }
   if (path === "/api/network/bundle") {
@@ -1438,6 +1441,7 @@ export async function networkFromRollup(
     let pops = sections.includes("pop_health") ? popHealthFromRollup(result) : null;
     if (sections.includes("pop_health") && pops === null) {
       if (statusFilter !== null) return null;
+      console.warn(`fla: network pop_health replan path=${path} reason=cache_unknown`);
       // Reuse Pass 1's spec (NETWORK_SUMMARY_SPEC is a strict superset of POP_HEALTH_SUMMARY_SPEC)
       // so decoded summary rollups and projections stay warm instead of re-fetching under a second spec id.
       const popsResult = await queryRollup(source, {

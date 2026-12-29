@@ -470,6 +470,8 @@ def test_rum_slowest_30d_prunes_req_pk_and_weights_cleanly(monkeypatch: pytest.M
                         "in_sample": in_sample_fn(day) if day in active_days else 0,
                         "sub_sampled": ttlb_sub_sampled if day == month[2] else 0,
                         "sample_rids": [r["req_id"] for r in rid_rows] if day == month[2] else [],
+                        "min_ttlb_ts": "2026-10-30 12:00:00.000" if day == month[2] and rid_rows else None,
+                        "max_ttlb_ts": "2026-10-30 12:04:00.000" if day == month[2] and rid_rows else None,
                     }
                     for day in month
                 ]
@@ -503,6 +505,11 @@ def test_rum_slowest_30d_prunes_req_pk_and_weights_cleanly(monkeypatch: pytest.M
     )
     assert len(req_wins) == 2
     assert "AND _cf_rid IN ({rid_0:String}, {rid_1:String})" in req_section
+    assert "AND event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')}" in req_section
+    assert "AND event_timestamp < {req_edge_end:DateTime64(3, 'UTC')}" in req_section
+    assert "INTERVAL 10 MINUTE" not in req_section
+    assert params_scalar["req_edge_start"] == datetime(2026, 10, 30, 11, 55, tzinfo=UTC)
+    assert params_scalar["req_edge_end"] == datetime(2026, 10, 30, 12, 6, tzinfo=UTC)
     assert "IN (SELECT req_id FROM rum_vitals_facts" not in req_section
     assert params_scalar["rid_0"] == "r-1" and params_scalar["rid_1"] == "r-2"
 
@@ -553,13 +560,29 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
             hs_rum.rum_analytics(_service(client, svc_id), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
         return next((sql, p) for sql, p in client.calls if "/* rum_analytics_slowest */" in sql)
 
-    sql_unit, params_unit = _run(sampled_kinds=[], rid_rows=[{"req_id": "r'a\\b"}], svc_id="svc-slowest-unit-2h")
+    sql_unit, params_unit = _run(
+        sampled_kinds=[],
+        rid_rows=[
+            {
+                "sample_rids": ["r'a\\b"],
+                "min_ttlb_ts": datetime(2026, 11, 25, 10, 0, 30, tzinfo=UTC),
+                "max_ttlb_ts": datetime(2026, 11, 25, 11, 59, 30, tzinfo=UTC),
+            }
+        ],
+        svc_id="svc-slowest-unit-2h",
+    )
     assert "sample_rate" not in sql_unit
     assert "toUInt64(sum(req_w)) AS requests" in sql_unit
     assert "toUInt64(sum(edge_cnt)) AS matched_requests" in sql_unit
     assert "quantilesExactInclusiveState(0.5, 0.95, 0.99)" in sql_unit
     assert "ARRAY JOIN [('url'," in sql_unit
     assert "AND _cf_rid IN ({rid_0:String})" in sql_unit
+    assert "AND event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')}" in sql_unit
+    assert "AND event_timestamp < {req_edge_end:DateTime64(3, 'UTC')}" in sql_unit
+    assert "INTERVAL 10 MINUTE" not in sql_unit
+    # Clamped inside [start - 10m, end + 10m] while tightening inner bounds.
+    assert params_unit["req_edge_start"] == datetime(2026, 11, 25, 9, 55, 30, tzinfo=UTC)
+    assert params_unit["req_edge_end"] == datetime(2026, 11, 25, 12, 1, 30, tzinfo=UTC)
     assert params_unit["rid_0"] == "r'a\\b"
 
     sql_sub, _ = _run(sampled_kinds=[{"kind": "ttlb"}], rid_rows=[], svc_id="svc-slowest-sub-2h")
@@ -568,25 +591,63 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
     assert "FROM request_facts PREWHERE" not in sql_sub
 
 
-def test_rum_analytics_counts_trends_pages_splits_vital_and_env_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rum_analytics_counts_trends_pages_single_scan_vitals_and_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "/* rum_analytics_any_data */" in sql:
-            return [{"has_data": 1}]
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [
+                {
+                    "kind": "count",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "",
+                    "beacons": 4,
+                    "views": 4,
+                    "pageviews": 4,
+                    "interactions": 0,
+                    "errors": 0,
+                    "sampled": 0,
+                    "lcp": 2400.0,
+                    "cls": 0.08,
+                    "fcp": 1100.0,
+                    "ttfb": 350.0,
+                },
+                {
+                    "kind": "vital",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "lcp",
+                    "v_p75": None,
+                    "v_total": 2,
+                    "v_good": 2,
+                    "v_ni": 0,
+                    "v_poor": 0,
+                },
+                {
+                    "kind": "vital",
+                    "bucket": "1970-01-01 00:00:00",
+                    "path": "inp",
+                    "v_p75": 140.0,
+                    "v_total": 2,
+                    "v_good": 2,
+                    "v_ni": 0,
+                    "v_poor": 0,
+                },
+            ]
         return []
 
     client = _FakeRealCHClient(_handler)
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
-        hs_rum.rum_analytics(_service(client, "svc-rum-split-branches"), "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z")
+        res = hs_rum.rum_analytics(
+            _service(client, "svc-rum-single-scan"), "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z"
+        )
     ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-    assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
-    assert "SELECT 'vital' AS kind" in ctp_sql
-    assert "GROUP BY metric_name_l" in ctp_sql
-    assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
-    vital_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[1].split("UNION ALL", 1)[0]
-    env_branch = ctp_sql.split("GROUP BY GROUPING SETS ((browser), (os), (device))", 1)[0].rsplit("UNION ALL", 1)[1]
-    assert "uniqCombined64" not in vital_branch
-    assert "quantileExactInclusive" not in env_branch
-    events_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[0]
-    assert "quantileExactInclusiveOrNullIf(0.75)(metric_value, src = 'vitals')" not in events_branch
+    assert ctp_sql.count("FROM rum_vitals_facts") == 1
+    assert ctp_sql.count("FROM rum_error_facts") == 1
+    assert (
+        "GROUP BY GROUPING SETS ((bucket_col), (pathname), (), "
+        "(src, metric_name_l), (src, browser), (src, os), (src, device))"
+    ) in ctp_sql
+    assert "metric_name_l IN ('inp', 'fid')" in ctp_sql
+    assert "if(g_b = 0, bucket_col, toDateTime('1970-01-01 00:00:00', 'UTC')) AS bucket" in ctp_sql
+    assert res["vitals"]["lcp"]["p75"] == 2.4
+    assert res["vitals"]["inp"]["p75"] == 140

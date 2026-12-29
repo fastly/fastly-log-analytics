@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
@@ -790,6 +790,36 @@ describe("filtered_perf status rollup vs raw DuckDB", () => {
       body({ sections: ["top_urls"], filters: status200 }),
       sUrlOverflow,
     )).toBeNull();
+  });
+
+  it("logs redacted filtered_perf rejection reasons deduplicated across distinct failure causes", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const mixed = await buildFilteredWindows((idx) => (
+        idx === 0
+          ? { drop: true }
+          : { truncate: ["filtered_perf/status:waterfall", "filtered_perf_series/status:waterfall"] }
+      ));
+      const sMixed = {
+        ...fixtureSource([fixturePage(RAW)], mixed.buffers, { json: [], files: [] }, [fixturePage(mixed.winFiles)]),
+        cacheScope: "filtered-perf-warn-mixed",
+      };
+      expect(await performanceFromRollup(
+        "/api/performance/aggregates",
+        body({ sections: ["top_urls", "waterfall"], filters: status200 }),
+        sMixed,
+      )).toBeNull();
+      const msgs = warnSpy.mock.calls.map((args) => String(args[0]));
+      expect(msgs.some((m) => m === "fla: filtered_perf rejected part path=/api/performance/aggregates reasons=present")).toBe(true);
+      expect(msgs.some((m) => m.includes("truncated:filtered_perf/status:waterfall") && m.includes("truncated:filtered_perf_series/status:waterfall"))).toBe(true);
+      for (const m of msgs) {
+        expect(m).not.toContain("200");
+        for (const f of mixed.winFiles) expect(m).not.toContain(f.key);
+      }
+      expect(msgs.length).toBeLessThanOrEqual(5);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it("answers scatter-only filtered requests with empty scatter without scanning raw", async () => {

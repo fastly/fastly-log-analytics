@@ -1134,37 +1134,40 @@ def _composite_aggregates_rows(
             from backend.core.clickhouse.constants import request_aggregates_read_table
             from backend.high_scale._common import visible_publication_fence_sql
             from backend.high_scale.aggregate_query import (
-                _hourly_rollup_clean_pairs_sql,
+                _hourly_rollup_plan_cte,
                 _hourly_rollup_v2_sql,
+                _resolve_hourly_rollup_plan,
                 can_use_hourly_rollup,
             )
             from backend.high_scale.value_rollup import split_minute_window
             from backend.utils.date_utils import parse_iso_utc
 
-            cheap_preds = ["service_id={service_id:String}"]
+            time_preds = ["service_id={service_id:String}"]
             inner_ts = re.sub(r"\btimestamp\b", "event_timestamp", ts_pred) if ts_pred else ""
-            if inner_ts and inner_ts not in cheap_preds:
-                cheap_preds.append(f"({inner_ts})")
+            if inner_ts and inner_ts not in time_preds:
+                time_preds.append(f"({inner_ts})")
             probe_fence = visible_publication_fence_sql("request", table=src_table)
-            probe_parts: list[str] = []
+            probe_preds: list[str] = []
             if need_dist or need_lat_health or need_reasons:
-                probe_parts.append(f"countIf({score_present}) AS s_cnt")
+                probe_preds.append(score_present)
             if need_comp:
-                probe_parts.append(f"countIf({comp_col} != '') AS c_cnt")
+                probe_preds.append(f"{comp_col} != ''")
             if need_lat_health or need_reasons:
-                probe_parts.append(f"countIf({reason_col} != '') AS r_cnt")
+                probe_preds.append(f"{reason_col} != ''")
             if need_lat_health and has_rtt:
-                rtt_present = f"isNotNull({rtt_col})" if is_v2 else f"{rtt_col} != ''"
-                probe_parts.append(f"countIf({rtt_present}) AS rtt_cnt")
+                probe_preds.append(f"isNotNull({rtt_col})" if is_v2 else f"{rtt_col} != ''")
             if need_lat_health and has_exec:
-                exec_present = f"isNotNull({exec_col})" if is_v2 else f"{exec_col} != ''"
-                probe_parts.append(f"countIf({exec_present}) AS exec_cnt")
+                probe_preds.append(f"isNotNull({exec_col})" if is_v2 else f"{exec_col} != ''")
+            # Filter on cheap/empty scoring columns in PREWHERE so unscored services skip batch_id reads.
+            probe_or = f"({' OR '.join(probe_preds)})"
             probe_rows = query_logs(
                 service_id,
-                f"/* scoring:composite_probe */ SELECT {', '.join(probe_parts)} "
-                f"FROM {src_table} PREWHERE {' AND '.join(cheap_preds)} WHERE {probe_fence}",
+                "/* scoring:composite_probe */ SELECT 1 AS has_scoring "
+                f"FROM {src_table} PREWHERE {' AND '.join([*time_preds, probe_or])} "
+                f"WHERE {probe_fence} LIMIT 1",
             )
-            if probe_rows and all(int(probe_rows[0].get(k) or 0) == 0 for k in probe_rows[0]):
+            probe_empty = not probe_rows or all(int(probe_rows[0].get(k) or 0) == 0 for k in probe_rows[0])
+            if probe_empty:
                 if not need_lat_health:
                     return []
                 edge_pred = "ifNull(`_cf_edge` = 1, 0)" if is_v2 else "(lower(custom_fields['edge']) IN ('1', 'true'))"
@@ -1173,8 +1176,27 @@ def _composite_aggregates_rows(
                     r"\s+AND\s+timestamp\s*<\s*(?:parseDateTime64BestEffort|toDateTime64)\('([^']+)'[^)]*\)\s*",
                     ts_pred or "",
                 )
-                start_dt = parse_iso_utc(bounds_match.group(1)) if bounds_match else None
-                end_dt = parse_iso_utc(bounds_match.group(2)) if bounds_match else None
+                rel_match = (
+                    None
+                    if bounds_match
+                    else re.fullmatch(
+                        r"\s*timestamp\s*>=\s*now\(\)\s*-\s*INTERVAL\s+(\d+)\s+HOUR\s*",
+                        ts_pred or "",
+                        re.IGNORECASE,
+                    )
+                )
+                open_ended = False
+                if bounds_match:
+                    start_dt = parse_iso_utc(bounds_match.group(1))
+                    end_dt = parse_iso_utc(bounds_match.group(2))
+                elif rel_match:
+                    now_utc = datetime.now(UTC)
+                    end_dt = now_utc.replace(microsecond=(now_utc.microsecond // 1000) * 1000)
+                    start_dt = end_dt - timedelta(hours=int(rel_match.group(1)))
+                    open_ended = True
+                else:
+                    start_dt = None
+                    end_dt = None
                 bkt_rows: list[dict[str, Any]] | None = None
                 if start_dt is not None and end_dt is not None and start_dt < end_dt:
                     int_start, int_end, edges = split_minute_window(start_dt, end_dt)
@@ -1184,16 +1206,22 @@ def _composite_aggregates_rows(
                         agg_params: dict[str, Any] = {}
                         union_parts: list[str] = []
                         cte_prefix = ""
+                        ch_client = _resolve_scoring_ch_client(service_id)
                         hourly_bounds = (
-                            can_use_hourly_rollup(_resolve_scoring_ch_client(service_id), "request", int_start, int_end)
+                            can_use_hourly_rollup(ch_client, "request", int_start, int_end)
                             if lat_bucket == "hour"
                             else None
                         )
-                        if hourly_bounds is not None:
+                        plan = (
+                            _resolve_hourly_rollup_plan(ch_client, service_id, *hourly_bounds)
+                            if hourly_bounds is not None
+                            else None
+                        )
+                        if hourly_bounds is not None and (plan is None or plan.clean_pairs):
                             h_start, h_end = hourly_bounds
                             agg_params["h_start"] = h_start
                             agg_params["h_end"] = h_end
-                            cte_prefix = f"WITH _clean_pairs AS ({_hourly_rollup_clean_pairs_sql()}) "
+                            cte_prefix = _hourly_rollup_plan_cte(plan)
                             union_parts.append(
                                 _hourly_rollup_v2_sql(
                                     select=f"{lat_fn}(bucket_start) AS lat_bucket, sum(request_count) AS cnt",
@@ -1201,6 +1229,7 @@ def _composite_aggregates_rows(
                                     group_by="lat_bucket",
                                     clean_pairs_sql="SELECT bucket_start, max_generation FROM _clean_pairs",
                                     clean_hours_sql="SELECT bucket_start FROM _clean_pairs",
+                                    plan=plan,
                                 )
                             )
                             agg_edges: list[str] = []
@@ -1233,15 +1262,23 @@ def _composite_aggregates_rows(
                                 "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
                                 f"AND {agg_fence} GROUP BY lat_bucket"
                             )
-                        if edges:
+                        edge_slices: list[tuple[datetime, datetime | None]] = [
+                            (lo, None if open_ended and lo == int_end else hi) for lo, hi in edges
+                        ]
+                        if open_ended and not any(lo == int_end for lo, _ in edge_slices):
+                            edge_slices.append((int_end, None))
+                        if edge_slices:
                             edge_preds: list[str] = []
-                            for idx, (lo, hi) in enumerate(edges):
+                            for idx, (lo, hi) in enumerate(edge_slices):
                                 agg_params[f"edge_{idx}_s"] = lo
-                                agg_params[f"edge_{idx}_e"] = hi
-                                edge_preds.append(
-                                    f"(event_timestamp >= {{edge_{idx}_s:DateTime64(3)}} "
-                                    f"AND event_timestamp < {{edge_{idx}_e:DateTime64(3)}})"
-                                )
+                                if hi is None:
+                                    edge_preds.append(f"(event_timestamp >= {{edge_{idx}_s:DateTime64(3)}})")
+                                else:
+                                    agg_params[f"edge_{idx}_e"] = hi
+                                    edge_preds.append(
+                                        f"(event_timestamp >= {{edge_{idx}_s:DateTime64(3)}} "
+                                        f"AND event_timestamp < {{edge_{idx}_e:DateTime64(3)}})"
+                                    )
                             union_parts.append(
                                 f"SELECT {lat_fn}(event_timestamp) AS lat_bucket, toUInt64(count()) AS cnt "
                                 f"FROM {src_table} PREWHERE service_id={{service_id:String}} "
@@ -1258,7 +1295,7 @@ def _composite_aggregates_rows(
                     bkt_rows = query_logs(
                         service_id,
                         f"/* scoring:composite */ SELECT {lat_fn}(event_timestamp) AS lat_bucket, count() AS total_count "
-                        f"FROM {src_table} PREWHERE {inner_where} AND {edge_pred} "
+                        f"FROM {src_table} PREWHERE {' AND '.join([*time_preds, edge_pred])} WHERE {probe_fence} "
                         f"GROUP BY lat_bucket ORDER BY lat_bucket",
                     )
                 out_fast: list[dict[str, Any]] = []

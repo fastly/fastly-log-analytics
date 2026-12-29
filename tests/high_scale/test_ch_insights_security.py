@@ -196,7 +196,9 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
     assert "countIf(is_b AND ca_val > 0) AS ca_b_total" in default_sql
     assert "win_cands AS (" not in default_sql
     assert "WITH base AS (" in default_sql
-    assert default_sql.count("FROM request_facts") == 1
+    assert default_sql.count("FROM request_facts") == 2
+    assert default_sql.count("toInt64OrZero(custom_fields['req_header_bytes'])") == 1
+    assert default_sql.count("toInt64OrNull(custom_fields['conn_requests'])") == 1
     default_pre, default_where = default_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "batch_id" not in default_pre
     assert "batch_id" in default_where or "high_scale_batch_publications" in default_where
