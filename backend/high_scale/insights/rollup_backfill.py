@@ -767,6 +767,33 @@ def _stale_delete_sql(
     return sql, params
 
 
+def _eligible_markers_sql() -> str:
+    # repair_generation comes from a monotonic Postgres sequence (not epoch ms). Non-final chunks
+    # and dirty_at-interrupted repairs write built_at=0, so when latest_built_at=0 age is bounded
+    # by the highest generation in the same hour with built_at in (0, cutoff_ms].
+    return (
+        "SELECT service_id, bucket_start, batch_id, min_gen, max_gen, latest_built_at "
+        "FROM ("
+        "SELECT service_id, bucket_start, batch_id, "
+        "min(repair_generation) AS min_gen, "
+        "max(repair_generation) AS max_gen, "
+        "argMax(built_at, repair_generation) AS latest_built_at, "
+        "max(maxIf(repair_generation, built_at > 0 AND built_at <= {cutoff_ms:UInt64})) "
+        "OVER (PARTITION BY service_id, bucket_start) AS settled_max_gen "
+        f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
+        "PREWHERE service_id={service_id:String} "
+        "AND bucket_start >= {start:DateTime64(3)} "
+        "AND bucket_start < {end:DateTime64(3)} "
+        "GROUP BY service_id, bucket_start, batch_id"
+        ") "
+        "WHERE max_gen > 0 "
+        "AND ("
+        "(latest_built_at > 0 AND latest_built_at <= {cutoff_ms:UInt64}) "
+        "OR (latest_built_at = 0 AND max_gen <= settled_max_gen)"
+        ")"
+    )
+
+
 def cleanup_stale_repair_generations(
     client: _Client,
     service_id: str,
@@ -791,24 +818,14 @@ def cleanup_stale_repair_generations(
     cutoff_ms = int(current.timestamp() * 1000) - grace_ms
     if cutoff_ms <= 0:
         return RepairCleanupReport(service_id=service_id)
-    # repair_generation comes from a sequential Postgres sequence (not epoch ms), so age is
-    # gated on the winning marker's built_at being non-zero and strictly past the grace window.
+    eligible_sql = _eligible_markers_sql()
     marker_rows = (
         _execute_with_optional_settings(
             client,
             "SELECT toUInt32(toUnixTimestamp(bucket_start)) AS hour_ts, "
             "toString(batch_id) AS batch_id, "
-            "min(repair_generation) AS min_gen, "
-            "max(repair_generation) AS max_gen, "
-            "argMax(built_at, repair_generation) AS latest_built_at "
-            f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
-            "PREWHERE service_id={service_id:String} "
-            "AND bucket_start >= {start:DateTime64(3)} "
-            "AND bucket_start < {end:DateTime64(3)} "
-            "GROUP BY service_id, bucket_start, batch_id "
-            "HAVING max(repair_generation) > 0 "
-            "AND argMax(built_at, repair_generation) > 0 "
-            "AND argMax(built_at, repair_generation) <= {cutoff_ms:UInt64}",
+            "min_gen, max_gen, latest_built_at "
+            f"FROM ({eligible_sql})",
             {"service_id": service_id, "start": start, "end": end, "cutoff_ms": cutoff_ms},
             _PLAN_SETTINGS,
         )
@@ -831,18 +848,7 @@ def cleanup_stale_repair_generations(
     repair_rows = (
         _execute_with_optional_settings(
             client,
-            "WITH eligible AS ("
-            "SELECT service_id, bucket_start, batch_id, "
-            "max(repair_generation) AS max_gen "
-            f"FROM {ROLLUP_REPAIR_MARKER_TABLE} "
-            "PREWHERE service_id={service_id:String} "
-            "AND bucket_start >= {start:DateTime64(3)} "
-            "AND bucket_start < {end:DateTime64(3)} "
-            "GROUP BY service_id, bucket_start, batch_id "
-            "HAVING max(repair_generation) > 0 "
-            "AND argMax(built_at, repair_generation) > 0 "
-            "AND argMax(built_at, repair_generation) <= {cutoff_ms:UInt64}"
-            ") "
+            f"WITH eligible AS ({eligible_sql}) "
             "SELECT toUInt32(toUnixTimestamp(r.bucket_start)) AS hour_ts, "
             "toString(r.batch_id) AS batch_id, "
             "any(e.max_gen) AS max_gen "
