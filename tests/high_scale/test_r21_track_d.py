@@ -215,13 +215,15 @@ def test_crawler_disparity_referrals_short_circuits_and_guards_domain(monkeypatc
             use_cf=use_v2,
             table=table,
         )
-        assert f"SELECT DISTINCT {ua_col} AS _ua_k FROM {table}" in sql
-        assert "multiSearchAnyCaseInsensitive(_ua_k, ['-user', '-externalfetcher'])" not in sql
-        assert "positionCaseInsensitive(_ua_k, '-user') > 0" in sql
-        assert "positionCaseInsensitive(_ua_k, '-externalfetcher') > 0" in sql
-        assert f"SELECT DISTINCT {ref_col} AS _ref_k FROM {table}" in sql
-        assert f"({ref_col} != '' AND {ref_col} != '-')" in sql
-        assert "substringIndex(domainWithoutWWW(lower(domain(_ref_k))), '.', 1) AS _ref_dom" in sql
+        assert sql.count(f"FROM {table} ") == 1
+        assert "ref_vals" not in sql and "ua_vals" not in sql
+        assert f"multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher'])" not in sql
+        assert f"positionCaseInsensitive({ua_col}, '-user') > 0" in sql
+        assert f"positionCaseInsensitive({ua_col}, '-externalfetcher') > 0" in sql
+        assert f"NOT multiSearchAnyCaseInsensitive({ua_col}," in sql
+        assert f"{ref_col} AS _ref" in sql
+        assert "(_ref != '' AND _ref != '-')" in sql
+        assert "substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1)" in sql
 
 
 @pytest.mark.parametrize("stride", [1, 20], ids=["stride1", "stride20"])
