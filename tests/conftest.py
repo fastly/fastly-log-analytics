@@ -168,6 +168,8 @@ def _install_chdb_isolation() -> None:
             with lock:
                 iso_db = f"t_iso_{next(seq)}"
             try:
+                # Cap each session so -n auto CI workers do not spawn worker_count * cpu_count chDB threads.
+                self._conn.query("SET max_threads = 1")
                 self._conn.query(f"CREATE DATABASE `{iso_db}`")
                 self._conn.query(f"USE `{iso_db}`")
             except Exception:
@@ -193,13 +195,14 @@ def _install_chdb_isolation() -> None:
 
     def _isolated_chdb_query(sql, output_format="CSV", path="", udf_path="", params=None, options=None):
         resolved_path = _worker_path() if path in ("", ":memory:") else path
+        resolved_options = {"max_threads": "1", **dict(options or {})}
         return orig_query(
             sql,
             output_format=output_format,
             path=resolved_path,
             udf_path=udf_path,
             params=params,
-            options=options,
+            options=resolved_options,
         )
 
     chdb.query = _isolated_chdb_query
