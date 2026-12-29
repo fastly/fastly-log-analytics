@@ -746,6 +746,40 @@ def _ensure_r44_bloom_index_granularity(client: HttpClickHouseClient, log: loggi
             log.warning("Failed to update %s.%s bloom filter granularity to 4: %s", table, name, exc)
 
 
+_STALE_PUBLICATION_STATE_INDEX_TABLES: tuple[str, ...] = (
+    "request_facts",
+    "rum_vitals_facts",
+    "rum_error_facts",
+)
+
+
+def _ensure_stale_publication_state_index_dropped(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    """Drop stale idx_publication_state skipping indexes from pre-R44 tables."""
+    tables_sql = ", ".join(f"'{table}'" for table in _STALE_PUBLICATION_STATE_INDEX_TABLES)
+    try:
+        rows = (
+            client.execute(
+                "SELECT table FROM system.data_skipping_indices "
+                f"WHERE database = currentDatabase() AND table IN ({tables_sql}) AND name = 'idx_publication_state'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect stale idx_publication_state indexes: %s", exc)
+        return
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        table = str(row.get("table") or "")
+        if table not in _STALE_PUBLICATION_STATE_INDEX_TABLES:
+            continue
+        try:
+            client.execute(f"ALTER TABLE {table} DROP INDEX IF EXISTS idx_publication_state")
+            log.info("Dropped stale idx_publication_state index from %s", table)
+        except Exception as exc:
+            log.warning("Failed to drop stale idx_publication_state index from %s: %s", table, exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
@@ -758,6 +792,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_table_settings(client, active_log)
     _ensure_map_basic_settings(client, active_log)
     _ensure_r44_bloom_index_granularity(client, active_log)
+    _ensure_stale_publication_state_index_dropped(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (
