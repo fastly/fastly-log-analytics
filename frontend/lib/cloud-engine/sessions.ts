@@ -1100,7 +1100,10 @@ export async function handleSessionsList(
 export async function handleSessionsListChunked(
   body: SessionsListRequest,
   ctx: CloudSessionsContext,
-  streamChunks: (onChunk: (read: DuckDBReadContext) => Promise<void>) => Promise<void>,
+  streamChunks: (
+    onChunk: (read: DuckDBReadContext, chunk?: { fromMs: number; toMs: number }) => Promise<void>,
+    extra?: { newestFirst?: boolean; shouldStop?: () => boolean },
+  ) => Promise<void>,
 ): Promise<
   CloudHttpResult<
     SessionsListResponse | { detail: { error: string; message: string } }
@@ -1162,11 +1165,86 @@ export async function handleSessionsListChunked(
   const wantUrls = body.sort_by === "unique_urls" || !ctx.loadRange;
   const wantRtt = body.sort_by === "median_rtt_ms" || !ctx.loadRange;
   const observedCols = new Set<string>(ctx.availableColumns ?? []);
+  const newestFirst = sessionsNewestFirst(body);
+  const targetCount = offset + limit;
+  let lowestFromMs = Number.POSITIVE_INFINITY;
+  let sawChunkBounds = false;
+  let stopRequested = false;
+  let stoppedEarly = false;
 
-  await streamChunks(async (read) => {
+  const coalescePartialSessions = (list: PartialSess[]): PartialSess[] => {
+    list.sort((a, b) => a.startT - b.startT || a.endT - b.endT);
+    const coalesced: PartialSess[] = [];
+    for (const s of list) {
+      const prev = coalesced.at(-1);
+      if (prev && s.startT - prev.endT <= gapMs) {
+        prev.startT = Math.min(prev.startT, s.startT);
+        prev.endT = Math.max(prev.endT, s.endT);
+        prev.reqCount += s.reqCount;
+        prev.streamingReqs += s.streamingReqs;
+        if (s.edgeSid != null && (prev.edgeSid == null || s.edgeSid > prev.edgeSid)) prev.edgeSid = s.edgeSid;
+        prev.edgeCount += s.edgeCount;
+        prev.shieldCount += s.shieldCount;
+        if (s.asn != null && (prev.asn == null || s.asn < prev.asn)) prev.asn = s.asn;
+        if (s.country != null && (prev.country == null || s.country < prev.country)) prev.country = s.country;
+        prev.reqs4xx += s.reqs4xx;
+        prev.reqs5xx += s.reqs5xx;
+        prev.statusKnown += s.statusKnown;
+        prev.totalBytes += s.totalBytes;
+        prev.rttDigest.merge(s.rttDigest);
+        if (s.ua != null && (prev.ua == null || s.ua < prev.ua)) prev.ua = s.ua;
+        for (const u of s.urls) prev.urls.add(u);
+      } else {
+        coalesced.push(s);
+      }
+    }
+    return coalesced;
+  };
+  const isFlagged = (s: PartialSess): boolean | null =>
+    s.reqCount >= minReqsFlag || (s.reqCount > 0 && (s.reqs4xx * 100.0) / s.reqCount >= min4xxPctFlag)
+      ? true : s.statusKnown < s.reqCount ? null : false;
+  const matchesPostFilters = (s: PartialSess): boolean => {
+    if (body.flagged_only && !isFlagged(s)) return false;
+    if (body.streaming_only && s.streamingReqs <= 0) return false;
+    return true;
+  };
+  const updateStopFlag = (touchedKeys: ReadonlySet<string>) => {
+    if (!newestFirst || !sawChunkBounds) return;
+    for (const key of touchedKeys) {
+      const list = byKey.get(key);
+      if (list && list.length > 1) byKey.set(key, coalescePartialSessions(list));
+    }
+    if (lowestFromMs <= startMs) {
+      stopRequested = false;
+      return;
+    }
+    const safeCutoffMs = lowestFromMs + gapMs;
+    let complete = 0;
+    for (const list of byKey.values()) {
+      for (const s of list) {
+        if (s.startT > safeCutoffMs && matchesPostFilters(s)) {
+          complete += 1;
+          if (complete >= targetCount) {
+            stopRequested = true;
+            return;
+          }
+        }
+      }
+    }
+  };
+
+  await streamChunks(async (read, chunk) => {
+    if (newestFirst && chunk && Number.isFinite(chunk.fromMs)) {
+      sawChunkBounds = true;
+      lowestFromMs = Math.min(lowestFromMs, chunk.fromMs);
+    }
+    const touchedKeys = new Set<string>();
     const chunkCols = ctx.availableColumns ?? await read.getPresentColumns(undefined);
     for (const c of chunkCols) observedCols.add(c);
-    if (!chunkCols.has("ip")) return;
+    if (!chunkCols.has("ip")) {
+      updateStopFlag(touchedKeys);
+      return;
+    }
     const msSql = sessionsMsSql(chunkCols);
     const hasJa4 = chunkCols.has("ja4");
     const hasCmcd = chunkCols.has("cmcd_sid");
@@ -1319,8 +1397,21 @@ export async function handleSessionsListChunked(
         urls,
       });
       byKey.set(key, list);
+      touchedKeys.add(key);
     }
-  });
+    updateStopFlag(touchedKeys);
+  }, newestFirst ? {
+    newestFirst: true,
+    shouldStop: () => {
+      if (!stopRequested) return false;
+      stoppedEarly = true;
+      return true;
+    },
+  } : undefined);
+
+  const totalScope: "full" | "loaded_slice" =
+    stoppedEarly && sawChunkBounds && lowestFromMs > startMs ? "loaded_slice" : "full";
+  const safeCutoffMs = totalScope === "loaded_slice" ? lowestFromMs + gapMs : Number.NEGATIVE_INFINITY;
 
   // Merge adjacent sessions for the same (ip, ja4) across chunk boundaries within SESSIONS_GAP_MS.
   const mergedSessions: Array<{
@@ -1331,34 +1422,10 @@ export async function handleSessionsListChunked(
   }> = [];
 
   for (const list of byKey.values()) {
-    list.sort((a, b) => a.startT - b.startT || a.endT - b.endT);
-    const coalesced: PartialSess[] = [];
-    for (const s of list) {
-      const prev = coalesced.at(-1);
-      if (prev && s.startT - prev.endT <= gapMs) {
-        prev.startT = Math.min(prev.startT, s.startT);
-        prev.endT = Math.max(prev.endT, s.endT);
-        prev.reqCount += s.reqCount;
-        prev.streamingReqs += s.streamingReqs;
-        if (s.edgeSid != null && (prev.edgeSid == null || s.edgeSid > prev.edgeSid)) prev.edgeSid = s.edgeSid;
-        prev.edgeCount += s.edgeCount;
-        prev.shieldCount += s.shieldCount;
-        if (s.asn != null && (prev.asn == null || s.asn < prev.asn)) prev.asn = s.asn;
-        if (s.country != null && (prev.country == null || s.country < prev.country)) prev.country = s.country;
-        prev.reqs4xx += s.reqs4xx;
-        prev.reqs5xx += s.reqs5xx;
-        prev.statusKnown += s.statusKnown;
-        prev.totalBytes += s.totalBytes;
-        prev.rttDigest.merge(s.rttDigest);
-        if (s.ua != null && (prev.ua == null || s.ua < prev.ua)) prev.ua = s.ua;
-        for (const u of s.urls) prev.urls.add(u);
-      } else {
-        coalesced.push(s);
-      }
-    }
+    const coalesced = coalescePartialSessions(list);
     for (const s of coalesced) {
-      const flagged = s.reqCount >= minReqsFlag || (s.reqCount > 0 && (s.reqs4xx * 100.0) / s.reqCount >= min4xxPctFlag)
-        ? true : s.statusKnown < s.reqCount ? null : false;
+      if (s.startT <= safeCutoffMs) continue;
+      const flagged = isFlagged(s);
       if (body.flagged_only && !flagged) continue;
       if (body.streaming_only && s.streamingReqs <= 0) continue;
       const medRttUs = s.rttDigest.quantile(0.5);
@@ -1452,7 +1519,7 @@ export async function handleSessionsListChunked(
     body: {
       sessions,
       total,
-      total_scope: "full",
+      total_scope: totalScope,
       page,
       limit,
       has_rtt: activeFields.has("tcp_rtt") || activeFields.has("client_rtt_us"),

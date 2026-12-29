@@ -633,8 +633,13 @@ export async function ensureCloudRange(
           && !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, rangeWindow)))
         || (projectedColumns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
         || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
+      const isClosedHourPreferWhole = (file: typeof files[number], nowMs: number) =>
+        file.size <= preferWholeUpToBytes &&
+        readsWholeFirst(file, nowMs, projection?.columns ?? null, projection?.preferRanges) &&
+        !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, rangeWindow));
       const suppressedSevereFallback = new Set<string>();
       let earlyAbortOnBudget = false;
+      let allowChunkPreferWhole = false;
       let skipChunkMediumNarrowWhole = false;
       const shouldFallbackToWholeForFile = (
         file: typeof files[number],
@@ -740,9 +745,10 @@ export async function ensureCloudRange(
           !earlyAbortOnBudget &&
           effectiveColumnCount >= MEDIUM_NARROW_MIN_COLUMNS &&
           effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS;
-        // Chunked medium-narrow scans probe footers first so wide compacts project via HTTP 206
-        // instead of forcing blind HTTP 200 full downloads before knowing projectedBytes.
-        skipChunkMediumNarrowWhole = Boolean(fileKeyFilter) && isMediumNarrow;
+        allowChunkPreferWhole = Boolean(fileKeyFilter) && !requiredAnyColumns && !earlyAbortOnBudget && preferWholeUpToBytes > 0;
+        // Chunked medium-narrow scans probe footers first unless the caller opts closed-hour
+        // compacts into whole-first via `preferWholeUpToBytes` (e.g. /sessions).
+        skipChunkMediumNarrowWhole = Boolean(fileKeyFilter) && isMediumNarrow && !allowChunkPreferWhole;
         const isSmallWhole = (file: typeof unknown[number]) =>
           Number.isSafeInteger(file.size) && file.size > 0 && file.size <= wholeReadLimits.anyUpToBytes;
         const smallCandidates = unknown.filter(isSmallWhole);
@@ -752,10 +758,8 @@ export async function ensureCloudRange(
             ? []
             : unknown.filter((file) =>
                 !isSmallWhole(file) &&
-                (allowRequiredAnyWhole
-                  ? file.size <= preferWholeUpToBytes &&
-                    readsWholeFirst(file, now, projection?.columns ?? null, projection?.preferRanges) &&
-                    !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, rangeWindow))
+                (allowRequiredAnyWhole || allowChunkPreferWhole
+                  ? isClosedHourPreferWhole(file, now)
                   : shouldReadWholeFirst(file, now)));
         const hasWideProjectionFile =
           !requiredAnyColumns &&
@@ -775,6 +779,7 @@ export async function ensureCloudRange(
         const largeCandidateBytes = largeCandidates.reduce((total, file) => total + file.size, 0);
         const candidateBytes = smallCandidateBytes + largeCandidateBytes;
         const narrowWholeCapExceeded =
+          !allowChunkPreferWhole &&
           effectiveColumnCount < WIDE_PROJECTION_MIN_COLUMNS &&
           candidateBytes > MAX_NARROW_WHOLE_FIRST_BYTES;
         // When an unchunked medium-narrow scan's reserve already exceeds availableBudget,
@@ -1184,7 +1189,7 @@ export async function ensureCloudRange(
             if (
               !plan &&
               !(skipChunkMediumNarrowWhole && file.size > wholeReadLimits.anyUpToBytes) &&
-              shouldReadWholeFirst(file, Date.now())
+              (allowChunkPreferWhole ? isClosedHourPreferWhole(file, Date.now()) : shouldReadWholeFirst(file, Date.now()))
             ) {
               held = await fetchWholeWithSignal(file, sharedSignal);
               plan = planForFile(file, await readWholeFooter(held.bytes, file, sharedSignal, canPersist));

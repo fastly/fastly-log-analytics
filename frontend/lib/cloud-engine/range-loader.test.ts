@@ -3619,6 +3619,116 @@ describe("Cloud first-page analytical range loading", () => {
     expect(downloadedBytes).toBeLessThan(files.length * compactBuf.byteLength * 0.6);
   });
 
+  it("reads closed-hour chunked compacts <= 6 MiB whole-first when preferWholeUpToBytes is set and caches footers for Pass 2", async () => {
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    let seed = 109;
+    const randStr = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const rgRows = 250;
+    const totalRows = rgRows * 4;
+    const baseStartMs = Date.parse("2026-11-25T00:00:00Z");
+    const wideCols = Array.from({ length: 14 }, (_, i) => ({
+      name: `unused_wide_${i}`,
+      type: "STRING" as const,
+      data: Array.from({ length: totalRows }, () => randStr(260)),
+    }));
+    const compactBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(baseStartMs + i * 1000)) },
+        { name: "ts_ms", type: "INT64", data: Array.from({ length: totalRows }, (_, i) => BigInt(baseStartMs + i * 1000)) },
+        { name: "ip", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `198.51.100.${i % 100}`) },
+        { name: "ja4", type: "STRING", data: Array.from({ length: totalRows }, () => "t13d_a") },
+        { name: "cmcd_sid", type: "STRING", data: Array.from({ length: totalRows }, () => "") },
+        { name: "edge_sid", type: "STRING", data: Array.from({ length: totalRows }, () => "e1") },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: totalRows }, () => true) },
+        { name: "asn", type: "INT32", data: Array.from({ length: totalRows }, () => 64500) },
+        { name: "country", type: "STRING", data: Array.from({ length: totalRows }, () => "US") },
+        { name: "status", type: "INT32", data: Array.from({ length: totalRows }, () => 200) },
+        { name: "resp_bytes", type: "INT32", data: Array.from({ length: totalRows }, () => 512) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array.from({ length: totalRows }, () => "v1") },
+        ...wideCols,
+      ],
+    });
+    expect(compactBuf.byteLength).toBeGreaterThan(2.5 * 1024 * 1024);
+    expect(compactBuf.byteLength).toBeLessThan(6 * 1024 * 1024);
+    const footerStart = compactBuf.byteLength - 8 - new DataView(compactBuf).getUint32(compactBuf.byteLength - 8, true);
+
+    const sessionCols = [
+      "timestamp", "ts_ms", "ip", "ja4", "cmcd_sid", "edge_sid",
+      "edge", "asn", "country", "status", "resp_bytes", "_fla_source_fields_v1",
+    ];
+    const files: ManifestFile[] = Array.from({ length: 4 }, (_, i) => {
+      const startMs = baseStartMs + i * 3_600_000;
+      return {
+        key: `processed/request/year=2026/month=11/day=25/hour=0${i}/catalog1/sessions-whole-${i}.parquet`,
+        start: new Date(startMs).toISOString(),
+        end: new Date(startMs + 2_000_000).toISOString(),
+        size: compactBuf.byteLength,
+        rows: totalRows,
+        etag: `"etag-sessions-whole-${i}"`,
+      };
+    });
+    const openHourStartMs = Date.now() - 10 * 60_000;
+    const openHourFile: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=29/hour=23/catalog1/sessions-open.parquet",
+      start: new Date(openHourStartMs).toISOString(),
+      end: new Date(openHourStartMs + 20 * 60_000).toISOString(),
+      size: compactBuf.byteLength,
+      rows: totalRows,
+      etag: '"etag-sessions-open"',
+    };
+    vi.mocked(fetchManifest).mockResolvedValue({ files, complete: true });
+    source.fetchFile.mockImplementation(async () => ({ bytes: compactBuf.slice(0), cached: false }));
+    source.fetchRange.mockImplementation(async (_entry: ManifestFile, start: number, end: number) =>
+      compactBuf.slice(start, end),
+    );
+    (source as unknown as { hasFile?: () => Promise<boolean> }).hasFile = async () => false;
+
+    const rangeFrom = new Date(baseStartMs).toISOString();
+    const rangeTo = new Date(baseStartMs + 4 * 3_600_000).toISOString();
+    const pass1 = await ensureCloudRange(rangeFrom, rangeTo, signal, ["request"], {
+      fileKeys: new Set(files.map((f) => f.key)),
+      projection: { columns: sessionCols, preferWholeUpToBytes: 6 * 1024 * 1024 },
+    });
+    const [{ n }] = await pass1.executeSql("SELECT count(*)::INT AS n FROM requests") as [{ n: number }];
+    pass1.release?.();
+
+    expect(n).toBe(files.length * totalRows);
+    expect(source.fetchFile).toHaveBeenCalledTimes(files.length);
+    expect(source.fetchRange).not.toHaveBeenCalled();
+
+    // Pass 2 skips whole-first and must hit footerLru populated by Pass 1's readWholeFooter.
+    await getDuckDBEngine().reset();
+    source.fetchFile.mockClear();
+    source.fetchRange.mockClear();
+    Object.assign(wholeReadLimits, { anyUpToBytes: 0, closedHourUpToBytes: 0 });
+    const pass2 = await ensureCloudRange(rangeFrom, rangeTo, signal, ["request"], {
+      fileKeys: new Set([files[0].key]),
+      projection: { columns: ["timestamp", "ip", "unused_wide_0"] },
+    });
+    pass2.release?.();
+    const footerTailReads = source.fetchRange.mock.calls.filter(([, , end]) => (end as number) > footerStart);
+    expect(footerTailReads).toEqual([]);
+
+    // Open-hour chunked compact > anyUpToBytes still projects via HTTP 206 rather than blind whole-first.
+    await getDuckDBEngine().reset();
+    Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
+    source.fetchFile.mockClear();
+    source.fetchRange.mockClear();
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [openHourFile], complete: true });
+    const openRead = await ensureCloudRange(openHourFile.start, openHourFile.end, signal, ["request"], {
+      fileKeys: new Set([openHourFile.key]),
+      projection: { columns: sessionCols, preferWholeUpToBytes: 6 * 1024 * 1024 },
+    });
+    openRead.release?.();
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(source.fetchRange).toHaveBeenCalled();
+  });
+
   it("caches the Parquet footer during a whole-first Pass 1 read so Pass 2 issues zero footer tail requests", async () => {
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
     const baseStartMs = Date.parse("2026-11-25T05:00:00Z");

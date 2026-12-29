@@ -555,5 +555,113 @@ describe("Cloud session scans against actual Parquet", () => {
         { startMs: hourStart + 3 * 3_600_000 + 10 * 60_000, endMs: hourStart + 3 * 3_600_000 + 12 * 60_000 },
       ]);
     });
+
+    it("stops newest-first chunked scans early with loaded_slice scope while preserving boundary-straddling sessions", async () => {
+      const base = Date.parse("2026-11-01T00:00:00Z");
+      const min = 60_000;
+      const hour = 3_600_000;
+      const chunkStart = "2026-11-01T00:00:00Z";
+      const chunkEnd = "2026-11-01T03:00:00Z";
+      const chunks = [
+        {
+          id: 0,
+          fromMs: base,
+          toMs: base + hour,
+          rows: [
+            { ...steadyRow(base + 20 * min, 1, 0), ip: "192.0.2.1", status: 200 },
+            { ...steadyRow(base + 40 * min, 1, 1), ip: "192.0.2.2", status: 404 },
+          ],
+        },
+        {
+          id: 1,
+          fromMs: base + hour,
+          toMs: base + 2 * hour,
+          rows: [
+            { ...steadyRow(base + hour + 35 * min, 1, 2), ip: "192.0.2.10", status: 200 },
+            { ...steadyRow(base + hour + 45 * min, 1, 3), ip: "192.0.2.11", status: 404 },
+            { ...steadyRow(base + hour + 55 * min, 1, 4), ip: "192.0.2.20", status: 200 },
+            { ...steadyRow(base + 2 * hour, 1, 5), ip: "192.0.2.30", status: 200 },
+          ],
+        },
+        {
+          id: 2,
+          fromMs: base + 2 * hour,
+          toMs: base + 3 * hour,
+          rows: [
+            { ...steadyRow(base + 2 * hour + 15 * min, 1, 6), ip: "192.0.2.20", status: 200 },
+            { ...steadyRow(base + 2 * hour + 30 * min, 1, 7), ip: "192.0.2.30", status: 200 },
+            { ...steadyRow(base + 2 * hour + 40 * min, 1, 8), ip: "192.0.2.40", status: 200 },
+            { ...steadyRow(base + 2 * hour + 50 * min, 1, 9), ip: "192.0.2.41", status: 404 },
+          ],
+        },
+      ];
+
+      const runChunked = async (body: Partial<SessionsListRequest>) => {
+        const seen: number[] = [];
+        let receivedExtra: { newestFirst?: boolean; shouldStop?: () => boolean } | undefined;
+        const res = await handleSessionsListChunked(
+          { start_time: chunkStart, end_time: chunkEnd, min_reqs_flag: 100, min_4xx_pct_flag: 50, ...body },
+          { serviceId: "fixture-service" },
+          async (onChunk, extra) => {
+            receivedExtra = extra;
+            const ordered = extra?.newestFirst ? [...chunks].reverse() : chunks;
+            for (const c of ordered) {
+              if (extra?.shouldStop?.()) break;
+              await engine.reset();
+              await engine.syncWindow([{ key: `chunk-${c.id}`, bytes: writeRows(c.rows) }]);
+              seen.push(c.id);
+              await onChunk(engine as unknown as DuckDBReadContext, { fromMs: c.fromMs, toMs: c.toMs });
+            }
+          },
+        );
+        if (!("sessions" in res.body)) throw new Error("Chunked scan failed");
+        return { body: res.body, seen, extra: receivedExtra };
+      };
+
+      const top2 = await runChunked({ limit: 2, page: 1, sort_by: "session_start", sort_dir: "desc" });
+      expect(top2.extra?.newestFirst).toBe(true);
+      expect(top2.seen).toEqual([2]);
+      expect(top2.body.total_scope).toBe("loaded_slice");
+      expect(top2.body.total).toBe(2);
+      expect(top2.body.sessions.map((s) => s.ip)).toEqual(["192.0.2.41", "192.0.2.40"]);
+
+      const top4 = await runChunked({ limit: 4, page: 1, sort_by: "session_start", sort_dir: "desc" });
+      expect(top4.seen).toEqual([2, 1]);
+      expect(top4.body.total_scope).toBe("loaded_slice");
+      expect(top4.body.total).toBe(6);
+      expect(top4.body.sessions.map((s) => [s.ip, s.req_count, s.session_start])).toEqual([
+        ["192.0.2.41", 1, new Date(base + 2 * hour + 50 * min).toISOString()],
+        ["192.0.2.40", 1, new Date(base + 2 * hour + 40 * min).toISOString()],
+        ["192.0.2.30", 2, new Date(base + 2 * hour).toISOString()],
+        ["192.0.2.20", 2, new Date(base + hour + 55 * min).toISOString()],
+      ]);
+
+      const exactGap = await runChunked({ limit: 1, page: 1, sort_by: "session_start", sort_dir: "desc", filters: { ip: { mode: "include", values: ["192.0.2.30"] } } });
+      expect(exactGap.seen).toEqual([2, 1]);
+      expect(exactGap.body.total_scope).toBe("loaded_slice");
+      expect(exactGap.body.sessions.map((s) => [s.ip, s.req_count, s.session_start])).toEqual([
+        ["192.0.2.30", 2, new Date(base + 2 * hour).toISOString()],
+      ]);
+
+      const flagged = await runChunked({ limit: 2, page: 1, sort_by: "session_start", sort_dir: "desc", flagged_only: true });
+      expect(flagged.seen).toEqual([2, 1]);
+      expect(flagged.body.total_scope).toBe("loaded_slice");
+      expect(flagged.body.sessions.map((s) => s.ip)).toEqual(["192.0.2.41", "192.0.2.11"]);
+
+      const byReqCount = await runChunked({ limit: 2, page: 1, sort_by: "req_count", sort_dir: "desc" });
+      expect(byReqCount.extra).toBeUndefined();
+      expect(byReqCount.seen).toEqual([0, 1, 2]);
+      expect(byReqCount.body.total_scope).toBe("full");
+
+      const asc = await runChunked({ limit: 2, page: 1, sort_by: "session_start", sort_dir: "asc" });
+      expect(asc.extra).toBeUndefined();
+      expect(asc.seen).toEqual([0, 1, 2]);
+      expect(asc.body.total_scope).toBe("full");
+
+      const fewerThanLimit = await runChunked({ limit: 100, page: 1, sort_by: "session_start", sort_dir: "desc" });
+      expect(fewerThanLimit.seen).toEqual([2, 1, 0]);
+      expect(fewerThanLimit.body.total_scope).toBe("full");
+      expect(fewerThanLimit.body.total).toBe(8);
+    });
   });
 });

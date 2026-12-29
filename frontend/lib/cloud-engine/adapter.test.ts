@@ -2011,6 +2011,71 @@ describe("adapter.ts domain route dispatching", () => {
         useSessionRoleStore.getState().setRole(prevRole);
       }
     });
+
+    it("stops chunked newest-first /api/sessions early with loaded_slice scope and sets preferWholeUpToBytes", async () => {
+      const chunkStart = Date.parse("2026-11-05T00:00:00Z");
+      const chunkEnd = Date.parse("2026-11-06T00:00:00Z");
+      const chunkSizeMs = 3_600_000;
+      const seenWholeCap: Array<number | undefined> = [];
+      const seenChunks: string[] = [];
+      vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
+        const release = vi.fn();
+        loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
+        seenWholeCap.push(options?.projection?.preferWholeUpToBytes);
+        const fromMs = Date.parse(String(from));
+        const toMs = Date.parse(String(to));
+        if (!options?.fileKeys && !options?.projection?.columns?.includes("ua")) {
+          throw new CloudBudgetError(
+            "over budget",
+            { unit: "bytes", needed: 80 * 1024 * 1024, limit: 64 * 1024 * 1024 },
+            Array.from({ length: 24 }, (_, i) => ({
+              from: new Date(chunkStart + i * chunkSizeMs).toISOString(),
+              to: new Date(chunkStart + (i + 1) * chunkSizeMs).toISOString(),
+              fileKeys: new Set([`f-${i}.parquet`]),
+            })),
+          );
+        }
+        if (options?.fileKeys) seenChunks.push(String(from));
+        return {
+          assertCurrent: () => {},
+          release,
+          getPresentColumns: async () => new Set(["timestamp", "ts_ms", ...SESSIONS_SCAN_COLUMNS]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async (sql: string) => {
+            if (/page_keys/.test(sql)) return [{ i: 0, ua: "curl/8", unique_urls: 1 }];
+            if (fromMs < chunkEnd - 2 * chunkSizeMs) return [];
+            return Array.from({ length: 60 }, (_, i) => ({
+              ip: `192.0.2.${fromMs === chunkEnd - chunkSizeMs ? i : i + 100}`,
+              ja4: "t13d",
+              sid: i + 1,
+              start_t: toMs - (i + 1) * 20_000,
+              end_t: toMs - (i + 1) * 20_000,
+              req_count: 1,
+              streaming_reqs: 0,
+              edge_sid: null,
+              edge_count: 1,
+              shield_count: 0,
+              asn: null,
+              country: "US",
+              reqs_4xx: 0,
+              reqs_5xx: 0,
+              status_known: 1,
+              total_bytes: 128,
+            }));
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      const res = await list();
+      expect(res?.status).toBe(200);
+      const body = await res!.json() as {
+        total_scope: string;
+        sessions: Array<Record<string, unknown>>;
+      };
+      expect(body.total_scope).toBe("loaded_slice");
+      expect(body.sessions).toHaveLength(100);
+      expect(seenChunks).toEqual(["2026-11-05T23:00:00.000Z", "2026-11-05T22:00:00.000Z"]);
+      expect(seenWholeCap.every((cap) => cap === 6 * 1024 * 1024)).toBe(true);
+    });
   });
 
   it("answers a range over budget down to its newest hour with a terminal 413 instead of a retryable failure", async () => {
@@ -4278,16 +4343,23 @@ describe("adapter.ts domain route dispatching", () => {
     const range = { start_time: "2026-11-05T00:00:00Z", end_time: "2026-11-06T00:00:00Z" };
     const listed = SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url" && column !== "tcp_rtt");
     expect(await options("/api/sessions", range))
-      .toEqual({ columns: listed });
+      .toEqual({ columns: listed, preferWholeUpToBytes: 6 * 1024 * 1024 });
     expect(await options("/api/sessions", { ...range, filters: { host: ["example.com"] } }))
       .toEqual({
         columns: [...listed, "host"],
+        preferWholeUpToBytes: 6 * 1024 * 1024,
         filters: [{ field: "host", mode: "include", values: ["example.com"] }],
       });
     expect(await options("/api/sessions", { ...range, sort_by: "unique_urls" }))
-      .toEqual({ columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "tcp_rtt") });
+      .toEqual({
+        columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "tcp_rtt"),
+        preferWholeUpToBytes: 6 * 1024 * 1024,
+      });
     expect(await options("/api/sessions", { ...range, sort_by: "median_rtt_ms" }))
-      .toEqual({ columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url") });
+      .toEqual({
+        columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url"),
+        preferWholeUpToBytes: 6 * 1024 * 1024,
+      });
     expect(await options("/api/sessions", { ...range, filters: [filters] })).toBeUndefined();
   });
 
