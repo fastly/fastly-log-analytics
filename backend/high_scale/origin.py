@@ -50,10 +50,17 @@ from backend.high_scale._common import (
 from backend.high_scale._common import build_published_projection_where as _where
 from backend.high_scale._common import optional_int as _integer
 from backend.high_scale.capture import ALL_CAPTURED, captured_sources, covers
+from backend.high_scale.origin_hourly_rollup import (
+    ORIGIN_HOURLY_V1_DIRTY_TABLE,
+    ORIGIN_HOURLY_V1_MARKER_TABLE,
+    ORIGIN_HOURLY_V1_TABLE,
+)
 from backend.high_scale.sampling import canonical_sample_prob, clickhouse_sample_weight_sql
+from backend.high_scale.value_rollup import split_minute_window
 from backend.repositories.utils.response_cache import (
     ResponseMemo,
     client_cache_token,
+    coalesce,
     register_service_cache_invalidator,
     serialize_filters_for_key,
     service_digest_key,
@@ -74,7 +81,7 @@ from backend.repositories.utils.response_shaping import (
     us_to_ms,
 )
 from backend.utils.bounded_cache import BoundedTTLCache, CacheRegistry
-from backend.utils.date_utils import ensure_utc, safe_iso
+from backend.utils.date_utils import ceil_utc_hour, ensure_utc, floor_utc_hour, safe_iso
 
 _origin_memo = ResponseMemo(ttl=60.0, maxsize=256, prewarmer=False, invalidate_on_ingest=False)
 CacheRegistry.register("high_scale.origin", _origin_memo.cache)
@@ -89,14 +96,28 @@ _legacy_requests_hour_cache: BoundedTTLCache[tuple[str, int, Any, int, str], boo
     maxsize=4096, ttl_seconds=_LEGACY_REQUESTS_HOUR_TTL, name="high_scale.origin.legacy_requests_hours"
 )
 CacheRegistry.register("high_scale.origin.legacy_requests_hours", _legacy_requests_hour_cache)
+_MAX_PINNED_ORIGIN_HOURLY_HOURS = 2500
+_MAX_PINNED_ORIGIN_MINUTE_SPANS = 64
+_ORIGIN_PLAN_MISS: object = object()
+_origin_hourly_plan_cache: BoundedTTLCache[tuple[Any, ...], Any] = BoundedTTLCache(
+    maxsize=256, ttl_seconds=30.0, name="high_scale.origin.hourly_plan"
+)
+CacheRegistry.register("high_scale.origin.hourly_plan", _origin_hourly_plan_cache)
+
+
+@dataclass(frozen=True)
+class _OriginHourlyPlan:
+    clean_pairs: tuple[tuple[int, int], ...]
+    minute_spans: tuple[tuple[int, int], ...]
 
 
 def _invalidate_legacy_precheck_cache(service_id: str) -> int:
     cleared = 0
     if not service_id:
-        cleared = len(_legacy_precheck_cache) + len(_legacy_requests_hour_cache)
+        cleared = len(_legacy_precheck_cache) + len(_legacy_requests_hour_cache) + len(_origin_hourly_plan_cache)
         _legacy_precheck_cache.clear()
         _legacy_requests_hour_cache.clear()
+        _origin_hourly_plan_cache.clear()
         return cleared
     prefix = f"{service_id}:"
     keys = [k for k in _legacy_precheck_cache.keys() if k.startswith(prefix)]
@@ -107,10 +128,182 @@ def _invalidate_legacy_precheck_cache(service_id: str) -> int:
     for hk in hour_keys:
         _legacy_requests_hour_cache.pop(hk, None)
         cleared += 1
+    plan_keys = [k for k in _origin_hourly_plan_cache.keys() if k[0] == service_id]
+    for pk in plan_keys:
+        _origin_hourly_plan_cache.pop(pk, None)
+        cleared += 1
     return cleared
 
 
 register_service_cache_invalidator(_invalidate_legacy_precheck_cache, on_ingest=False)
+
+
+def _origin_hourly_pairs_cond_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
+    tuples_sql = ", ".join(f"({hour_ts}, {gen})" for hour_ts, gen in clean_pairs)
+    return (
+        "(bucket_start, generation) IN ("
+        "SELECT toDateTime(tupleElement(_hp, 1), 'UTC'), toUInt64(tupleElement(_hp, 2)) "
+        f"FROM (SELECT arrayJoin([{tuples_sql}]) AS _hp))"
+    )
+
+
+def _origin_hourly_bounds_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
+    min_ts = clean_pairs[0][0]
+    max_ts = clean_pairs[-1][0] + 3600
+    return f"bucket_start >= toDateTime({min_ts}, 'UTC') AND bucket_start < toDateTime({max_ts}, 'UTC')"
+
+
+def _resolve_origin_hourly_plan(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    gap_spans: tuple[tuple[datetime, datetime], ...] = (),
+) -> _OriginHourlyPlan | None:
+    """Snapshot clean sealed ``origin_hourly_dimensions_v1`` hours and complement minute spans.
+
+    Fails closed to ``None`` (routing all reads to ``origin_minute_dimensions``) when the
+    hourly tables do not exist yet, have no clean sealed hours, or exceed pinned-span caps.
+    """
+    if not is_real_clickhouse_client(client) or start is None or end is None:
+        return None
+    int_start, int_end, _ = split_minute_window(ensure_utc(start), ensure_utc(end))
+    if int_start >= int_end:
+        return None
+    h_start = ceil_utc_hour(int_start)
+    h_end = floor_utc_hour(int_end)
+    if h_start >= h_end:
+        return None
+    gapped_hours: set[int] = set()
+    for g_lo, g_hi in gap_spans:
+        cur = floor_utc_hour(ensure_utc(g_lo))
+        hi = ensure_utc(g_hi)
+        while cur < hi:
+            gapped_hours.add(int(cur.timestamp()))
+            cur += timedelta(hours=1)
+    cache_key = (
+        service_id,
+        client_cache_token(client),
+        "origin_minute_dimensions",
+        normalize_cache_bound(int_start),
+        normalize_cache_bound(int_end),
+        tuple(sorted(gapped_hours)),
+    )
+    cached = _origin_hourly_plan_cache.get(cache_key)
+    if cached is not None:
+        return cached if isinstance(cached, _OriginHourlyPlan) else None
+
+    def _fetch() -> _OriginHourlyPlan | None:
+        inner = _origin_hourly_plan_cache.get(cache_key)
+        if inner is not None:
+            return inner if isinstance(inner, _OriginHourlyPlan) else None
+        sql = (
+            "/* origin:hourly_plan */ "
+            "SELECT toUInt64(toUnixTimestamp(m.bucket_start)) AS hour_ts, m.max_generation "
+            "FROM ("
+            "SELECT bucket_start, max(generation) AS max_generation, argMax(built_at, generation) AS built_at "
+            f"FROM {ORIGIN_HOURLY_V1_MARKER_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+            "GROUP BY bucket_start"
+            ") AS m "
+            "LEFT JOIN ("
+            "SELECT bucket_start, max(dirty_at) AS dirty_at "
+            f"FROM {ORIGIN_HOURLY_V1_DIRTY_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {h_start:DateTime64(3)} AND bucket_start < {h_end:DateTime64(3)} "
+            "GROUP BY bucket_start"
+            ") AS d ON m.bucket_start = d.bucket_start "
+            "WHERE ifNull(d.dirty_at, 0) < m.built_at "
+            "ORDER BY hour_ts"
+        )
+        try:
+            rows = client.execute(sql, {"service_id": service_id, "h_start": h_start, "h_end": h_end})
+        except Exception as exc:
+            if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:
+                raise
+            _origin_hourly_plan_cache[cache_key] = _ORIGIN_PLAN_MISS
+            return None
+        h_start_sec = int(h_start.timestamp())
+        h_end_sec = int(h_end.timestamp())
+        clean_by_hour: dict[int, int] = {}
+        for row in rows or ():
+            if not isinstance(row, Mapping):
+                _origin_hourly_plan_cache[cache_key] = _ORIGIN_PLAN_MISS
+                return None
+            try:
+                raw_ts = row.get("hour_ts")
+                raw_gen = row.get("max_generation")
+                if raw_ts is None or raw_gen is None:
+                    _origin_hourly_plan_cache[cache_key] = _ORIGIN_PLAN_MISS
+                    return None
+                h_ts = int(raw_ts)
+                gen = int(raw_gen)
+            except (TypeError, ValueError):
+                _origin_hourly_plan_cache[cache_key] = _ORIGIN_PLAN_MISS
+                return None
+            if gen <= 0 or h_ts in gapped_hours:
+                continue
+            if h_ts < h_start_sec or h_ts >= h_end_sec or h_ts % 3600 != 0:
+                _origin_hourly_plan_cache[cache_key] = _ORIGIN_PLAN_MISS
+                return None
+            clean_by_hour[h_ts] = max(clean_by_hour.get(h_ts, 0), gen)
+        if not clean_by_hour:
+            _origin_hourly_plan_cache[cache_key] = _ORIGIN_PLAN_MISS
+            return None
+        clean_pairs = tuple(sorted(clean_by_hour.items()))
+        int_start_sec = int(int_start.timestamp())
+        int_end_sec = int(int_end.timestamp())
+        minute_spans: list[tuple[int, int]] = []
+        cursor = int_start_sec
+        for hour_ts, _ in clean_pairs:
+            if cursor < hour_ts:
+                minute_spans.append((cursor, hour_ts))
+            cursor = hour_ts + 3600
+        if cursor < int_end_sec:
+            minute_spans.append((cursor, int_end_sec))
+        if len(clean_pairs) > _MAX_PINNED_ORIGIN_HOURLY_HOURS or len(minute_spans) > _MAX_PINNED_ORIGIN_MINUTE_SPANS:
+            _origin_hourly_plan_cache[cache_key] = _ORIGIN_PLAN_MISS
+            return None
+        plan = _OriginHourlyPlan(clean_pairs=clean_pairs, minute_spans=tuple(minute_spans))
+        _origin_hourly_plan_cache[cache_key] = plan
+        return plan
+
+    fetched, _ = coalesce(f"hs_origin_hourly:{cache_key}", _fetch)
+    return fetched if isinstance(fetched, _OriginHourlyPlan) else None
+
+
+def _origin_dim_union_sql(
+    plan: _OriginHourlyPlan,
+    *,
+    hourly_select: str,
+    minute_select: str,
+    hourly_prewhere: str,
+    minute_where: str,
+    extra_hourly_where: str = "",
+    extra_minute_where: str = "",
+) -> str:
+    h_where = _origin_hourly_pairs_cond_sql(plan.clean_pairs)
+    if extra_hourly_where:
+        h_where = f"{h_where} AND {extra_hourly_where}"
+    hourly_branch = f"SELECT {hourly_select} FROM {ORIGIN_HOURLY_V1_TABLE} PREWHERE {hourly_prewhere} WHERE {h_where}"
+    if not plan.minute_spans:
+        return hourly_branch
+    m_where = f"{minute_where} AND {pk_range_or_expr(plan.minute_spans, column='bucket_start')}"
+    if extra_minute_where:
+        m_where = f"{m_where} AND {extra_minute_where}"
+    minute_branch = f"SELECT {minute_select} FROM origin_minute_dimensions AS src WHERE {m_where}"
+    return f"{hourly_branch} UNION ALL {minute_branch}"
+
+
+def _plan_overlaps_spans(plan: _OriginHourlyPlan, spans: list[tuple[datetime, datetime]]) -> bool:
+    for h_ts, _ in plan.clean_pairs:
+        h_lo = datetime.fromtimestamp(h_ts, tz=UTC)
+        h_hi = h_lo + timedelta(hours=1)
+        for lo, hi in spans:
+            if h_lo < hi and lo < h_hi:
+                return True
+    return False
 
 
 def _watermark_epoch(service: HighScaleService) -> Any:
@@ -659,6 +852,7 @@ def _legacy_windows_cached(
     *,
     include_summary: bool,
     include_dimensions: bool,
+    dim_minute_spans: tuple[tuple[int, int], ...] | None = None,
     trace: HighScaleSections | None = None,
 ) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]]]:
     """Return cached per-table ``[lo, hi)`` UTC spans with ``semantic_version < ORIGIN_SEMANTIC_VERSION``."""
@@ -678,17 +872,17 @@ def _legacy_windows_cached(
     norm_s = normalize_cache_bound(start_time)
     norm_e = normalize_cache_bound(end_time)
     for label, table in requested:
-        key = service_digest_key(
-            service.service_id,
-            {
-                "ep": "hs_origin_legacy_windows",
-                "tbl": table,
-                "cid": cid,
-                "wm_ep": wm_ep,
-                "s": norm_s,
-                "e": norm_e,
-            },
-        )
+        key_payload: dict[str, Any] = {
+            "ep": "hs_origin_legacy_windows",
+            "tbl": table,
+            "cid": cid,
+            "wm_ep": wm_ep,
+            "s": norm_s,
+            "e": norm_e,
+        }
+        if label == "dimensions" and dim_minute_spans is not None:
+            key_payload["ms"] = list(dim_minute_spans)
+        key = service_digest_key(service.service_id, key_payload)
         cached = _legacy_precheck_cache.get(key)
         if cached is not None:
             results[label] = list(cached)
@@ -716,10 +910,11 @@ def _legacy_windows_cached(
                 params["dimension_publication_domain"] = dimension_params["publication_domain"]
             else:
                 params.update(dimension_params)
+            dim_extra = f" AND {pk_range_or_expr(dim_minute_spans, column='bucket_start')}" if dim_minute_spans else ""
             branches.append(
                 "SELECT 'dimensions' AS tbl, toStartOfHour(bucket_start) AS hr, "
                 "min(bucket_start) AS lo, max(bucket_start) AS hi "
-                f"FROM origin_minute_dimensions WHERE {dimension_where} "
+                f"FROM origin_minute_dimensions WHERE {dimension_where}{dim_extra} "
                 "AND semantic_version < {origin_semantic_version:UInt8} GROUP BY hr"
             )
         sql = f"/* origin:legacy_precheck */ {' UNION ALL '.join(branches)}"
@@ -1909,19 +2104,46 @@ def _covered_dimension(rows: list[dict[str, Any]], dimension: str) -> list[dict[
     return rows
 
 
-def _dimension_source(where: str, dimensions: str) -> str:
+def _dimension_source(
+    where: str,
+    dimensions: str,
+    *,
+    hourly_plan: _OriginHourlyPlan | None = None,
+    include_legacy_cols: bool = True,
+) -> str:
     # Older minutes have no sentinel. Fold their rows into one before filtering or applying thresholds.
-    return (
-        "(SELECT bucket_start, if(capture_v1 = 0, '_capture', src.dimension) AS dimension, "
-        "if(capture_v1 = 0, '', src.value) AS value, capture_v1, semantic_version, "
+    legacy_min_col = "semantic_version, " if include_legacy_cols else ""
+    minute_select = (
+        "bucket_start, if(capture_v1 = 0, '_capture', src.dimension) AS dimension, "
+        "if(capture_v1 = 0, '', src.value) AS value, capture_v1, "
+        f"{legacy_min_col}"
         f"{_gated_col_expr('requests', ORIGIN_SEMANTIC_VERSION, alias='requests')}, "
         f"{_gated_col_expr('origin_5xx', ORIGIN_SEMANTIC_VERSION, alias='origin_5xx')}, "
         "if(capture_v1 = 0 OR src.dimension = 'status', CAST([], 'Array(Float64)'), src.latency_sk_v) AS latency_sk_v, "
         "if(capture_v1 = 0 OR src.dimension = 'status', CAST([], 'Array(Float64)'), "
-        f"{_gated_sk_wf_expr('src.latency', ORIGIN_SEMANTIC_VERSION)}) AS latency_sk_wf "
-        f"FROM origin_minute_dimensions AS src WHERE {where} "
-        f"AND (src.dimension IN ({dimensions}, '_capture') OR capture_v1 = 0)) AS origin_minute_dimensions"
+        f"{_gated_sk_wf_expr('src.latency', ORIGIN_SEMANTIC_VERSION)}) AS latency_sk_wf"
     )
+    dim_filter = f"(src.dimension IN ({dimensions}, '_capture') OR src.capture_v1 = 0)"
+    if hourly_plan is None:
+        return (
+            f"(SELECT {minute_select} FROM origin_minute_dimensions AS src "
+            f"WHERE {where} AND {dim_filter}) AS origin_minute_dimensions"
+        )
+    legacy_hr_col = f"toUInt8({ORIGIN_SEMANTIC_VERSION}) AS semantic_version, " if include_legacy_cols else ""
+    hourly_select = (
+        f"bucket_start, dimension, value, capture_v1, {legacy_hr_col}requests, origin_5xx, latency_sk_v, latency_sk_wf"
+    )
+    hourly_prewhere = f"service_id={{service_id:String}} AND {_origin_hourly_bounds_sql(hourly_plan.clean_pairs)}"
+    union_sql = _origin_dim_union_sql(
+        hourly_plan,
+        hourly_select=hourly_select,
+        minute_select=minute_select,
+        hourly_prewhere=hourly_prewhere,
+        minute_where=where,
+        extra_hourly_where=f"dimension IN ({dimensions}, '_capture')",
+        extra_minute_where=dim_filter,
+    )
+    return f"({union_sql}) AS origin_minute_dimensions"
 
 
 def _hybrid_dim_source(
@@ -1930,8 +2152,15 @@ def _hybrid_dim_source(
     facts: FactsScope,
     epoch_pairs: list[tuple[int, int]],
     dimensions: list[str],
+    *,
+    hourly_plan: _OriginHourlyPlan | None = None,
 ) -> str:
-    proj_inner = _dimension_source(_hybrid_proj_where(proj_where, epoch_pairs), dim_placeholders)
+    proj_inner = _dimension_source(
+        _hybrid_proj_where(proj_where, epoch_pairs),
+        dim_placeholders,
+        hourly_plan=hourly_plan,
+        include_legacy_cols=False,
+    )
     proj_leg = (
         "SELECT dimension, value, capture_v1, requests, origin_5xx, "
         f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, latency_sk_wf "
@@ -2002,6 +2231,7 @@ def _dimension_rows(
     extra_params: dict[str, Any] | None = None,
     legacy_event: threading.Event | None = None,
     hybrid: tuple[FactsScope, list[tuple[int, int]]] | None = None,
+    hourly_plan: _OriginHourlyPlan | None = None,
 ) -> list[dict[str, Any]]:
     where, params = _where(service.service_id, "origin_dimensions", start_time, end_time)
     params["dimension"] = dimension
@@ -2016,12 +2246,14 @@ def _dimension_rows(
     if hybrid is not None:
         hybrid_facts, epoch_pairs = hybrid
         params.update(hybrid_facts.params)
-        source = _hybrid_dim_source(where, "{dimension:String}", hybrid_facts, epoch_pairs, [dimension])
+        source = _hybrid_dim_source(
+            where, "{dimension:String}", hybrid_facts, epoch_pairs, [dimension], hourly_plan=hourly_plan
+        )
         legacy_col = ""
         outer_legacy = ""
     else:
         params["origin_semantic_version"] = _ORIGIN_MIN_SUPPORTED_SEMANTIC_VERSION
-        source = _dimension_source(where, "{dimension:String}")
+        source = _dimension_source(where, "{dimension:String}", hourly_plan=hourly_plan)
         legacy_col = "sum(countIf(semantic_version < {origin_semantic_version:UInt8})) OVER () AS legacy_rows, "
         outer_legacy = "legacy_rows, "
     bounds_cte = f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds " if hybrid is not None else ""
@@ -2050,6 +2282,7 @@ def _dimensions_batch_rows(
     legacy_event: threading.Event | None = None,
     hybrid: tuple[FactsScope, list[tuple[int, int]]] | None = None,
     pre_dims_windows: list[tuple[datetime, datetime]] | None = None,
+    hourly_plan: _OriginHourlyPlan | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], list[tuple[datetime, datetime]] | None]:
     if not dimensions:
         return {}, None
@@ -2070,7 +2303,9 @@ def _dimensions_batch_rows(
     if hybrid is not None:
         hybrid_facts, epoch_pairs = hybrid
         params.update(hybrid_facts.params)
-        source = _hybrid_dim_source(where, dim_placeholders, hybrid_facts, epoch_pairs, dimensions)
+        source = _hybrid_dim_source(
+            where, dim_placeholders, hybrid_facts, epoch_pairs, dimensions, hourly_plan=hourly_plan
+        )
         sql = (
             f"/* origin:dimensions_batch */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
             "SELECT dimension, value, "
@@ -2094,7 +2329,12 @@ def _dimensions_batch_rows(
         )
     else:
         skip_legacy = pre_dims_windows is not None and not pre_dims_windows
-        source = _dimension_source(where, dim_placeholders)
+        source = _dimension_source(
+            where,
+            dim_placeholders,
+            hourly_plan=hourly_plan,
+            include_legacy_cols=not skip_legacy,
+        )
         if skip_legacy:
             sql = (
                 "/* origin:dimensions_batch */ "
@@ -2198,6 +2438,7 @@ def _slow_urls(
     *,
     legacy_event: threading.Event | None = None,
     hybrid: tuple[FactsScope, list[tuple[int, int]]] | None = None,
+    hourly_plan: _OriginHourlyPlan | None = None,
 ) -> dict[str, Any]:
     min_requests = int(getattr(req, "slow_urls_min_requests", None) or getattr(req, "min_requests", 10) or 10)
     limit = int(getattr(req, "slow_urls_limit", None) or getattr(req, "limit", 20) or 20)
@@ -2218,6 +2459,7 @@ def _slow_urls(
         extra_params={"min_requests": min_requests},
         legacy_event=legacy_event,
         hybrid=hybrid,
+        hourly_plan=hourly_plan,
     )
     return _shape_slow_urls(rows, approx=_APPROX)
 
@@ -2229,6 +2471,7 @@ def _status_codes(
     *,
     legacy_event: threading.Event | None = None,
     hybrid: tuple[FactsScope, list[tuple[int, int]]] | None = None,
+    hourly_plan: _OriginHourlyPlan | None = None,
 ) -> dict[str, Any]:
     rows = _dimension_rows(
         service,
@@ -2244,6 +2487,7 @@ def _status_codes(
         order_by="requests DESC",
         legacy_event=legacy_event,
         hybrid=hybrid,
+        hourly_plan=hourly_plan,
     )
     return shape_status_code_rows(
         [
@@ -2269,6 +2513,7 @@ def _latency_dimension(
     having: str | None = None,
     legacy_event: threading.Event | None = None,
     hybrid: tuple[FactsScope, list[tuple[int, int]]] | None = None,
+    hourly_plan: _OriginHourlyPlan | None = None,
 ) -> list[dict[str, Any]]:
     return _dimension_rows(
         service,
@@ -2287,6 +2532,7 @@ def _latency_dimension(
         having=having,
         legacy_event=legacy_event,
         hybrid=hybrid,
+        hourly_plan=hourly_plan,
     )
 
 
@@ -2373,6 +2619,7 @@ def origin_aggregates(
             *,
             include_sections: set[str] | None = None,
             dims_prechecked_windows: list[tuple[datetime, datetime]] | None = None,
+            hourly_plan: _OriginHourlyPlan | None = None,
         ) -> tuple[list[tuple[str, Any]], bool, bool, bool]:
             target_sections = sections if include_sections is None else include_sections
 
@@ -2391,6 +2638,7 @@ def origin_aggregates(
                     having=having,
                     legacy_event=dims_legacy_ev,
                     hybrid=hybrid,
+                    hourly_plan=hourly_plan,
                 )
 
             def _build_path_breakdown() -> dict[str, Any]:
@@ -2535,6 +2783,7 @@ def origin_aggregates(
                             legacy_event=dims_legacy_ev,
                             hybrid=hybrid,
                             pre_dims_windows=dims_prechecked_windows,
+                            hourly_plan=hourly_plan,
                         ),
                     )
                 )
@@ -2551,6 +2800,7 @@ def origin_aggregates(
                                     proj_end_time,
                                     legacy_event=dims_legacy_ev,
                                     hybrid=hybrid,
+                                    hourly_plan=hourly_plan,
                                 )
                                 if facts_scope is None
                                 else _facts_slow_urls(service, facts_scope, req)
@@ -2568,6 +2818,7 @@ def origin_aggregates(
                                     proj_end_time,
                                     legacy_event=dims_legacy_ev,
                                     hybrid=hybrid,
+                                    hourly_plan=hourly_plan,
                                 )
                                 if facts_scope is None
                                 else _facts_status_codes(service, facts_scope)
@@ -2702,6 +2953,7 @@ def origin_aggregates(
         dim_mode = "proj"
         pre_sum_windows: list[tuple[datetime, datetime]] = []
         pre_dims_windows: list[tuple[datetime, datetime]] | None = None
+        dim_hourly_plan: _OriginHourlyPlan | None = None
         if (
             facts is None
             and is_real_ch
@@ -2709,20 +2961,51 @@ def origin_aggregates(
             and proj_end_time is not None
             and _valid_utc_range(proj_start_time, proj_end_time) is not None
         ):
-            pre_sum_windows, checked_dims_windows = _legacy_windows_cached(
-                service,
-                proj_start_time,
-                proj_end_time,
-                include_summary=bool(sum_secs_all),
-                include_dimensions=bool(dim_secs_all),
-                trace=trace,
-            )
+            proj_s_dt = range_value(proj_start_time)
+            proj_e_dt = range_value(proj_end_time)
+            need_precheck_dims = bool(dim_secs_all)
+            dim_minute_spans: tuple[tuple[int, int], ...] | None = None
             if dim_secs_all:
-                pre_dims_windows = checked_dims_windows
+                dim_hourly_plan = trace.run(
+                    "hourly_plan",
+                    lambda: _resolve_origin_hourly_plan(service.client, service.service_id, proj_s_dt, proj_e_dt),
+                    source="projection",
+                    activity="overhead",
+                )
+                if dim_hourly_plan is not None:
+                    if not dim_hourly_plan.minute_spans:
+                        pre_dims_windows = []
+                        need_precheck_dims = False
+                    else:
+                        dim_minute_spans = dim_hourly_plan.minute_spans
+            if sum_secs_all or need_precheck_dims:
+                pre_sum_windows, checked_dims_windows = _legacy_windows_cached(
+                    service,
+                    proj_start_time,
+                    proj_end_time,
+                    include_summary=bool(sum_secs_all),
+                    include_dimensions=need_precheck_dims,
+                    dim_minute_spans=dim_minute_spans,
+                    trace=trace,
+                )
+                if need_precheck_dims:
+                    pre_dims_windows = checked_dims_windows
             if sum_secs_all and pre_sum_windows:
                 sum_mode = "full_facts" if _use_full_facts(pre_sum_windows) else "hybrid"
             if dim_secs_all and pre_dims_windows:
                 dim_mode = "full_facts" if _use_full_facts(pre_dims_windows) else "hybrid"
+                if (
+                    dim_mode == "hybrid"
+                    and dim_hourly_plan is not None
+                    and _plan_overlaps_spans(dim_hourly_plan, pre_dims_windows)
+                ):
+                    dim_hourly_plan = _resolve_origin_hourly_plan(
+                        service.client,
+                        service.service_id,
+                        proj_s_dt,
+                        proj_e_dt,
+                        gap_spans=tuple(pre_dims_windows),
+                    )
 
         if facts is None:
             tasks: list[tuple[str, Any]] = []
@@ -2733,6 +3016,7 @@ def origin_aggregates(
                 if not g_secs:
                     return
                 g_summary_only = g_secs <= _SUMMARY_SECTIONS
+                g_hourly_plan = dim_hourly_plan if (g_secs & _DIM_SECTIONS) else None
                 g_src: Literal["fact", "projection", "projected_fact", "mixed", "unknown"]
                 if g_mode == "full_facts":
                     g_facts = _facts_scope(service, start_time, end_time, req.filters, summary_only=g_summary_only)
@@ -2752,7 +3036,13 @@ def origin_aggregates(
                         edges=edges,
                     )
                     g_tasks, g_db, g_fst, g_pst = _build_tasks(
-                        None, _APPROX, None, None, hybrid=(g_hf, g_pairs), include_sections=g_secs
+                        None,
+                        _APPROX,
+                        None,
+                        None,
+                        hybrid=(g_hf, g_pairs),
+                        include_sections=g_secs,
+                        hourly_plan=g_hourly_plan,
                     )
                     g_src, g_fm = "fact", False
                 else:
@@ -2763,6 +3053,7 @@ def origin_aggregates(
                         dims_legacy_event,
                         include_sections=g_secs,
                         dims_prechecked_windows=pre_dims_windows,
+                        hourly_plan=g_hourly_plan,
                     )
                     g_src, g_fm = "projection", False
                 tasks.extend(g_tasks)

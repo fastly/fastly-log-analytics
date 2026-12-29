@@ -2790,6 +2790,33 @@ def test_performance_minute_dimensions_v2_dual_write_delete_and_derived_cleanup(
         client.close()
 
 
+@pytest.mark.no_postgres
+def test_delete_batch_rows_marks_origin_hours_dirty(settings) -> None:
+    bid = "123e4567-e89b-12d3-a456-426614174000"
+    recent_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
+    seen: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        sql = request.url.params.get("query") or query_form(request)["query"][0]
+        if "SELECT DISTINCT service_id" in sql and "origin_minute_dimensions" in sql:
+            seen.append("select_hours")
+            return httpx.Response(200, json={"data": [{"service_id": "svc-1", "hour": recent_hour}]})
+        if "INSERT INTO" in sql and "origin_hourly_dimensions_v1_dirty" in sql:
+            seen.append("mark_dirty")
+            return httpx.Response(200, content=b"")
+        if "DELETE WHERE" in sql:
+            seen.append(f"delete:{sql.split('`')[1]}")
+            return httpx.Response(200, content=b"")
+        return httpx.Response(200, content=b"")
+
+    client = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_handler))
+    try:
+        client.delete_batch_rows("origin_minute_dimensions", bid)
+        assert seen == ["select_hours", "mark_dirty", "delete:origin_minute_dimensions"]
+    finally:
+        client.close()
+
+
 _FENCE_SNAPSHOT_AT = datetime(2026, 12, 14, 10, 0, 0, 250000, tzinfo=UTC)
 _BATCH_A = str(UUID(int=1))
 _BATCH_B = str(UUID(int=2))

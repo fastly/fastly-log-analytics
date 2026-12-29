@@ -504,10 +504,12 @@ def test_origin_mixed_legacy_and_v2_30d_scopes_facts_scan_and_matches_full_v2(tm
         assert f"NOT ({pk_range_or_expr(wins, column='bucket_start')})" in sql
     if real_ch:
         assert not any("origin:legacy_windows" in sql for sql in mixed_client.calls)
-        assert len(pure_client.calls) == 4
+        assert len(pure_client.calls) == 5
+        assert any("origin:hourly_plan" in sql for sql in pure_client.calls)
         assert any("origin:legacy_precheck" in sql for sql in pure_client.calls)
         assert any("origin:summary_ts" in sql for sql in pure_client.calls)
-        assert len(mixed_client.calls) == 4
+        assert len(mixed_client.calls) == 5
+        assert any("origin:hourly_plan" in sql for sql in mixed_client.calls)
         assert any("origin:legacy_precheck" in sql for sql in mixed_client.calls)
         assert not any(
             "origin_minute_" in sql and "request_facts" not in sql and "origin:legacy_precheck" not in sql
