@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Protocol
 from uuid import uuid4
 
@@ -188,21 +189,69 @@ class _SqlClient(Protocol):
 
 
 _ORIGIN_PROJECTION_TABLES = ("origin_minute_summary", "origin_minute_dimensions")
+_PERFORMANCE_BASE_TABLES = ("performance_minute_summary", "performance_scatter_samples")
 _RUM_FACT_TABLES = {"rum_vitals": "rum_vitals_facts", "rum_errors": "rum_error_facts"}
 
 
-def _purge_since(client: _SqlClient, table: str, ts_col: str, service_id: str, since: datetime) -> None:
+def _purge_since(
+    client: _SqlClient,
+    table: str,
+    ts_col: str,
+    service_id: str,
+    since: datetime,
+    *,
+    until: datetime | None = None,
+) -> None:
+    if until is None:
+        client.execute(
+            f"ALTER TABLE `{table}` DELETE WHERE service_id={{service_id:String}} "
+            f"AND {ts_col} >= {{since:DateTime64(3)}} SETTINGS mutations_sync=2",
+            {"service_id": service_id, "since": since},
+        )
+        return
+    if until <= since:
+        raise ValueError("until must be after since")
     client.execute(
         f"ALTER TABLE `{table}` DELETE WHERE service_id={{service_id:String}} "
-        f"AND {ts_col} >= {{since:DateTime64(3)}} SETTINGS mutations_sync=2",
-        {"service_id": service_id, "since": since},
+        f"AND {ts_col} >= {{since:DateTime64(3)}} AND {ts_col} < {{until:DateTime64(3)}} "
+        "SETTINGS mutations_sync=2",
+        {"service_id": service_id, "since": since, "until": until},
     )
+
+
+def _performance_dimension_write_tables() -> tuple[str, ...]:
+    from backend.core.clickhouse.constants import (
+        PERFORMANCE_DIMENSIONS_TABLE,
+        PERFORMANCE_DIMENSIONS_V2_TABLE,
+        perf_dims_v2_dual_write_enabled,
+        perf_dims_v2_read_enabled,
+    )
+    from backend.utils.runtime_modes import perf_dims_v1_write_enabled
+
+    v2_write = perf_dims_v2_dual_write_enabled()
+    if not perf_dims_v1_write_enabled() and v2_write and perf_dims_v2_read_enabled():
+        return (PERFORMANCE_DIMENSIONS_V2_TABLE,)
+    if v2_write:
+        return (PERFORMANCE_DIMENSIONS_TABLE, PERFORMANCE_DIMENSIONS_V2_TABLE)
+    return (PERFORMANCE_DIMENSIONS_TABLE,)
 
 
 def purge_origin_projections(client: _SqlClient, *, service_id: str, since: datetime) -> None:
     """Delete one service's Origin projection rows from ``since`` onward, synchronously."""
     for table in _ORIGIN_PROJECTION_TABLES:
         _purge_since(client, table, "bucket_start", service_id, since)
+
+
+def purge_performance_projections(
+    client: _SqlClient,
+    *,
+    service_id: str,
+    since: datetime,
+    until: datetime | None = None,
+) -> None:
+    """Delete one service's Performance projection rows in ``[since, until)`` (or from ``since`` onward), synchronously."""
+    for table in (*_PERFORMANCE_BASE_TABLES, *_performance_dimension_write_tables()):
+        _purge_since(client, table, "bucket_start", service_id, since, until=until)
 
 
 def purge_rum_facts(client: _SqlClient, *, domain: str, service_id: str, since: datetime) -> None:
@@ -356,15 +405,26 @@ def rebuild_performance_projections_from_fos(
     window: timedelta = timedelta(days=30),
     rebuild_id: str | None = None,
     capacity: RecoveryCapacityMeasurement | None = None,
+    include_all_dimensions: bool = False,
+    emit_weighted: bool = False,
 ) -> RecoveryReport:
     """Populate the Performance waterfall/scatter projections for already-ingested history."""
+    replay_fn = (
+        replay_performance_projections
+        if not include_all_dimensions and not emit_weighted
+        else partial(
+            replay_performance_projections,
+            include_all_dimensions=include_all_dimensions,
+            emit_weighted=emit_weighted,
+        )
+    )
     return _rebuild_request_projections_from_fos(
         catalog,
         archive,
         publication,
         service_id=service_id,
         projection_label="Performance",
-        replay_fn=replay_performance_projections,
+        replay_fn=replay_fn,
         now=now,
         window=window,
         rebuild_id=rebuild_id,
