@@ -1057,3 +1057,30 @@ def test_wave2c_full_chdb_parity_v1_vs_v2_with_typed_keys_stripped(monkeypatch: 
             if "request_insight_hourly_v2" not in sql and "request_aggregates" not in sql:
                 _assert_v2_sql_invariants("evaluator:filtered", sql)
         assert not any(c.get("severity") == "error" for c in v2_filtered["insights"])
+
+
+def test_wave2c_hardcoded_from_sites_rewrite_for_v2() -> None:
+    dets = _all_detections()
+    shield_v1 = sq._detection_sql_for_table(
+        "shield_path_degradation", dets["shield_path_degradation"].sql, REQUEST_FACTS_TABLE
+    )
+    assert shield_v1 == dets["shield_path_degradation"].sql
+    assert "FROM request_facts " in shield_v1
+
+    shield_v2 = sq._detection_sql_for_table(
+        "shield_path_degradation", dets["shield_path_degradation"].sql, REQUEST_FACTS_V2_TABLE
+    )
+    _assert_v2_sql_invariants("detection_sql(shield_path_degradation)", shield_v2)
+    assert "`_cf_edge` = 0" in shield_v2
+    assert "isNotNull(`_cf_ottfb`)" in shield_v2
+    assert "toFloat64(`_cf_ottfb`) AS ottfb" in shield_v2
+
+    shield_rf_v2 = sq._row_filter_for_table(
+        "shield_path_degradation", dets["shield_path_degradation"].row_filter, REQUEST_FACTS_V2_TABLE
+    )
+    _assert_v2_sql_invariants("row_filter(shield_path_degradation)", shield_rf_v2)
+
+    chrome_rf_v2 = sq._row_filter_for_table(
+        "stale_browser_version", dets["stale_browser_version"].row_filter, REQUEST_FACTS_V2_TABLE
+    )
+    _assert_v2_sql_invariants("row_filter(stale_browser_version)", chrome_rf_v2)

@@ -313,7 +313,8 @@ CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair_marker
     batch_id UUID,
     repair_generation UInt64,
     source_checksum String,
-    built_at UInt64 DEFAULT 0
+    built_at UInt64 DEFAULT 0,
+    written_at UInt64 DEFAULT 0
 )
 ENGINE = ReplicatedReplacingMergeTree(repair_generation)
 ('/clickhouse/tables/{shard}/request_insight_hourly_v2_repair_marker', '{replica}')

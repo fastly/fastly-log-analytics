@@ -1646,3 +1646,194 @@ def test_r28_settled_buckets_single_query_and_edge_batching(monkeypatch: pytest.
         assert (follower_snap[0], follower_snap[1]) == (int(b_mid1.timestamp()), int(b_trail.timestamp()))
         assert int(b_lead.timestamp()) not in follower_snap[2]
         assert int(b_trail.timestamp()) not in follower_snap[2]
+
+
+def test_r32_boundary_totals_batches_unsettled_edge_coverage(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b_lead = datetime(2026, 12, 26, 4, 30, tzinfo=UTC)
+    b_mid = datetime(2026, 12, 26, 5, 0, tzinfo=UTC)
+    b_trail = datetime(2026, 12, 26, 5, 30, tzinfo=UTC)
+    lead_start = datetime(2026, 12, 26, 4, 42, 0, tzinfo=UTC)
+    trail_end = datetime(2026, 12, 26, 5, 45, 0, tzinfo=UTC)
+
+    with _isolated_chdb() as (db, _):
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r32-live-lead",
+            [
+                {"ts": b_lead + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "pre"},
+                {"ts": lead_start + timedelta(minutes=3), "client_ip": "198.51.100.2", "ja4": "lead_cont"},
+                {"ts": lead_start + timedelta(minutes=5), "client_ip": "198.51.100.3", "ja4": "lead_only"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r32-mid",
+            [
+                {"ts": b_mid + timedelta(minutes=5), "client_ip": "198.51.100.2", "ja4": "lead_cont"},
+                {"ts": b_mid + timedelta(minutes=20), "client_ip": "198.51.100.4", "ja4": "trail_cont"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r32-live-trail",
+            [
+                {"ts": b_trail + timedelta(minutes=5), "client_ip": "198.51.100.4", "ja4": "trail_cont"},
+                {"ts": b_trail + timedelta(minutes=8), "client_ip": "198.51.100.5", "ja4": "trail_only"},
+                {"ts": b_trail + timedelta(minutes=25), "client_ip": "198.51.100.6", "ja4": "post"},
+            ],
+        )
+        svc, client = _make_service(db)
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b_mid, now=now).status
+            == "compacted"
+        )
+        m_mid = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_mid)
+        assert m_mid is not None
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        _clear_caches()
+        expected = int(
+            sessions.sessions_endpoint(
+                svc,
+                SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50),
+                lead_start.isoformat(),
+                trail_end.isoformat(),
+            )["total"]
+        )
+
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        slots = (
+            sessions._SessionSlot(lead_start, b_mid, "raw"),
+            sessions._SessionSlot(b_mid, b_trail, "settled", generation=m_mid.generation),
+            sessions._SessionSlot(b_trail, trail_end, "raw"),
+        )
+        _clear_caches()
+        client.calls.clear()
+        got_cold = sessions._compute_boundary_total_sessions(
+            svc, slots, {}, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert got_cold == expected
+        cov_calls_cold = [q for q in client.calls if "/* sessions:rollup_coverage */" in q]
+        assert len(cov_calls_cold) == 1
+
+        # Second call reuses the populated visibility + coverage caches (0 coverage queries).
+        client.calls.clear()
+        got_warm = sessions._compute_boundary_total_sessions(
+            svc, slots, {}, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert got_warm == expected
+        assert not [q for q in client.calls if "/* sessions:rollup_coverage */" in q]
+
+
+def test_r32_suffix_page_fetches_ja4_dict_once_across_expansion(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = datetime(2026, 12, 26, 0, 0, tzinfo=UTC)
+    slots = tuple(
+        sessions._SessionSlot(
+            base + timedelta(minutes=30 * i),
+            base + timedelta(minutes=30 * (i + 1)),
+            "settled",
+            generation=1,
+        )
+        for i in range(12)
+    )
+    end_dt = slots[-1].end_dt
+    ja4_calls: list[tuple[datetime, datetime]] = []
+
+    def _fake_ja4(_svc: Any, s_dt: datetime, e_dt: datetime) -> tuple[list[str] | None, bool]:
+        ja4_calls.append((s_dt, e_dt))
+        return ["j1"], False
+
+    keyed_prefetched: list[tuple[list[str] | None, bool] | None] = []
+
+    def _fake_keyed(
+        _svc: Any,
+        _sources: Any,
+        _params: dict[str, Any],
+        *,
+        prefetched_ja4: tuple[list[str] | None, bool] | None = None,
+        **_kwargs: Any,
+    ) -> list[dict[str, Any]]:
+        keyed_prefetched.append(prefetched_ja4)
+        # Return too few rows on the first call so _try_suffix_sessions_page expands cut_idx.
+        if len(keyed_prefetched) == 1:
+            return [{"ip": "198.51.100.1", "ja4": "j1", "session_start": end_dt - timedelta(minutes=5)}]
+        return [
+            {
+                "ip": f"198.51.100.{i}",
+                "ja4": "j1",
+                "session_start": end_dt - timedelta(minutes=1),
+            }
+            for i in range(1, 3)
+        ]
+
+    monkeypatch.setattr(sessions, "_fetch_rollup_ja4_literals", _fake_ja4)
+    monkeypatch.setattr(sessions, "_keyed_sessions_page", _fake_keyed)
+    monkeypatch.setattr(
+        sessions,
+        "_sources_for_slots",
+        lambda *_a, **_k: (
+            sessions._SessionPageSources(
+                table="request_facts_v2",
+                arms=(),
+                settled_rollup_filter_sql="1=1",
+            ),
+            {},
+        ),
+    )
+    monkeypatch.setattr(sessions, "_compute_boundary_total_sessions", lambda *_a, **_k: 2)
+    res = sessions._try_suffix_sessions_page(
+        object(),  # type: ignore[arg-type]
+        slots,
+        {},
+        table="request_facts_v2",
+        req_ts_sql="event_timestamp",
+        is_real_ch=True,
+        params={"service_id": _SERVICE_ID},
+        offset=0,
+        limit=2,
+        sort_by="session_start",
+        sort_dir="desc",
+        end_dt=end_dt,
+        rollup_outer_select="",
+        use_rollup_ja4=True,
+        ja4_start_dt=base,
+    )
+    assert res is not None and res[1] == 2
+    assert len(keyed_prefetched) >= 2
+    assert ja4_calls == [(base, end_dt)]
+    assert keyed_prefetched == [(["j1"], False)] * len(keyed_prefetched)
+
+    # Even when _fetch_rollup_ja4_literals returns (None, True) (uncached), it runs only once.
+    ja4_calls.clear()
+    keyed_prefetched.clear()
+    monkeypatch.setattr(
+        sessions, "_fetch_rollup_ja4_literals", lambda _s, s_dt, e_dt: ja4_calls.append((s_dt, e_dt)) or (None, True)
+    )
+    res_none = sessions._try_suffix_sessions_page(
+        object(),  # type: ignore[arg-type]
+        slots,
+        {},
+        table="request_facts_v2",
+        req_ts_sql="event_timestamp",
+        is_real_ch=True,
+        params={"service_id": _SERVICE_ID},
+        offset=0,
+        limit=2,
+        sort_by="session_start",
+        sort_dir="desc",
+        end_dt=end_dt,
+        rollup_outer_select="",
+        use_rollup_ja4=True,
+        ja4_start_dt=base,
+    )
+    assert res_none is not None and len(keyed_prefetched) >= 2
+    assert ja4_calls == [(base, end_dt)]
+    assert keyed_prefetched == [(None, True)] * len(keyed_prefetched)

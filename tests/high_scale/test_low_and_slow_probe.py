@@ -556,3 +556,118 @@ def test_rollup_base_sql_and_evaluator_cache_gate_url_is_probe(monkeypatch: pyte
         assert not evaluator._has_url_is_probe(fake_real, table=REQUEST_FACTS_V2_TABLE)
     finally:
         evaluator._URL_IS_PROBE_READY_CACHE.clear()
+
+
+def test_new_probe_urls_prior_sql_gates_url_is_probe_and_evaluator_passes_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 12, 27, 14, 0, tzinfo=UTC)
+    window_start = now - timedelta(hours=1)
+    baseline_start = window_start - timedelta(hours=4)
+    cand_sql = "('/ADMIN/1', '/config/recurring', '/.env')"
+
+    v1_sql = sq.new_probe_urls_prior_sql(cand_sql, table=REQUEST_FACTS_TABLE, has_url_is_probe=True)
+    assert "url_is_probe" not in v1_sql
+
+    v2_off = sq.new_probe_urls_prior_sql(cand_sql, table=REQUEST_FACTS_V2_TABLE, has_url_is_probe=False)
+    assert "url_is_probe" not in v2_off
+
+    v2_on = sq.new_probe_urls_prior_sql(cand_sql, table=REQUEST_FACTS_V2_TABLE, has_url_is_probe=True)
+    assert " AND url_is_probe = 1 AND url IN " in v2_on
+
+    params = {
+        "service_id": _SVC,
+        "baseline_start": baseline_start,
+        "window_start": window_start,
+        "window_end": now,
+    }
+    with _isolated_chdb() as db:
+        _insert_publications(db, now.strftime("%Y-%m-%d %H:%M:%S.000"))
+        _insert_v2_rows(
+            db,
+            [
+                {
+                    "ts": (window_start - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S.000"),
+                    "batch_id": _B_VIS,
+                    "client_ip": "198.51.100.5",
+                    "url": "/config/recurring",
+                    "status": 200,
+                },
+                {
+                    "ts": (window_start - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S.000"),
+                    "batch_id": _B_VIS,
+                    "client_ip": "198.51.100.6",
+                    "url": "/ADMIN/1",
+                    "status": 404,
+                },
+                {
+                    "ts": (window_start - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S.000"),
+                    "batch_id": _B_HIDDEN,
+                    "client_ip": "198.51.100.7",
+                    "url": "/.env",
+                    "status": 403,
+                },
+                {
+                    "ts": (window_start - timedelta(minutes=30)).strftime("%Y-%m-%d %H:%M:%S.000"),
+                    "batch_id": _B_VIS,
+                    "client_ip": "198.51.100.8",
+                    "url": "/clean/path",
+                    "status": 200,
+                },
+            ],
+        )
+        client = _ChdbClient(db)
+        raw_old = client.execute(v2_off, params)
+        raw_new = client.execute(v2_on, params)
+        assert _norm_rows(raw_new) == _norm_rows(raw_old)
+        assert {r["url"] for r in raw_new} == {"/ADMIN/1", "/config/recurring"}
+
+    from types import SimpleNamespace
+
+    from backend.high_scale.capture import insight_capture_mask
+    from backend.high_scale.insights import evaluator
+
+    fields = frozenset({"timestamp", "url", "status"})
+    mask = insight_capture_mask(fields)
+    captured: list[str] = []
+
+    class _FakeEvalClient:
+        def execute(self, sql: str, _params: Any = None, **_kwargs: Any) -> list[dict[str, Any]]:
+            captured.append(sql)
+            if "/* insight:history */" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=1),
+                        "window_total": 100,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": 0xFFFFFFFF,
+                        "window_captured": 0xFFFFFFFF,
+                        "insight_mask": mask,
+                        "window_mask": mask,
+                        "hours": [],
+                        "hour_rows": [],
+                        "hour_checksums": [],
+                    }
+                ]
+            if "/* insight:new_probe_urls_window */" in sql:
+                return [{"url": "/.env"}]
+            if "/* insight:new_probe_urls_prior */" in sql:
+                return [{"url": "/.env"}]
+            return []
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    monkeypatch.setattr(evaluator, "is_real_clickhouse_client", lambda _c: True)
+    monkeypatch.setattr(evaluator, "_has_url_is_probe", lambda _c, *, table: table == REQUEST_FACTS_V2_TABLE)
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: list(fields))
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    svc = SimpleNamespace(
+        service_id=f"{_SVC}-eval-probe-prior",
+        client=_FakeEvalClient(),
+        cursor_secret=b"hs-r32-secret-32-bytes-long!!",
+        request_watermark=lambda: now,
+    )
+    evaluator._evaluate(svc, 4.0, 1.0, None, now.isoformat(), False, "", {}, fields)  # type: ignore[arg-type]
+    prior_sqls = [q for q in captured if "/* insight:new_probe_urls_prior */" in q]
+    assert prior_sqls and all(" AND url_is_probe = 1 AND url IN " in q for q in prior_sqls)

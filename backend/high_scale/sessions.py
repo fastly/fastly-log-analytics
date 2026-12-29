@@ -350,6 +350,21 @@ def _subtract_30m_buckets(
 _SettledSnapshot = tuple[int, int, Mapping[int, SettledSessionBucketMarker]]
 
 
+_SESSION_WEIGHT_W_COND = "(w_b_reqs > 0 OR w_b_reqs < 0 OR NOT isFinite(w_b_reqs))"
+_SESSION_WEIGHT_U_COND = "((w_b_reqs = 0 AND b_reqs > 0) OR w_b_reqs < 0 OR NOT isFinite(w_b_reqs))"
+
+
+def _session_rollup_weight_mode(cov: Mapping[str, Any]) -> str:
+    if "s_w_rows" in cov and "s_u_rows" in cov:
+        has_w = int(cov.get("s_w_rows") or 0) > 0
+        has_u = int(cov.get("s_u_rows") or 0) > 0
+        if has_w and not has_u:
+            return "weighted"
+        if has_u and not has_w:
+            return "unweighted"
+    return "mixed"
+
+
 def _fetch_session_rollup_coverage(
     service: HighScaleService,
     int_start: datetime,
@@ -464,8 +479,8 @@ def _fetch_session_rollup_coverage(
                 if settled_pairs
                 else "AND gap_bucket >= {sgb_start:DateTime64(3)}\n                  AND gap_bucket < {sgb_end:DateTime64(3)}"
             )
-            w_cond = "(w_b_reqs > 0 OR w_b_reqs < 0 OR NOT isFinite(w_b_reqs))"
-            u_cond = "((w_b_reqs = 0 AND b_reqs > 0) OR w_b_reqs < 0 OR NOT isFinite(w_b_reqs))"
+            w_cond = _SESSION_WEIGHT_W_COND
+            u_cond = _SESSION_WEIGHT_U_COND
             if include_visibility:
                 sess_vis_pred = f"publication_state='visible' AND {sess_fence}"
                 sess_branches.append(f"""SELECT
@@ -601,17 +616,7 @@ def _fetch_session_rollup_coverage(
                 uncovered_buckets=uncovered_buckets,
                 short_buckets=short_buckets,
             )
-        if "s_w_rows" in cov and "s_u_rows" in cov:
-            has_w = int(cov.get("s_w_rows") or 0) > 0
-            has_u = int(cov.get("s_u_rows") or 0) > 0
-            if has_w and not has_u:
-                weight_mode = "weighted"
-            elif has_u and not has_w:
-                weight_mode = "unweighted"
-            else:
-                weight_mode = "mixed"
-        else:
-            weight_mode = "mixed"
+        weight_mode = _session_rollup_weight_mode(cov)
         if include_settled:
             active_settled = tuple((b, m.generation) for b, m in nonzero_settled)
             value: Any = (gap_buckets, gap_spans, active_settled, unsettled_spans)
@@ -1860,6 +1865,145 @@ def _fetch_rollup_ja4_literals(
     return values, seen_ipv6_true
 
 
+def _fetch_live_session_edge_coverage(
+    service: HighScaleService,
+    bucket_starts: list[datetime],
+) -> dict[int, bool]:
+    """Return ``{bucket_epoch_s: covered_gap_free}`` for unsettled 30m edge buckets in at most one query."""
+    deduped = sorted({int(ensure_utc(dt).timestamp()): ensure_utc(dt) for dt in bucket_starts}.items())
+    results: dict[int, bool] = {}
+    uncached: list[tuple[int, datetime, tuple[Any, ...], tuple[Any, ...], bool | None]] = []
+    token = client_cache_token(service.client)
+    wm = _watermark_cache_key(service)
+    for b_s, b_start in deduped:
+        b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+        vis_key = (
+            service.service_id,
+            token,
+            normalize_cache_bound(b_start),
+            normalize_cache_bound(b_end),
+        )
+        cov_key = (*vis_key, wm)
+        cached_vis = _session_rollup_visibility_cache.get(vis_key)
+        if cached_vis is False:
+            _log_session_rollup(service.service_id, "unfenced_cached", b_start, b_end)
+            results[b_s] = False
+            continue
+        if cached_vis is True:
+            cached_cov = _session_rollup_coverage_cache.get(cov_key)
+            if cached_cov is _COV_MISS:
+                results[b_s] = False
+                continue
+            if cached_cov is not None:
+                results[b_s] = not cached_cov[0][0]
+                continue
+        uncached.append((b_s, b_start, vis_key, cov_key, cached_vis))
+
+    if not uncached:
+        return results
+    if len(uncached) == 1:
+        b_s, b_start, _vis_key, _cov_key, _cached_vis = uncached[0]
+        live_cov = _fetch_session_rollup_coverage(
+            service, b_start, b_start + timedelta(seconds=_GAP_BUCKET_SECONDS), include_settled=False
+        )
+        results[b_s] = live_cov is not None and not live_cov[0]
+        return results
+
+    include_vis = any(cached_vis is None for *_rest, cached_vis in uncached)
+    spans = [(b_s, b_s + _GAP_BUCKET_SECONDS) for b_s, *_rest in uncached]
+    sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
+    agg_table = request_aggregates_read_table()
+    agg_fence = visible_publication_fence_sql("request_aggregate")
+    sess_time_pred = pk_range_or_expr(spans, column="gap_bucket")
+    agg_time_pred = pk_range_or_expr(spans, column="bucket_start")
+    if include_vis:
+        sess_vis_pred = f"publication_state='visible' AND {sess_fence}"
+        sess_branch = (
+            "SELECT toDateTime(gap_bucket, 'UTC') AS gap_bucket, "
+            f"toUInt8(countIf({sess_vis_pred}) > 0) AS has_sess, "
+            "toUInt8(0) AS has_agg, "
+            f"toUInt64(sumIf(b_reqs, {sess_vis_pred})) AS sess_reqs, "
+            "toUInt64(0) AS agg_reqs, "
+            f"toUInt64(countIf({_SESSION_WEIGHT_W_COND} AND {sess_vis_pred})) AS w_rows, "
+            f"toUInt64(countIf({_SESSION_WEIGHT_U_COND} AND {sess_vis_pred})) AS u_rows, "
+            f"toUInt64(countIf(NOT ({sess_vis_pred}))) AS unfenced_rows "
+            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+            f"WHERE service_id={{service_id:String}} AND {sess_time_pred} "
+            "GROUP BY gap_bucket"
+        )
+        zero_unfenced = ", toUInt64(0) AS unfenced_rows"
+        sel_unfenced = ", sum(unfenced_rows) AS s_unfenced"
+    else:
+        sess_branch = (
+            "SELECT toDateTime(gap_bucket, 'UTC') AS gap_bucket, "
+            "toUInt8(1) AS has_sess, "
+            "toUInt8(0) AS has_agg, "
+            "toUInt64(sum(b_reqs)) AS sess_reqs, "
+            "toUInt64(0) AS agg_reqs, "
+            f"toUInt64(countIf({_SESSION_WEIGHT_W_COND})) AS w_rows, "
+            f"toUInt64(countIf({_SESSION_WEIGHT_U_COND})) AS u_rows "
+            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+            f"WHERE service_id={{service_id:String}} AND publication_state='visible' AND {sess_fence} "
+            f"AND {sess_time_pred} "
+            "GROUP BY gap_bucket"
+        )
+        zero_unfenced = ""
+        sel_unfenced = ""
+    agg_branch = (
+        "SELECT toStartOfInterval(toDateTime(bucket_start, 'UTC'), INTERVAL 1800 SECOND) AS gap_bucket, "
+        "toUInt8(0) AS has_sess, "
+        "toUInt8(1) AS has_agg, "
+        "toUInt64(0) AS sess_reqs, "
+        "toUInt64(sum(request_count)) AS agg_reqs, "
+        f"toUInt64(0) AS w_rows, toUInt64(0) AS u_rows{zero_unfenced} "
+        f"FROM {agg_table} "
+        f"WHERE service_id={{service_id:String}} AND {agg_fence} AND {agg_time_pred} "
+        "AND dimension = 'status' "
+        "GROUP BY gap_bucket"
+    )
+    cov_sql = (
+        "/* sessions:rollup_coverage */ "
+        "SELECT toUInt32(toUnixTimestamp(gap_bucket)) AS bucket_epoch, "
+        "max(has_sess) AS has_sess, max(has_agg) AS has_agg, "
+        "sum(sess_reqs) AS m_sess_reqs, sum(agg_reqs) AS m_agg_reqs, "
+        f"sum(w_rows) AS s_w_rows, sum(u_rows) AS s_u_rows{sel_unfenced} "
+        f"FROM ({sess_branch} UNION ALL {agg_branch}) "
+        "GROUP BY gap_bucket"
+    )
+    rows = service.client.execute(cov_sql, {"service_id": service.service_id}) or []
+    by_epoch = {int(r.get("bucket_epoch") or 0): r for r in rows}
+    for b_s, b_start, vis_key, cov_key, cached_vis in uncached:
+        b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+        row = by_epoch.get(b_s, {})
+        bucket_check_vis = cached_vis is None
+        s_unfenced = int(row.get("s_unfenced") or 0) if bucket_check_vis else 0
+        has_sess = int(row.get("has_sess") or 0)
+        has_agg = int(row.get("has_agg") or 0)
+        sess_reqs = int(row.get("m_sess_reqs") or 0)
+        agg_reqs = int(row.get("m_agg_reqs") or 0)
+        covered_ok = has_sess == 1 and sess_reqs > 0 and has_agg == 1 and sess_reqs == agg_reqs
+        if bucket_check_vis:
+            if s_unfenced == 0:
+                _session_rollup_visibility_cache[vis_key] = True
+            else:
+                _session_rollup_coverage_cache.pop(cov_key, None)
+                if not covered_ok and sess_reqs <= 0:
+                    _session_rollup_visibility_cache[vis_key] = False
+                    _log_session_rollup(service.service_id, "unfenced_rows", b_start, b_end, s_unfenced=s_unfenced)
+                    results[b_s] = False
+                    continue
+                _session_rollup_visibility_cache.pop(vis_key, None)
+        if covered_ok:
+            if s_unfenced == 0:
+                _session_rollup_coverage_cache[cov_key] = (((), ()), _session_rollup_weight_mode(row))
+            results[b_s] = True
+        else:
+            if s_unfenced == 0:
+                _session_rollup_coverage_cache[cov_key] = _COV_MISS
+            results[b_s] = False
+    return results
+
+
 def _keyed_sessions_page(
     service: HighScaleService,
     sources: _SessionPageSources,
@@ -1873,6 +2017,7 @@ def _keyed_sessions_page(
     ja4_start_dt: datetime | None = None,
     ja4_end_dt: datetime | None = None,
     use_rollup_ja4: bool = False,
+    prefetched_ja4: tuple[list[str] | None, bool] | None = None,
     include_total_window: bool = True,
     end_ceil_s: int | None = None,
 ) -> list[Any] | None:
@@ -1888,7 +2033,10 @@ def _keyed_sessions_page(
     # prevents LIMIT 65536 from missing IPv6 rows sorted after ::ffff: IPv4-mapped addresses.
     ja4_literals: list[str] | None = None
     rollup_has_ipv6 = False
-    if use_rollup_ja4 and ja4_start_dt is not None and ja4_end_dt is not None:
+    if use_rollup_ja4 and prefetched_ja4 is not None:
+        ja4_literals = list(prefetched_ja4[0]) if prefetched_ja4[0] is not None else None
+        rollup_has_ipv6 = bool(prefetched_ja4[1])
+    elif use_rollup_ja4 and ja4_start_dt is not None and ja4_end_dt is not None:
         ja4_literals, rollup_has_ipv6 = _fetch_rollup_ja4_literals(service, ja4_start_dt, ja4_end_dt)
     ip_form = _session_ip_form_cache.get(form_key)
     if rollup_has_ipv6 and ip_form != ipv6_form:
@@ -2959,6 +3107,7 @@ def _compute_boundary_total_sessions(
             )
         )
 
+    unsettled_edges: list[tuple[int, str, int, int]] = []
     for idx, side, bucket_s, bound_ms in edge_infos:
         marker = edge_markers.get(bucket_s)
         if marker is not None and marker.generation > 0:
@@ -2972,15 +3121,19 @@ def _compute_boundary_total_sessions(
                 f"b_max_ms >= toInt64({bound_ms})" if side == "leading" else f"b_min_ms < toInt64({bound_ms})"
             )
             continue
-        b_start = datetime.fromtimestamp(bucket_s, tz=UTC)
-        b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
-        live_cov = _fetch_session_rollup_coverage(service, b_start, b_end, include_settled=False)
-        if live_cov is not None and not live_cov[0]:
-            resolved_kinds[idx] = "live"
-            bucket_epochs[idx] = bucket_s
-            edge_clip_preds[idx] = (
-                f"b_max_ms >= toInt64({bound_ms})" if side == "leading" else f"b_min_ms < toInt64({bound_ms})"
-            )
+        unsettled_edges.append((idx, side, bucket_s, bound_ms))
+
+    if unsettled_edges:
+        live_edge_cov = _fetch_live_session_edge_coverage(
+            service, [datetime.fromtimestamp(bucket_s, tz=UTC) for _idx, _side, bucket_s, _bound_ms in unsettled_edges]
+        )
+        for idx, side, bucket_s, bound_ms in unsettled_edges:
+            if live_edge_cov.get(bucket_s):
+                resolved_kinds[idx] = "live"
+                bucket_epochs[idx] = bucket_s
+                edge_clip_preds[idx] = (
+                    f"b_max_ms >= toInt64({bound_ms})" if side == "leading" else f"b_min_ms < toInt64({bound_ms})"
+                )
 
     if empty_edge_idxs:
         need_rows_set -= empty_edge_idxs
@@ -3401,6 +3554,7 @@ def _try_suffix_sessions_page(
     rollup_outer_select: str,
     use_rollup_ja4: bool,
     settled_snapshot: _SettledSnapshot | None = None,
+    ja4_start_dt: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], int] | None:
     need = offset + limit
     if need <= 0:
@@ -3426,6 +3580,9 @@ def _try_suffix_sessions_page(
     if cut_idx == 0:
         return None
 
+    ja4_window_start = slots[0].start_dt if ja4_start_dt is None else ja4_start_dt
+    prefetched_ja4: tuple[list[str] | None, bool] | None = None
+
     while cut_idx > 0:
         tail_slots = slots[cut_idx:]
         tail_start = tail_slots[0].start_dt
@@ -3441,6 +3598,8 @@ def _try_suffix_sessions_page(
             can_keyed = is_real_ch and tail_sources.has_rollup
             raw_tail: list[Any] | None = None
             if can_keyed:
+                if use_rollup_ja4 and prefetched_ja4 is None:
+                    prefetched_ja4 = _fetch_rollup_ja4_literals(service, ja4_window_start, end_dt)
                 raw_tail = _keyed_sessions_page(
                     service,
                     tail_sources,
@@ -3451,9 +3610,10 @@ def _try_suffix_sessions_page(
                     sort_by=sort_by,
                     sort_dir=sort_dir,
                     flag_ja4=False,
-                    ja4_start_dt=tail_start,
+                    ja4_start_dt=ja4_window_start,
                     ja4_end_dt=end_dt,
                     use_rollup_ja4=use_rollup_ja4,
+                    prefetched_ja4=prefetched_ja4,
                     include_total_window=False,
                 )
             if raw_tail is None:
@@ -3836,6 +3996,7 @@ def sessions_endpoint(
                             rollup_outer_select=rollup_outer_select_no_total,
                             use_rollup_ja4=not filter_clauses,
                             settled_snapshot=settled_snapshot,
+                            ja4_start_dt=start_dt,
                         )
                         if suffix_res is not None:
                             used_session_rollup = True
