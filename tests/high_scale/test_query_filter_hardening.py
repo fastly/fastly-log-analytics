@@ -927,11 +927,16 @@ def test_console_star_projects_recovered_request_timestamp() -> None:
         "WITH q AS (SELECT timestamp, url FROM logs) SELECT q.timestamp, q.url FROM q ORDER BY q.timestamp",
     ],
 )
-def test_console_precise_request_time_scope_executes_in_clickhouse(tmp_path, sql) -> None:
+def test_console_precise_request_time_scope_executes_in_clickhouse(sql) -> None:
+    from uuid import uuid4
+
     from chdb import session as chdb
 
-    db = chdb.Session(str(tmp_path))
+    db = chdb.Session()
+    db_name = f"qfh_{uuid4().hex[:12]}"
     try:
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
         db.query(
             "CREATE TABLE request_facts (service_id String, event_timestamp DateTime64(3, 'UTC'), "
             "custom_fields Map(String, String), url String, batch_id UUID, publication_state String) "
@@ -983,6 +988,7 @@ def test_console_precise_request_time_scope_executes_in_clickhouse(tmp_path, sql
         )
         assert result["data"] == []
     finally:
+        db.query(f"DROP DATABASE IF EXISTS {db_name}")
         db.close()
 
 
