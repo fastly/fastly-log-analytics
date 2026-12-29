@@ -708,3 +708,307 @@ def test_r14_list_candidate_buckets_uses_chunked_point_lookups() -> None:
             # 2 days - 4 recent = 92 slots -> 2 chunks of <= 48 on session_gap_buckets.
             sess_queries = [q for q in client.calls if f"FROM {SESSION_GAP_BUCKETS_TABLE} " in q]
             assert len(sess_queries) == 2
+
+
+def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    base = datetime(2026, 12, 26, 0, 0, tzinfo=UTC)
+
+    # 20 aligned 30m slots:
+    # 0..3 settled (with joins)
+    # 4..14 live (11 live slots; 0..14 gives 3->4 settled->live + 10 live->live)
+    # 15 empty, 16 live (isolated row-only live slot), 17 raw gap, 18 live (live->raw->live), 19 settled
+    # Also test partial raw edges: edge0 before slot 0, edge1 after slot 19.
+    def _slot(i: int) -> datetime:
+        return base + timedelta(minutes=30 * i)
+
+    win_start = _slot(0) - timedelta(minutes=5)
+    win_end = _slot(20) + timedelta(minutes=5)
+    fence_sql = sessions.visible_rollup_publication_fence_sql("session_gap_buckets")
+
+    with _isolated_chdb() as (db, _):
+        # Leading raw edge0 continuing into settled slot 0.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r16-e0",
+            [{"ts": _slot(0) - timedelta(minutes=2), "client_ip": "198.51.100.1", "ja4": "e0s0"}],
+        )
+        # Settled slots 0..3: slot 3 connects to live slot 4 (exact 1800s vs 1801s, plus NULL IP vs '::' IP vs ja4).
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r16-s03",
+            [
+                {"ts": _slot(0) + timedelta(minutes=1), "client_ip": "198.51.100.1", "ja4": "e0s0"},
+                {"ts": _slot(1) + timedelta(minutes=10), "client_ip": "198.51.100.2", "ja4": "s1"},
+                {"ts": _slot(1) + timedelta(minutes=25), "client_ip": "198.51.100.4", "ja4": "s12"},
+                {"ts": _slot(2) + timedelta(minutes=5), "client_ip": "198.51.100.4", "ja4": "s12"},
+                {"ts": _slot(2) + timedelta(minutes=10), "client_ip": "198.51.100.3", "ja4": "s2"},
+                {
+                    "ts": _slot(3) + timedelta(minutes=29, seconds=59, milliseconds=1),
+                    "client_ip": "198.51.100.10",
+                    "ja4": "tie1800",
+                },
+                {
+                    "ts": _slot(3) + timedelta(minutes=29, seconds=58, milliseconds=999),
+                    "client_ip": "198.51.100.11",
+                    "ja4": "tie1801",
+                },
+                {"ts": _slot(3) + timedelta(minutes=20), "client_ip": None, "ja4": ""},
+                {"ts": _slot(3) + timedelta(minutes=21), "client_ip": "::", "ja4": ""},
+            ],
+        )
+        # 11 contiguous live slots 4..14:
+        # - 4 continues tie1800 (1800s) and splits tie1801 (1801s)
+        # - 4 continues NULL IP (has_ip=0, '::', '') AND '::' IP (has_ip=1, '::', ''), keeping them distinct
+        # - 5..14 exercise live->live continuation, exact 1800s/1801s, and a 3-slot live run
+        live_rows: list[dict[str, Any]] = [
+            {
+                "ts": _slot(4) + timedelta(minutes=29, seconds=59, milliseconds=999),
+                "client_ip": "198.51.100.10",
+                "ja4": "tie1800",
+            },
+            {
+                "ts": _slot(4) + timedelta(minutes=29, seconds=59),
+                "client_ip": "198.51.100.11",
+                "ja4": "tie1801",
+            },
+            {"ts": _slot(4) + timedelta(minutes=10), "client_ip": None, "ja4": ""},
+            {"ts": _slot(4) + timedelta(minutes=11), "client_ip": "::", "ja4": ""},
+            {"ts": _slot(4) + timedelta(minutes=12), "client_ip": "::", "ja4": "nonempty"},
+        ]
+        for i in range(4, 15):
+            live_rows.append({"ts": _slot(i) + timedelta(minutes=15), "client_ip": "2001:db8::42", "ja4": "run"})
+            live_rows.append({"ts": _slot(i) + timedelta(minutes=5), "client_ip": f"198.51.100.{50 + i}", "ja4": "u"})
+        # Live->live 1800s vs 1801s tie on slots 8->9.
+        live_rows.extend(
+            [
+                {
+                    "ts": _slot(8) + timedelta(minutes=29, seconds=59, milliseconds=5),
+                    "client_ip": "198.51.100.80",
+                    "ja4": "ltie",
+                },
+                {
+                    "ts": _slot(9) + timedelta(minutes=29, seconds=59, milliseconds=999),
+                    "client_ip": "198.51.100.80",
+                    "ja4": "ltie",
+                },
+                {
+                    "ts": _slot(8) + timedelta(minutes=29, seconds=58, milliseconds=999),
+                    "client_ip": "198.51.100.81",
+                    "ja4": "lsplit",
+                },
+                {
+                    "ts": _slot(9) + timedelta(minutes=29, seconds=59, milliseconds=0),
+                    "client_ip": "198.51.100.81",
+                    "ja4": "lsplit",
+                },
+            ]
+        )
+        # Slot 14 -> slot 15 empty -> slot 16 live: same key in 14 and 16 MUST NOT merge!
+        live_rows.append({"ts": _slot(14) + timedelta(minutes=29), "client_ip": "198.51.100.90", "ja4": "gap"})
+        live_rows.append({"ts": _slot(16) + timedelta(minutes=1), "client_ip": "198.51.100.90", "ja4": "gap"})
+        # Slot 16 live -> slot 17 raw gap -> slot 18 live -> slot 19 settled -> edge1 raw.
+        live_rows.append({"ts": _slot(16) + timedelta(minutes=25), "client_ip": "198.51.100.91", "ja4": "midraw"})
+        live_rows.append({"ts": _slot(18) + timedelta(minutes=5), "client_ip": "198.51.100.91", "ja4": "midraw"})
+        live_rows.append({"ts": _slot(18) + timedelta(minutes=20), "client_ip": "198.51.100.92", "ja4": "l18s19"})
+        _seed_batch(db, _SERVICE_ID, "r16-live", live_rows)
+
+        # Duplicate batch_id row in session_gap_buckets (same visible batch_id) + hidden pending receipt row.
+        dup_bid = publication_batch_uuid(
+            _SERVICE_ID, "session_gap_buckets", "1", build_batch_id_from_manifest_id("r16-dup:session_gap_buckets")
+        )
+        _insert_receipt(db, _SERVICE_ID, "session_gap_buckets", dup_bid, "visible")
+        dup_ts = _slot(6) + timedelta(minutes=10)
+        dup_ms = int(dup_ts.timestamp() * 1000)
+        b6_str = _slot(6).strftime("%Y-%m-%d %H:%M:%S")
+        db.query(
+            "INSERT INTO session_gap_buckets "
+            "(service_id, gap_bucket, has_ip, client_ip, ja4, batch_id, publication_state, b_min_ms, b_max_ms, b_reqs, w_b_reqs) "
+            "VALUES "
+            f"('{_SERVICE_ID}', '{b6_str}', 1, toIPv6('::ffff:198.51.100.56'), 'u', '{dup_bid}', 'visible', {dup_ms}, {dup_ms + 1000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', '{b6_str}', 1, toIPv6('::ffff:198.51.100.56'), 'u', '{dup_bid}', 'visible', {dup_ms - 500}, {dup_ms + 2000}, 1, 1.0)"
+        )
+        pend_bid = publication_batch_uuid(
+            _SERVICE_ID, "session_gap_buckets", "1", build_batch_id_from_manifest_id("r16-pend:session_gap_buckets")
+        )
+        _insert_receipt(db, _SERVICE_ID, "session_gap_buckets", pend_bid, "pending")
+        db.query(
+            "INSERT INTO session_gap_buckets "
+            "(service_id, gap_bucket, has_ip, client_ip, ja4, batch_id, publication_state, b_min_ms, b_max_ms, b_reqs, w_b_reqs) "
+            "VALUES "
+            f"('{_SERVICE_ID}', '{b6_str}', 1, toIPv6('::ffff:198.51.100.250'), 'ghost', '{pend_bid}', 'visible', {dup_ms}, {dup_ms}, 1, 1.0)"
+        )
+        # Slot 17 is a raw gap (emit_session_rollup=False).
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r16-s17-raw",
+            [
+                {"ts": _slot(17) + timedelta(minutes=10), "client_ip": "198.51.100.91", "ja4": "midraw"},
+                {"ts": _slot(17) + timedelta(minutes=15), "client_ip": "198.51.100.93", "ja4": "only17"},
+            ],
+            emit_session_rollup=False,
+        )
+        # Slot 19 settled + edge1 raw continuation.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r16-s19",
+            [
+                {"ts": _slot(19) + timedelta(minutes=1), "client_ip": "198.51.100.92", "ja4": "l18s19"},
+                {"ts": _slot(19) + timedelta(minutes=28), "client_ip": "198.51.100.94", "ja4": "s19e1"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r16-e1",
+            [{"ts": _slot(20) + timedelta(minutes=2), "client_ip": "198.51.100.94", "ja4": "s19e1"}],
+        )
+
+        svc, client = _make_service(db)
+        for slot_i in (0, 1, 2, 3, 19):
+            assert (
+                session_settled_rollup.compact_settled_session_bucket(
+                    client, _SERVICE_ID, _slot(slot_i), now=now
+                ).status
+                == "compacted"
+            )
+
+        joins = session_settled_rollup.read_settled_session_bucket_joins(client, _SERVICE_ID, _slot(0), _slot(20))
+        assert joins is not None
+        cov = sessions._session_rollup_coverage_with_settled(svc, _slot(0), _slot(20))
+        assert cov is not None
+        gap_buckets, _gap_spans, settled_pairs, unsettled_spans = cov
+        slots = sessions._build_session_slots(
+            win_start, win_end, _slot(0), _slot(20), gap_buckets, settled_pairs, unsettled_spans
+        )
+        assert sum(1 for s in slots if s.kind == "live") == 13
+
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        _clear_caches()
+        raw_res = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50),
+            win_start.isoformat(),
+            win_end.isoformat(),
+        )
+        expected_total = raw_res["total"]
+
+        # Verify exactness across analyzer/join_use_nulls matrix AND SQL shape (1 live scan, 1 fence).
+        bt_sql = ""
+        for analyzer in (0, 1):
+            for nulls in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                db.query(f"SET join_use_nulls = {nulls}")
+                client.calls.clear()
+                got = sessions._compute_boundary_total_sessions(
+                    svc,
+                    slots,
+                    joins,
+                    table="request_facts_v2",
+                    req_ts_sql="event_timestamp",
+                    is_real_ch=True,
+                )
+                assert got == expected_total, (analyzer, nulls)
+                bt_calls = [q for q in client.calls if "/* sessions:boundary_totals */" in q]
+                assert len(bt_calls) == 1
+                bt_sql = bt_calls[0]
+                assert bt_sql.count(fence_sql) == 1
+                assert bt_sql.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 1
+                assert len(re.findall(rf"\b{SESSION_GAP_BUCKETS_TABLE}\b", bt_sql)) == 2
+                assert bt_sql.count(f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} ") == 1
+
+        # Verify rewrite_publication_fence expands the single fence to 100 UUIDs (not 2,000+).
+        from backend.core.clickhouse.client import ClickHouseClient, PendingBatchSnapshot
+
+        fake_ch = object.__new__(ClickHouseClient)
+        fake_ch._replicated_profile = lambda: False  # type: ignore[method-assign]
+        fake_ch._publication_table_replicated = lambda: False  # type: ignore[method-assign]
+        pending_ids = tuple(str(uuid4()) for _ in range(100))
+        fake_ch._get_pending_batches = lambda _sid: PendingBatchSnapshot(  # type: ignore[method-assign]
+            taken_at=now,
+            by_domain={"session_gap_buckets": pending_ids},
+        )
+        rewritten = fake_ch.rewrite_publication_fence(bt_sql, {"service_id": _SERVICE_ID}, rewrite_cf=False)
+        assert rewritten.count("toUUID('") == 100
+        assert rewritten.count("toUUID(batch_id)") == 1 + sum(1 for s in slots if s.kind == "raw")
+        assert len(rewritten) < 12_000
+
+        # Verify scattered live slots (alternating settled/live), isolated live slot (no edges),
+        # and missing settled->settled continuation edge (need_rows empty, need_edges non-empty).
+        m1 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, _slot(1))
+        m2 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, _slot(2))
+        m3 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, _slot(3))
+        m19 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, _slot(19))
+        assert m1 and m2 and m3 and m19
+
+        # Isolated live slot flanked by empty slots (need_edges == []).
+        iso_slots = (
+            sessions._SessionSlot(_slot(15), _slot(16), "empty"),
+            sessions._SessionSlot(_slot(16), _slot(17), "live"),
+            sessions._SessionSlot(_slot(19), _slot(20), "empty"),
+        )
+        client.calls.clear()
+        iso_total = sessions._compute_boundary_total_sessions(
+            svc, iso_slots, {}, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert iso_total == 2
+        assert len(client.calls) == 1 and "lagInFrame" not in client.calls[0]
+        assert client.calls[0].count(fence_sql) == 1
+
+        # Scattered live slots between settled buckets: still 1 fence & 1 settled scan.
+        scattered_slots = (
+            sessions._SessionSlot(_slot(3), _slot(4), "settled", generation=m3.generation),
+            sessions._SessionSlot(_slot(4), _slot(5), "live"),
+            sessions._SessionSlot(_slot(18), _slot(19), "live"),
+            sessions._SessionSlot(_slot(19), _slot(20), "settled", generation=m19.generation),
+        )
+        client.calls.clear()
+        scattered_total = sessions._compute_boundary_total_sessions(
+            svc, scattered_slots, joins, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert scattered_total == 11
+        assert len(client.calls) == 1
+        assert client.calls[0].count(fence_sql) == 1
+        assert client.calls[0].count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 1
+        assert client.calls[0].count(f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} ") == 1
+
+        # Missing settled->settled edge while both bucket_rows exist (need_rows == [], need_edges != []).
+        pair_slots = (
+            sessions._SessionSlot(_slot(1), _slot(2), "settled", generation=m1.generation),
+            sessions._SessionSlot(_slot(2), _slot(3), "settled", generation=m2.generation),
+        )
+        partial_joins = {
+            (int(_slot(1).timestamp()), m1.generation, 0): session_settled_rollup.SettledSessionBucketJoin(
+                bucket=int(_slot(1).timestamp()),
+                cur_gen=m1.generation,
+                prev_gen=0,
+                bucket_rows=2,
+                prev_continued_sessions=0,
+                built_at=1,
+            ),
+            (int(_slot(2).timestamp()), m2.generation, 999999): session_settled_rollup.SettledSessionBucketJoin(
+                bucket=int(_slot(2).timestamp()),
+                cur_gen=m2.generation,
+                prev_gen=999999,
+                bucket_rows=2,
+                prev_continued_sessions=0,
+                built_at=1,
+            ),
+        }
+        client.calls.clear()
+        pair_total = sessions._compute_boundary_total_sessions(
+            svc, pair_slots, partial_joins, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+        )
+        assert pair_total == 3
+        assert len(client.calls) == 1
+        assert not re.search(rf"\b{SESSION_GAP_BUCKETS_TABLE}\b", client.calls[0])
+        assert "toInt64(0) - toInt64(countIf(" in client.calls[0]
