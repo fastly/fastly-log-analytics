@@ -3475,6 +3475,125 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
     expect(chunkMismatch?.fetchedRawIntervals).toBeUndefined();
   });
 
+  it("fetchSummaryFirstManifest reuses closed-hour summary prefix on reload and lists live open-hour raw files in one call for <=26h", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const stores = new Map<string, Map<string, Response>>();
+    vi.stubGlobal("caches", {
+      open: async (name: string) => {
+        const entries = stores.get(name) ?? new Map<string, Response>();
+        stores.set(name, entries);
+        return {
+          match: async (url: string) => entries.get(String(url))?.clone(),
+          put: async (url: string, value: Response) => void entries.set(String(url), value.clone()),
+          delete: async (url: string) => entries.delete(String(url)),
+        } as unknown as Cache;
+      },
+      delete: async (name: string) => stores.delete(name),
+    });
+    try {
+      const closedStart = Date.UTC(2026, 10, 5, 0, 5, 0);
+      const closedEnd = Date.UTC(2026, 10, 6, 0, 0, 0);
+      const coldEnd = Date.UTC(2026, 10, 6, 0, 5, 0);
+      vi.setSystemTime(coldEnd);
+      const closedBundle: ManifestFile = {
+        key: "processed/summary_bundle/request/hour_bundle=23.parquet",
+        start: new Date(closedEnd - HOUR).toISOString(),
+        end: new Date(closedEnd).toISOString(),
+        size: 1024,
+        rows: 10,
+        kind: "hour",
+      };
+      const liveOpenFile: ManifestFile = {
+        key: "processed/request/year=2026/month=11/day=06/hour=00/window=live-n2.parquet",
+        start: new Date(closedEnd + 60_000).toISOString(),
+        end: new Date(closedEnd + 7 * 60_000).toISOString(),
+        size: 512,
+        rows: 2,
+      };
+      const calls: URLSearchParams[] = [];
+      let gen = 100;
+      const fetchJson = Object.assign(
+        vi.fn(async (url: string) => {
+          const params = new URL(url, "http://localhost").searchParams;
+          calls.push(params);
+          if (params.get("view") === "summary") {
+            return { files: [closedBundle], next_cursor: null, complete: true, catalog_generation: gen };
+          }
+          return {
+            files: gen > 100 ? [liveOpenFile] : [],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: gen,
+            ...(params.has("since_generation")
+              ? { base_generation: Number(params.get("since_generation")), changes: [], summary_partitions: [] }
+              : {}),
+          };
+        }),
+        { manifestCacheScope: () => '["prefix-reuse-test","service"]' },
+      );
+
+      clearManifestCache();
+      await fetchSummaryFirstManifest(fetchJson, closedStart, coldEnd, undefined, {
+        reuseClosedSummaryPrefix: true,
+      });
+      // closedBundle splits uncovered into [00:05, 23:00) and [00:00, 00:05).
+      expect(calls.map((c) => c.get("view"))).toEqual(["summary", null, null]);
+
+      // Reload 2 minutes later with a newly arrived live open-hour file.
+      gen = 101;
+      vi.setSystemTime(coldEnd + 120_001);
+      calls.length = 0;
+      vi.resetModules();
+      const mod = await import("./rollup-query");
+      const reloaded = await mod.fetchSummaryFirstManifest(
+        fetchJson,
+        closedStart + 120_000,
+        coldEnd + 120_001,
+        undefined,
+        { reuseClosedSummaryPrefix: true },
+      );
+      expect(calls.map((c) => c.get("view"))).toEqual([null, null]);
+      expect(calls.every((c) => c.get("since_generation") === "100")).toBe(true);
+      expect(reloaded?.summaries.files).toEqual([closedBundle]);
+      expect(reloaded?.raw.files).toEqual([liveOpenFile]);
+      expect(reloaded?.fetchedRawIntervals).toBeUndefined();
+
+      // When no bundle splits the 24h+1s range across UTC midnight, raw stays one inline request.
+      const emptyCalls: URLSearchParams[] = [];
+      const emptyFetch = Object.assign(
+        vi.fn(async (url: string) => {
+          const params = new URL(url, "http://localhost").searchParams;
+          emptyCalls.push(params);
+          return {
+            files: [],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 10,
+            ...(params.has("since_generation")
+              ? { base_generation: Number(params.get("since_generation")), changes: [], summary_partitions: [] }
+              : {}),
+          };
+        }),
+        { manifestCacheScope: () => '["prefix-reuse-empty-24h","service"]' },
+      );
+      vi.setSystemTime(coldEnd);
+      await mod.fetchSummaryFirstManifest(emptyFetch, closedStart, coldEnd, undefined, {
+        reuseClosedSummaryPrefix: true,
+      });
+      expect(emptyCalls.map((c) => c.get("view"))).toEqual(["summary", null]);
+      vi.setSystemTime(coldEnd + 120_001);
+      emptyCalls.length = 0;
+      await mod.fetchSummaryFirstManifest(emptyFetch, closedStart + 120_000, coldEnd + 120_001, undefined, {
+        reuseClosedSummaryPrefix: true,
+      });
+      expect(emptyCalls.map((c) => c.get("view"))).toEqual([null]);
+      expect(emptyCalls[0].get("since_generation")).toBe("10");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("reports rejectReason from readDashboardSummaryViaRollup for decode_null, bounds, missing_custom, and slice_bounds", async () => {
     const makeBuf = (
       version: string,

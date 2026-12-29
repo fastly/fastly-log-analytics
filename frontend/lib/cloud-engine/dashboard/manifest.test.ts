@@ -2678,6 +2678,72 @@ describe("forked catalog listing", () => {
     expect(tieFetch).not.toHaveBeenCalled();
   });
 
+  it("persists the closed-hour prefix of an open-hour view=summary listing without clobbering prior windows", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0 + 6 * H + 5 * 60_000);
+    fakeManifestCacheStorage();
+    const scope = '["summary-prefix-persist","service"]';
+    const closedHourBundle: ManifestFile = {
+      key: "processed/summary_bundle/request/hour_bundle=05.parquet",
+      start: iso(T0 + 5 * H),
+      end: iso(T0 + 6 * H),
+      size: 100,
+      rows: 10,
+      kind: "hour",
+      sources: 1,
+    };
+    const priorClosedBundle: ManifestFile = {
+      key: "processed/summary_bundle/request/hour_bundle=01.parquet",
+      start: iso(T0 + H),
+      end: iso(T0 + 2 * H),
+      size: 100,
+      rows: 10,
+      kind: "hour",
+      sources: 1,
+    };
+    const openHourBundle: ManifestFile = {
+      key: "processed/summary_bundle/request/open_bundle=06-123-c1-n1-h0000000000000001.parquet",
+      start: iso(T0 + 6 * H),
+      end: iso(T0 + 6 * H + 5 * 60_000),
+      size: 50,
+      rows: 5,
+      kind: "hour",
+      sources: 1,
+    };
+    const fetchJson = Object.assign(
+      vi.fn(async (input: string) => {
+        const params = new URL(input, "http://x").searchParams;
+        if (params.get("to") === iso(T0 + 2 * H)) {
+          return { files: [priorClosedBundle], next_cursor: null, complete: true, catalog_generation: 50 };
+        }
+        return {
+          files: [closedHourBundle, openHourBundle],
+          next_cursor: null,
+          complete: true,
+          catalog_generation: 51,
+        };
+      }),
+      { manifestCacheScope: () => scope },
+    );
+
+    await fetchManifest(fetchJson, iso(T0 + H), iso(T0 + 2 * H), undefined, "request", "summary");
+    await fetchManifest(fetchJson, iso(T0 + 5 * H), iso(T0 + 6 * H + 5 * 60_000), undefined, "request", "summary");
+    expect(fetchJson).toHaveBeenCalledTimes(2);
+
+    vi.resetModules();
+    const mod = await import("./manifest");
+    const prefix = await mod.readPersistedSummarySnapshot(fetchJson, iso(T0 + 5 * H), iso(T0 + 6 * H));
+    expect(prefix?.files).toEqual([closedHourBundle]);
+    expect(prefix?.catalogGeneration).toBe(51);
+    const prior = await mod.readPersistedSummarySnapshot(fetchJson, iso(T0 + H), iso(T0 + 2 * H));
+    expect(prior?.files).toEqual([priorClosedBundle]);
+    expect(fetchJson).toHaveBeenCalledTimes(2);
+
+    // Open-hour listing itself still misses CacheStorage.
+    await mod.fetchManifest(fetchJson, iso(T0 + 5 * H), iso(T0 + 6 * H + 5 * 60_000), undefined, "request", "summary");
+    expect(fetchJson).toHaveBeenCalledTimes(3);
+  });
+
   it("retries HTTP 200 stale catalog_generation listings with [250, 1000]ms backoff and succeeds when generation catches up", async () => {
     vi.useFakeTimers();
     const flush = async () => {

@@ -90,7 +90,11 @@ function fakeCacheStorage() {
  * the listings from below. Every listing is one request: no summary-view chain.
  */
 const EXPECTED: Record<string, [cold: number, revisit: number, reload: number]> = {
-  "/dashboard": [1, 1, 1],
+  // /dashboard uses summary-first discovery on unfiltered >=1h windows: cold lists
+  // view=summary (3 pages in fakeNetwork's stub) and raw without summaries=1 (1 page
+  // for <=26 touched hours). Cold persists the closed-hour view=summary prefix
+  // (5-min TTL in CacheStorage), so revisit and reload only re-list raw (1 page).
+  "/dashboard": [4, 1, 1],
   // /insights spans 8 days (24h + 7d baseline) so it lists view=summary first
   // (3 pages in fakeNetwork's stub), lists raw without summaries=1 (1 page) for
   // uncovered ranges. Cold persists the closed-hour view=summary snapshot
@@ -137,7 +141,7 @@ it.each(Object.keys(PAGES))("lists %s in one request per range", async (page) =>
   vi.resetModules();
   const reload = await load();
   expect([cold.length, revisit.length, reload.length]).toEqual(EXPECTED[page]);
-  if (page === "/insights") {
+  if (page === "/insights" || page === "/dashboard") {
     for (const call of [...revisit, ...reload].filter((c) => c.params.get("view") !== "summary")) {
       expect(call.params.get("since_generation")).toBe("100");
     }
