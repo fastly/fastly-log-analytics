@@ -323,10 +323,10 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         assert "cityHash64(client_ip) % 100 = 0" in sampled_pre
     assert "HAVING rs_w_total >= 3 OR (ca_w_total >= 5 AND max_reqs >= 50)" in sampled_win
     assert "win_cands AS (" not in ip_out_sql
-    assert "WITH base AS (" in ip_out_sql
+    assert "WITH win AS (" in ip_out_sql
     assert ip_out_sql.count("FROM request_facts") == 2
-    assert ip_out_sql.count("toInt64OrZero(custom_fields['req_header_bytes'])") == 1
-    assert ip_out_sql.count("toInt64OrNull(custom_fields['conn_requests'])") == 1
+    assert ip_out_sql.count("toInt64OrZero(custom_fields['req_header_bytes'])") == 2
+    assert ip_out_sql.count("toInt64OrNull(custom_fields['conn_requests'])") == 2
     ip_out_pre, ip_out_where = ip_out_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "batch_id" not in ip_out_pre
     assert "batch_id" in ip_out_where or "high_scale_batch_publications" in ip_out_where
