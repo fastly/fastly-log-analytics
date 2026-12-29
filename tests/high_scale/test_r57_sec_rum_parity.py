@@ -500,6 +500,15 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
             unfiltered = hs_rum.rum_analytics(svc, "2026-12-20T10:00:00Z", "2026-12-20T11:00:00Z")
         assert not any("/* rum_analytics_vitals */" in sql for sql, _ in client.calls)
         assert not any("/* rum_analytics_environments */" in sql for sql, _ in client.calls)
+        ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+        assert ctp_sql.count("FROM rum_vitals_facts") == 1
+        assert ctp_sql.count("FROM rum_error_facts") == 1
+        slow_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
+        slow_params = next(p for sql, p in client.calls if "/* rum_analytics_slowest */" in sql)
+        assert "event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')}" in slow_sql
+        assert "event_timestamp < {req_edge_end:DateTime64(3, 'UTC')}" in slow_sql
+        assert slow_params["req_edge_start"] == datetime(2026, 12, 20, 10, 25, tzinfo=UTC)
+        assert slow_params["req_edge_end"] == datetime(2026, 12, 20, 10, 33, tzinfo=UTC)
         assert unfiltered["beacon_count"] == 2
         assert unfiltered["error_count"] == 1
         assert unfiltered["vitals"]["lcp"]["p75"] == 3.88
@@ -576,3 +585,131 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
         assert sampled["slowest_urls"]
         assert sampled["slowest_urls"][0]["url"] == "/api/win"
         assert sampled["slowest_urls"][0]["edge_avg"] == 25.0
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_rum_single_scan_parity_subsampled_and_req_edge_bounds_chdb(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_analyzer: int,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    vis = str(UUID(int=30))
+    with _isolated_chdb() as db:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id UUID, service_id String, domain String, generation String, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree ORDER BY tuple()"
+        )
+        db.query(
+            "CREATE TABLE rum_vitals_facts ("
+            "service_id String, event_id UUID, event_timestamp DateTime64(3, 'UTC'), "
+            "sample_rate Float64, batch_id UUID, publication_state String, "
+            "client_id String, request_event_id Nullable(UUID), req_id String, "
+            "metric_name LowCardinality(String), metric_value Float64, metric_rating LowCardinality(String), "
+            "pathname String, country LowCardinality(String), browser LowCardinality(String), "
+            "os LowCardinality(String), device LowCardinality(String), resource_url String, asn String"
+            ") ENGINE = MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE rum_error_facts ("
+            "service_id String, event_id UUID, event_timestamp DateTime64(3, 'UTC'), "
+            "sample_rate Float64, batch_id UUID, publication_state String, "
+            "client_id String, request_event_id Nullable(UUID), req_id String, "
+            "error_message String, error_file String, pathname String, country LowCardinality(String), "
+            "error_line UInt32, error_col UInt32, browser LowCardinality(String), "
+            "os LowCardinality(String), device LowCardinality(String)"
+            ") ENGINE = MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), _cf_rid String, "
+            "_cf_elapsed String, _cf_asn String, batch_id UUID, publication_state String"
+            ") ENGINE = MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{vis}', 'svc-r17', 'rum_vitals', '1', 'visible', 1), "
+            f"('{vis}', 'svc-r17', 'rum_errors', '1', 'visible', 1), "
+            f"('{vis}', 'svc-r17', 'request', '1', 'visible', 1)"
+        )
+        # Unit-weight vitals covering all core web vitals + fid + page_load + interaction + ttlb.
+        db.query(
+            "INSERT INTO rum_vitals_facts VALUES "
+            f"('svc-r17', '{UUID(int=101)}', toDateTime64('2026-12-20 10:10:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r1', 'lcp', 2000, 'good', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=102)}', toDateTime64('2026-12-20 10:11:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c2', NULL, 'r2', 'lcp', 4500, 'poor', '/p1', 'US', 'Safari', 'iOS', 'Mobile', '', '13335'), "
+            f"('svc-r17', '{UUID(int=103)}', toDateTime64('2026-12-20 10:12:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r1', 'cls', 0.05, 'good', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=104)}', toDateTime64('2026-12-20 10:13:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r1', 'fcp', 900, 'good', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=105)}', toDateTime64('2026-12-20 10:14:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r1', 'ttfb', 200, 'good', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=106)}', toDateTime64('2026-12-20 10:15:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r1', 'inp', 180, 'good', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=107)}', toDateTime64('2026-12-20 10:16:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r1', 'fid', 35.4, '', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=108)}', toDateTime64('2026-12-20 10:17:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r1', 'page_load', 1200, '', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=109)}', toDateTime64('2026-12-20 10:18:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c3', NULL, 'r3', 'event_click', 10, '', '/p2', 'US', '', 'Linux', 'Desktop', '', '13335'), "
+            f"('svc-r17', '{UUID(int=110)}', toDateTime64('2026-12-20 10:30:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r_edge', 'ttlb', 150, '', '/p1', 'US', 'Chrome', 'macOS', 'Desktop', '/api/x', 'AS13335')"
+        )
+        # Error-only pathname and blank env fields must not leak into environments or vitals.
+        db.query(
+            "INSERT INTO rum_error_facts VALUES "
+            f"('svc-r17', '{UUID(int=201)}', toDateTime64('2026-12-20 10:19:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c_err', NULL, 'r_err', 'boom', 'app.js', '/err-only', 'US', 5, 1, '', '', '')"
+        )
+        # r_edge inside the -5m margin (10:27:00) matches; r_edge far outside (01:00:00) is excluded by narrowed bounds.
+        db.query(
+            "INSERT INTO request_facts VALUES "
+            f"('svc-r17', toDateTime64('2026-12-20 10:27:00', 3, 'UTC'), 'r_edge', '40000', '13335', '{vis}', 'visible'), "
+            f"('svc-r17', toDateTime64('2026-12-20 01:00:00', 3, 'UTC'), 'r_edge', '9000000', '13335', '{vis}', 'visible')"
+        )
+        client = _ChdbRealClient(db, enable_analyzer=enable_analyzer)
+        svc = _service(client, "svc-r17")
+        hs_rum._rum_memo.cache.clear()
+        hs_rum._rum_probe_memo.cache.clear()
+        with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+            res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z")
+        ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+        assert ctp_sql.count("FROM rum_vitals_facts") == 1
+        assert ctp_sql.count("FROM rum_error_facts") == 1
+        assert res["beacon_count"] == 4
+        assert res["pageview_count"] == 2
+        assert res["interaction_count"] == 1
+        assert res["error_count"] == 1
+        assert res["vitals"]["lcp"]["p75"] == 3.88
+        assert res["vitals"]["cls"]["p75"] == 0.05
+        assert res["vitals"]["fcp"]["p75"] == 0.9
+        assert res["vitals"]["ttfb"]["p75"] == 0.2
+        assert res["vitals"]["inp"]["p75"] == 180
+        assert res["vitals"]["fid"]["p75"] == 35.4
+        assert res["vitals"]["fid"]["fcp"] == 0.9
+        assert res["vitals"]["fid"]["ttfb"] == 0.2
+        assert res["environments"] == {
+            "browsers": {"Chrome": 1, "Safari": 1, "Unknown": 1},
+            "os": {"macOS": 1, "iOS": 1, "Linux": 1},
+            "devices": {"Desktop": 2, "Mobile": 1},
+        }
+        assert [p["path"] for p in res["worst_pages"]] == ["/p1", "/p2"]
+        assert res["slowest_urls"][0]["edge_avg"] == 40.0
+
+        # Empty ttlb window skips request_facts completely on live path.
+        client.calls.clear()
+        hs_rum._rum_memo.cache.clear()
+        hs_rum._rum_probe_memo.cache.clear()
+        with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+            empty_res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-20T10:25:00Z")
+        slow_empty = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
+        assert "FROM request_facts" not in slow_empty
+        assert empty_res["slowest_urls"] == []
+
+        # Sub-sampled session (sample_rate < 1) preserves maxMapIf weighting in single scan.
+        db.query(
+            "INSERT INTO rum_vitals_facts VALUES "
+            f"('svc-r17', '{UUID(int=301)}', toDateTime64('2026-12-20 10:20:00', 3, 'UTC'), 0.5, '{vis}', 'visible', 'c_sub', NULL, 'r_sub', 'lcp', 3000, 'needs-improvement', '/p1', 'US', 'Edge', 'Windows', 'Desktop', '', '13335')"
+        )
+        client.calls.clear()
+        hs_rum._rum_memo.cache.clear()
+        hs_rum._rum_probe_memo.cache.clear()
+        with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+            sub_res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z")
+        ctp_sub = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+        assert ctp_sub.count("FROM rum_vitals_facts") == 1
+        assert "maxMapIf(" in ctp_sub
+        assert sub_res["estimated"] is True
+        assert sub_res["beacon_count"] == 6
+        assert sub_res["environments"]["browsers"]["Edge"] == 2

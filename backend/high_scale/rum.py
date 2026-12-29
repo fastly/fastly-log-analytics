@@ -113,6 +113,37 @@ _RUM_EXACT_MAX_ROWS = 1_000_000
 _RUM_WHOLE_DAY_ROWS = 250_000
 _DAY_S = 86_400
 _SLOWEST_RID_PROBE_CAP = 500
+_REQ_EDGE_PRE_MARGIN = timedelta(minutes=5)
+_REQ_EDGE_POST_MARGIN = timedelta(minutes=2)
+_REQ_EDGE_MAX_MARGIN = timedelta(minutes=10)
+
+
+def _parse_opt_utc_dt(value: Any) -> datetime | None:
+    if value is None or value == "":
+        return None
+    dt = value if isinstance(value, datetime) else range_value(value)
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
+def _extract_ttlb_bounds(rows: Any) -> tuple[datetime, datetime] | None:
+    mins: list[datetime] = []
+    maxs: list[datetime] = []
+    for row in rows or ():
+        if (mn := _parse_opt_utc_dt(row.get("min_ttlb_ts"))) is not None:
+            mins.append(mn)
+        if (mx := _parse_opt_utc_dt(row.get("max_ttlb_ts"))) is not None:
+            maxs.append(mx)
+    if not mins or not maxs:
+        return None
+    return min(mins), max(maxs)
+
+
+def _clamp_req_edge_bounds(
+    bounds: tuple[datetime, datetime], start: datetime, end: datetime
+) -> tuple[datetime, datetime]:
+    edge_start = max(start - _REQ_EDGE_MAX_MARGIN, bounds[0] - _REQ_EDGE_PRE_MARGIN)
+    edge_end = min(end + _REQ_EDGE_MAX_MARGIN, bounds[1] + _REQ_EDGE_POST_MARGIN)
+    return edge_start, edge_end
 
 
 def _rum_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[tuple[int, int]]:
@@ -485,6 +516,7 @@ def _rum_analytics_compute(
     ran_sample_probe = _known_sub_sampled is not None
     vitals_sub_sampled, errors_sub_sampled, ttlb_sub_sampled = _known_sub_sampled or (False, False, False)
     captured_rids: list[str] | None = None
+    captured_edge_bounds: tuple[datetime, datetime] | None = None
 
     def _probe_wm_key() -> tuple[Any, ...] | None:
         wm_raw = getattr(service, "request_watermark", None)
@@ -514,10 +546,18 @@ def _rum_analytics_compute(
         capture_rids = not filter_clauses
         vitals_rids_col = (
             f", groupUniqArrayIf({_SLOWEST_RID_PROBE_CAP + 1})(req_id, metric_name = 'ttlb' AND req_id != '' AND ({in_window})) AS sample_rids"
+            f", minOrNullIf(event_timestamp, metric_name = 'ttlb' AND req_id != '' AND ({in_window})) AS min_ttlb_ts"
+            f", maxOrNullIf(event_timestamp, metric_name = 'ttlb' AND req_id != '' AND ({in_window})) AS max_ttlb_ts"
             if capture_rids
             else ""
         )
-        errors_rids_col = ", CAST([] AS Array(String)) AS sample_rids" if capture_rids else ""
+        errors_rids_col = (
+            ", CAST([] AS Array(String)) AS sample_rids"
+            ", CAST(NULL AS Nullable(DateTime64(3, 'UTC'))) AS min_ttlb_ts"
+            ", CAST(NULL AS Nullable(DateTime64(3, 'UTC'))) AS max_ttlb_ts"
+            if capture_rids
+            else ""
+        )
         probe_sql = (
             f"/* rum_analytics_sample_probe */ SELECT if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind, {by_day}"
             f"{vitals_rids_col} "
@@ -567,15 +607,11 @@ def _rum_analytics_compute(
             if totals["errors"] > _RUM_EXACT_MAX_ROWS:
                 errors_read = _rum_sample(windows, rows_by_kind["errors"], whole_day_rows=_RUM_WHOLE_DAY_ROWS)
             if capture_rids:
+                ttlb_probe_rows = [row for row in probe_rows if row.get("kind") == "ttlb"]
                 captured_rids = list(
-                    dict.fromkeys(
-                        str(rid)
-                        for row in probe_rows
-                        if row.get("kind") == "ttlb"
-                        for rid in (row.get("sample_rids") or ())
-                        if rid
-                    )
+                    dict.fromkeys(str(rid) for row in ttlb_probe_rows for rid in (row.get("sample_rids") or ()) if rid)
                 )[: _SLOWEST_RID_PROBE_CAP + 1]
+                captured_edge_bounds = _extract_ttlb_bounds(ttlb_probe_rows)
 
     def quantile(level: float, value: str, *, weight: str = "w", combine: str = "", when: str = "") -> str:
         """A percentile over real rows: a sampled row counts for every row it stands for."""
@@ -634,13 +670,26 @@ def _rum_analytics_compute(
         f"{ttlb_req_where_clause})"
     )
 
-    def _req_edge_cte(rid_filter: str) -> str:
+    def _req_edge_cte(rid_filter: str, *, use_param_bounds: bool = False) -> str:
         req_asn_expr = "ifNull(toString(any(`_cf_asn`)), '')" if req_is_v2 else "any(_cf_asn)"
+        if use_param_bounds:
+            time_bounds = (
+                "AND event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')} "
+                "AND event_timestamp < {req_edge_end:DateTime64(3, 'UTC')} "
+            )
+        else:
+            time_bounds = (
+                "AND event_timestamp >= coalesce("
+                "(SELECT minOrNull(event_timestamp) - INTERVAL 5 MINUTE FROM ttlb_rows WHERE req_id != ''), "
+                "toDateTime64('2999-01-01 00:00:00', 3, 'UTC')) "
+                "AND event_timestamp < coalesce("
+                "(SELECT maxOrNull(event_timestamp) + INTERVAL 2 MINUTE FROM ttlb_rows WHERE req_id != ''), "
+                "toDateTime64('1970-01-01 00:00:00', 3, 'UTC')) "
+            )
         return (
             f"req_edge AS (SELECT _cf_rid AS rid, any({_req_elapsed_expr(req_is_v2)}) / 1000.0 AS edge_ms, "
             f"{req_asn_expr} AS req_asn FROM {req_table} PREWHERE {req_edge_scope} "
-            "AND event_timestamp >= ({start:DateTime64(3, 'UTC')} - INTERVAL 10 MINUTE) "
-            "AND event_timestamp < ({end:DateTime64(3, 'UTC')} + INTERVAL 10 MINUTE) "
+            f"{time_bounds}"
             f"{req_edge_pk}"
             f"{rid_filter} "
             "GROUP BY _cf_rid)"
@@ -824,9 +873,11 @@ def _rum_analytics_compute(
     )
     ttlb_where_clause = f" WHERE {rem_sql}" if live_ch and rem_sql else ("" if live_ch else f" WHERE {ttlb_where}")
     rid_probe_sql = (
-        "/* rum_analytics_slowest_rids */ SELECT DISTINCT req_id "
-        f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_req_where_clause} "
-        f"LIMIT {_SLOWEST_RID_PROBE_CAP + 1}"
+        "/* rum_analytics_slowest_rids */ SELECT "
+        f"groupUniqArray({_SLOWEST_RID_PROBE_CAP + 1})(req_id) AS sample_rids, "
+        "minOrNull(event_timestamp) AS min_ttlb_ts, "
+        "maxOrNull(event_timestamp) AS max_ttlb_ts "
+        f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_req_where_clause}"
     )
 
     if live_ch:
@@ -867,12 +918,14 @@ def _rum_analytics_compute(
         events_folded = (
             f"WITH events AS ("
             f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'vitals' AS src, "
-            f"metric_name, lower(metric_name) AS metric_name_l, metric_value, metric_rating, "
+            f"metric_name, lower(metric_name) AS metric_name_l, startsWith(metric_name, 'event_') AS is_ev, "
+            f"metric_value, metric_rating, "
             f"browser, os, device, pathname, {vitals_read.weight} AS w, w AS beacon_w "
             f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} "
             f"UNION ALL "
             f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'errors' AS src, "
-            f"'' AS metric_name, '' AS metric_name_l, CAST(NULL AS Nullable(Float64)) AS metric_value, "
+            f"'' AS metric_name, '' AS metric_name_l, toUInt8(0) AS is_ev, "
+            f"CAST(NULL AS Nullable(Float64)) AS metric_value, "
             f"'' AS metric_rating, '' AS browser, '' AS os, '' AS device, pathname, {errors_read.weight} AS w, "
             f"{error_beacon_w} AS beacon_w "
             f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
@@ -993,24 +1046,11 @@ def _rum_analytics_compute(
             vitals_poor_l = vitals_poor.replace("lower(metric_name)", "metric_name_l")
             pageview_l = "src = 'vitals' AND NOT is_ev"
             interaction_l = "src = 'vitals' AND is_ev"
-            events_ctp_folded = (
-                f"WITH events AS ("
-                f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'vitals' AS src, "
-                f"metric_name, lower(metric_name) AS metric_name_l, startsWith(metric_name, 'event_') AS is_ev, "
-                f"metric_value, pathname, {vitals_read.weight} AS w, w AS beacon_w "
-                f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} "
-                f"UNION ALL "
-                f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'errors' AS src, "
-                f"'' AS metric_name, '' AS metric_name_l, toUInt8(0) AS is_ev, "
-                f"CAST(NULL AS Nullable(Float64)) AS metric_value, pathname, {errors_read.weight} AS w, "
-                f"{error_beacon_w} AS beacon_w "
-                f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
-            )
             beacon_scale = (uniform_v if vitals_read.windows else uniform_e) if uniform_scalar_sampled else None
-            # Keep vitals and env_* in separate branches so GROUPING SETS only builds
-            # uniqCombined64/quantileExactInclusive states for the groups that read them.
+            # Single scan of rum_vitals_facts (3x fewer rows / 2.1x fewer bytes than 3-branch UNION ALL);
+            # v_p75 only aggregates inp/fid because lcp/cls/fcp/ttfb p75 are reused from the count row.
             counts_trends_pages_sql = (
-                events_ctp_folded + "/* rum_analytics_counts_trends_pages */ "
+                events_folded + "/* rum_analytics_counts_trends_pages */ "
                 "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
                 "sampled, avg_load, lcp, cls, fcp, ttfb, v_p75, v_total, v_good, v_ni, v_poor, "
                 "error_rate, page_rn FROM ("
@@ -1020,9 +1060,14 @@ def _rum_analytics_compute(
                 "row_number() OVER (PARTITION BY kind "
                 "ORDER BY errors * 100.0 / nullIf(views + errors, 0) DESC, avg_load DESC, path ASC) AS page_rn "
                 "FROM ("
-                "SELECT multiIf(grouping(bucket_col) = 0, 'trend', grouping(pathname) = 0, 'page', 'count') AS kind, "
-                "bucket_col AS bucket, "
-                "if(grouping(pathname) = 0, pathname, '') AS path, "
+                "SELECT grouping(bucket_col) AS g_b, grouping(pathname) AS g_p, "
+                "grouping(metric_name_l) AS g_m, grouping(browser) AS g_br, "
+                "grouping(os) AS g_os, grouping(device) AS g_dv, "
+                "multiIf(g_b = 0, 'trend', g_p = 0, 'page', g_m = 0, 'vital', "
+                "g_br = 0, 'env_browser', g_os = 0, 'env_os', g_dv = 0, 'env_device', 'count') AS kind, "
+                "if(g_b = 0, bucket_col, toDateTime('1970-01-01 00:00:00', 'UTC')) AS bucket, "
+                "multiIf(g_p = 0, pathname, g_m = 0, metric_name_l, "
+                "g_br = 0, browser, g_os = 0, os, g_dv = 0, device, '') AS path, "
                 f"{_event_beacons('beacon_w > 0' if uniform_scalar_sampled else '1', weight='beacon_w', scale=beacon_scale)} AS beacons, "
                 f"{_event_beacons(is_vital, scale=uniform_v, unit=vitals_unit_weight)} AS views, "
                 f"{_event_beacons(pageview_l, scale=uniform_v, unit=vitals_unit_weight)} AS pageviews, "
@@ -1034,39 +1079,15 @@ def _rum_analytics_compute(
                 f"{_vital_p75_l('cls')} AS cls, "
                 f"{_vital_p75_l('fcp')} AS fcp, "
                 f"{_vital_p75_l('ttfb')} AS ttfb, "
-                "CAST(NULL AS Nullable(Float64)) AS v_p75, "
-                "toFloat64(0) AS v_total, toFloat64(0) AS v_good, toFloat64(0) AS v_ni, toFloat64(0) AS v_poor "
-                "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ()) "
-                "UNION ALL "
-                "SELECT 'vital' AS kind, toDateTime('1970-01-01 00:00:00', 'UTC') AS bucket, metric_name_l AS path, "
-                "toUInt64(0) AS beacons, toUInt64(0) AS views, toUInt64(0) AS pageviews, "
-                "toUInt64(0) AS interactions, toUInt64(0) AS errors, toUInt8(0) AS sampled, "
-                "CAST(NULL AS Nullable(Float64)) AS avg_load, CAST(NULL AS Nullable(Float64)) AS lcp, "
-                "CAST(NULL AS Nullable(Float64)) AS cls, CAST(NULL AS Nullable(Float64)) AS fcp, "
-                "CAST(NULL AS Nullable(Float64)) AS ttfb, "
-                f"{quantile(0.75, 'metric_value', weight='w', combine='OrNull')} AS v_p75, "
-                "toFloat64(sum(w)) AS v_total, "
-                f"toFloat64(sumIf(w, {vitals_good_l})) AS v_good, "
-                f"toFloat64(sumIf(w, {vitals_ni_l})) AS v_ni, "
-                f"toFloat64(sumIf(w, {vitals_poor_l})) AS v_poor "
-                "FROM (SELECT lower(metric_name) AS metric_name_l, metric_value, metric_rating, "
-                f"{vitals_read.weight} AS w FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause}) "
-                "GROUP BY metric_name_l "
-                "UNION ALL "
-                "SELECT multiIf(grouping(browser) = 0, 'env_browser', grouping(os) = 0, 'env_os', 'env_device') AS kind, "
-                "toDateTime('1970-01-01 00:00:00', 'UTC') AS bucket, "
-                "multiIf(grouping(browser) = 0, browser, grouping(os) = 0, os, device) AS path, "
-                "toUInt64(0) AS beacons, "
-                f"{_event_beacons('1', scale=uniform_v, unit=vitals_unit_weight)} AS views, "
-                "toUInt64(0) AS pageviews, toUInt64(0) AS interactions, toUInt64(0) AS errors, "
-                "toUInt8(0) AS sampled, "
-                "CAST(NULL AS Nullable(Float64)) AS avg_load, CAST(NULL AS Nullable(Float64)) AS lcp, "
-                "CAST(NULL AS Nullable(Float64)) AS cls, CAST(NULL AS Nullable(Float64)) AS fcp, "
-                "CAST(NULL AS Nullable(Float64)) AS ttfb, CAST(NULL AS Nullable(Float64)) AS v_p75, "
-                "toFloat64(0) AS v_total, toFloat64(0) AS v_good, toFloat64(0) AS v_ni, toFloat64(0) AS v_poor "
-                f"FROM (SELECT {beacon_expr} AS {beacon_col}, browser, os, device, {vitals_read.weight} AS w "
-                f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause}) "
-                "GROUP BY GROUPING SETS ((browser), (os), (device))) "
+                f"{quantile(0.75, 'metric_value', combine='OrNullIf', when="metric_name_l IN ('inp', 'fid')")} AS v_p75, "
+                f"toFloat64(sumIf(w, {is_vital})) AS v_total, "
+                f"toFloat64(sumIf(w, {is_vital} AND ({vitals_good_l}))) AS v_good, "
+                f"toFloat64(sumIf(w, {is_vital} AND ({vitals_ni_l}))) AS v_ni, "
+                f"toFloat64(sumIf(w, {is_vital} AND ({vitals_poor_l}))) AS v_poor "
+                "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), (), "
+                "(src, metric_name_l), (src, browser), (src, os), (src, device)) "
+                "HAVING g_b = 0 OR g_p = 0 OR (g_m = 1 AND g_br = 1 AND g_os = 1 AND g_dv = 1) "
+                "OR countIf(src = 'vitals') > 0) "
                 "WHERE kind != 'page' OR views > 0) "
                 "WHERE kind != 'page' OR page_rn <= 5 "
                 "ORDER BY kind ASC, bucket ASC, page_rn ASC"
@@ -1093,12 +1114,13 @@ def _rum_analytics_compute(
             f"{_slowest_from_preagg(no_edge_pre)}"
         )
 
-        def _build_slowest_sql(rid_filter: str) -> str:
+        def _build_slowest_sql(rid_filter: str, *, use_param_bounds: bool = False) -> str:
+            ts_sel = "" if use_param_bounds else "event_timestamp, "
             return (
                 f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
-                f"SELECT req_id, resource_url, asn, metric_value{ttlb_w_sel} "
+                f"SELECT {ts_sel}req_id, resource_url, asn, metric_value{ttlb_w_sel} "
                 f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}), "
-                f"{_req_edge_cte(rid_filter)}, "
+                f"{_req_edge_cte(rid_filter, use_param_bounds=use_param_bounds)}, "
                 f"ttlb_joined AS ("
                 f"SELECT resource_url, "
                 f"if(startsWith(raw_asn, 'AS'), substring(raw_asn, 3), raw_asn) AS asn_key, "
@@ -1115,15 +1137,24 @@ def _rum_analytics_compute(
         def _run_slowest() -> list[dict[str, Any]]:
             if captured_rids is not None:
                 rids = captured_rids
-            elif prefetched_rid_rows is not None:
-                rids = list(dict.fromkeys(str(r["req_id"]) for r in prefetched_rid_rows if r.get("req_id")))
+                edge_bounds = captured_edge_bounds
             else:
-                rid_rows = service.client.execute(rid_probe_sql, params) or ()
-                rids = list(dict.fromkeys(str(r["req_id"]) for r in rid_rows if r.get("req_id")))
+                rid_rows = (
+                    prefetched_rid_rows
+                    if prefetched_rid_rows is not None
+                    else (service.client.execute(rid_probe_sql, params) or ())
+                )
+                rids = list(dict.fromkeys(str(rid) for r in rid_rows for rid in (r.get("sample_rids") or ()) if rid))
+                edge_bounds = _extract_ttlb_bounds(rid_rows)
             if not rids:
                 return service.client.execute(slowest_no_edge_sql, params) or []
+            slowest_params = dict(params)
+            use_param_bounds = edge_bounds is not None
+            if edge_bounds is not None:
+                edge_start, edge_end = _clamp_req_edge_bounds(edge_bounds, start, end)
+                slowest_params["req_edge_start"] = edge_start
+                slowest_params["req_edge_end"] = edge_end
             if len(rids) <= _SLOWEST_RID_PROBE_CAP:
-                slowest_params = dict(params)
                 rid_placeholders: list[str] = []
                 for idx, rid_val in enumerate(rids):
                     pname = f"rid_{idx}"
@@ -1131,12 +1162,21 @@ def _rum_analytics_compute(
                     rid_placeholders.append(f"{{{pname}:String}}")
                 return (
                     service.client.execute(
-                        _build_slowest_sql(f"AND _cf_rid IN ({', '.join(rid_placeholders)})"),
+                        _build_slowest_sql(
+                            f"AND _cf_rid IN ({', '.join(rid_placeholders)})",
+                            use_param_bounds=use_param_bounds,
+                        ),
                         slowest_params,
                     )
                     or []
                 )
-            return service.client.execute(_build_slowest_sql(req_edge_subquery_filter), params) or []
+            return (
+                service.client.execute(
+                    _build_slowest_sql(req_edge_subquery_filter, use_param_bounds=use_param_bounds),
+                    slowest_params,
+                )
+                or []
+            )
 
         with ThreadPoolExecutor(max_workers=3) as pool:
             ctx = contextvars.copy_context
@@ -1160,10 +1200,16 @@ def _rum_analytics_compute(
             ({**r, "page_errors": r.get("errors", 0)} for r in events_rows if r.get("kind") == "page"),
             key=lambda r: int(r.get("page_rn") or 0),
         )
+        counts = (
+            count_rows[0]
+            if count_rows
+            else {"beacons": 0, "pageviews": 0, "interactions": 0, "errors": 0, "sampled": 0}
+        )
+        count_p75 = {m: counts.get(m) for m in ("lcp", "cls", "fcp", "ttfb")}
         rows = [
             {
                 "metric_name": r["path"],
-                "p75": r.get("v_p75"),
+                "p75": r["v_p75"] if r.get("v_p75") is not None else count_p75.get(str(r.get("path") or "").lower()),
                 "total": r.get("v_total") or 0,
                 "good": r.get("v_good") or 0,
                 "ni": r.get("v_ni") or 0,
@@ -1185,11 +1231,6 @@ def _rum_analytics_compute(
             for r in events_rows
             if r.get("kind") in ("env_browser", "env_os", "env_device")
         ]
-        counts = (
-            count_rows[0]
-            if count_rows
-            else {"beacons": 0, "pageviews": 0, "interactions": 0, "errors": 0, "sampled": 0}
-        )
         if rum_stride > 1 and not counts["beacons"]:
             return _rum_analytics_compute(
                 service,
@@ -1212,7 +1253,7 @@ def _rum_analytics_compute(
         non_live_pre, non_live_final = _slowest_agg_clauses(unit_weight=False, with_edge=True)
         slowest_sql = (
             f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
-            f"SELECT req_id, resource_url, asn, metric_value, {ttlb_read.weight} AS w "
+            f"SELECT event_timestamp, req_id, resource_url, asn, metric_value, {ttlb_read.weight} AS w "
             f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}), "
             f"{req_edge_cte}, "
             f"ttlb_joined AS ("

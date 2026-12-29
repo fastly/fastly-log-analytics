@@ -902,7 +902,9 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             assert "pathname IN" not in pre_txt
         if "rum_analytics_slowest_rids" in sql:
             assert "metric_name = 'ttlb'" in sql
-            assert "SELECT DISTINCT req_id" in sql
+            assert "groupUniqArray(501)(req_id) AS sample_rids" in sql
+            assert "minOrNull(event_timestamp) AS min_ttlb_ts" in sql
+            assert "maxOrNull(event_timestamp) AS max_ttlb_ts" in sql
         elif "rum_analytics_slowest" in sql:
             assert "metric_name = 'ttlb'" in sql
             assert "sample_rate" not in sql
@@ -916,10 +918,13 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
     assert "if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind" in rate_probe_sql
 
     ctp_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_counts_trends_pages" in sql)
+    assert ctp_sql.count("FROM rum_vitals_facts") == 1
+    assert ctp_sql.count("FROM rum_error_facts") == 1
     assert "uniqCombined64(" in ctp_sql and "maxMapIf(" not in ctp_sql
-    assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
-    assert "GROUP BY metric_name_l" in ctp_sql
-    assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
+    assert (
+        "GROUP BY GROUPING SETS ((bucket_col), (pathname), (), "
+        "(src, metric_name_l), (src, browser), (src, os), (src, device))"
+    ) in ctp_sql
     assert "cityHash64(" in ctp_sql
     assert "WHERE kind != 'page' OR page_rn <= 5" in ctp_sql
 
