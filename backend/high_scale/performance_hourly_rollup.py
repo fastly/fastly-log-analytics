@@ -33,6 +33,7 @@ from backend.high_scale._common import (
 from backend.high_scale.hourly_rollup import (
     DEFAULT_SETTLE_GRACE_SECONDS,
     MAX_BACKFILL_DAYS,
+    _compute_domain_publication_digest,
     _execute_with_optional_settings,
     _has_active_unpublished_batch,
     _hour_settled,
@@ -40,13 +41,14 @@ from backend.high_scale.hourly_rollup import (
     _load_retired_batch_uuids,
     _now_ms,
     _now_utc,
+    _rollup_query_settings,
     _validate_service_id,
     _within_source_ttl,
 )
 from backend.high_scale.origin import _weighted_map_quantiles_sql
 
 logger = logging.getLogger(__name__)
-_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
 PERF_MINUTE_TABLES: frozenset[str] = frozenset({"performance_minute_dimensions", "performance_minute_dimensions_v2"})
 PERF_HOURLY_V1_TABLE = "performance_hourly_dimensions_v1"
@@ -89,12 +91,16 @@ class _RollupClient(Protocol):
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> object: ...
 
 
-def _resolved_col(col: str, *, is_float: bool = False) -> str:
+def _resolved_col(col: str, *, is_float: bool = False, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"w_{col}"
     old_expr = col if is_float else f"toFloat64({col})"
     return f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, w_{col}, {old_expr})"
 
 
-def _resolved_sk_wf(col: str) -> str:
+def _resolved_sk_wf(col: str, *, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"{col}_sk_wf"
     return (
         f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, {col}_sk_wf, arrayMap(_w -> toFloat64(_w), {col}_sk_w))"
     )
@@ -121,6 +127,8 @@ class PerfHourDigest:
     batch_count: int
     batch_xor: int
     source_w_requests: float = 0.0
+    min_semantic_version: int = 0
+    dimensions: tuple[str, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -278,13 +286,15 @@ def compute_perf_hour_digest(client: _RollupClient, service_id: str, hour_start:
             client,
             "SELECT count() AS source_rows, "
             f"countIf(semantic_version < {_MIN_SEMANTIC_VERSION}) AS legacy_rows, "
+            "min(semantic_version) AS min_semantic_version, "
+            "groupUniqArray(dimension) AS dimensions, "
             "sum(requests) AS total_requests, "
             "sum(w_requests) AS raw_total_w_requests, "
             f"sum({res_reqs}) AS resolved_total_w_requests, "
             f"sum({res_lat_cnt}) AS total_w_latency_count, "
             "sum(latency_count) AS total_raw_latency_count, "
             "uniqExact(batch_id) AS batch_count, "
-            "groupBitXor(sipHash64(toString(batch_id), dimension, value, semantic_version, "
+            "groupBitXor(sipHash64(batch_id, dimension, value, semantic_version, "
             "requests, w_requests, latency_count, w_latency_count, toUnixTimestamp(bucket_start))) AS batch_xor "
             f"FROM {source_table} "
             "WHERE service_id={service_id:String} "
@@ -292,7 +302,7 @@ def compute_perf_hour_digest(client: _RollupClient, service_id: str, hour_start:
             "AND bucket_start < {h_end:DateTime64(3)} "
             f"AND {fence}",
             {"service_id": service_id, "h_start": h_start, "h_end": h_end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )
@@ -301,6 +311,7 @@ def compute_perf_hour_digest(client: _RollupClient, service_id: str, hour_start:
     row = rows[0]
     raw_w = float(row.get("raw_total_w_requests") or 0.0)
     resolved_w = float(row.get("resolved_total_w_requests") or 0.0)
+    dims = tuple(sorted(str(d) for d in (row.get("dimensions") or ()) if d))
     return PerfHourDigest(
         source_rows=int(row.get("source_rows") or 0),
         legacy_rows=int(row.get("legacy_rows") or 0),
@@ -311,6 +322,8 @@ def compute_perf_hour_digest(client: _RollupClient, service_id: str, hour_start:
         batch_count=int(row.get("batch_count") or 0),
         batch_xor=int(row.get("batch_xor") or 0),
         source_w_requests=resolved_w if raw_w > 0 else 0.0,
+        min_semantic_version=int(row.get("min_semantic_version") or 0),
+        dimensions=dims,
     )
 
 
@@ -347,11 +360,11 @@ def has_unpublished_perf_batch_in_hour(
         ),
         params={"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
         retired_batch_uuids=retired,
-        settings=_ROLLUP_QUERY_SETTINGS,
+        settings=_rollup_query_settings(),
     )
 
 
-def _insert_hour_sql(source_table: str, fence: str) -> str:
+def _insert_hour_sql(source_table: str, fence: str, *, weighted_only: bool = False, by_dimension: bool = False) -> str:
     # Match exact column order defined in performance_schema.sql.
     target_cols = (
         "service_id",
@@ -378,14 +391,14 @@ def _insert_hour_sql(source_table: str, fence: str) -> str:
         "latency_sk_v",
         "latency_sk_wf",
     )
-    res_lat_cnt = _resolved_col("latency_count")
+    res_lat_cnt = _resolved_col("latency_count", weighted_only=weighted_only)
     lat_keys = f"arrayMap(_v -> {f64_order_key_expr('_v')}, latency_sk_v)"
-    lat_wf = _resolved_sk_wf("latency")
+    lat_wf = _resolved_sk_wf("latency", weighted_only=weighted_only)
     # Prefix aggregated aliases so enable_analyzer=1 does not substitute them into raw column references.
     inner_agg_exprs = [
-        f"sum({_resolved_col('requests')}) AS _g_requests",
+        f"sum({_resolved_col('requests', weighted_only=weighted_only)}) AS _g_requests",
         f"sum({res_lat_cnt}) AS _g_latency_count",
-        f"sum({_resolved_col('latency_sum_ms', is_float=True)}) AS _g_latency_sum_ms",
+        f"sum({_resolved_col('latency_sum_ms', is_float=True, weighted_only=weighted_only)}) AS _g_latency_sum_ms",
         "sum(latency_count) AS _g_raw_latency_count",
         "sum(toUInt64(arraySum(latency_sk_w))) AS _g_raw_sk_w_sum",
         "min(latency_min_us) AS _g_latency_min_us",
@@ -461,6 +474,7 @@ def _insert_hour_sql(source_table: str, fence: str) -> str:
         f"arrayMap(_k -> {f64_key_to_val_expr('_k')}, _m_latency.1) AS latency_sk_v",
         "_m_latency.2 AS latency_sk_wf",
     )
+    dim_clause = "AND dimension={dimension:String} " if by_dimension else ""
     return (
         f"INSERT INTO {PERF_HOURLY_V1_TABLE} ({', '.join(target_cols)}) "
         f"SELECT {', '.join(outer_cols)} FROM ("
@@ -469,6 +483,7 @@ def _insert_hour_sql(source_table: str, fence: str) -> str:
         f"{', '.join(inner_agg_exprs)} "
         f"FROM {source_table} "
         "WHERE service_id={service_id:String} "
+        f"{dim_clause}"
         "AND bucket_start >= {h_start:DateTime64(3)} "
         "AND bucket_start < {h_end:DateTime64(3)} "
         f"AND {fence} "
@@ -521,6 +536,10 @@ def build_perf_hour(
 
     marker = get_perf_hour_marker(client, service_id, h_start)
     initial_dirty_at = get_perf_hour_dirty_at(client, service_id, h_start)
+    need_pub_digest = force or marker is None or initial_dirty_at >= marker.built_at
+    before_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN) if need_pub_digest else None
+    )
     before = compute_perf_hour_digest(client, service_id, h_start)
     if before.legacy_rows > 0:
         return BuildPerfHourResult(h_start, "legacy")
@@ -543,21 +562,28 @@ def build_perf_hour(
     generation = max(current_gen + 1, _now_ms(current))
     built_at = max(generation, initial_dirty_at + 1)
     h_end = h_start + timedelta(hours=1)
+    settings = _rollup_query_settings()
 
     if before.source_rows > 0:
+        if not before.dimensions:
+            return BuildPerfHourResult(h_start, "aborted_race", generation)
         source_table = performance_dimensions_read_table()
         fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
-        _execute_with_optional_settings(
-            client,
-            _insert_hour_sql(source_table, fence),
-            {
-                "service_id": service_id,
-                "h_start": h_start,
-                "h_end": h_end,
-                "generation": generation,
-            },
-            _ROLLUP_QUERY_SETTINGS,
-        )
+        weighted_only = before.min_semantic_version >= _WEIGHTED_SEMANTIC_VERSION
+        insert_sql = _insert_hour_sql(source_table, fence, weighted_only=weighted_only, by_dimension=True)
+        for dim in before.dimensions:
+            _execute_with_optional_settings(
+                client,
+                insert_sql,
+                {
+                    "service_id": service_id,
+                    "dimension": dim,
+                    "h_start": h_start,
+                    "h_end": h_end,
+                    "generation": generation,
+                },
+                settings,
+            )
         verify_rows = (
             _execute_with_optional_settings(
                 client,
@@ -569,7 +595,7 @@ def build_perf_hour(
                 "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "h_start": h_start, "generation": generation},
-                _ROLLUP_QUERY_SETTINGS,
+                settings,
             )
             or []
         )
@@ -581,10 +607,18 @@ def build_perf_hour(
         ):
             return BuildPerfHourResult(h_start, "aborted_mismatch", generation)
 
-    after = compute_perf_hour_digest(client, service_id, h_start)
     after_dirty_at = get_perf_hour_dirty_at(client, service_id, h_start)
-    if after.digest != before.digest or after_dirty_at != initial_dirty_at:
+    if after_dirty_at != initial_dirty_at:
         return BuildPerfHourResult(h_start, "aborted_race", generation)
+    after_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN)
+        if before_pub_digest is not None
+        else None
+    )
+    if before_pub_digest is None or after_pub_digest != before_pub_digest:
+        after = compute_perf_hour_digest(client, service_id, h_start)
+        if after.digest != before.digest:
+            return BuildPerfHourResult(h_start, "aborted_race", generation)
 
     client.insert_rows(
         PERF_HOURLY_V1_MARKER_TABLE,
@@ -635,7 +669,7 @@ def list_candidate_perf_hours(
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
             "ORDER BY hour DESC",
             {"service_id": service_id, "start": start, "end": end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )

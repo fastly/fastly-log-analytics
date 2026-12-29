@@ -32,6 +32,7 @@ from backend.high_scale._common import (
 from backend.high_scale.hourly_rollup import (
     DEFAULT_SETTLE_GRACE_SECONDS,
     MAX_BACKFILL_DAYS,
+    _compute_domain_publication_digest,
     _execute_with_optional_settings,
     _has_active_unpublished_batch,
     _hour_settled,
@@ -39,12 +40,13 @@ from backend.high_scale.hourly_rollup import (
     _load_retired_batch_uuids,
     _now_ms,
     _now_utc,
+    _rollup_query_settings,
     _validate_service_id,
     _within_source_ttl,
 )
 
 logger = logging.getLogger(__name__)
-_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
 NETWORK_MINUTE_TABLE = "network_minute_dimensions"
 NETWORK_HOURLY_V1_TABLE = "network_hourly_dimensions_v1"
@@ -93,12 +95,16 @@ class _RollupClient(Protocol):
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> object: ...
 
 
-def _resolved_col(col: str, *, is_float: bool = False) -> str:
+def _resolved_col(col: str, *, is_float: bool = False, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"w_{col}"
     old_expr = col if is_float else f"toFloat64({col})"
     return f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, w_{col}, {old_expr})"
 
 
-def _resolved_sk_wf(col: str) -> str:
+def _resolved_sk_wf(col: str, *, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"{col}_sk_wf"
     return (
         f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, {col}_sk_wf, arrayMap(_w -> toFloat64(_w), {col}_sk_w))"
     )
@@ -115,6 +121,8 @@ class NetworkHourDigest:
     batch_count: int
     batch_xor: int
     source_w_requests: float = 0.0
+    min_semantic_version: int = 0
+    dimensions: tuple[str, ...] = ()
 
     @property
     def digest(self) -> str:
@@ -281,13 +289,15 @@ def compute_network_hour_digest(client: _RollupClient, service_id: str, hour_sta
             client,
             "SELECT count() AS source_rows, "
             f"countIf(semantic_version < {_MIN_SEMANTIC_VERSION}) AS legacy_rows, "
+            "min(semantic_version) AS min_semantic_version, "
+            "groupUniqArray(dimension) AS dimensions, "
             "sumIf(requests, dimension = 'summary') AS summary_requests, "
             "sumIf(w_requests, dimension = 'summary') AS raw_summary_w_requests, "
             f"sumIf({res_reqs}, dimension = 'summary') AS resolved_summary_w_requests, "
             f"sum({res_reqs}) AS total_w_requests, "
             f"sum({res_rtt_cnt}) AS total_w_tcp_rtt_count, "
             "uniqExact(batch_id) AS batch_count, "
-            "groupBitXor(sipHash64(toString(batch_id), dimension, value, c_speed, semantic_version, "
+            "groupBitXor(sipHash64(batch_id, dimension, value, c_speed, semantic_version, "
             "requests, w_requests, tcp_rtt_count, w_tcp_rtt_count, toUnixTimestamp(bucket_start))) AS batch_xor "
             f"FROM {NETWORK_MINUTE_TABLE} "
             "WHERE service_id={service_id:String} "
@@ -295,7 +305,7 @@ def compute_network_hour_digest(client: _RollupClient, service_id: str, hour_sta
             "AND bucket_start < {h_end:DateTime64(3)} "
             f"AND {fence}",
             {"service_id": service_id, "h_start": h_start, "h_end": h_end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )
@@ -304,6 +314,7 @@ def compute_network_hour_digest(client: _RollupClient, service_id: str, hour_sta
     row = rows[0]
     raw_w = float(row.get("raw_summary_w_requests") or 0.0)
     resolved_w = float(row.get("resolved_summary_w_requests") or 0.0)
+    dims = tuple(sorted(str(d) for d in (row.get("dimensions") or ()) if d))
     return NetworkHourDigest(
         source_rows=int(row.get("source_rows") or 0),
         legacy_rows=int(row.get("legacy_rows") or 0),
@@ -314,6 +325,8 @@ def compute_network_hour_digest(client: _RollupClient, service_id: str, hour_sta
         batch_count=int(row.get("batch_count") or 0),
         batch_xor=int(row.get("batch_xor") or 0),
         source_w_requests=resolved_w if raw_w > 0 else 0.0,
+        min_semantic_version=int(row.get("min_semantic_version") or 0),
+        dimensions=dims,
     )
 
 
@@ -349,11 +362,11 @@ def has_unpublished_network_batch_in_hour(
         ),
         params={"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
         retired_batch_uuids=retired,
-        settings=_ROLLUP_QUERY_SETTINGS,
+        settings=_rollup_query_settings(),
     )
 
 
-def _insert_hour_sql(fence: str) -> str:
+def _insert_hour_sql(fence: str, *, weighted_only: bool = False, by_dimension: bool = False) -> str:
     scalar_cols = (*_ADDITIVE_INT_COLS, *_ADDITIVE_NULLABLE_FLOAT_COLS, *_ADDITIVE_FLOAT_COLS)
     # Match exact column order defined in network_schema.sql.
     target_cols = (
@@ -386,7 +399,7 @@ def _insert_hour_sql(fence: str) -> str:
     inner_agg_exprs: list[str] = []
     for col in scalar_cols:
         is_float = col in _ADDITIVE_FLOAT_COLS or col in _ADDITIVE_NULLABLE_FLOAT_COLS
-        inner_agg_exprs.append(f"sum({_resolved_col(col, is_float=is_float)}) AS {col}")
+        inner_agg_exprs.append(f"sum({_resolved_col(col, is_float=is_float, weighted_only=weighted_only)}) AS {col}")
     inner_agg_exprs.extend(
         (
             "argMinIf(lat, (bucket_start, batch_id), isNotNull(lat) AND isFinite(lat)) AS lat",
@@ -396,7 +409,7 @@ def _insert_hour_sql(fence: str) -> str:
     outer_sk_exprs: list[str] = []
     for col in _SKETCH_COLS:
         keys = f"arrayMap(_v -> {f64_order_key_expr('_v')}, {col}_sk_v)"
-        weights = _resolved_sk_wf(col)
+        weights = _resolved_sk_wf(col, weighted_only=weighted_only)
         m_alias = f"_m_{col}"
         inner_agg_exprs.append(f"sumMap({keys}, {weights}) AS {m_alias}")
         outer_sk_exprs.append(f"arrayMap(_k -> {f64_key_to_val_expr('_k')}, {m_alias}.1) AS {col}_sk_v")
@@ -428,6 +441,7 @@ def _insert_hour_sql(fence: str) -> str:
         "lon",
         *outer_sk_exprs,
     )
+    dim_clause = "AND dimension={dimension:String} " if by_dimension else ""
     return (
         f"INSERT INTO {NETWORK_HOURLY_V1_TABLE} ({', '.join(target_cols)}) "
         f"SELECT {', '.join(outer_cols)} FROM ("
@@ -435,6 +449,7 @@ def _insert_hour_sql(fence: str) -> str:
         f"{', '.join(inner_agg_exprs)} "
         f"FROM {NETWORK_MINUTE_TABLE} "
         "WHERE service_id={service_id:String} "
+        f"{dim_clause}"
         "AND bucket_start >= {h_start:DateTime64(3)} "
         "AND bucket_start < {h_end:DateTime64(3)} "
         f"AND {fence} "
@@ -487,6 +502,10 @@ def build_network_hour(
 
     marker = get_network_hour_marker(client, service_id, h_start)
     initial_dirty_at = get_network_hour_dirty_at(client, service_id, h_start)
+    need_pub_digest = force or marker is None or initial_dirty_at >= marker.built_at
+    before_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN) if need_pub_digest else None
+    )
     before = compute_network_hour_digest(client, service_id, h_start)
     if before.legacy_rows > 0:
         return BuildNetworkHourResult(h_start, "legacy")
@@ -509,20 +528,27 @@ def build_network_hour(
     generation = max(current_gen + 1, _now_ms(current))
     built_at = max(generation, initial_dirty_at + 1)
     h_end = h_start + timedelta(hours=1)
+    settings = _rollup_query_settings()
 
     if before.source_rows > 0:
+        if not before.dimensions:
+            return BuildNetworkHourResult(h_start, "aborted_race", generation)
         fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
-        _execute_with_optional_settings(
-            client,
-            _insert_hour_sql(fence),
-            {
-                "service_id": service_id,
-                "h_start": h_start,
-                "h_end": h_end,
-                "generation": generation,
-            },
-            _ROLLUP_QUERY_SETTINGS,
-        )
+        weighted_only = before.min_semantic_version >= _WEIGHTED_SEMANTIC_VERSION
+        insert_sql = _insert_hour_sql(fence, weighted_only=weighted_only, by_dimension=True)
+        for dim in before.dimensions:
+            _execute_with_optional_settings(
+                client,
+                insert_sql,
+                {
+                    "service_id": service_id,
+                    "dimension": dim,
+                    "h_start": h_start,
+                    "h_end": h_end,
+                    "generation": generation,
+                },
+                settings,
+            )
         verify_rows = (
             _execute_with_optional_settings(
                 client,
@@ -534,7 +560,7 @@ def build_network_hour(
                 "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "h_start": h_start, "generation": generation},
-                _ROLLUP_QUERY_SETTINGS,
+                settings,
             )
             or []
         )
@@ -546,10 +572,18 @@ def build_network_hour(
         ):
             return BuildNetworkHourResult(h_start, "aborted_mismatch", generation)
 
-    after = compute_network_hour_digest(client, service_id, h_start)
     after_dirty_at = get_network_hour_dirty_at(client, service_id, h_start)
-    if after.digest != before.digest or after_dirty_at != initial_dirty_at:
+    if after_dirty_at != initial_dirty_at:
         return BuildNetworkHourResult(h_start, "aborted_race", generation)
+    after_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN)
+        if before_pub_digest is not None
+        else None
+    )
+    if before_pub_digest is None or after_pub_digest != before_pub_digest:
+        after = compute_network_hour_digest(client, service_id, h_start)
+        if after.digest != before.digest:
+            return BuildNetworkHourResult(h_start, "aborted_race", generation)
 
     client.insert_rows(
         NETWORK_HOURLY_V1_MARKER_TABLE,
@@ -599,7 +633,7 @@ def list_candidate_network_hours(
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
             "ORDER BY hour DESC",
             {"service_id": service_id, "start": start, "end": end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )

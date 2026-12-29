@@ -88,7 +88,7 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
     client = get_clickhouse_client()
     if client is None:
         return
-    report = backfill_service(client, service_id, days=2, apply=True)
+    report = backfill_service(client, service_id, days=2, max_hours=4, apply=True)
     if report.rebuilt or report.aborted:
         logger.info(
             "[hourly_rollup_seal] %s: sealed=%d rebuilt=%d open=%d aborted=%d",

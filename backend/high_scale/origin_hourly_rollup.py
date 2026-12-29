@@ -32,6 +32,7 @@ from backend.high_scale._common import (
 from backend.high_scale.hourly_rollup import (
     DEFAULT_SETTLE_GRACE_SECONDS,
     MAX_BACKFILL_DAYS,
+    _compute_domain_publication_digest,
     _execute_with_optional_settings,
     _has_active_unpublished_batch,
     _hour_settled,
@@ -39,12 +40,13 @@ from backend.high_scale.hourly_rollup import (
     _load_retired_batch_uuids,
     _now_ms,
     _now_utc,
+    _rollup_query_settings,
     _validate_service_id,
     _within_source_ttl,
 )
 
 logger = logging.getLogger(__name__)
-_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
 ORIGIN_MINUTE_TABLE = "origin_minute_dimensions"
 ORIGIN_HOURLY_V1_TABLE = "origin_hourly_dimensions_v1"
@@ -74,11 +76,15 @@ class _RollupClient(Protocol):
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> object: ...
 
 
-def _resolved_col(col: str) -> str:
+def _resolved_col(col: str, *, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"w_{col}"
     return f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, w_{col}, toFloat64({col}))"
 
 
-def _resolved_sk_wf(col: str) -> str:
+def _resolved_sk_wf(col: str, *, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"{col}_sk_wf"
     return (
         f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, {col}_sk_wf, arrayMap(_w -> toFloat64(_w), {col}_sk_w))"
     )
@@ -110,6 +116,7 @@ class OriginHourDigest:
     batch_count: int
     batch_xor: int
     source_w_requests: float = 0.0
+    min_semantic_version: int = 0
 
     @property
     def digest(self) -> str:
@@ -269,6 +276,7 @@ def compute_origin_hour_digest(client: _RollupClient, service_id: str, hour_star
             client,
             "SELECT count() AS source_rows, "
             f"countIf(semantic_version < {_MIN_SEMANTIC_VERSION}) AS legacy_rows, "
+            "min(semantic_version) AS min_semantic_version, "
             "sum(requests) AS total_requests, "
             "sum(w_requests) AS raw_total_w_requests, "
             f"sum({res_reqs}) AS resolved_total_w_requests, "
@@ -276,7 +284,7 @@ def compute_origin_hour_digest(client: _RollupClient, service_id: str, hour_star
             f"sum({res_bytes}) AS total_w_origin_bytes, "
             f"sum({res_lat_cnt}) AS total_w_latency_count, "
             "uniqExact(batch_id) AS batch_count, "
-            "groupBitXor(sipHash64(toString(batch_id), dimension, value, capture_v1, semantic_version, "
+            "groupBitXor(sipHash64(batch_id, dimension, value, capture_v1, semantic_version, "
             "requests, w_requests, origin_5xx, w_origin_5xx, origin_bytes, w_origin_bytes, "
             "latency_count, w_latency_count, toUnixTimestamp(bucket_start))) AS batch_xor "
             f"FROM {ORIGIN_MINUTE_TABLE} "
@@ -285,7 +293,7 @@ def compute_origin_hour_digest(client: _RollupClient, service_id: str, hour_star
             "AND bucket_start < {h_end:DateTime64(3)} "
             f"AND {fence}",
             {"service_id": service_id, "h_start": h_start, "h_end": h_end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )
@@ -305,6 +313,7 @@ def compute_origin_hour_digest(client: _RollupClient, service_id: str, hour_star
         batch_count=int(row.get("batch_count") or 0),
         batch_xor=int(row.get("batch_xor") or 0),
         source_w_requests=resolved_w if raw_w > 0 else 0.0,
+        min_semantic_version=int(row.get("min_semantic_version") or 0),
     )
 
 
@@ -340,11 +349,11 @@ def has_unpublished_origin_batch_in_hour(
         ),
         params={"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
         retired_batch_uuids=retired,
-        settings=_ROLLUP_QUERY_SETTINGS,
+        settings=_rollup_query_settings(),
     )
 
 
-def _insert_hour_sql(fence: str) -> str:
+def _insert_hour_sql(fence: str, *, weighted_only: bool = False) -> str:
     # Match exact column order defined in origin_schema.sql.
     target_cols = (
         "service_id",
@@ -361,7 +370,7 @@ def _insert_hour_sql(fence: str) -> str:
         "latency_sk_wf",
     )
     lat_keys = f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v)"
-    lat_wf = _resolved_sk_wf("latency")
+    lat_wf = _resolved_sk_wf("latency", weighted_only=weighted_only)
     # Prefix aggregated aliases so enable_analyzer=1 does not substitute them into raw column references.
     return (
         f"INSERT INTO {ORIGIN_HOURLY_V1_TABLE} ({', '.join(target_cols)}) "
@@ -385,10 +394,10 @@ def _insert_hour_sql(fence: str) -> str:
         "if(capture_v1 = 0, '_capture', dimension) AS _dim, "
         "if(capture_v1 = 0, '', value) AS _val, "
         "groupBitAnd(capture_v1) AS _g_capture_v1, "
-        f"sum({_resolved_col('requests')}) AS _g_requests, "
-        f"sum({_resolved_col('origin_5xx')}) AS _g_origin_5xx, "
-        f"sum({_resolved_col('origin_bytes')}) AS _g_origin_bytes, "
-        f"sum({_resolved_col('latency_count')}) AS _g_latency_count, "
+        f"sum({_resolved_col('requests', weighted_only=weighted_only)}) AS _g_requests, "
+        f"sum({_resolved_col('origin_5xx', weighted_only=weighted_only)}) AS _g_origin_5xx, "
+        f"sum({_resolved_col('origin_bytes', weighted_only=weighted_only)}) AS _g_origin_bytes, "
+        f"sum({_resolved_col('latency_count', weighted_only=weighted_only)}) AS _g_latency_count, "
         f"sumMap("
         f"if(capture_v1 = 0 OR dimension = 'status', CAST([], 'Array(UInt64)'), {lat_keys}), "
         f"if(capture_v1 = 0 OR dimension = 'status', CAST([], 'Array(Float64)'), {lat_wf})"
@@ -443,6 +452,10 @@ def build_origin_hour(
 
     marker = get_origin_hour_marker(client, service_id, h_start)
     initial_dirty_at = get_origin_hour_dirty_at(client, service_id, h_start)
+    need_pub_digest = force or marker is None or initial_dirty_at >= marker.built_at
+    before_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN) if need_pub_digest else None
+    )
     before = compute_origin_hour_digest(client, service_id, h_start)
     if before.legacy_rows > 0:
         return BuildOriginHourResult(h_start, "legacy")
@@ -465,19 +478,21 @@ def build_origin_hour(
     generation = max(current_gen + 1, _now_ms(current))
     built_at = max(generation, initial_dirty_at + 1)
     h_end = h_start + timedelta(hours=1)
+    settings = _rollup_query_settings()
 
     if before.source_rows > 0:
         fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
+        weighted_only = before.min_semantic_version >= _WEIGHTED_SEMANTIC_VERSION
         _execute_with_optional_settings(
             client,
-            _insert_hour_sql(fence),
+            _insert_hour_sql(fence, weighted_only=weighted_only),
             {
                 "service_id": service_id,
                 "h_start": h_start,
                 "h_end": h_end,
                 "generation": generation,
             },
-            _ROLLUP_QUERY_SETTINGS,
+            settings,
         )
         verify_rows = (
             _execute_with_optional_settings(
@@ -491,7 +506,7 @@ def build_origin_hour(
                 "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "h_start": h_start, "generation": generation},
-                _ROLLUP_QUERY_SETTINGS,
+                settings,
             )
             or []
         )
@@ -504,10 +519,18 @@ def build_origin_hour(
         ):
             return BuildOriginHourResult(h_start, "aborted_mismatch", generation)
 
-    after = compute_origin_hour_digest(client, service_id, h_start)
     after_dirty_at = get_origin_hour_dirty_at(client, service_id, h_start)
-    if after.digest != before.digest or after_dirty_at != initial_dirty_at:
+    if after_dirty_at != initial_dirty_at:
         return BuildOriginHourResult(h_start, "aborted_race", generation)
+    after_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN)
+        if before_pub_digest is not None
+        else None
+    )
+    if before_pub_digest is None or after_pub_digest != before_pub_digest:
+        after = compute_origin_hour_digest(client, service_id, h_start)
+        if after.digest != before.digest:
+            return BuildOriginHourResult(h_start, "aborted_race", generation)
 
     client.insert_rows(
         ORIGIN_HOURLY_V1_MARKER_TABLE,
@@ -557,7 +580,7 @@ def list_candidate_origin_hours(
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
             "ORDER BY hour DESC",
             {"service_id": service_id, "start": start, "end": end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )

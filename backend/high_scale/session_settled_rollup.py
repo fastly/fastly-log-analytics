@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import inspect
 import logging
+import os
 import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -34,6 +35,7 @@ from backend.core.clickhouse.constants import (
 )
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import visible_publication_fence_sql, visible_rollup_publication_fence_sql
+from backend.high_scale.hourly_rollup import _rollup_query_settings
 
 logger = logging.getLogger(__name__)
 
@@ -75,7 +77,7 @@ DEFAULT_SKIP_RECENT_BUCKETS = 4
 _STALE_GEN_GRACE_MS = 600_000
 _UINT64_MASK = (1 << 64) - 1
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
 
 class _SettledSessionClient(Protocol):
@@ -138,8 +140,9 @@ def _execute_with_optional_settings(
     params: dict[str, Any],
     settings: Mapping[str, str],
 ) -> list[dict[str, Any]]:
+    resolved = _rollup_query_settings() if settings is _ROLLUP_QUERY_SETTINGS else dict(settings)
     if "settings" in inspect.signature(client.execute).parameters:
-        return client.execute(sql, params, settings=dict(settings))
+        return client.execute(sql, params, settings=resolved)
     return client.execute(sql, params)
 
 
@@ -378,7 +381,12 @@ def compute_session_bucket_digest(
             "GROUP BY batch_id, has_ip, client_ip, ja4"
             ")",
             {"service_id": service_id, "b_start": b_start},
-            {"max_execution_time": "120", "max_bytes_before_external_group_by": "1073741824"},
+            {
+                **_rollup_query_settings(),
+                "max_bytes_before_external_group_by": os.getenv(
+                    "CLICKHOUSE_ROLLUP_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY", "1073741824"
+                ),
+            },
         )
         or []
     )
