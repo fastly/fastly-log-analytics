@@ -94,18 +94,20 @@ pub(super) const NODE_VCPU_STOP_MS: u64 = 500;
 /// The same for a node that merges others, which costs two to four times as much to write.
 pub(super) const MERGE_VCPU_STOP_MS: u64 = 400;
 /// The last merge of a tree writes the bundle itself unless it spent this much. Saving the merged
-/// node for another execution to read back costs more than the write it postpones.
-pub(super) const TREE_FINISH_VCPU_STOP_MS: u64 = 400;
+/// node for another execution to read back avoids stacking a ~350-450 ms Parquet write on top of
+/// a heavy fold and hitting `BUNDLE_CHAIN_VCPU_STOP_MS` (750 ms).
+pub(super) const TREE_FINISH_VCPU_STOP_MS: u64 = 250;
 /// Upper bound for predicted fold cost before writing a partial.
 pub const WRITE_VCPU_STOP_MS: u64 = 420;
-/// Reserve 250 ms for the Parquet finish and 15 ms for the state and response tail.
-pub(super) const FINAL_WRITE_VCPU_STOP_MS: u64 = 380;
+/// Reserve headroom for a ~350-450 ms final Parquet finish plus the state and response tail under
+/// `BUNDLE_CHAIN_VCPU_STOP_MS` (750 ms).
+pub(super) const FINAL_WRITE_VCPU_STOP_MS: u64 = 250;
 /// Even on the final source (`done + 1 == limit`), never start a large fold past this threshold.
 pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 450;
 /// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 111-column
-/// Parquet (~420-450ms); stop day folding and defer final day writes earlier under 1,000ms.
+/// Parquet (~420-450ms); stop day folding and defer final day writes earlier under 750ms/1,000ms.
 pub const DAY_VCPU_STOP_MS: u64 = 350;
-pub const DAY_WRITE_VCPU_STOP_MS: u64 = 320;
+pub const DAY_WRITE_VCPU_STOP_MS: u64 = 220;
 /// Stop folding and defer final serialization once Wasm heap reaches this threshold (of 128 MiB).
 pub(super) const HEAP_STOP_MIB: u32 = 88;
 /// Stop folding and defer final serialization once Wasm linear memory high-water reaches this threshold (of 128 MiB).

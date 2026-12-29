@@ -2511,6 +2511,7 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
             truncated: false,
             values: Default::default(),
             sources: 1,
+            ..Default::default()
         },
     );
     let mut status_slices = FastMap::default();
@@ -2526,6 +2527,7 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
                 total: 500.0,
                 truncated: false,
                 values: field_values,
+                ..Default::default()
             },
         );
         status_slices.insert(
@@ -2545,6 +2547,7 @@ fn large_slice_fields_split_into_bounded_row_groups_with_valid_layout() {
             truncated: false,
             values: status_slices,
             sources: 1,
+            ..Default::default()
         },
     );
 
@@ -8512,5 +8515,437 @@ fn resumed_partial_with_prior_work_seeds_fold_ms_from_decode() {
             .is_some_and(|d| d.starts_with("day:resumed=2/4:done=2:decode_ms=180:")),
         "unexpected stop_detail: {:?}",
         ctx.report.stop_detail
+    );
+}
+
+#[test]
+fn dirty_tracked_prune_matches_full_prune_and_skips_untouched_collections() {
+    fn write_source(build: impl FnOnce(&mut Out)) -> Vec<u8> {
+        let mut out = Out::new();
+        build(&mut out);
+        let batch = out.finish().unwrap();
+        let writer = crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
+            summary::schema(),
+            vec![KeyValue::new("flp_summary".into(), "4".to_string())],
+            false,
+            -1,
+        );
+        let mut writer = writer.unwrap();
+        writer.write_row_group(&batch).unwrap();
+        writer.finish().unwrap()
+    }
+
+    fn force_all_unpruned(acc: &mut Acc) {
+        for f in acc.fields.values_mut() {
+            f.pruned = false;
+            f.sketches_pruned = false;
+        }
+        acc.sessions_pruned = false;
+        acc.sample_pruned = false;
+        for group in &mut acc.groups {
+            for g in group.values_mut() {
+                g.pruned = false;
+            }
+        }
+        for p in acc.pivots.values_mut() {
+            p.pruned = false;
+            for s in p.values.values_mut() {
+                for sf in s.fields.values_mut() {
+                    sf.pruned = false;
+                }
+            }
+        }
+    }
+
+    let start = 1_800_000_000i64;
+    let bucket = start * 1000;
+    let sketch = |seed: u64| {
+        let mut h = Hll::default();
+        h.add_hash(seed);
+        h.to_bytes()
+    };
+
+    let src1 = write_source(|out| {
+        for i in 0..(summary::TOP_K + 20) {
+            let v = format!("/u/{i:04}");
+            let count = (summary::TOP_K + 30 - i) as f64;
+            out.push(&[
+                (C::Bundle, V::S("all_fields")),
+                (C::FieldName, V::S("tls_ciphers_sha")),
+                (C::Value, V::S(&v)),
+                (C::Count, V::F(count)),
+            ]);
+            if i < summary::IP_TOP_K + 10 {
+                let blob = sketch(i as u64);
+                out.push(&[
+                    (C::Bundle, V::S("all_fields_ip")),
+                    (C::FieldName, V::S("tls_ciphers_sha")),
+                    (C::Value, V::S(&v)),
+                    (C::Count, V::F(1.0)),
+                    (C::IpSketch, V::Bin(&blob)),
+                ]);
+            }
+        }
+        for i in 0..5 {
+            let v = format!("{}", 200 + i);
+            out.push(&[
+                (C::Bundle, V::S("all_fields")),
+                (C::FieldName, V::S("status")),
+                (C::Value, V::S(&v)),
+                (C::Count, V::F(10.0)),
+            ]);
+        }
+        for i in 0..(summary::SESSION_K + 5) {
+            let ip = format!("192.0.2.{}.{i}", i % 256);
+            out.push(&[
+                (C::Bundle, V::S("sessions")),
+                (C::Ip, V::S(&ip)),
+                (C::FirstTs, V::I(bucket + i as i64)),
+                (C::LastTs, V::I(bucket + i as i64)),
+                (C::ReqCount, V::F((summary::SESSION_K + 10 - i) as f64)),
+            ]);
+        }
+        for i in 0..(summary::SAMPLE_K + 5) {
+            out.push(&[
+                (C::Bundle, V::S("sample")),
+                (C::SampleKey, V::I((i % (summary::SAMPLE_K + 3)) as i64)),
+                (C::Bucket, V::I(bucket + i as i64)),
+            ]);
+        }
+        out.push(&[
+            (C::Bundle, V::S("dims")),
+            (C::FieldName, V::S("country")),
+            (C::Value, V::S("US")),
+            (C::Requests, V::F(50.0)),
+        ]);
+        for i in 0..(summary::PIVOT_K + 3) {
+            let pv = format!("{}", 200 + i);
+            out.push(&[
+                (C::Bundle, V::S("slice_overview")),
+                (C::Pivot, V::S("status")),
+                (C::PivotValue, V::S(&pv)),
+                (C::Requests, V::F((summary::PIVOT_K + 10 - i) as f64)),
+            ]);
+            out.push(&[
+                (C::Bundle, V::S("slice_fields")),
+                (C::Pivot, V::S("status")),
+                (C::PivotValue, V::S(&pv)),
+                (C::FieldName, V::S("url")),
+                (C::Value, V::S("/a")),
+                (C::Count, V::F(1.0)),
+            ]);
+        }
+    });
+    // Batch 2 touches only `status` via `all_fields` (no sketches, sessions, sample, groups, pivots).
+    let src2 = write_source(|out| {
+        for i in 0..(summary::TOP_K + 5) {
+            let v = format!("s{i:04}");
+            out.push(&[
+                (C::Bundle, V::S("all_fields")),
+                (C::FieldName, V::S("status")),
+                (C::Value, V::S(&v)),
+                (C::Count, V::F((summary::TOP_K + 10 - i) as f64)),
+            ]);
+        }
+    });
+    // Batch 3 introduces a new `url` sketch past IP_TOP_K, new sample rows, sessions, and a pivot slice.
+    let src3 = write_source(|out| {
+        let blob = sketch(99_999);
+        out.push(&[
+            (C::Bundle, V::S("all_fields_ip")),
+            (C::FieldName, V::S("tls_ciphers_sha")),
+            (C::Value, V::S("/u/0000")),
+            (C::Count, V::F(500.0)),
+            (C::IpSketch, V::Bin(&blob)),
+        ]);
+        let blob2 = sketch(100_001);
+        out.push(&[
+            (C::Bundle, V::S("all_fields_ip")),
+            (C::FieldName, V::S("tls_ciphers_sha")),
+            (C::Value, V::S("/u/new_sketched")),
+            (C::Count, V::F(999_999.0)),
+            (C::IpSketch, V::Bin(&blob2)),
+        ]);
+        out.push(&[
+            (C::Bundle, V::S("all_fields")),
+            (C::FieldName, V::S("tls_ciphers_sha")),
+            (C::Value, V::S("/u/new_sketched")),
+            (C::Count, V::F(999_999.0)),
+        ]);
+        out.push(&[
+            (C::Bundle, V::S("sample")),
+            (C::SampleKey, V::I(0)),
+            (C::Bucket, V::I(bucket - 10)),
+        ]);
+        out.push(&[
+            (C::Bundle, V::S("sessions")),
+            (C::Ip, V::S("198.51.100.1")),
+            (C::FirstTs, V::I(bucket)),
+            (C::LastTs, V::I(bucket)),
+            (C::ReqCount, V::F(999_999.0)),
+        ]);
+        out.push(&[
+            (C::Bundle, V::S("slice_overview")),
+            (C::Pivot, V::S("status")),
+            (C::PivotValue, V::S("999")),
+            (C::Requests, V::F(999_999.0)),
+        ]);
+    });
+
+    let dims_idx = group_index("dims").unwrap();
+    let mut tracked = Acc::new(Unit::Hour);
+    let mut reference = Acc::new(Unit::Hour);
+
+    tracked.fold(src1.clone(), 1).unwrap();
+    tracked.prune();
+    reference.fold(src1, 1).unwrap();
+    force_all_unpruned(&mut reference);
+    reference.prune();
+
+    assert!(
+        tracked.fields["tls_ciphers_sha"].pruned
+            && tracked.fields["tls_ciphers_sha"].sketches_pruned
+    );
+    assert_eq!(
+        tracked.fields["tls_ciphers_sha"].values.len(),
+        summary::TOP_K
+    );
+    assert_eq!(
+        tracked.fields["tls_ciphers_sha"]
+            .values
+            .values()
+            .filter(|v| v.sketch.is_some())
+            .count(),
+        summary::IP_TOP_K
+    );
+    assert!(tracked.fields["status"].pruned && tracked.fields["status"].sketches_pruned);
+    assert!(tracked.sessions_pruned && tracked.sample_pruned);
+    assert!(tracked.groups[dims_idx]["country"].pruned);
+    assert!(tracked.pivots["status"].pruned);
+
+    tracked.fold(src2.clone(), 1).unwrap();
+    assert!(!tracked.fields["status"].pruned);
+    assert!(tracked.fields["status"].sketches_pruned);
+    assert!(
+        tracked.fields["tls_ciphers_sha"].pruned
+            && tracked.fields["tls_ciphers_sha"].sketches_pruned
+    );
+    assert!(tracked.sessions_pruned && tracked.sample_pruned);
+    assert!(tracked.groups[dims_idx]["country"].pruned);
+    assert!(tracked.pivots["status"].pruned);
+    tracked.prune();
+    reference.fold(src2, 1).unwrap();
+    force_all_unpruned(&mut reference);
+    reference.prune();
+
+    tracked.fold(src3.clone(), 1).unwrap();
+    assert!(
+        !tracked.fields["tls_ciphers_sha"].pruned
+            && !tracked.fields["tls_ciphers_sha"].sketches_pruned
+    );
+    assert!(!tracked.sessions_pruned && !tracked.sample_pruned);
+    assert!(!tracked.pivots["status"].pruned);
+    assert!(tracked.groups[dims_idx]["country"].pruned);
+    tracked.prune();
+    assert_eq!(
+        tracked.fields["tls_ciphers_sha"]
+            .values
+            .values()
+            .filter(|v| v.sketch.is_some())
+            .count(),
+        summary::IP_TOP_K
+    );
+    reference.fold(src3, 1).unwrap();
+    force_all_unpruned(&mut reference);
+    reference.prune();
+
+    // Also confirm absorb_packed clears dirty flags for merged sections.
+    let mut extra = Acc::new(Unit::Hour);
+    extra
+        .fold(
+            write_source(|out| {
+                let blob = sketch(123_456);
+                out.push(&[
+                    (C::Bundle, V::S("all_fields_ip")),
+                    (C::FieldName, V::S("tls_ciphers_sha")),
+                    (C::Value, V::S("/u/from_packed")),
+                    (C::Count, V::F(1_000_000.0)),
+                    (C::IpSketch, V::Bin(&blob)),
+                ]);
+                out.push(&[
+                    (C::Bundle, V::S("all_fields")),
+                    (C::FieldName, V::S("tls_ciphers_sha")),
+                    (C::Value, V::S("/u/from_packed")),
+                    (C::Count, V::F(1_000_000.0)),
+                ]);
+                out.push(&[
+                    (C::Bundle, V::S("sample")),
+                    (C::SampleKey, V::I(1)),
+                    (C::Bucket, V::I(bucket - 20)),
+                ]);
+            }),
+            1,
+        )
+        .unwrap();
+    let packed = extra.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    tracked.absorb_packed(packed.clone()).unwrap();
+    assert!(
+        !tracked.fields["tls_ciphers_sha"].pruned
+            && !tracked.fields["tls_ciphers_sha"].sketches_pruned
+    );
+    assert!(!tracked.sample_pruned);
+    assert!(tracked.groups[dims_idx]["country"].pruned);
+    tracked.prune();
+    assert_eq!(
+        tracked.fields["tls_ciphers_sha"]
+            .values
+            .values()
+            .filter(|v| v.sketch.is_some())
+            .count(),
+        summary::IP_TOP_K
+    );
+    reference.absorb_packed(packed).unwrap();
+    force_all_unpruned(&mut reference);
+    reference.prune();
+
+    assert_eq!(
+        tracked.write(start, Some(Unit::Hour), "hour").unwrap(),
+        reference.write(start, Some(Unit::Hour), "hour").unwrap()
+    );
+}
+
+#[test]
+fn linear_final_write_defers_after_heavy_fold_below_final_fold_stop() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 2));
+    // Two folds of 150 ms end at 300 ms: below FINAL_FOLD_VCPU_STOP_MS (450) so the final
+    // source folds, yet >= FINAL_WRITE_VCPU_STOP_MS (250) so acc.finish() defers to next pass.
+    assert!(FINAL_WRITE_VCPU_STOP_MS <= 300 && 300 < FINAL_FOLD_VCPU_STOP_MS);
+    hour.rt.read_ms.set(150);
+    let (step, report) = hour.pass(32, &BTreeMap::new());
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(report.stopped, Some("vcpu"));
+    assert_eq!(report.partials, 1);
+    assert_eq!(report.hours, 0);
+    assert!(
+        !hour.rt.objects.borrow().contains_key(&hour.final_key),
+        "acc.finish() must defer when fold vCPU already reached FINAL_WRITE_VCPU_STOP_MS"
+    );
+    hour.rt.read_ms.set(50);
+    let (bundle, passes) = hour.bundle(32);
+    assert_eq!(passes, 1);
+    assert_eq!(bundle, hour.one_fold());
+}
+
+#[test]
+fn tree_single_final_node_defers_instead_of_stacking_on_prior_work() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), SUB_BUNDLE_MIN));
+    hour.fold_level_0();
+    // Merge level-0 nodes into one level-1 node covering the full hour.
+    hour.rt.read_ms.set(0);
+    let service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let mut node_acc = Acc::fresh(Unit::Hour);
+    for key in hour.rt.partials() {
+        let obj = hour.rt.objects.borrow().get(&key).unwrap().clone();
+        node_acc.absorb_packed(vec![obj]).unwrap();
+    }
+    let level1_key = sub_bundle_key(
+        TREE_FOLDER,
+        1,
+        0,
+        SUB_BUNDLE_MIN,
+        hour.sources.iter().map(|k| name_rows(k)).sum(),
+        partial_fp(&Acc::layout(), names(&hour.sources)),
+    );
+    let mut objs = node_acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    assert_eq!(objs.len(), 1);
+    hour.rt
+        .objects
+        .borrow_mut()
+        .insert(level1_key.clone(), objs.pop().unwrap());
+
+    let run_pass = |reserve: u32, bytes_written: u64| {
+        hour.rt.remaining.set(32);
+        hour.rt.vcpu.set(0);
+        hour.rt.read_ms.set(TREE_FINISH_VCPU_STOP_MS);
+        let store = Store {
+            runtime: &hour.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve,
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport {
+                bytes_written,
+                ..BundleReport::default()
+            },
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        };
+        let step = ctx
+            .build::<Acc>(
+                Job {
+                    sources: hour.sources.clone(),
+                    partials: hour.rt.partials(),
+                    final_key: Some(&hour.final_key),
+                    folder: TREE_FOLDER.into(),
+                    start: TreeHour::START,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+            )
+            .unwrap();
+        (step, ctx.report)
+    };
+
+    // Inline stage pass must defer without rewriting the node or running acc.finish().
+    let before_partials = hour.rt.partials();
+    let (stage_step, stage_rep) = run_pass(STAGE_CALL_RESERVE, 0);
+    assert!(matches!(stage_step, Step::Pending));
+    assert_eq!(stage_rep.stopped, Some("vcpu"));
+    assert!(stage_rep.more_pending);
+    assert_eq!(hour.rt.partials(), before_partials);
+    assert!(!hour.rt.objects.borrow().contains_key(&hour.final_key));
+
+    // Worker pass with prior work must also defer cleanly.
+    let (prior_step, prior_rep) = run_pass(WORKER_CALL_RESERVE, 1);
+    assert!(matches!(prior_step, Step::Pending));
+    assert_eq!(prior_rep.stopped, Some("vcpu"));
+    assert!(prior_rep.more_pending);
+    assert_eq!(hour.rt.partials(), before_partials);
+    assert!(!hour.rt.objects.borrow().contains_key(&hour.final_key));
+
+    // Fresh worker pass finishes the single node to avoid livelock.
+    let (done_step, _) = run_pass(WORKER_CALL_RESERVE, 0);
+    assert!(matches!(done_step, Step::Done));
+    assert_eq!(
+        hour.rt.objects.borrow().get(&hour.final_key).unwrap(),
+        &hour.one_fold()
     );
 }

@@ -142,7 +142,8 @@ pub(super) fn pack_partial(raw: &[u8], limit: usize) -> Result<Vec<Vec<u8>>, Str
 /// Compresses an owned encoded partial, dropping `raw` before splitting `packed` across objects.
 pub(super) fn pack_partial_owned(raw: Vec<u8>, limit: usize) -> Result<Vec<Vec<u8>>, String> {
     let raw_len = raw.len();
-    let packed = zstd::bulk::compress(&raw, 1).map_err(|_| "partial_encode_failed")?;
+    // Match CountingZstdWriter::new: fast level -1 cuts Wasm hash-table memory and CPU.
+    let packed = zstd::bulk::compress(&raw, -1).map_err(|_| "partial_encode_failed")?;
     drop(raw);
     pack_partial_split(raw_len, packed, limit)
 }
@@ -1154,6 +1155,9 @@ impl Acc {
             if val_len > cur.remaining / 22 {
                 return Err("partial_unreadable:field_values".to_string());
             }
+            if val_len > 0 {
+                acc.pruned = false;
+            }
             if acc.values.is_empty() {
                 acc.values.reserve(val_len);
             }
@@ -1163,6 +1167,7 @@ impl Acc {
                 let ip_rows = cur.f64()?;
                 let capped = cur.u8()? != 0;
                 let sketch = if cur.u8()? != 0 {
+                    acc.sketches_pruned = false;
                     Some(Box::new(cur.hll()?))
                 } else {
                     None
@@ -1196,6 +1201,9 @@ impl Acc {
         let ses_len = cur.u32()? as usize;
         if ses_len > cur.remaining / 9 {
             return Err("partial_unreadable:sessions".to_string());
+        }
+        if ses_len > 0 {
+            self.sessions_pruned = false;
         }
         if self.sessions.is_empty() {
             self.sessions.reserve(ses_len);
@@ -1233,6 +1241,9 @@ impl Acc {
                 let v_len = cur.u32()? as usize;
                 if v_len > cur.remaining / 8 {
                     return Err("partial_unreadable:group_values".to_string());
+                }
+                if v_len > 0 {
+                    acc.pruned = false;
                 }
                 match &mut acc.values {
                     GroupRows::Untimed(map) => {
@@ -1291,6 +1302,9 @@ impl Acc {
         if s_len > cur.remaining / 20 {
             return Err("partial_unreadable:sample".to_string());
         }
+        if s_len > 0 {
+            self.sample_pruned = false;
+        }
         for _ in 0..s_len {
             let key = cur.i64()?;
             let ts = cur.i64()?;
@@ -1310,6 +1324,9 @@ impl Acc {
             let v_len = cur.u32()? as usize;
             if v_len > cur.remaining / 24 {
                 return Err("partial_unreadable:pivot_values".to_string());
+            }
+            if v_len > 0 {
+                acc.pruned = false;
             }
             if acc.values.is_empty() {
                 acc.values.reserve(v_len);
@@ -1338,6 +1355,9 @@ impl Acc {
                     let n_len = cur.u32()? as usize;
                     if n_len > cur.remaining / 12 {
                         return Err("partial_unreadable:pivot_field_values".to_string());
+                    }
+                    if n_len > 0 {
+                        f.pruned = false;
                     }
                     if f.values.is_empty() {
                         f.values.reserve(n_len);
@@ -1408,6 +1428,7 @@ impl Acc {
             let pending = self.groups[group_index("shield_routes").expect("shield group")]
                 .entry(PENDING_ROUTES.to_owned())
                 .or_default();
+            pending.pruned = false;
             self.shield_join
                 .take()
                 .zip(join)

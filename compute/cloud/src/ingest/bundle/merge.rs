@@ -1209,6 +1209,8 @@ pub(super) struct FieldAcc {
     pub(super) values: FastMap<String, FieldVal>,
     /// Folded sources (weighted like `Acc::sources`) that summarized this field.
     pub(super) sources: u64,
+    pub(super) pruned: bool,
+    pub(super) sketches_pruned: bool,
 }
 
 pub(super) type SessionKey = (String, Option<String>);
@@ -1275,6 +1277,7 @@ pub(super) struct GroupAcc {
     pub(super) values: GroupRows,
     /// Folded sources (weighted like `Acc::sources`) with this field's `dim_totals` row.
     pub(super) sources: u64,
+    pub(super) pruned: bool,
 }
 
 impl GroupAcc {
@@ -1608,6 +1611,7 @@ pub(super) struct SliceField {
     pub(super) total: f64,
     pub(super) truncated: bool,
     pub(super) values: FastMap<String, f64>,
+    pub(super) pruned: bool,
 }
 
 /// The dashboard rollups of the rows with one pivot value (see [`summary::PIVOT_FIELDS`]).
@@ -1628,6 +1632,7 @@ pub(super) struct PivotAcc {
     pub(super) values: FastMap<String, SliceAcc>,
     /// Folded sources (weighted like `Acc::sources`) with this pivot's `pivot_totals` row.
     pub(super) sources: u64,
+    pub(super) pruned: bool,
 }
 
 /// Slice groups, written together in one row group that the unfiltered dashboard skips.
@@ -1672,6 +1677,8 @@ pub(super) struct Acc {
     pub(super) sources: u64,
     /// Sources that prove they contain no requests, and therefore require no field coverage.
     pub(super) empty_sources: u64,
+    pub(super) sessions_pruned: bool,
+    pub(super) sample_pruned: bool,
     defer_hist_repack: bool,
     hist_memory_pressure: bool,
 }
@@ -1913,6 +1920,8 @@ impl Acc {
             },
             sources: 0,
             empty_sources: 0,
+            sessions_pruned: false,
+            sample_pruned: false,
             defer_hist_repack: false,
             hist_memory_pressure: false,
         }
@@ -1922,7 +1931,9 @@ impl Acc {
     fn with_join<T>(&mut self, f: impl FnOnce(&mut ShieldJoin, &mut GroupAcc) -> T) -> Option<T> {
         let mut join = self.shield_join.take()?;
         let group = group_index("shield_routes")?;
-        let result = f(&mut join, self.group_acc(group, PENDING_ROUTES));
+        let routes = self.group_acc(group, PENDING_ROUTES);
+        routes.pruned = false;
+        let result = f(&mut join, routes);
         self.shield_join = Some(join);
         Some(result)
     }
@@ -1972,6 +1983,33 @@ impl Acc {
         let mut saw_overview = false;
         let mut empty_overview = true;
         let mut scratch = MergeScratch::default();
+        let mut root_indices = Vec::new();
+        #[derive(Clone, Copy)]
+        enum ColRole {
+            Other,
+            ShieldJoin,
+            Known(u128),
+        }
+        let col_roles: Option<Vec<ColRole>> = if flat_schema && layout_rgs.is_some() {
+            let idx_map = col_index();
+            Some(
+                (0..pq_schema.num_columns())
+                    .map(|col_idx| {
+                        let col_desc = pq_schema.column(col_idx);
+                        let col_name = col_desc.name();
+                        if col_name == summary::SHIELD_JOIN {
+                            ColRole::ShieldJoin
+                        } else if let Some(&ci) = idx_map.get(col_name) {
+                            ColRole::Known(1u128 << ci)
+                        } else {
+                            ColRole::Other
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
         for rg_idx in 0..metadata.metadata().num_row_groups() {
             let rg_meta = metadata.metadata().row_group(rg_idx);
             let num_rows = rg_meta.num_rows();
@@ -1989,33 +2027,36 @@ impl Acc {
                     .as_ref()
                     .and_then(|rgs| rgs.get(rg_idx))
                     .and_then(|names| layout_rg_mask(names));
-                let root_indices: Vec<usize> = (0..pq_schema.num_columns())
-                    .filter(|&col_idx| {
-                        let non_null = rg_meta
-                            .column(col_idx)
-                            .statistics()
-                            .and_then(|s| s.null_count_opt())
-                            .is_none_or(|nc| (nc as i64) < num_rows);
-                        if !non_null {
-                            return false;
+                root_indices.clear();
+                for col_idx in 0..pq_schema.num_columns() {
+                    if let (Some((mask, shield_join)), Some(roles)) =
+                        (layout_mask, col_roles.as_deref())
+                    {
+                        let keep = match roles[col_idx] {
+                            ColRole::ShieldJoin => shield_join,
+                            ColRole::Known(bit) => mask & bit != 0,
+                            ColRole::Other => true,
+                        };
+                        if !keep {
+                            continue;
                         }
-                        if let Some((mask, shield_join)) = layout_mask {
-                            let col_desc = pq_schema.column(col_idx);
-                            let col_name = col_desc.name();
-                            if col_name == summary::SHIELD_JOIN {
-                                return shield_join;
-                            }
-                            if let Some(&ci) = col_index().get(col_name) {
-                                return mask & (1u128 << ci) != 0;
-                            }
-                        }
-                        true
-                    })
-                    .collect();
+                    }
+                    let non_null = rg_meta
+                        .column(col_idx)
+                        .statistics()
+                        .and_then(|s| s.null_count_opt())
+                        .is_none_or(|nc| (nc as i64) < num_rows);
+                    if non_null {
+                        root_indices.push(col_idx);
+                    }
+                }
                 if root_indices.is_empty() {
                     continue;
                 }
-                builder = builder.with_projection(ProjectionMask::roots(pq_schema, root_indices));
+                builder = builder.with_projection(ProjectionMask::roots(
+                    pq_schema,
+                    root_indices.iter().copied(),
+                ));
             }
             let reader = builder
                 .build()
@@ -2157,6 +2198,7 @@ impl Acc {
             self.pivots.insert(pivot.to_owned(), PivotAcc::default());
         }
         let acc = self.pivots.get_mut(pivot).expect("inserted");
+        acc.pruned = false;
         if !acc.values.contains_key(value) {
             acc.values.insert(value.to_owned(), SliceAcc::default());
         }
@@ -2173,7 +2215,20 @@ impl Acc {
     /// Folds the `all_fields` rows of one field at the start of `rows`; returns the row after.
     fn fold_field_values(&mut self, cols: &Cols<'_>, rows: Range<usize>) -> usize {
         let field = cols.s(C::FieldName, rows.start);
-        let acc = self.field_acc(field.unwrap_or_default());
+        let name = field.unwrap_or_default();
+        let acc = if let Some(acc) = self.fields.get_mut(name) {
+            acc
+        } else {
+            self.fields.insert(
+                name.to_owned(),
+                FieldAcc {
+                    sketches_pruned: true,
+                    ..FieldAcc::default()
+                },
+            );
+            self.fields.get_mut(name).expect("inserted")
+        };
+        acc.pruned = false;
         for i in rows.clone() {
             if cols.s(C::Bundle, i) != Some("all_fields") || cols.s(C::FieldName, i) != field {
                 return i;
@@ -2208,6 +2263,7 @@ impl Acc {
             slice.fields.insert(field.to_owned(), SliceField::default());
         }
         let acc = slice.fields.get_mut(field).expect("inserted");
+        acc.pruned = false;
         for i in rows.clone() {
             if key(i) != run {
                 return i;
@@ -2282,6 +2338,8 @@ impl Acc {
                     return;
                 }
                 let acc = self.field_acc(f_str);
+                acc.pruned = false;
+                acc.sketches_pruned = false;
                 let v = if let Some(v) = acc.values.get_mut(v_str) {
                     v
                 } else {
@@ -2297,6 +2355,7 @@ impl Acc {
             "sessions" => {
                 let Some(ip) = cols.s(C::Ip, i) else { return };
                 let key = (ip.to_owned(), cols.s(C::Ja4, i).map(str::to_owned));
+                self.sessions_pruned = false;
                 match self.sessions.get_mut(&key) {
                     Some(cells) => cols.merge_into(cells, SESSION_COLS, i, repack_merged, scratch),
                     None => {
@@ -2356,6 +2415,7 @@ impl Acc {
                 acc.truncated |= cols.b(C::Truncated, i);
             }
             "sample" => {
+                self.sample_pruned = false;
                 self.sample.push((
                     cols.i(C::SampleKey, i).unwrap_or_default(),
                     cols.i(C::Bucket, i).unwrap_or_default(),
@@ -2373,6 +2433,7 @@ impl Acc {
                     self.step
                 };
                 let acc = self.group_acc(g, f_str);
+                acc.pruned = false;
                 if group.timed {
                     let bucket = cols.i(C::Bucket, i).unwrap_or_default().div_euclid(step) * step;
                     let GroupRows::Timed(map) = &mut acc.values else {
@@ -2415,38 +2476,50 @@ impl Acc {
     /// order, never on where an execution stopped.
     pub(super) fn prune(&mut self) {
         for (field, acc) in &mut self.fields {
-            if retain_top(&mut acc.values, summary::TOP_K, |v| v.count) {
-                acc.truncated = true;
-                if let Some(sources) = self.field_ip_sources.get_mut(field) {
-                    *sources = 0;
-                }
-            }
-            if acc.values.len() > summary::IP_TOP_K {
-                let mut sketched: Vec<(&String, &mut FieldVal)> = acc
-                    .values
-                    .iter_mut()
-                    .filter(|(_, v)| v.sketch.is_some())
-                    .collect();
-                if sketched.len() > summary::IP_TOP_K {
+            if !acc.pruned {
+                if retain_top(&mut acc.values, summary::TOP_K, |v| v.count) {
+                    acc.truncated = true;
                     if let Some(sources) = self.field_ip_sources.get_mut(field) {
                         *sources = 0;
                     }
-                    sketched.select_nth_unstable_by(summary::IP_TOP_K - 1, |a, b| {
-                        cmp_f64_desc(a.1.count, b.1.count).then_with(|| a.0.cmp(b.0))
-                    });
-                    for (_, v) in &mut sketched[summary::IP_TOP_K..] {
-                        v.ip_rows = 0.0;
-                        v.sketch = None;
-                        v.capped = false;
+                }
+                acc.pruned = true;
+            }
+            if !acc.sketches_pruned {
+                if acc.values.len() > summary::IP_TOP_K {
+                    let mut sketched: Vec<(&String, &mut FieldVal)> = acc
+                        .values
+                        .iter_mut()
+                        .filter(|(_, v)| v.sketch.is_some())
+                        .collect();
+                    if sketched.len() > summary::IP_TOP_K {
+                        if let Some(sources) = self.field_ip_sources.get_mut(field) {
+                            *sources = 0;
+                        }
+                        sketched.select_nth_unstable_by(summary::IP_TOP_K - 1, |a, b| {
+                            cmp_f64_desc(a.1.count, b.1.count).then_with(|| a.0.cmp(b.0))
+                        });
+                        for (_, v) in &mut sketched[summary::IP_TOP_K..] {
+                            v.ip_rows = 0.0;
+                            v.sketch = None;
+                            v.capped = false;
+                        }
                     }
                 }
+                acc.sketches_pruned = true;
             }
         }
-        retain_top(&mut self.sessions, summary::SESSION_K, |v| {
-            num(&v[SESSION_REQS])
-        });
+        if !self.sessions_pruned {
+            retain_top(&mut self.sessions, summary::SESSION_K, |v| {
+                num(&v[SESSION_REQS])
+            });
+            self.sessions_pruned = true;
+        }
         for (group, fields) in GROUPS.iter().zip(&mut self.groups) {
             for (field, acc) in fields.iter_mut() {
+                if acc.pruned {
+                    continue;
+                }
                 let cut = group.keep(field);
                 let cut_any = if group.name == "urls" && field == "url" {
                     acc.retain_urls_with(cut, 5.0, UrlSelectionMode::Full)
@@ -2496,24 +2569,36 @@ impl Acc {
                 if cut_any {
                     acc.truncated = true;
                 }
+                acc.pruned = true;
             }
         }
-        self.sample.sort_by_key(|r| (r.0, r.1));
-        self.sample.dedup_by_key(|r| r.0);
-        if self.sample.len() > summary::SAMPLE_K {
-            self.sample.truncate(summary::SAMPLE_K);
+        if !self.sample_pruned {
+            self.sample.sort_by_key(|r| (r.0, r.1));
+            self.sample.dedup_by_key(|r| r.0);
+            if self.sample.len() > summary::SAMPLE_K {
+                self.sample.truncate(summary::SAMPLE_K);
+            }
+            self.sample_pruned = true;
         }
         for pivot in self.pivots.values_mut() {
+            if pivot.pruned {
+                continue;
+            }
             if retain_top(&mut pivot.values, summary::PIVOT_K, |s| s.requests) {
                 pivot.truncated = true;
             }
             for slice in pivot.values.values_mut() {
                 for acc in slice.fields.values_mut() {
+                    if acc.pruned {
+                        continue;
+                    }
                     if retain_top(&mut acc.values, summary::TOP_K, |n| *n) {
                         acc.truncated = true;
                     }
+                    acc.pruned = true;
                 }
             }
+            pivot.pruned = true;
         }
         if self.step == HOUR_S * 1000 && (!self.defer_hist_repack || self.hist_memory_pressure) {
             self.repack_hists();
@@ -3546,6 +3631,7 @@ mod layout_tests {
                 truncated: false,
                 values: url_vals,
                 sources: 1,
+                ..Default::default()
             },
         );
         let mut status_vals = FastMap::default();
@@ -3567,6 +3653,7 @@ mod layout_tests {
                 truncated: false,
                 values: status_vals,
                 sources: 1,
+                ..Default::default()
             },
         );
         let mut cipher_vals = FastMap::default();
@@ -3588,6 +3675,7 @@ mod layout_tests {
                 truncated: false,
                 values: cipher_vals,
                 sources: 1,
+                ..Default::default()
             },
         );
         acc.field_ip_sources.insert("tls_ciphers_sha".into(), 1);
