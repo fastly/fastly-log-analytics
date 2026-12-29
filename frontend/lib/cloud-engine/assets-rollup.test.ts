@@ -722,7 +722,7 @@ describe("assetsFromRollup", () => {
     expect(legacySource.log.files.some((key) => rawKeys.has(key))).toBe(true);
   });
 
-  it("scopes ASSETS_SUMMARY_SPEC columns, preserves cache_status fallback detection, and inherits the 1 MiB whole-file threshold", async () => {
+  it("scopes ASSETS_SUMMARY_SPEC columns, preserves cache_status fallback detection, and inherits the 256 KiB whole-file threshold", async () => {
     expect([...(ASSETS_SUMMARY_SPEC.only.get("requests") ?? [])]).toEqual(["assets", "overview"]);
     expect([...(ASSETS_SUMMARY_SPEC.only.get("resp_bytes_sum") ?? [])]).toEqual(["assets"]);
     expect([...(ASSETS_SUMMARY_SPEC.only.get("ttfb_sum") ?? [])]).toEqual(["assets"]);
@@ -749,12 +749,31 @@ describe("assetsFromRollup", () => {
         readDerivedFile: async () => null,
         writeDerivedFile: async () => {},
       },
-      { ...win, size: 768 * 1024 },
+      { ...win, size: 200 * 1024 },
       ASSETS_SUMMARY_SPEC,
     );
     expect(read.whole).toBe(true);
     expect(wholeCalls).toEqual([win.key]);
     expect(rangeCalls).toEqual([]);
+
+    const projRanges: [number, number][] = [];
+    await expect(
+      readSummaryProjection(
+        {
+          cacheScope: "assets-threshold-proj-test",
+          fetchFile: async () => ({ bytes: net.buffers[win.key].slice(0), cached: false }),
+          fetchRange: async (_file, start, end) => {
+            projRanges.push([start, end]);
+            throw new Error("expected footer probe");
+          },
+          readDerivedFile: async () => null,
+          writeDerivedFile: async () => {},
+        },
+        { ...win, size: 768 * 1024 },
+        ASSETS_SUMMARY_SPEC,
+      ),
+    ).rejects.toThrow("expected footer probe");
+    expect(projRanges).toHaveLength(1);
 
     const withCacheStatus = await withSummaryLayout(await editSummaryRows(
       net.buffers[win.key],

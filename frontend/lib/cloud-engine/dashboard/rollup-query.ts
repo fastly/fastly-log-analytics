@@ -20,6 +20,7 @@ import {
 import { projectedReader, wholeFileIdentity } from "./projected-read";
 import {
   parseInsSourceMeta, readSummaryColumns, readSummaryProjection, summaryFileIdentity,
+  summaryProjectionLimits,
   type SummaryProjectionSource, type SummarySpec,
 } from "./summary-projection";
 import {
@@ -3649,10 +3650,13 @@ async function runRollup(
       const unbundledCount = plan.files.filter(
         (use) => !isDayBundle(use.file) && !isHourBundle(use.file),
       ).length;
-      const effectiveSpec =
-        spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
-          ? { ...spec, wholeBelowBytes: 512 * 1024 }
-          : spec;
+      const effectiveSpec = (() => {
+        if (!spec || unbundledCount <= 8) return spec;
+        const cap = Math.min(summaryProjectionLimits.wholeBelowBytes, 512 * 1024);
+        if (spec.wholeBelowBytes !== undefined && spec.wholeBelowBytes <= cap) return spec;
+        if (spec.wholeBelowBytes === undefined && cap === summaryProjectionLimits.wholeBelowBytes) return spec;
+        return { ...spec, wholeBelowBytes: cap };
+      })();
       const sharedController = new AbortController();
       activeRollupControllers.add(sharedController);
       const sharedSignal = sharedController.signal;
