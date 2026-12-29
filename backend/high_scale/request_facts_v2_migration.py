@@ -150,15 +150,19 @@ _V1_EVENT_TIMESTAMP_SQL = REQUEST_TIMESTAMP_SQL.replace(
 )
 
 
-def _bool_expr(col: str, *, nullable: bool) -> str:
-    quoted = f"`{col}`"
+def _cf_src_expr(col: str) -> str:
+    raw_key = col.removeprefix("_cf_")
+    return f"if(`{col}` != '', `{col}`, custom_fields['{raw_key}'])"
+
+
+def _bool_expr(expr: str, *, nullable: bool) -> str:
     if nullable:
         return (
-            f"multiIf(lower({quoted}) IN ('true', '1', 't', 'yes'), CAST(1, 'Nullable(UInt8)'), "
-            f"lower({quoted}) IN ('false', '0', 'f', 'no'), CAST(0, 'Nullable(UInt8)'), "
+            f"multiIf(lower({expr}) IN ('true', '1', 't', 'yes'), CAST(1, 'Nullable(UInt8)'), "
+            f"lower({expr}) IN ('false', '0', 'f', 'no'), CAST(0, 'Nullable(UInt8)'), "
             "CAST(NULL, 'Nullable(UInt8)'))"
         )
-    return f"multiIf(lower({quoted}) IN ('true', '1', 't', 'yes'), toUInt8(1), toUInt8(0))"
+    return f"multiIf(lower({expr}) IN ('true', '1', 't', 'yes'), toUInt8(1), toUInt8(0))"
 
 
 def _column_specs() -> tuple[tuple[str, str, str], ...]:
@@ -183,29 +187,29 @@ def _column_specs() -> tuple[tuple[str, str, str], ...]:
     ]
     cf_map: dict[str, tuple[str, str]] = {}
     for col in _CF_LC_TO_STRING:
-        cf_map[col] = (f"toString(`{col}`)", "string")
+        cf_map[col] = (f"toString({_cf_src_expr(col)})", "string")
     for col in _CF_KEEP_STRING:
-        cf_map[col] = (f"`{col}`", "string")
+        cf_map[col] = (_cf_src_expr(col), "string")
     for col in _CF_KEEP_LC:
-        cf_map[col] = (f"`{col}`", "string")
+        cf_map[col] = (_cf_src_expr(col), "string")
     for col in _CF_UINT32_DEFAULT_ZERO:
-        cf_map[col] = (f"ifNull(toUInt32OrNull(`{col}`), toUInt32(0))", "direct")
+        cf_map[col] = (f"ifNull(toUInt32OrNull({_cf_src_expr(col)}), toUInt32(0))", "direct")
     for col in _CF_BOOL_DEFAULT_ZERO:
-        cf_map[col] = (_bool_expr(col, nullable=False), "direct")
+        cf_map[col] = (_bool_expr(_cf_src_expr(col), nullable=False), "direct")
     for col in _CF_NULLABLE_UINT8:
-        cf_map[col] = (f"toUInt8OrNull(`{col}`)", "nullable_uint8")
+        cf_map[col] = (f"toUInt8OrNull({_cf_src_expr(col)})", "nullable_uint8")
     for col in _CF_NULLABLE_UINT16:
-        cf_map[col] = (f"toUInt16OrNull(`{col}`)", "nullable_uint16")
+        cf_map[col] = (f"toUInt16OrNull({_cf_src_expr(col)})", "nullable_uint16")
     for col in _CF_NULLABLE_UINT32:
-        cf_map[col] = (f"toUInt32OrNull(`{col}`)", "nullable_uint32")
+        cf_map[col] = (f"toUInt32OrNull({_cf_src_expr(col)})", "nullable_uint32")
     for col in _CF_NULLABLE_UINT64:
-        cf_map[col] = (f"toUInt64OrNull(`{col}`)", "nullable_uint64")
+        cf_map[col] = (f"toUInt64OrNull({_cf_src_expr(col)})", "nullable_uint64")
     for col in _CF_NULLABLE_INT64:
-        cf_map[col] = (f"toInt64OrNull(`{col}`)", "nullable_int64")
+        cf_map[col] = (f"toInt64OrNull({_cf_src_expr(col)})", "nullable_int64")
     for col in _CF_NULLABLE_BOOL:
-        cf_map[col] = (_bool_expr(col, nullable=True), "nullable_uint8")
+        cf_map[col] = (_bool_expr(_cf_src_expr(col), nullable=True), "nullable_uint8")
     for col in _CF_NULLABLE_FLOAT64:
-        cf_map[col] = (f"toFloat64OrNull(`{col}`)", "nullable_float64")
+        cf_map[col] = (f"toFloat64OrNull({_cf_src_expr(col)})", "nullable_float64")
     for col in sorted(cf_map):
         expr, kind = cf_map[col]
         specs.append((col, expr, kind))
