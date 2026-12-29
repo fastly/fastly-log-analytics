@@ -803,7 +803,10 @@ def test_effective_rollup_query_avoids_effective_view_and_matches_chdb_semantics
             f"FROM {ROLLUP_REPAIR_TABLE} FINAL "
             f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) "
             f"AND bucket_start >= {{{start_p}:DateTime64(3)}} "
-            f"AND bucket_start < {{{end_p}:DateTime64(3)}}" in sql
+            f"AND bucket_start < {{{end_p}:DateTime64(3)}} "
+            "WHERE (bucket_start, batch_id) IN ("
+            "SELECT bucket_start, batch_id FROM latest_markers"
+            ")" in sql
         )
         assert "argMax(source_checksum, repair_generation) AS source_checksum" in sql
     assert "argMax(built_at, repair_generation) AS built_at" in chunk_sql
@@ -933,6 +936,24 @@ prewhere_lines = [line for line in explain_txt.splitlines() if "Prewhere filter 
 assert len(prewhere_lines) == 3, explain_txt
 assert all("not in" not in line.lower() for line in prewhere_lines), explain_txt
 assert any("Filter column:" in line and "not in" in line.lower() for line in explain_txt.splitlines()), explain_txt
+assert any(
+    "Filter column:" in line and "tuple(bucket_start, batch_id)" in line.lower()
+    for line in explain_txt.splitlines()
+), explain_txt
+
+# Empty latest_markers: returns base rows only, excludes unmarked repair rows, and matches old SQL.
+session.query("TRUNCATE TABLE request_insight_hourly_v2_repair_marker")
+expected_empty = _norm(_run(old_chunk_sql, 1), with_built_at=True)
+assert expected_empty == [
+    (b_base, "url_status", 5, "", 0),
+    (b_rep, "url_status", 10, "", 0),
+    (b_gen0, "url_status", 3, "", 0),
+    (b_orphan, "url_status", 4, "", 0),
+], expected_empty
+expected_empty_hour = [row[:4] for row in expected_empty]
+for analyzer in (0, 1):
+    assert _norm(_run(new_chunk_sql, analyzer), with_built_at=True) == expected_empty, analyzer
+    assert _norm(_run(new_hour_sql, analyzer), with_built_at=False) == expected_empty_hour, analyzer
 print("CHDB_R64_EFFECTIVE_PARITY_OK")
 """
     _run_chdb_script(script, marker="CHDB_R64_EFFECTIVE_PARITY_OK")
@@ -4156,3 +4177,67 @@ def test_rollup_backfill_main_closes_pg_pool(monkeypatch: pytest.MonkeyPatch, ru
         assert rollup_backfill.main(["--service-id", "svc-1"]) == 0
     assert len(opened) == 1 and opened[0].closed
     assert pg_pool._pool is None
+
+
+def test_cleanup_stale_repair_generations_default_cap_and_sql_size() -> None:
+    assert rollup_backfill.MAX_CLEANUP_BATCHES == 500
+    now = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+    old_ms = int(now.timestamp() * 1000) - 15 * 60 * 1000
+    base_hour_ts = int(datetime(2026, 12, 29, 9, 0, tzinfo=UTC).timestamp())
+    count = rollup_backfill.MAX_CLEANUP_BATCHES + 5
+    marker_rows = [
+        {
+            "hour_ts": base_hour_ts - (i % 24) * 3600,
+            "batch_id": str(uuid.UUID(int=i + 1)),
+            "min_gen": 1,
+            "max_gen": 2 + (i // 24),
+            "latest_built_at": old_ms,
+        }
+        for i in range(count)
+    ]
+
+    seen_limits: list[int] = []
+    alter_statements: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeCleanupClient:
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            settings: dict[str, str] | None = None,
+        ) -> list[dict[str, Any]]:
+            del settings
+            p = dict(params or {})
+            if sql.startswith("ALTER TABLE "):
+                alter_statements.append((sql, p))
+                return []
+            if "LIMIT {limit:UInt64}" in sql:
+                limit = int(p["limit"])
+                seen_limits.append(limit)
+                return [
+                    {"hour_ts": r["hour_ts"], "batch_id": r["batch_id"], "max_gen": r["max_gen"]}
+                    for r in marker_rows[:limit]
+                ]
+            return marker_rows
+
+    report = rollup_backfill.cleanup_stale_repair_generations(_FakeCleanupClient(), "svc-1", now=now)
+    assert seen_limits == [500]
+    assert report == rollup_backfill.RepairCleanupReport(
+        service_id="svc-1",
+        eligible_batches=count,
+        repair_batches_pruned=500,
+        marker_batches_pruned=500,
+    )
+    assert len(alter_statements) == 2
+    for sql, _params in alter_statements:
+        assert len(sql.encode("utf-8")) < 65_536
+
+    worst_case_targets = [
+        (base_hour_ts - i * 3600, str(uuid.UUID(int=i + 1)), i + 2) for i in range(rollup_backfill.MAX_CLEANUP_BATCHES)
+    ]
+    worst_sql, worst_params = rollup_backfill._stale_delete_sql(
+        rollup_backfill.ROLLUP_REPAIR_TABLE, "svc-1", worst_case_targets
+    )
+    assert len(worst_sql.encode("utf-8")) < 65_536
+    assert len(worst_params) == 1 + 3 * rollup_backfill.MAX_CLEANUP_BATCHES

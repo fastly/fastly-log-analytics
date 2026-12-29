@@ -46,7 +46,7 @@ ROLLUP_REPAIR_MARKER_TABLE = "request_insight_hourly_v2_repair_marker"
 
 MAX_DAYS = 30
 MAX_BATCH_SIZE = 500
-MAX_CLEANUP_BATCHES = 100
+MAX_CLEANUP_BATCHES = 500
 # Keep superseded repair generations briefly so a slower reader with a pinned marker cannot lose its slice.
 _STALE_GEN_GRACE_MS = 10 * 60 * 1000
 _SERVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -197,7 +197,10 @@ def _effective_rollup_query_sql(
         "FROM ("
         "SELECT service_id, bucket_start, batch_id, shape, row_count, repair_generation "
         f"FROM {ROLLUP_REPAIR_TABLE} FINAL "
-        f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) AND {time_filter}"
+        f"PREWHERE service_id={{service_id:String}} AND shape IN ({shapes_sql}) AND {time_filter} "
+        "WHERE (bucket_start, batch_id) IN ("
+        "SELECT bucket_start, batch_id FROM latest_markers"
+        ")"
         ") AS r "
         "INNER JOIN latest_markers AS m "
         "ON r.service_id = m.service_id "
