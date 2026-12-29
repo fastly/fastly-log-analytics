@@ -15,6 +15,7 @@ import {
   parquetFooterIdentity,
   planParquetProjection,
   timestampBoundsFromFooter,
+  wholeReadLimits,
   type RowGroupFilterPredicate,
 } from "../dashboard/parquet-projection";
 import {
@@ -2567,7 +2568,7 @@ export async function readIngestLifecycle(
   const isHistoricalFile = (file: ManifestFile): boolean =>
     hasOutputsCutoff
     && manifestFileEndMs(file, parseKey(file.key)) < outputsFromMs
-    && file.size > 64 * 1024;
+    && file.size > wholeReadLimits.anyUpToBytes;
   const mayNeedDeletedOutputs = (file: ManifestFile): boolean =>
     !hasDeletedSinceCutoff || manifestFileEndMs(file, parseKey(file.key)) >= deletedParquetSinceMs;
   const outputStrippedFolds = new WeakSet<IngestLifecycleFold>();
@@ -2633,7 +2634,7 @@ export async function readIngestLifecycle(
         : undefined,
     // INGEST_LIFECYCLE_COLUMNS includes raw_key and output_keys_json, which dominate
     // ingest_files Parquet files (>50% of bytes), so default to fetching whole files in one
-    // request to avoid wasted 64 KiB Range footer probes and populate Browser Cache API.
+    // request to avoid wasted Range footer probes on small files and populate Browser Cache API.
     // For historical files strictly older than `outputsFromMs`, project only the raw-lifecycle
     // columns and fall back to reading `output_keys_json` only if any row has `status === "parquet_deleted"`.
     fetchAndFold: async (file, cachedKeys, stats, progress, loadSignal, filterFrom, filterTo) => {
@@ -2645,7 +2646,7 @@ export async function readIngestLifecycle(
           requestedColumns: rawColumns,
           cachedKeys,
           rangeProject: true,
-          minBytes: 64 * 1024,
+          minBytes: wholeReadLimits.anyUpToBytes,
           maxRatio: 0.85,
           footerProbeBytes: 32 * 1024,
           stats,
@@ -2680,7 +2681,7 @@ export async function readIngestLifecycle(
             requestedColumns: ["output_keys_json"],
             cachedKeys,
             rangeProject: true,
-            minBytes: 128 * 1024,
+            minBytes: wholeReadLimits.anyUpToBytes,
             secondaryPass: true,
             stats,
             progress,
