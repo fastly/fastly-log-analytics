@@ -296,7 +296,13 @@ def test_performance_projection_schema_covers_waterfall_and_scatter() -> None:
     ):
         assert column in summary
     assert "ALTER TABLE" not in sql
-    assert sql.count("CREATE TABLE IF NOT EXISTS") == 4
+    assert sql.count("CREATE TABLE IF NOT EXISTS") == 7
+    for table in (
+        "performance_hourly_dimensions_v1",
+        "performance_hourly_dimensions_v1_marker",
+        "performance_hourly_dimensions_v1_dirty",
+    ):
+        assert _create_body(sql, table)
 
 
 def test_event_id_is_128_bit_valid_uuid_and_deterministic() -> None:

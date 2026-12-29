@@ -100,6 +100,8 @@ def _compress_insert_zstd(payload: bytes) -> bytes | None:
 
 
 _READ_QUERY_RE = re.compile(r"\s*(SELECT|WITH|SHOW|DESCRIBE|EXPLAIN|EXISTS)\b", re.IGNORECASE)
+_MULTIPART_QUERY_LIMIT_BYTES = 65_536
+_URL_PARAMS_LIMIT_BYTES = 32_768
 
 
 def _server_elapsed_ms(value: Any) -> float | None:
@@ -1142,11 +1144,25 @@ class ClickHouseClient:
         if re.search(r"\{[^{}]+:\s*Identifier\s*\}", sql, re.IGNORECASE):
             raise ValueError("ClickHouse identifier parameters are forbidden")
         sql = self.rewrite_publication_fence(sql, params, rewrite_cf=rewrite_cf)
-        form = {"query": sql}
+        sql_bytes = sql.encode("utf-8")
+        param_fields: dict[str, str] = {}
         for name, value in (params or {}).items():
             if not isinstance(name, str) or not _PARAM_NAME.fullmatch(name):
                 raise ValueError("invalid ClickHouse parameter name")
-            form[f"param_{name}"] = _parameter(value)
+            param_fields[f"param_{name}"] = _parameter(value)
+        if len(sql_bytes) > _MULTIPART_QUERY_LIMIT_BYTES and (
+            sum(len(k.encode("utf-8")) + len(v.encode("utf-8")) + 2 for k, v in param_fields.items())
+            <= _URL_PARAMS_LIMIT_BYTES
+        ):
+            return self._request(
+                "execute",
+                sql=sql,
+                content=sql_bytes,
+                headers={"Content-Type": "text/plain; charset=utf-8"},
+                query_params=param_fields,
+                settings=settings,
+            )
+        form = {"query": sql, **param_fields}
         return self._request("execute", data=form, settings=settings)
 
     def _invalidate_empty_stale_batches(self, table: str, batch_ids: set[str]) -> None:
@@ -1411,6 +1427,7 @@ class ClickHouseClient:
         headers: dict[str, str] | None = None,
         rows_written: int = 0,
         settings: Mapping[str, str] | None = None,
+        query_params: Mapping[str, str] | None = None,
         written_rows_out: list[int | None] | None = None,
     ) -> list[dict]:
         started = time.perf_counter()
@@ -1443,7 +1460,7 @@ class ClickHouseClient:
                     # No client/connection handle: shared HTTP pools cannot be
                     # safely interrupted. Avoid SQL values in the monitor too.
                     if operation == "execute":
-                        raw_sql = str((data or {}).get("query") or "").strip()
+                        raw_sql = str((data or {}).get("query") or sql or "").strip()
                         monitor_sql = _redact_ddl_secrets(raw_sql) or "ClickHouse execute"
                     else:
                         raw_sql = (sql or "").strip()
@@ -1498,6 +1515,8 @@ class ClickHouseClient:
             }
             if not self._workload_refused:
                 query["workload"] = workload
+            if query_params:
+                query.update(query_params)
             if settings:
                 query.update(settings)
                 raw_max_exec = settings.get("max_execution_time")
@@ -1584,7 +1603,9 @@ class ClickHouseClient:
                         stats["server_elapsed_ms"] = _server_elapsed_ms(summary.get("elapsed"))
                         if stats["server_elapsed_ms"] is not None:
                             stats["server_elapsed_source"] = "statistics.elapsed"
-                elif data and _READ_QUERY_RE.match(data["query"]):
+                elif (data and _READ_QUERY_RE.match(data["query"])) or (
+                    content is not None and sql and _READ_QUERY_RE.match(sql)
+                ):
                     raise ValueError("missing query response")
                 if operation == "health" and result != [{"ok": 1}]:
                     raise ValueError("invalid health response")

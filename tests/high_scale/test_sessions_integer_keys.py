@@ -403,10 +403,10 @@ def test_keyed_rollup_uses_inorder_window_and_single_scan_without_grouparray(
         sql, st = page_calls[0]
         assert "rollup_gap_buckets AS (" in sql
         assert "GROUP BY gap_bucket, has_ip, client_ip, ja4" in sql
-        assert "groupArray(" not in sql
+        assert "pair_grouped AS (" in sql
+        assert "arraySort(" in sql
         assert "v4_gap_buckets" not in sql
         assert "fromUnixTimestamp64Milli(toInt64(min(b_min_ms))" not in sql
-        assert "lagInFrame(b_max_ms" in sql
         assert "needs_fallback_row" in sql
         assert st == {"optimize_aggregation_in_order": "1"}
 
@@ -419,7 +419,7 @@ def test_keyed_rollup_uses_inorder_window_and_single_scan_without_grouparray(
     short_calls = [(sql, st) for sql, st in sc_short.recorded if "/* sessions:page */" in sql]
     assert len(short_calls) == 1
     assert "rollup_gap_buckets AS (" not in short_calls[0][0]
-    assert "groupArray(" not in short_calls[0][0]
+    assert "pair_grouped AS (" in short_calls[0][0]
     assert short_calls[0][1] is None
 
 

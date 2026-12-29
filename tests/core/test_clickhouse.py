@@ -2680,14 +2680,21 @@ def test_domain_tables_and_derived_cleanup_include_request_facts_v2_when_flag_en
 @pytest.mark.no_postgres
 def test_performance_minute_dimensions_v2_dual_write_delete_and_derived_cleanup(settings, monkeypatch) -> None:
     bid = "123e4567-e89b-12d3-a456-426614174000"
+    recent_hour = datetime.now(UTC).replace(minute=0, second=0, microsecond=0).strftime("%Y-%m-%d %H:%M:%S")
     seen: list[str] = []
     v2_present = False
 
     def _handler(req: httpx.Request) -> httpx.Response:
         sql = req.url.params.get("query") or query_form(req)["query"][0]
+        if "SELECT DISTINCT service_id" in sql:
+            seen.append("select_hours")
+            return httpx.Response(200, json={"data": [{"service_id": "svc-1", "hour": recent_hour}]})
         if "SELECT 1 AS found FROM `performance_minute_dimensions_v2`" in sql:
             seen.append("probe:performance_minute_dimensions_v2")
             return httpx.Response(200, json={"data": [{"found": 1}] if v2_present else []})
+        if "INSERT INTO" in sql and "performance_hourly_dimensions_v1_dirty" in sql:
+            seen.append("mark_dirty")
+            return httpx.Response(200, content=b"")
         if "DELETE WHERE" in sql:
             seen.append(f"delete:{sql.split('`')[1]}")
             return httpx.Response(200, content=b"")
@@ -2699,7 +2706,7 @@ def test_performance_minute_dimensions_v2_dual_write_delete_and_derived_cleanup(
         client.delete_derived_batch_rows("performance_minute_dimensions", bid, service_id="svc-1")
         assert seen == []
         client.delete_batch_rows("performance_minute_dimensions", bid)
-        assert seen == ["delete:performance_minute_dimensions"]
+        assert seen == ["select_hours", "mark_dirty", "delete:performance_minute_dimensions"]
 
         seen.clear()
         monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "1")
@@ -2714,6 +2721,8 @@ def test_performance_minute_dimensions_v2_dual_write_delete_and_derived_cleanup(
         seen.clear()
         client.delete_batch_rows("performance_minute_dimensions", bid)
         assert seen == [
+            "select_hours",
+            "mark_dirty",
             "delete:performance_minute_dimensions",
             "delete:performance_minute_dimensions_v2",
         ]
@@ -3541,3 +3550,35 @@ def test_probe_materialized_cf_keys_isolates_v1_v2_and_filters_non_string_v2_typ
         assert len(seen_queries) == 8
     finally:
         c.close()
+
+
+@pytest.mark.no_postgres
+def test_large_execute_sql_uses_raw_post_body_with_url_params(settings) -> None:
+    padding = " " * (ch._MULTIPART_QUERY_LIMIT_BYTES + 1024)
+    large_sql = f"SELECT {{service_id:String}} AS sid{padding}"
+    captured: list[httpx.Request] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        captured.append(req)
+        return httpx.Response(200, json={"data": [{"sid": "svc-1"}]})
+
+    client = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_handler))
+    try:
+        assert client.execute(large_sql, {"service_id": "svc-1"}) == [{"sid": "svc-1"}]
+        assert len(captured) == 1
+        req = captured[0]
+        assert req.headers["content-type"] == "text/plain; charset=utf-8"
+        assert req.url.params["param_service_id"] == "svc-1"
+        assert req.content == large_sql.encode("utf-8")
+    finally:
+        client.close()
+
+    def _empty_handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"")
+
+    empty_client = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_empty_handler))
+    try:
+        with pytest.raises(ch.ClickHouseError, match="invalid response"):
+            empty_client.execute(large_sql, {"service_id": "svc-1"})
+    finally:
+        empty_client.close()
