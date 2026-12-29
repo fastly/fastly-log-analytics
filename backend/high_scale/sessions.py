@@ -2920,9 +2920,7 @@ def _compute_boundary_total_sessions(
         return max(0, total_delta)
 
     need_rows_set = set(need_rows)
-    need_edge_cur_set = {c_idx for _p_idx, c_idx in need_edges}
     need_slot_idxs = sorted(need_rows_set | {idx for pair in need_edges for idx in pair})
-    need_slot_set = set(need_slot_idxs)
 
     resolved_kinds: dict[int, str] = {idx: slots[idx].kind for idx in need_slot_idxs}
     resolved_gens: dict[int, int] = {idx: slots[idx].generation for idx in need_slot_idxs}
@@ -2989,126 +2987,214 @@ def _compute_boundary_total_sessions(
         need_edges = [(p, c) for p, c in need_edges if p not in empty_edge_idxs and c not in empty_edge_idxs]
         if not need_rows_set and not need_edges:
             return max(0, total_delta)
-        need_edge_cur_set = {c_idx for _p_idx, c_idx in need_edges}
-        need_slot_idxs = sorted(need_rows_set | {idx for pair in need_edges for idx in pair})
-        need_slot_set = set(need_slot_idxs)
 
-    live_idxs = [idx for idx in need_slot_idxs if resolved_kinds[idx] == "live"]
-    settled_idxs = [idx for idx in need_slot_idxs if resolved_kinds[idx] == "settled"]
-    raw_idxs = [idx for idx in need_slot_idxs if resolved_kinds[idx] == "raw"]
+    sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
+    supports_settings = "settings" in inspect.signature(service.client.execute).parameters
+    in_order_settings = {"optimize_aggregation_in_order": "1"} if supports_settings else None
 
-    def _slot_idx_expr(idxs: list[int]) -> str:
-        if len(idxs) == 1:
-            return f"toInt32({idxs[0]})"
-        b0 = bucket_epochs[idxs[0]]
-        if all(bucket_epochs[i] == b0 + (i - idxs[0]) * _GAP_BUCKET_SECONDS for i in idxs):
-            return f"toInt32(intDiv(toInt64(toUnixTimestamp(gap_bucket)) - {b0}, {_GAP_BUCKET_SECONDS}) + {idxs[0]})"
-        keys = ", ".join(f"toInt64({bucket_epochs[i]})" for i in idxs)
-        vals = ", ".join(f"toInt32({i})" for i in idxs)
-        return f"transform(toInt64(toUnixTimestamp(gap_bucket)), [{keys}], [{vals}], toInt32(-1))"
+    def _live_having_cond(clip: str) -> str:
+        if clip.startswith("b_max_ms "):
+            return f"max(b_max_ms){clip[len('b_max_ms') :]}"
+        if clip.startswith("b_min_ms "):
+            return f"min(b_min_ms){clip[len('b_min_ms') :]}"
+        return clip
 
-    branches: list[str] = []
-    query_params: dict[str, Any] = {"service_id": service.service_id}
+    def _slot_side_sql_and_params(
+        idx: int,
+        *,
+        prefix: str,
+        bound_col: str | None,
+        include_ok: bool,
+    ) -> tuple[str, dict[str, Any], bool]:
+        kind = resolved_kinds[idx]
+        clip = edge_clip_preds.get(idx)
+        if kind == "live":
+            cols = [*(["toUInt8(1) AS ok"] if include_ok else []), "has_ip", "client_ip", "ja4"]
+            if bound_col == "b_max_ms":
+                cols.append("toInt64(max(b_max_ms)) AS b_max_ms")
+            elif bound_col == "b_min_ms":
+                cols.append("toInt64(min(b_min_ms)) AS b_min_ms")
+            inner_sql = (
+                f"SELECT {', '.join(cols)} "
+                f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+                f"WHERE service_id={{service_id:String}} "
+                f"AND gap_bucket = toDateTime({bucket_epochs[idx]}, 'UTC') "
+                f"AND publication_state='visible' AND {sess_fence} "
+                "GROUP BY gap_bucket, has_ip, client_ip, ja4"
+            )
+            if clip is not None:
+                # Filter outside GROUP BY because aliasing b_max_ms/b_min_ms makes ClickHouse reject HAVING max(b_max_ms).
+                return f"SELECT * FROM ({inner_sql}) WHERE {clip}", {}, True
+            return inner_sql, {}, True
+        if kind == "settled":
+            cols = [*(["toUInt8(1) AS ok"] if include_ok else []), "has_ip", "client_ip", "toString(ja4) AS ja4"]
+            if bound_col is not None:
+                cols.append(f"toInt64({bound_col}) AS {bound_col}")
+            clip_sql = f" AND {clip}" if clip is not None else ""
+            return (
+                f"SELECT {', '.join(cols)} "
+                f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
+                f"WHERE service_id={{service_id:String}} "
+                f"AND gap_bucket = toDateTime({bucket_epochs[idx]}, 'UTC') "
+                f"AND generation = toUInt64({resolved_gens[idx]}){clip_sql}",
+                {},
+                False,
+            )
+        r_sql, r_params = _slot_keyed_sql_and_params(
+            service,
+            slots[idx],
+            prefix=prefix,
+            table=table,
+            req_ts_sql=req_ts_sql,
+            is_real_ch=is_real_ch,
+            include_reqs=False,
+        )
+        cols = [*(["ok"] if include_ok else []), "has_ip", "client_ip", "ja4"]
+        if bound_col is not None:
+            cols.append(f"toInt64({bound_col}) AS {bound_col}")
+        return f"SELECT {', '.join(cols)} FROM ({r_sql})", r_params, False
 
-    if live_idxs:
-        sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
-        if len(live_idxs) == 1:
-            live_bucket_pred = f"gap_bucket = toDateTime({bucket_epochs[live_idxs[0]]}, 'UTC')"
+    def _run_delta(sql: str, params: dict[str, Any], *, uses_live: bool) -> int:
+        rows = (
+            service.client.execute(sql, params, settings=in_order_settings)
+            if uses_live and in_order_settings is not None
+            else service.client.execute(sql, params)
+        )
+        return int(rows[0].get("delta") or 0) if rows else 0
+
+    # Consume overlapping row counts inside each per-edge query so interior slots are read at most twice
+    # while keeping at most one bucket hashed in memory at a time (no global WINDOW sort across slots).
+    pending_rows = set(need_rows_set)
+    gap_ok = f"intDiv(cur.b_min_ms, 1000) - intDiv(prev.b_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}"
+    for e_idx, (p_idx, c_idx) in enumerate(need_edges):
+        p_need = p_idx in pending_rows
+        c_need = c_idx in pending_rows
+        p_sql, p_params, p_live = _slot_side_sql_and_params(
+            p_idx,
+            prefix=f"bt_e{e_idx}p",
+            bound_col="b_max_ms",
+            include_ok=c_need,
+        )
+        c_sql, c_params, c_live = _slot_side_sql_and_params(
+            c_idx,
+            prefix=f"bt_e{e_idx}c",
+            bound_col="b_min_ms",
+            include_ok=p_need,
+        )
+        join_on = "ON prev.has_ip = cur.has_ip AND prev.client_ip = cur.client_ip AND prev.ja4 = cur.ja4"
+        if p_need and c_need:
+            pending_rows.discard(p_idx)
+            pending_rows.discard(c_idx)
+            edge_sql = (
+                "/* sessions:boundary_totals */ "
+                "SELECT toInt64(countIf(ifNull(prev.ok, 0) = 1)) "
+                "+ toInt64(countIf(ifNull(cur.ok, 0) = 1)) "
+                f"- toInt64(countIf(ifNull(prev.ok, 0) = 1 AND ifNull(cur.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
+                f"FROM ({p_sql}) AS prev FULL OUTER JOIN ({c_sql}) AS cur {join_on}"
+            )
+        elif p_need:
+            pending_rows.discard(p_idx)
+            edge_sql = (
+                "/* sessions:boundary_totals */ "
+                f"SELECT toInt64(count()) - toInt64(countIf(ifNull(cur.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
+                f"FROM ({p_sql}) AS prev LEFT JOIN ({c_sql}) AS cur {join_on}"
+            )
+        elif c_need:
+            pending_rows.discard(c_idx)
+            edge_sql = (
+                "/* sessions:boundary_totals */ "
+                f"SELECT toInt64(count()) - toInt64(countIf(ifNull(prev.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
+                f"FROM ({p_sql}) AS prev RIGHT JOIN ({c_sql}) AS cur {join_on}"
+            )
         else:
-            bucket_lits = ", ".join(f"toDateTime({bucket_epochs[idx]}, 'UTC')" for idx in live_idxs)
+            edge_sql = (
+                "/* sessions:boundary_totals */ "
+                "SELECT -toInt64(count()) AS delta "
+                f"FROM ({p_sql}) AS prev INNER JOIN ({c_sql}) AS cur {join_on} "
+                f"WHERE {gap_ok}"
+            )
+        total_delta += _run_delta(
+            edge_sql,
+            {"service_id": service.service_id, **p_params, **c_params},
+            uses_live=p_live or c_live,
+        )
+
+    rem_idxs = sorted(pending_rows)
+    live_rem = [idx for idx in rem_idxs if resolved_kinds[idx] == "live"]
+    settled_rem = [idx for idx in rem_idxs if resolved_kinds[idx] == "settled"]
+    raw_rem = [idx for idx in rem_idxs if resolved_kinds[idx] == "raw"]
+
+    if live_rem:
+        if len(live_rem) == 1:
+            live_bucket_pred = f"gap_bucket = toDateTime({bucket_epochs[live_rem[0]]}, 'UTC')"
+        else:
+            bucket_lits = ", ".join(f"toDateTime({bucket_epochs[idx]}, 'UTC')" for idx in live_rem)
             live_bucket_pred = f"gap_bucket IN ({bucket_lits})"
-        live_inner = (
-            f"SELECT {_slot_idx_expr(live_idxs)} AS slot_idx, has_ip, client_ip, ja4, "
-            "toInt64(min(b_min_ms)) AS b_min_ms, toInt64(max(b_max_ms)) AS b_max_ms "
-            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+        live_clips = [(idx, _live_having_cond(edge_clip_preds[idx])) for idx in live_rem if idx in edge_clip_preds]
+        having_sql = (
+            " HAVING "
+            + " AND ".join(
+                f"(gap_bucket != toDateTime({bucket_epochs[i]}, 'UTC') OR {cond})" if len(live_rem) > 1 else cond
+                for i, cond in live_clips
+            )
+            if live_clips
+            else ""
+        )
+        live_sql = (
+            "/* sessions:boundary_totals */ "
+            "SELECT toInt64(count()) AS delta FROM ("
+            f"SELECT 1 FROM {SESSION_GAP_BUCKETS_TABLE} "
             f"WHERE service_id={{service_id:String}} AND {live_bucket_pred} "
             f"AND publication_state='visible' AND {sess_fence} "
-            "GROUP BY gap_bucket, has_ip, client_ip, ja4"
+            f"GROUP BY gap_bucket, has_ip, client_ip, ja4{having_sql})"
         )
-        live_clip_preds = [(idx, edge_clip_preds[idx]) for idx in live_idxs if idx in edge_clip_preds]
-        if live_clip_preds:
-            live_filter = " AND ".join(
-                f"(slot_idx != toInt32({i}) OR {cond})" if len(live_idxs) > 1 else cond for i, cond in live_clip_preds
-            )
-            branches.append(
-                f"SELECT slot_idx, has_ip, client_ip, ja4, b_min_ms, b_max_ms FROM ({live_inner}) WHERE {live_filter}"
-            )
-        else:
-            branches.append(live_inner)
+        total_delta += _run_delta(live_sql, {"service_id": service.service_id}, uses_live=True)
 
-    if settled_idxs:
-        if len(settled_idxs) == 1:
-            settled_idx = settled_idxs[0]
+    if settled_rem:
+        if len(settled_rem) == 1:
+            s_idx = settled_rem[0]
             settled_pred = (
-                f"gap_bucket = toDateTime({bucket_epochs[settled_idx]}, 'UTC') "
-                f"AND generation = toUInt64({resolved_gens[settled_idx]})"
+                f"gap_bucket = toDateTime({bucket_epochs[s_idx]}, 'UTC') "
+                f"AND generation = toUInt64({resolved_gens[s_idx]})"
             )
         else:
             pair_lits = ", ".join(
-                f"(toDateTime({bucket_epochs[idx]}, 'UTC'), toUInt64({resolved_gens[idx]}))" for idx in settled_idxs
+                f"(toDateTime({bucket_epochs[idx]}, 'UTC'), toUInt64({resolved_gens[idx]}))" for idx in settled_rem
             )
             settled_pred = f"(gap_bucket, generation) IN ({pair_lits})"
-        settled_clip_preds = [(idx, edge_clip_preds[idx]) for idx in settled_idxs if idx in edge_clip_preds]
+        settled_clips = [(idx, edge_clip_preds[idx]) for idx in settled_rem if idx in edge_clip_preds]
         settled_clip_sql = (
             " AND "
             + " AND ".join(
-                f"(gap_bucket != toDateTime({bucket_epochs[i]}, 'UTC') OR {cond})" if len(settled_idxs) > 1 else cond
-                for i, cond in settled_clip_preds
+                f"(gap_bucket != toDateTime({bucket_epochs[i]}, 'UTC') OR {cond})" if len(settled_rem) > 1 else cond
+                for i, cond in settled_clips
             )
-            if settled_clip_preds
+            if settled_clips
             else ""
         )
-        branches.append(
-            f"SELECT {_slot_idx_expr(settled_idxs)} AS slot_idx, has_ip, client_ip, toString(ja4) AS ja4, "
-            "toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms "
-            f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
+        settled_sql = (
+            "/* sessions:boundary_totals */ "
+            f"SELECT toInt64(count()) AS delta FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
             f"WHERE service_id={{service_id:String}} AND {settled_pred}{settled_clip_sql}"
         )
+        total_delta += _run_delta(settled_sql, {"service_id": service.service_id}, uses_live=False)
 
-    for r_idx in raw_idxs:
+    for r_idx in raw_rem:
         r_sql, r_params = _slot_keyed_sql_and_params(
-            service, slots[r_idx], prefix=f"bt_r{r_idx}", table=table, req_ts_sql=req_ts_sql, is_real_ch=is_real_ch
+            service,
+            slots[r_idx],
+            prefix=f"bt_r{r_idx}",
+            table=table,
+            req_ts_sql=req_ts_sql,
+            is_real_ch=is_real_ch,
+            include_reqs=False,
         )
-        query_params.update(r_params)
-        branches.append(
-            f"SELECT toInt32({r_idx}) AS slot_idx, has_ip, client_ip, ja4, "
-            f"toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms FROM ({r_sql})"
-        )
-
-    union_sql = " UNION ALL ".join(branches)
-    if not need_edges:
-        sql = f"/* sessions:boundary_totals */ SELECT toInt64(count()) AS delta FROM ({union_sql})"
-    else:
-        if need_rows_set == need_slot_set:
-            rows_expr = "toInt64(count())"
-        elif need_rows_set:
-            rows_list = ", ".join(str(idx) for idx in sorted(need_rows_set))
-            rows_expr = f"toInt64(countIf(slot_idx IN ({rows_list})))"
-        else:
-            rows_expr = "toInt64(0)"
-        all_adj_wanted = all(idx in need_edge_cur_set for idx in need_slot_idxs if (idx - 1) in need_slot_set)
-        edge_filter = ""
-        if not all_adj_wanted:
-            edge_cur_list = ", ".join(str(idx) for idx in sorted(need_edge_cur_set))
-            edge_filter = f" AND slot_idx IN ({edge_cur_list})"
-        sql = (
-            "/* sessions:boundary_totals */ "
-            f"SELECT {rows_expr} - toInt64(countIf("
-            f"has_prev = 1 AND prev_slot_idx = slot_idx - 1{edge_filter} "
-            f"AND intDiv(b_min_ms, 1000) - intDiv(prev_b_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}"
-            ")) AS delta FROM ("
-            "SELECT slot_idx, b_min_ms, b_max_ms, "
-            "lagInFrame(toUInt8(1)) OVER w AS has_prev, "
-            "lagInFrame(slot_idx) OVER w AS prev_slot_idx, "
-            "lagInFrame(b_max_ms) OVER w AS prev_b_max_ms "
-            f"FROM ({union_sql}) "
-            "WINDOW w AS (PARTITION BY has_ip, client_ip, ja4 ORDER BY slot_idx ASC "
-            "ROWS BETWEEN 1 PRECEDING AND CURRENT ROW))"
+        total_delta += _run_delta(
+            f"/* sessions:boundary_totals */ SELECT toInt64(count()) AS delta FROM ({r_sql})",
+            {"service_id": service.service_id, **r_params},
+            uses_live=False,
         )
 
-    rows = service.client.execute(sql, query_params)
-    if rows:
-        total_delta += int(rows[0].get("delta") or 0)
     return max(0, total_delta)
 
 
