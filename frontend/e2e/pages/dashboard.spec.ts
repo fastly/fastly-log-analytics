@@ -406,7 +406,7 @@ test.describe('Streaming (CMCD) Page Contract (/streaming)', () => {
   test('1. Route accessibility, environment indicator and request contract', async ({ page }) => {
     const seen = await stubAggregates(page, populatedPayload())
     expect(await (await page.goto('/streaming'))?.text()).toContain('1,234')
-    await expect(page.getByRole('heading', { name: 'Streaming' })).toBeVisible({ timeout: 30_000 })
+    await expect(page.getByRole('heading', { name: 'Streaming', exact: true })).toBeVisible({ timeout: 30_000 })
     expect(await page.locator('footer').innerText()).toMatch(/Admin View|Analyst View/i)
     await expect.poll(async () => (await seen.bodies()).length, { timeout: 15_000 }).toBeGreaterThan(0)
     expect((await seen.bodies())[0]).toMatchObject({ bucket_seconds: 300, top_n: 30 })
