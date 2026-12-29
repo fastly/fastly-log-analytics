@@ -585,6 +585,13 @@ function sumTotalBytes(rollup: Rollup): number {
 
 const BASELINE_ROLLUP_CACHE_TTL_MS = 30_000;
 const BASELINE_ROLLUP_CACHE_MAX = 8;
+export const SAMPLED_UNEVALUATED = new Set([
+  "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression",
+  "region_latency", "metro_delivery_degradation", "asn_metro_performance", "connection_abuse",
+  "shield_path_degradation", "origin_latency_spike", "timeout_split", "repeated_patterns", "repeated_patterns_fp",
+  "crawler_disparity", "low_and_slow",
+]);
+
 export function isExactWeightedRollup(rollup: Rollup): boolean {
   return rollup.weightsExact === true
     && rollup.minSampleProb !== undefined
@@ -3637,6 +3644,37 @@ export async function insightsFromRollup(
       ...(notEvaluated.size ? { notEvaluated } : {}),
     },
   });
+  const sampledFor = (id: string) => windowMin < 1 || (
+    baselineMin < 1 && (!CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) || id === "content_discovery")
+  );
+  if (sampled) {
+    envelope.insights = envelope.insights.map((card) => {
+      if (!sampledFor(card.id) || card.not_evaluated || samplingDeferred.has(card.id)) return card;
+      if (SAMPLED_UNEVALUATED.has(card.id)) {
+        approximate.delete(card.id);
+        lowerBound.delete(card.id);
+        return {
+          ...card,
+          severity: "info" as const,
+          summary: "Not evaluated: this detector requires statistics that are not weighted for sampled requests.",
+          items: [],
+          placeholder: false,
+          not_evaluated: { reason: "sampling" as const },
+        };
+      }
+      if (!card.placeholder && card.severity === "clean") {
+        return {
+          ...card,
+          severity: "info" as const,
+          summary: "Not evaluated: sampled observations cannot rule out this detector.",
+          items: [],
+          placeholder: false,
+          not_evaluated: { reason: "sampling" as const },
+        };
+      }
+      return card;
+    });
+  }
   const unevaluated = envelope.insights
     .filter((card): card is InsightCard & { not_evaluated: NonNullable<InsightCard["not_evaluated"]> } =>
       card.not_evaluated !== undefined)

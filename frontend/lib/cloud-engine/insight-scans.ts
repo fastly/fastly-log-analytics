@@ -40,19 +40,12 @@ import {
 } from "./insights";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { formatBudgetAmount, formatBudgetNeed, type CloudBudgetDetail } from "./range-loader";
-import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, isExactWeightedRollup, rollupInsightsBaseline } from "./insights-rollup";
+import { INSIGHTS_DEFERRED, SAMPLED_UNEVALUATED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, isExactWeightedRollup, rollupInsightsBaseline } from "./insights-rollup";
 import { rollupGroup, type Rollup, type RollupResult } from "./dashboard/rollup-query";
 import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 
 export { CLOUD_INSIGHT_DETECTORS } from "./insights";
-
-const SAMPLED_UNEVALUATED = new Set([
-  "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression",
-  "region_latency", "metro_delivery_degradation", "asn_metro_performance", "connection_abuse",
-  "shield_path_degradation", "origin_latency_spike", "timeout_split", "repeated_patterns", "repeated_patterns_fp",
-  "crawler_disparity", "low_and_slow",
-]);
 
 export function weightInsightAggregateSql(sql: string): string {
   return sql
