@@ -1400,3 +1400,143 @@ def test_shielding_analysis_fallback_probe_splits_batch_fence_to_where(
         assert "high_scale_batch_publications" not in prewhere_part
         assert f"batch_id NOT IN (toUUID('{pending_id}'))" in where_part
         assert "`_cf_prid` != ''" in where_part
+
+
+def test_network_health_standalone_passes_window_rows_fn_for_cold_24h_shield_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as hs_network
+    from backend.high_scale.network import network_health
+    from backend.models.analytics import ShieldingAnalysis
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    end = datetime(2026, 12, 29, 13, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+
+    def _edge_hour_rows() -> list[dict]:
+        return [
+            {
+                "bucket_ts": int((start_24h + timedelta(hours=i)).timestamp()),
+                "bucket_s": 3600,
+                "cache_rows": 1000,
+                "edge_true_rows": 1000,
+                "edge_false_rows": 0,
+                "total_edge_rows": 1000,
+            }
+            for i in range(24)
+        ]
+
+    # Cold 24h standalone shielding-only request uses window_rows + shield_edge_rollup and skips raw probe.
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    c_cold = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"total_rows": 24_000}]
+            if "/* hs_network:window_rows */" in sql
+            else (
+                _edge_hour_rows()
+                if "/* hs_network:shield_edge_rollup */" in sql
+                else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+            )
+        )
+    )
+    s_cold = HighScaleService(service_id="svc-nh-sh-cold", client=c_cold, cursor_secret=b"s", request_watermark=None)
+    assert hs_network._cached_window_rows(c_cold, s_cold.service_id, start_24h, end) is None
+    resp_cold = network_health(
+        s_cold,
+        NetworkHealthRequest(sections=["shielding_analysis"]),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert resp_cold.shielding_analysis is not None and resp_cold.shielding_analysis.has_data is False
+    assert len([s for s, _, _ in c_cold.calls if "/* hs_network:window_rows */" in s]) == 1
+    assert len([s for s, _, _ in c_cold.calls if "/* hs_network:shield_edge_rollup */" in s]) == 1
+    assert not any("FROM request_facts" in s for s, _, _ in c_cold.calls)
+
+    # Warm _window_rows_cache avoids issuing a second window_rows query.
+    hs_network._invalidate_network_caches("all")
+    c_warm = _RecordingCHClient(
+        lambda sql, _p: (
+            [{"total_rows": 24_000}]
+            if "/* hs_network:window_rows */" in sql
+            else (
+                _edge_hour_rows()
+                if "/* hs_network:shield_edge_rollup */" in sql
+                else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+            )
+        )
+    )
+    s_warm = HighScaleService(service_id="svc-nh-sh-warm", client=c_warm, cursor_secret=b"s", request_watermark=None)
+    assert hs_network._hs_window_rows_from_aggregates(c_warm, s_warm.service_id, start_24h, end) == 24_000.0
+    c_warm.calls.clear()
+    resp_warm = network_health(
+        s_warm,
+        NetworkHealthRequest(sections=["shielding_analysis"]),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert resp_warm.shielding_analysis is not None and resp_warm.shielding_analysis.has_data is False
+    assert not any("/* hs_network:window_rows */" in s for s, _, _ in c_warm.calls)
+    assert len([s for s, _, _ in c_warm.calls if "/* hs_network:shield_edge_rollup */" in s]) == 1
+    assert not any("FROM request_facts" in s for s, _, _ in c_warm.calls)
+
+    # Known active shields in _SHIELD_ACTIVE_CACHE skips both window_rows and shield_edge_rollup.
+    hs_network._invalidate_network_caches("all")
+    c_known = _RecordingCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
+    s_known = HighScaleService(service_id="svc-nh-sh-known", client=c_known, cursor_secret=b"s", request_watermark=None)
+    hs_network._SHIELD_ACTIVE_CACHE[(s_known.service_id, client_cache_token(c_known))] = True
+    network_health(
+        s_known,
+        NetworkHealthRequest(sections=["shielding_analysis"]),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert not any("/* hs_network:window_rows */" in s for s, _, _ in c_known.calls)
+    assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_known.calls)
+
+    # Filtered standalone network_health does not build window_rows_fn or probe rollups.
+    hs_network._invalidate_network_caches("all")
+    c_filt = _RecordingCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
+    s_filt = HighScaleService(service_id="svc-nh-sh-filt", client=c_filt, cursor_secret=b"s", request_watermark=None)
+    network_health(
+        s_filt,
+        NetworkHealthRequest(
+            sections=["shielding_analysis"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+        ),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert not any("/* hs_network:window_rows */" in s for s, _, _ in c_filt.calls)
+    assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_filt.calls)
+
+    # Both core standalone paths (legacy and v2) pass a callable window_rows_fn through to _shielding_analysis.
+    seen_fns: list[object] = []
+
+    def _spy_shield(*_args: object, **kwargs: object) -> ShieldingAnalysis:
+        seen_fns.append(kwargs.get("window_rows_fn"))
+        return ShieldingAnalysis(has_data=False, edge_only=None, rows=[])
+
+    monkeypatch.setattr(hs_network, "_shielding_analysis", _spy_shield)
+    for table, use_v2 in (("request_facts", False), ("request_facts_v2", True)):
+        hs_network._invalidate_network_caches("all")
+        seen_fns.clear()
+        monkeypatch.setattr(hs_network, "request_facts_read_table", lambda t=table: t)
+        monkeypatch.setattr(
+            hs_network,
+            "_resolve_network_v2_plan",
+            lambda *_a, v=use_v2, **_kw: hs_network._NetworkV2Plan(status="v2" if v else "unavailable"),
+        )
+        c_core = _RecordingCHClient(lambda sql, _p: [{"total_rows": 24_000}] if "window_rows" in sql else [])
+        s_core = HighScaleService(
+            service_id=f"svc-nh-sh-core-{table}", client=c_core, cursor_secret=b"s", request_watermark=None
+        )
+        network_health(
+            s_core,
+            NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["health"]),
+            start_24h.isoformat(),
+            end.isoformat(),
+        )
+        assert any("FROM network_minute_dimensions" in s for s, _, _ in c_core.calls) is use_v2, table
+        assert len(seen_fns) == 1, table
+        assert callable(seen_fns[0]), table
