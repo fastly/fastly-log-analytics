@@ -15,7 +15,7 @@ import {
   type RollupTelemetry,
   type TimeInterval,
 } from "./dashboard/rollup-query";
-import { hasLegacyUncatalogedFiles } from "./dashboard/catalog-manifest";
+import { catalogReadIdentity, hasLegacyUncatalogedFiles } from "./dashboard/catalog-manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
 import { canonicalSampleProb } from "./dashboard/sampling";
@@ -128,12 +128,24 @@ type DecodedCmcdFile = {
   minSampleProb: number;
 };
 
+type SharedCmcdListing = {
+  controller: AbortController;
+  waiters: number;
+  settled: boolean;
+  promise: Promise<ManifestFile[] | null>;
+};
+
 const decodedCmcdFileCache = new Map<string, DecodedCmcdFile>();
+const inFlightCmcdListings = new Map<string, SharedCmcdListing>();
 const cmcdSourceIds = new WeakMap<object, number>();
 let nextCmcdSourceId = 1;
 
 export function clearCmcdRollupCache(): void {
   decodedCmcdFileCache.clear();
+  for (const entry of inFlightCmcdListings.values()) {
+    entry.controller.abort();
+  }
+  inFlightCmcdListings.clear();
 }
 
 function cmcdFileCacheKey(source: CmcdRollupSource, file: ManifestFile): string {
@@ -1071,7 +1083,45 @@ export function cmcdRollupEligible(params: CmcdQueryParams): boolean {
   return (params.bucket_seconds ?? 300) >= 300;
 }
 
-async function listCmcdSummaryFiles(
+function joinCmcdListing(
+  shared: SharedCmcdListing,
+  signal?: AbortSignal,
+): Promise<ManifestFile[] | null> {
+  shared.waiters += 1;
+  let left = false;
+  const leave = () => {
+    if (left) return;
+    left = true;
+    if (--shared.waiters === 0 && !shared.settled) shared.controller.abort();
+  };
+  const reason = () =>
+    signal?.reason ?? Object.assign(new Error("aborted"), { name: "AbortError" });
+  return new Promise<ManifestFile[] | null>((resolve, reject) => {
+    const onAbort = () => {
+      leave();
+      reject(reason());
+    };
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    shared.promise.then(
+      (value) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal?.removeEventListener("abort", onAbort);
+        leave();
+        reject(error);
+      },
+    );
+  });
+}
+
+async function fetchCmcdSummaryPages(
   fetchJson: CmcdRollupSource["fetchJson"],
   fromIso: string,
   toIso: string,
@@ -1117,6 +1167,72 @@ async function listCmcdSummaryFiles(
   return null;
 }
 
+async function listCmcdSummaryFiles(
+  fetchJson: CmcdRollupSource["fetchJson"],
+  fromIso: string,
+  toIso: string,
+  fromMs: number,
+  toMs: number,
+  maxFiles: number,
+  signal?: AbortSignal,
+  view?: "summary",
+  options?: { fresh?: boolean },
+): Promise<ManifestFile[] | null> {
+  signal?.throwIfAborted();
+  if (options?.fresh) {
+    return (
+      await fetchCmcdSummaryPages(
+        fetchJson,
+        fromIso,
+        toIso,
+        fromMs,
+        toMs,
+        maxFiles,
+        signal,
+        view,
+      )
+    )?.slice() ?? null;
+  }
+  const listKey = JSON.stringify([
+    catalogReadIdentity(fetchJson),
+    fromIso,
+    toIso,
+    fromMs,
+    toMs,
+    maxFiles,
+    view ?? "",
+  ]);
+  const existing = inFlightCmcdListings.get(listKey);
+  if (existing && !existing.settled && !existing.controller.signal.aborted) {
+    return (await joinCmcdListing(existing, signal))?.slice() ?? null;
+  }
+  const controller = new AbortController();
+  const own: SharedCmcdListing = {
+    controller,
+    waiters: 0,
+    settled: false,
+    promise: undefined as unknown as Promise<ManifestFile[] | null>,
+  };
+  own.promise = fetchCmcdSummaryPages(
+    fetchJson,
+    fromIso,
+    toIso,
+    fromMs,
+    toMs,
+    maxFiles,
+    controller.signal,
+    view,
+  ).finally(() => {
+    own.settled = true;
+    if (inFlightCmcdListings.get(listKey) === own) {
+      inFlightCmcdListings.delete(listKey);
+    }
+  });
+  own.promise.catch(() => {});
+  inFlightCmcdListings.set(listKey, own);
+  return (await joinCmcdListing(own, signal))?.slice() ?? null;
+}
+
 /**
  * The fewest CMCD summary files for the range: `view=summary` replaces each hour whose
  * `hour_bundle` covers exactly its listed windows (and whole days likewise) with that bundle,
@@ -1131,6 +1247,7 @@ async function listCmcdRollupFiles(
   fromMs: number,
   toMs: number,
   signal?: AbortSignal,
+  options?: { fresh?: boolean },
 ): Promise<ManifestFile[] | null> {
   try {
     return await listCmcdSummaryFiles(
@@ -1142,6 +1259,7 @@ async function listCmcdRollupFiles(
       MAX_CMCD_ROLLUP_FILES,
       signal,
       "summary",
+      options,
     );
   } catch (error) {
     if (signal?.aborted) throw error;
@@ -1154,6 +1272,8 @@ async function listCmcdRollupFiles(
     toMs,
     MAX_CMCD_ROLLUP_FILES,
     signal,
+    undefined,
+    options,
   );
 }
 
@@ -1203,7 +1323,15 @@ export async function cmcdFromRollup(
       // An open hour's snapshot is replaced as the hour grows: a fresh summary view names its
       // successor. A bundle storage lost stays listed, and its hours' windows answer exactly.
       const relistT0 = telemetry ? cmcdPerfNow() : 0;
-      const relisted = await listCmcdRollupFiles(source.fetchJson, fromIso, toIso, fromMs, toMs, signal);
+      const relisted = await listCmcdRollupFiles(
+        source.fetchJson,
+        fromIso,
+        toIso,
+        fromMs,
+        toMs,
+        signal,
+        { fresh: true },
+      );
       if (telemetry) telemetry.planMs += cmcdPerfNow() - relistT0;
       if (relisted && relisted.length > 0 && !relisted.some((file) => file.key === error.key)) {
         try {
@@ -1222,6 +1350,8 @@ export async function cmcdFromRollup(
         toMs,
         MAX_CMCD_ROLLUP_FILES,
         signal,
+        undefined,
+        { fresh: true },
       );
       if (telemetry) telemetry.planMs += cmcdPerfNow() - winT0;
       if (!windows || windows.length === 0) return null;

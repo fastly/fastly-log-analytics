@@ -1271,26 +1271,166 @@ async function fetchCatalogManifestUncached(
       MAX_DELTA_STRIP_MS
       ? base
       : undefined;
+  const baseCoversRange = (candidate: Snapshot): boolean => {
+    const bFrom = Date.parse(candidate.from);
+    const bTo = Date.parse(candidate.to);
+    return (
+      !summaries &&
+      incremental &&
+      Number.isFinite(bFrom) &&
+      Number.isFinite(bTo) &&
+      bFrom <= fromMs &&
+      toMs <= bTo &&
+      (candidate.from !== from || candidate.to !== to)
+    );
+  };
+  const loadCoveringDelta = async (coveringBase: Snapshot): Promise<Manifest> => {
+    const coveringShareKey = `${key}|${coveringBase.from}|${coveringBase.to}`;
+    const coveringInFlightKey = JSON.stringify([coveringShareKey, shared.readIdentity]);
+    let covering = inFlight.get(coveringInFlightKey);
+    if (
+      !covering ||
+      covering.settled ||
+      covering.controller.signal.aborted ||
+      covering.maxFiles !== undefined ||
+      covering.reset !== reset ||
+      covering.recentEpoch !== shared.recentEpoch
+    ) {
+      const controller = new AbortController();
+      const baseFromMs = Date.parse(coveringBase.from);
+      const baseToMs = Date.parse(coveringBase.to);
+      const ownCovering: SharedListing = {
+        key,
+        fromMs: baseFromMs,
+        toMs: baseToMs,
+        summaries: false,
+        controller,
+        waiters: 0,
+        settled: false,
+        reset,
+        readIdentity: shared.readIdentity,
+        recentEpoch: shared.recentEpoch,
+        maxFiles: undefined,
+        promise: undefined as unknown as Promise<Manifest>,
+      };
+      ownCovering.promise = (async () => {
+        const coveringBudget: ManifestBudget = { bytes: 0, identities: new Set() };
+        const full = await delta(
+          fetchJson,
+          coveringBase,
+          coveringBase.from,
+          coveringBase.to,
+          controller.signal,
+          dataset,
+          view,
+          false,
+          coveringBudget,
+        );
+        controller.signal.throwIfAborted();
+        const coveringGen = full.catalogGeneration;
+        const reqNow = requirements.get(identity);
+        const minimum = reqNow?.generation;
+        const sameIdentity =
+          startEpoch === epoch &&
+          scope(fetchJson) === identity &&
+          reset === (reqNow?.reset ?? 0);
+        if (
+          sameIdentity &&
+          ownCovering.recentEpoch === recentEpoch &&
+          full.complete &&
+          coveringGen !== undefined &&
+          (minimum === undefined || coveringGen >= minimum)
+        ) {
+          recent.set(coveringShareKey, {
+            key,
+            fromMs: baseFromMs,
+            toMs: baseToMs,
+            manifest: full,
+            at: Date.now(),
+            epoch,
+            reset,
+            commits: reqNow?.commits ?? 0,
+            required: minimum,
+          });
+          while (recent.size > MAX_SNAPSHOTS) {
+            recent.delete(recent.keys().next().value!);
+          }
+          const current = selectBaseSnapshot(key, baseFromMs, baseToMs, false);
+          if (!current || coveringGen >= current.generation) {
+            for (const candidate of hydratedWindows) {
+              saveMemorySnapshot(key, candidate, false);
+            }
+            const snapshot = {
+              from: coveringBase.from,
+              to: coveringBase.to,
+              generation: coveringGen,
+              manifest: full,
+            };
+            saveMemorySnapshot(key, snapshot, false);
+            const prevPersisted = persistedMeta.get(key);
+            const shouldPersist =
+              persisted &&
+              (!prevPersisted ||
+                coveringGen > prevPersisted.generation ||
+                (coveringGen === prevPersisted.generation && baseToMs >= prevPersisted.toMs));
+            if (shouldPersist) {
+              ownCovering.persisting = full;
+              persistedMeta.set(key, { generation: coveringGen, toMs: baseToMs });
+              await queueStoreWork(() =>
+                persistManifestSnapshot(key, snapshot, snapshots.get(key)),
+              );
+            }
+          }
+        }
+        return full;
+      })().finally(() => {
+        ownCovering.settled = true;
+        if (inFlight.get(coveringInFlightKey) === ownCovering) {
+          inFlight.delete(coveringInFlightKey);
+        }
+      });
+      inFlight.set(coveringInFlightKey, ownCovering);
+      covering = ownCovering;
+    }
+    const full = await join(covering, signal);
+    if (!full.complete) {
+      throw new IncompleteManifestError("Covering file manifest delta is incomplete");
+    }
+    return {
+      files: full.files.filter((file) => overlaps(file, from, to)),
+      complete: true,
+      ...(full.catalogGeneration !== undefined
+        ? { catalogGeneration: full.catalogGeneration }
+        : {}),
+    };
+  };
   let activeDeltaBase = deltaBase;
+  let usedCoveringDelta = false;
   let resynced = false;
   let result!: Manifest;
   let generation: number | undefined;
   for (let attempt = 0; ; attempt += 1) {
+    usedCoveringDelta = false;
     const budget: ManifestBudget = { bytes: 0, identities: new Set() };
     try {
-      result = activeDeltaBase
-        ? await delta(
-            fetchJson,
-            activeDeltaBase,
-            from,
-            to,
-            signal,
-            dataset,
-            view,
-            summaries,
-            budget,
-          )
-        : await loadSnapshot(budget, resynced, signal);
+      if (activeDeltaBase && baseCoversRange(activeDeltaBase)) {
+        usedCoveringDelta = true;
+        result = await loadCoveringDelta(activeDeltaBase);
+      } else {
+        result = activeDeltaBase
+          ? await delta(
+              fetchJson,
+              activeDeltaBase,
+              from,
+              to,
+              signal,
+              dataset,
+              view,
+              summaries,
+              budget,
+            )
+          : await loadSnapshot(budget, resynced, signal);
+      }
     } catch (error) {
       const isAbort =
         signal?.aborted ||
@@ -1311,6 +1451,7 @@ async function fetchCatalogManifestUncached(
       }
       signal?.throwIfAborted();
       activeDeltaBase = undefined;
+      usedCoveringDelta = false;
       resynced = true;
       result = await loadSnapshot(budget, true, signal);
       if (!(result.complete || result.overLimit) || result.catalogGeneration === undefined)
@@ -1338,6 +1479,7 @@ async function fetchCatalogManifestUncached(
             throw new Error("File manifest cache identity changed during discovery");
           resynced = true;
           activeDeltaBase = undefined;
+          usedCoveringDelta = false;
           continue;
         }
         throw new ManifestRequestError(503, "catalog_head_behind");
@@ -1345,7 +1487,7 @@ async function fetchCatalogManifestUncached(
     }
     break;
   }
-  if (incremental && generation !== undefined && result.complete) {
+  if (!usedCoveringDelta && incremental && generation !== undefined && result.complete) {
     if (
       startEpoch !== epoch ||
       scope(fetchJson) !== identity ||

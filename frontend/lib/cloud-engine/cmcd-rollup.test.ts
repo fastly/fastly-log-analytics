@@ -17,7 +17,7 @@ import {
 import { MissingCloudFileError } from "./dashboard/file-errors";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
-import { clearManifestCache, type ManifestFile } from "./dashboard/manifest";
+import { clearManifestCache, observeManifestCommit, type ManifestFile } from "./dashboard/manifest";
 import * as parquetMod from "./dashboard/parquet";
 import type { RollupTelemetry } from "./dashboard/rollup-query";
 import { wholeFileIdentity } from "./dashboard/projected-read";
@@ -415,6 +415,141 @@ describe("cmcdFromRollup guards and listing", () => {
       fetchFile: fetchFileNever,
     })).toBeNull();
     expect(fetchFileNever).not.toHaveBeenCalled();
+  });
+
+  it("coalesces concurrent cmcd_summary listings and keeps surviving waiters alive on abort", async () => {
+    const winKey = "processed/request/cmcd_summary/window=shared.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 4 },
+      simpleBucketRow(T0, 4),
+    ]);
+    let listCalls = 0;
+    let release!: () => void;
+    let abortedSignal: AbortSignal | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchJson = Object.assign(
+      vi.fn(async (_url: string, signal?: AbortSignal) => {
+        listCalls += 1;
+        abortedSignal = signal;
+        await gate;
+        signal?.throwIfAborted();
+        return { files: [makeFile(winKey)], next_cursor: null, complete: true };
+      }),
+      { manifestCacheScope: () => "cmcd-coalesce-scope" },
+    );
+    const source: CmcdRollupSource = {
+      fetchJson,
+      fetchFile: async () => fileResponse(buf),
+    };
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = cmcdFromRollup(rangeParams(), source, ac1.signal);
+    const p2 = cmcdFromRollup(rangeParams(), source, ac2.signal);
+    await vi.waitFor(() => expect(listCalls).toBe(1));
+    ac1.abort(new DOMException("cancelled", "AbortError"));
+    await expect(p1).rejects.toThrow("cancelled");
+    expect(abortedSignal?.aborted).toBe(false);
+    release();
+    const res2 = await p2;
+    expect(res2?.summary.total_requests).toBe(4);
+    expect(listCalls).toBe(1);
+  });
+
+  it("does not coalesce across a catalog commit or resync and bypasses in-flight listing on MissingCloudFileError recovery", async () => {
+    const oldBundle = "processed/summary_bundle/cmcd_summary/open_bundle=stale.parquet";
+    const newBundle = "processed/summary_bundle/cmcd_summary/open_bundle=fresh.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 5 },
+      simpleBucketRow(T0, 5),
+    ]);
+    let listCalls = 0;
+    let returnOld = true;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const fetchJson = Object.assign(
+      vi.fn(async () => {
+        listCalls += 1;
+        if (returnOld && listCalls === 1) {
+          await firstGate;
+          return { files: [makeFile(oldBundle, T0, T0 + HOUR, { kind: "hour" })], next_cursor: null, complete: true };
+        }
+        return { files: [makeFile(newBundle, T0, T0 + HOUR, { kind: "hour" })], next_cursor: null, complete: true };
+      }),
+      { manifestCacheScope: () => "cmcd-commit-isolation-scope" },
+    );
+    const source: CmcdRollupSource = {
+      fetchJson,
+      async fetchFile(key) {
+        if (key === oldBundle) throw new MissingCloudFileError(key);
+        return fileResponse(buf);
+      },
+    };
+
+    const p1 = cmcdFromRollup(rangeParams(T0, T0 + HOUR), source);
+    await vi.waitFor(() => expect(listCalls).toBe(1));
+    observeManifestCommit(fetchJson, { type: "commit", generation: 5 });
+    const p2 = cmcdFromRollup(rangeParams(T0, T0 + HOUR), source);
+    await vi.waitFor(() => expect(listCalls).toBe(2));
+    releaseFirst();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1?.summary.total_requests).toBe(5);
+    expect(r2?.summary.total_requests).toBe(5);
+    // p1 relists freshly after MissingCloudFileError rather than joining stale in-flight state.
+    expect(listCalls).toBe(3);
+
+    returnOld = false;
+    listCalls = 0;
+    const p3 = cmcdFromRollup(rangeParams(T0, T0 + HOUR), source);
+    await vi.waitFor(() => expect(listCalls).toBe(1));
+    observeManifestCommit(fetchJson, { type: "resync", generation: 6 });
+    const p4 = cmcdFromRollup(rangeParams(T0, T0 + HOUR), source);
+    await vi.waitFor(() => expect(listCalls).toBe(2));
+    await Promise.all([p3, p4]);
+    expect(listCalls).toBe(2);
+  });
+
+  it("aborts shared cmcd_summary listing only when all waiters abort", async () => {
+    const winKey = "processed/request/cmcd_summary/window=all-abort.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0, 1),
+    ]);
+    let listCalls = 0;
+    let sharedSignal: AbortSignal | undefined;
+    let rejectFetch!: (reason: unknown) => void;
+    const fetchJson = Object.assign(
+      vi.fn(async (_url: string, signal?: AbortSignal) => {
+        listCalls += 1;
+        sharedSignal = signal;
+        return new Promise<never>((_resolve, reject) => {
+          rejectFetch = reject;
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }),
+      { manifestCacheScope: () => "cmcd-all-abort-scope" },
+    );
+    const source: CmcdRollupSource = {
+      fetchJson,
+      fetchFile: async () => fileResponse(buf),
+    };
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = cmcdFromRollup(rangeParams(), source, ac1.signal);
+    const p2 = cmcdFromRollup(rangeParams(), source, ac2.signal);
+    await vi.waitFor(() => expect(listCalls).toBe(1));
+    ac1.abort(new DOMException("first cancelled", "AbortError"));
+    await expect(p1).rejects.toThrow("first cancelled");
+    expect(sharedSignal?.aborted).toBe(false);
+    ac2.abort(new DOMException("second cancelled", "AbortError"));
+    await expect(p2).rejects.toThrow("second cancelled");
+    expect(sharedSignal?.aborted).toBe(true);
+    rejectFetch(new DOMException("second cancelled", "AbortError"));
   });
 });
 
