@@ -212,6 +212,8 @@ def test_query_settings_allows_optimize_aggregation_in_order_and_coverage_succee
                 for shape in ROLLUP_SHAPES
                 for h in hours
             ]
+        if "/* insight:error_spikes_window */" in sql:
+            return [{"url": "/err"}]
         return []
 
     client = _FakeClickHouseClient(_handler)
@@ -266,6 +268,8 @@ def test_base_sql_prefilters_new_probe_urls_and_error_spikes_and_preserves_filte
             return [{"earliest": now - timedelta(days=10), "window_total": 1000, "hours": []}]
         if "/* insight:fields */" in sql:
             return [{"fields": ["timestamp", "url", "status"]}]
+        if "/* insight:error_spikes_window */" in sql:
+            return [{"url": "/err"}]
         return []
 
     client = _FakeClickHouseClient(_handler)
@@ -286,8 +290,12 @@ def test_base_sql_prefilters_new_probe_urls_and_error_spikes_and_preserves_filte
         {},
         frozenset({"timestamp", "url", "status"}),
     )
+    filtered_err_win_sql = next(q for q, _, _ in client.calls if "/* insight:error_spikes_window */" in q)
     filtered_err_sql = next(q for q, _, _ in client.calls if "/* insight:error_spikes */" in q)
-    assert filtered_err_sql.count("`_cf_pop` = 'SJC'") == 2
+    assert filtered_err_win_sql.count("`_cf_pop` = 'SJC'") == 1
+    assert filtered_err_sql.count("`_cf_pop` = 'SJC'") == 1
+    assert "err_w_urls" not in filtered_err_sql
+    assert "'/err'" in filtered_err_sql
 
 
 def test_batch_network_asn_prunes_empty_detectors_and_guards_subset_having() -> None:

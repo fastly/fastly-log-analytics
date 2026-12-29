@@ -702,6 +702,8 @@ class TestWireInsights:
                             ),
                         }
                     ]
+                if "insight:error_spikes_window" in query:
+                    return [{"url": "/a"}]
                 if "insight:error_spikes" in query:
                     return [{"url": "/a", "w_rate": 0.7, "b_rate": 0.0, "w_errors": 7, "w_total": 10, "b_total": 99}]
                 return []

@@ -81,6 +81,8 @@ class _BatchFakeClient:
             return [{"url": "/.env"}]
         if name == "new_probe_urls_prior":
             return []
+        if name == "error_spikes_window":
+            return [{"url": "/err"}]
         if name.endswith("_candidates"):
             base = name.removesuffix("_candidates")
             if base in self._fail:
@@ -2844,8 +2846,11 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
         assert "g_asn = 0 AND g_metro = 1 AND nah_cnt >= 50" in nah_cand
         assert "countIf(is_w) * 20 AS nah_w_total" in nah_sql
 
+        err_win_sql = big_q["error_spikes_window"][0]
         err_sql = big_q["error_spikes"][0]
-        assert "err_w_urls AS (" in err_sql
+        assert "toDateTime(" in err_win_sql and "'UTC')" in err_win_sql
+        assert "err_w_urls" not in err_sql
+        assert "'/err'" in err_sql
         assert "sumIf(_sample_weight, is_w AND status >= 500) * 20 AS w_errors" in err_sql
         assert "sumIf(_sample_weight, is_w) * 20 AS w_total" in err_sql
         assert "sumIf(_sample_weight, is_b) AS b_total" in err_sql

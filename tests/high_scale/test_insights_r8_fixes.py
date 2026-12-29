@@ -475,6 +475,8 @@ def test_window_rollup_eligible_for_single_field_and_error_probes(
                     for shape in rollup.ROLLUP_SHAPES
                     for h in all_h
                 ]
+            if "/* insight:error_spikes_window */" in sql:
+                return [{"url": "/err"}]
             return []
 
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
@@ -488,8 +490,12 @@ def test_window_rollup_eligible_for_single_field_and_error_probes(
     )
     evaluator._evaluate(svc, 2.0, 2.0, None, now.isoformat(), False, "", {}, fields)
     assert any("/* insight:rollup_window_coverage */" in s for s in calls)
+    err_win_sql = next(s for s in calls if "/* insight:error_spikes_window */" in s)
     err_sql = next(s for s in calls if "/* insight:error_spikes */" in s)
+    assert "w_rollup_start" in err_win_sql
     assert "w_rollup_start" in err_sql
+    assert "err_w_urls" not in err_sql
+    assert "'/err'" in err_sql
 
 
 def test_subsecond_now_keeps_cached_hours_instead_of_full_raw_scan(monkeypatch: pytest.MonkeyPatch) -> None:

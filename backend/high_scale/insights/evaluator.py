@@ -93,7 +93,9 @@ from .rollup import (
     coverage_sql_for_spans,
     covered_span,
     covered_spans,
+    error_spikes_mixed_window_sql,
     hour_totals,
+    new_probe_urls_mixed_window_sql,
     repair_marker_hours_sql,
     rollup_base_sql,
     scoped_effective_rollup_from_sql,
@@ -120,10 +122,13 @@ from .sql_queries import (
     crawler_disparity_referrals_sql,
     crawler_disparity_site_total_sql,
     ddos_detection_events_buckets_sql,
+    error_spikes_window_sql,
     low_and_slow_candidates_sql,
     low_and_slow_sql,
     new_probe_urls_prior_sql,
     new_probe_urls_window_sql,
+    orphaned_deep_crawl_baseline_sql,
+    orphaned_deep_crawl_window_sql,
     rewrite_materialized_cf,
     trailing_subwindow_seconds,
     window_sample_stride,
@@ -1840,6 +1845,14 @@ def _evaluate(
         probe_col_ready = _url_is_probe_ready() if definition.id in ("low_and_slow", "new_probe_urls") else False
         standalone_partial_sub_s: int | None = None
         window_span_s = int(now.timestamp()) - int(window_start.timestamp())
+        b_settled: Sequence[tuple[int, int]] | None = None
+        b_unsettled: Sequence[tuple[int, int]] | None = None
+        w_settled: Sequence[tuple[int, int]] | None = None
+        w_unsettled: Sequence[tuple[int, int]] | None = None
+        uncovered_w_rows: float | None = None
+        unsampled_real_ch = False
+        eff_row_stride = 1
+        is_row_sample_exact = False
 
         if shape and (b_spans or w_spans):
             row_sampled_rollup_ids = {
@@ -1851,6 +1864,7 @@ def _evaluate(
             }
             b_settled, b_unsettled = _split_settled_for_spans(b_spans, settled_verified)
             w_settled, w_unsettled = _split_settled_for_spans(w_spans, settled_verified)
+            uncovered_w_rows = _estimate_uncovered_window_rows(w_spans)
             sql = rollup_base_sql(
                 detection,
                 definition.id,
@@ -1868,7 +1882,7 @@ def _evaluate(
                 unsettled_spans=b_unsettled,
                 window_settled_hours=w_settled,
                 window_unsettled_spans=w_unsettled,
-                uncovered_window_rows=_estimate_uncovered_window_rows(w_spans),
+                uncovered_window_rows=uncovered_w_rows,
             )
             query_params = {**params}
             if span:
@@ -1947,39 +1961,60 @@ def _evaluate(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({filter_clause})",
             )
 
-        if definition.id == "new_probe_urls" and source == "fact":
-            probe_win_sql = rewrite_materialized_cf(
-                _apply_filter(
-                    new_probe_urls_window_sql(
+        def _url_in_sql(urls: list[str], prefix: str, out_params: dict[str, Any]) -> str:
+            if len(urls) <= 256:
+                return f"({', '.join(clickhouse_string_literal(u) for u in urls)})"
+            return _candidate_in_clause("__URL__", urls, prefix, out_params).removeprefix("__URL__ IN ")
+
+        if definition.id == "new_probe_urls" and source in ("fact", "mixed"):
+            if source == "mixed" and shape and w_spans:
+                probe_win_sql = rewrite_materialized_cf(
+                    new_probe_urls_mixed_window_sql(
+                        detection,
+                        shape,
+                        row_sample_stride=row_sample_stride,
                         window_start=window_start,
                         window_end=now,
-                        row_sample_stride=row_sample_stride,
                         table=table,
                         has_url_is_probe=probe_col_ready,
-                    )
-                ),
-                query_params,
-                use_cf=use_cf,
-                table=table,
-            )
+                        window_rollup_span=w_span,
+                        window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+                        window_settled_hours=w_settled,
+                        window_unsettled_spans=w_unsettled,
+                        uncovered_window_rows=uncovered_w_rows,
+                    ),
+                    query_params,
+                    use_cf=use_cf,
+                    table=table,
+                )
+            else:
+                probe_win_sql = rewrite_materialized_cf(
+                    _apply_filter(
+                        new_probe_urls_window_sql(
+                            window_start=window_start,
+                            window_end=now,
+                            row_sample_stride=row_sample_stride,
+                            table=table,
+                            has_url_is_probe=probe_col_ready,
+                        )
+                    ),
+                    query_params,
+                    use_cf=use_cf,
+                    table=table,
+                )
 
             def _run_new_probe_urls() -> list[tuple[str, dict[str, Any]]]:
                 try:
                     win_rows = trace.run(
                         "new_probe_urls_window",
                         lambda: _exec(probe_win_sql, query_params),
-                        source="fact",
+                        source="mixed" if (source == "mixed" and w_spans) else "fact",
                     )
                     cand_urls = sorted({str(r.get("url") or "") for r in win_rows if r.get("url")})
                     if not cand_urls:
                         return _finish([])
                     prior_params: dict[str, Any] = {}
-                    if len(cand_urls) <= 256:
-                        cand_in_sql = f"({', '.join(clickhouse_string_literal(u) for u in cand_urls)})"
-                    else:
-                        cand_in_sql = _candidate_in_clause(
-                            "__URL__", cand_urls, "cand_probe_url", prior_params
-                        ).removeprefix("__URL__ IN ")
+                    cand_in_sql = _url_in_sql(cand_urls, "cand_probe_url", prior_params)
                     prior_merged = {**query_params, **prior_params}
                     prior_sql = rewrite_materialized_cf(
                         _apply_filter(new_probe_urls_prior_sql(cand_in_sql, table=table)),
@@ -1997,12 +2032,7 @@ def _evaluate(
                     if not new_urls:
                         return _finish([])
                     base_params: dict[str, Any] = {}
-                    if len(new_urls) <= 256:
-                        new_in_sql = f"({', '.join(clickhouse_string_literal(u) for u in new_urls)})"
-                    else:
-                        new_in_sql = _candidate_in_clause(
-                            "__URL__", new_urls, "new_probe_url", base_params
-                        ).removeprefix("__URL__ IN ")
+                    new_in_sql = _url_in_sql(new_urls, "new_probe_url", base_params)
                     base_sql = re.sub(
                         r"probe_w_urls AS \(.*?\),\s*base AS \(",
                         "base AS (",
@@ -2024,6 +2054,168 @@ def _evaluate(
                 finish=_finish,
                 on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
                 run_fn=_run_new_probe_urls,
+            )
+
+        if definition.id == "error_spikes" and source in ("fact", "mixed"):
+            if source == "mixed" and shape and w_spans:
+                err_win_sql = rewrite_materialized_cf(
+                    error_spikes_mixed_window_sql(
+                        shape,
+                        row_sample_stride=row_sample_stride,
+                        window_start=window_start,
+                        window_end=now,
+                        table=table,
+                        window_rollup_span=w_span,
+                        window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+                        window_settled_hours=w_settled,
+                        window_unsettled_spans=w_unsettled,
+                        uncovered_window_rows=uncovered_w_rows,
+                    ),
+                    query_params,
+                    use_cf=use_cf,
+                    table=table,
+                )
+            else:
+                err_win_sql = rewrite_materialized_cf(
+                    _apply_filter(
+                        error_spikes_window_sql(
+                            window_hours=0.0 if source == "mixed" else window_hours,
+                            window_start=window_start,
+                            window_end=now,
+                            row_sample_stride=row_sample_stride,
+                            row_sample_exact=True if source == "mixed" else is_row_sample_exact,
+                            table=table,
+                        )
+                    ),
+                    query_params,
+                    use_cf=use_cf,
+                    table=table,
+                )
+
+            def _run_error_spikes() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    win_rows = trace.run(
+                        "error_spikes_window",
+                        lambda: _exec(err_win_sql, query_params),
+                        source="mixed" if (source == "mixed" and w_spans) else "fact",
+                    )
+                    err_urls = sorted({str(r["url"]) for r in win_rows if r.get("url") is not None})
+                    if not err_urls:
+                        return _finish([])
+                    base_params: dict[str, Any] = {}
+                    err_in_sql = _url_in_sql(err_urls, "err_spike_url", base_params)
+                    base_sql = re.sub(
+                        r"err_w_urls AS \(.*?\),\s*base AS \(",
+                        "base AS (",
+                        sql,
+                        count=1,
+                        flags=re.DOTALL,
+                    ).replace("url IN (SELECT url FROM err_w_urls)", f"url IN {err_in_sql}")
+                    base_merged = {**query_params, **base_params}
+                    raw_rows = trace.run(definition.id, lambda: _exec(base_sql, base_merged), source=source)
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))]
+                return _finish(raw_rows)
+
+            return _QueryUnit(
+                key=definition.id,
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+                run_fn=_run_error_spikes,
+            )
+
+        if definition.id == "orphaned_deep_crawl" and source == "fact":
+            od_win_sql = rewrite_materialized_cf(
+                orphaned_deep_crawl_window_sql(
+                    detection,
+                    window_start=window_start,
+                    window_end=now,
+                    weight_counts=(not unsampled_real_ch),
+                    constant_sample_weight=unsampled_real_ch,
+                    row_sample_stride=eff_row_stride,
+                    est_window_rows=est_window_rows,
+                    filter_clause=filter_clause,
+                    table=table,
+                ),
+                query_params,
+                use_cf=use_cf,
+                table=table,
+            )
+            od_weighted = not unsampled_real_ch
+
+            def _run_orphaned_deep_crawl() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+                try:
+                    win_rows = trace.run(
+                        "orphaned_deep_crawl_window",
+                        lambda: _exec(od_win_sql, query_params),
+                        source="fact",
+                    )
+                    qual_ips = sorted({str(r["ip"]) for r in win_rows if r.get("ip") is not None})
+                    if not qual_ips:
+                        return _finish([]), None
+                    ip_params: dict[str, Any] = {}
+                    ip_in_sql = _ip_candidate_in_clause(qual_ips, "cand_od_ip", ip_params, is_v2=is_v2)
+                    base_merged = {**query_params, **ip_params}
+                    od_base_sql = rewrite_materialized_cf(
+                        orphaned_deep_crawl_baseline_sql(
+                            detection,
+                            ip_in_sql,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                            weight_counts=od_weighted,
+                            constant_sample_weight=unsampled_real_ch,
+                            baseline_sample_plan=baseline_sample_plan,
+                            filter_clause=filter_clause,
+                            table=table,
+                        ),
+                        base_merged,
+                        use_cf=use_cf,
+                        table=table,
+                    )
+                    base_rows = trace.run(
+                        definition.id,
+                        lambda: _exec(od_base_sql, base_merged),
+                        source="fact",
+                    )
+                    base_by_ip = {
+                        str(r["ip"]): float(r.get("b_reqs") or 0) for r in base_rows if r.get("ip") is not None
+                    }
+                    raw_rows: list[dict[str, Any]] = []
+                    for r in win_rows:
+                        ip_val = str(r["ip"]) if r.get("ip") is not None else ""
+                        w_reqs = float(r.get("w_reqs") or 0)
+                        w_distinct = int(r.get("w_distinct_urls") or 0)
+                        b_reqs = base_by_ip.get(ip_val, 0.0)
+                        raw_rows.append(
+                            {
+                                "label": ip_val,
+                                "w_reqs": w_reqs if od_weighted else int(round(w_reqs)),
+                                "w_distinct_urls": w_distinct,
+                                "b_reqs": b_reqs if od_weighted else int(round(b_reqs)),
+                                "requests_per_url": w_reqs * 1.0 / max(float(w_distinct), 1.0),
+                                "surge_ratio": w_reqs
+                                * 1.0
+                                / max(b_reqs / max(baseline_hours, 1.0) * window_hours, 1.0),
+                            }
+                        )
+                    raw_rows.sort(key=lambda r: float(r["w_reqs"]), reverse=True)
+                    raw_rows = raw_rows[:15]
+                except Exception as exc:
+                    return [_error_card(definition, _failure_message(exc))], None
+                return _apply_partial_window(_finish(raw_rows), standalone_partial_sub_s, window_span_s)
+
+            return _QueryUnit(
+                key=definition.id,
+                sql=sql,
+                query_params=query_params,
+                source=source,
+                finish=_finish,
+                on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+                run_fn_with_meta=_run_orphaned_deep_crawl,
             )
 
         if definition.id == "ddos_detection_events" and not (shape and span):

@@ -340,6 +340,177 @@ def _rollup_hour_sample_clause_and_weight(
     return clause, weight
 
 
+def _window_rollup_clauses(
+    *,
+    row_sample_stride: int,
+    window_start: datetime | None,
+    window_end: datetime | None,
+    window_rollup_span: tuple[datetime, datetime] | None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None,
+    window_settled_hours: Sequence[tuple[int, int]] | None,
+    uncovered_window_rows: float | None,
+) -> tuple[int, str, str, str]:
+    w_spans = (
+        list(window_rollup_spans)
+        if window_rollup_spans
+        else ([window_rollup_span] if window_rollup_span is not None else [])
+    )
+    keep_exact_tail = (
+        bool(w_spans) and uncovered_window_rows is not None and uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
+    )
+    w_stride = max(1, row_sample_stride) if not keep_exact_tail else 1
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+            window_rollup_span=window_rollup_span if len(w_spans) <= 1 else None,
+            window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+        )
+        if w_stride > 1
+        else ""
+    )
+    w_spans_sec = [(int(_utc(s).timestamp()), int(_utc(e).timestamp())) for s, e in w_spans]
+    w_extra_prewhere = (
+        f" AND {pk_range_or_expr(w_spans_sec, column='bucket_start')}"
+        if len(w_spans_sec) > 1 and not window_settled_hours
+        else ""
+    )
+    w_exclude = (
+        f" AND NOT ({pk_range_or_expr(w_spans_sec)})"
+        if len(w_spans_sec) > 1
+        else " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
+    )
+    return w_stride, w_only_sample, w_extra_prewhere, w_exclude
+
+
+def _error_spikes_mixed_window_body(
+    shape: str,
+    *,
+    target: str,
+    scope: str,
+    w_exclude: str,
+    w_only_sample: str,
+    w_extra_prewhere: str,
+    window_settled_hours: Sequence[tuple[int, int]] | None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None,
+) -> str:
+    w_err_eff = scoped_effective_rollup_from_sql(
+        shape,
+        "w_rollup_start",
+        "w_rollup_end",
+        columns=("url", "cf_status", "request_count"),
+        extra_prewhere=w_extra_prewhere,
+        settled_hours=window_settled_hours,
+        unsettled_spans=window_unsettled_spans,
+    )
+    return (
+        "SELECT DISTINCT url FROM ("
+        f"SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
+        f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_exclude}{w_only_sample} "
+        "UNION ALL "
+        f"SELECT DISTINCT url FROM {w_err_eff} WHERE toInt32OrZero(cf_status) >= 500"
+        ")"
+    )
+
+
+def new_probe_urls_mixed_window_sql(
+    detection: Detection,
+    shape: str,
+    *,
+    row_sample_stride: int = 1,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    table: str | None = None,
+    has_url_is_probe: bool = False,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    uncovered_window_rows: float | None = None,
+) -> str:
+    """Phase 1 for mixed rollup+raw ``new_probe_urls``: distinct probe URLs in the evaluation window."""
+    target = request_facts_read_table() if table is None else table
+    _, w_only_sample, w_extra_prewhere, w_exclude = _window_rollup_clauses(
+        row_sample_stride=row_sample_stride,
+        window_start=window_start,
+        window_end=window_end,
+        window_rollup_span=window_rollup_span,
+        window_rollup_spans=window_rollup_spans,
+        window_settled_hours=window_settled_hours,
+        uncovered_window_rows=uncovered_window_rows,
+    )
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
+    rollup_filter = f" AND ({_to_rollup(detection.prewhere)})" if detection.prewhere else ""
+    raw_prewhere_expr = _prewhere_for_table("new_probe_urls", detection.prewhere, target)
+    raw_prewhere = f" PREWHERE {raw_prewhere_expr}" if raw_prewhere_expr else ""
+    use_url_probe_col = target == REQUEST_FACTS_V2_TABLE and has_url_is_probe
+    lead_prewhere = f" PREWHERE {_URL_IS_PROBE_PREWHERE}" if use_url_probe_col else raw_prewhere
+    lead_probe_where = f" AND ({raw_prewhere_expr})" if use_url_probe_col and raw_prewhere_expr else ""
+    probe_rollup_where = f"{rollup_filter}{_to_rollup(row_filter)}"
+    probe_cols = rollup_needed_columns(probe_rollup_where, "url")
+    w_probe_eff = scoped_effective_rollup_from_sql(
+        shape,
+        "w_rollup_start",
+        "w_rollup_end",
+        columns=probe_cols,
+        extra_prewhere=w_extra_prewhere,
+        settled_hours=window_settled_hours,
+        unsettled_spans=window_unsettled_spans,
+    )
+    return (
+        "/* insight:new_probe_urls_window */ SELECT DISTINCT url FROM ("
+        f"SELECT url FROM {w_probe_eff} WHERE url != ''{probe_rollup_where} "
+        "UNION ALL "
+        f"SELECT url FROM {target}{lead_prewhere} "
+        f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_exclude}{w_only_sample}"
+        f"{lead_probe_where}{row_filter} AND url != ''"
+        ")"
+    )
+
+
+def error_spikes_mixed_window_sql(
+    shape: str,
+    *,
+    row_sample_stride: int = 1,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    table: str | None = None,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    uncovered_window_rows: float | None = None,
+) -> str:
+    """Phase 1 for mixed rollup+raw ``error_spikes``: distinct URLs with status >= 500 in the window."""
+    target = request_facts_read_table() if table is None else table
+    _, w_only_sample, w_extra_prewhere, w_exclude = _window_rollup_clauses(
+        row_sample_stride=row_sample_stride,
+        window_start=window_start,
+        window_end=window_end,
+        window_rollup_span=window_rollup_span,
+        window_rollup_spans=window_rollup_spans,
+        window_settled_hours=window_settled_hours,
+        uncovered_window_rows=uncovered_window_rows,
+    )
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    body = _error_spikes_mixed_window_body(
+        shape,
+        target=target,
+        scope=scope,
+        w_exclude=w_exclude,
+        w_only_sample=w_only_sample,
+        w_extra_prewhere=w_extra_prewhere,
+        window_settled_hours=window_settled_hours,
+        window_unsettled_spans=window_unsettled_spans,
+    )
+    return f"/* insight:error_spikes_window */ {body}"
+
+
 def rollup_base_sql(
     detection: Detection,
     insight_id: str,
@@ -509,24 +680,17 @@ def rollup_base_sql(
         probe_filter = ""
     elif insight_id == "error_spikes":
         if has_w_rollup:
-            w_err_eff = scoped_effective_rollup_from_sql(
+            err_body = _error_spikes_mixed_window_body(
                 shape,
-                "w_rollup_start",
-                "w_rollup_end",
-                columns=("url", "cf_status", "request_count"),
-                extra_prewhere=w_extra_prewhere,
-                settled_hours=window_settled_hours,
-                unsettled_spans=window_unsettled_spans,
+                target=target,
+                scope=scope,
+                w_exclude=w_exclude,
+                w_only_sample=w_only_sample,
+                w_extra_prewhere=w_extra_prewhere,
+                window_settled_hours=window_settled_hours,
+                window_unsettled_spans=window_unsettled_spans,
             )
-            probe_cte = (
-                "err_w_urls AS (SELECT DISTINCT url FROM ("
-                f"SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
-                f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_exclude}{w_only_sample} "
-                "UNION ALL "
-                f"SELECT DISTINCT url FROM {w_err_eff} WHERE toInt32OrZero(cf_status) >= 500"
-                ")), "
-            )
+            probe_cte = f"err_w_urls AS ({err_body}), "
         else:
             probe_cte = (
                 f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
@@ -654,6 +818,8 @@ def coverage_sql_for_spans(
         base_non_pk_scope = " AND ".join(c for c in base_scope_clauses if c != "service_id={service_id:String}")
         # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
         # repair so duplicate inserts at the same generation cannot double-count.
+        # Split base into clean vs marker-overlapping hours, and prune repair FINAL to marked
+        # (bucket_start, batch_id) pairs in PREWHERE before merging the 21-column sort key.
         return (
             "/* insight:rollup_coverage */ WITH latest_markers AS ("
             "SELECT service_id, bucket_start, batch_id, max(repair_generation) AS repair_generation "
@@ -666,15 +832,21 @@ def coverage_sql_for_spans(
             "sum(batch_rows) AS covered_rows, sum(cityHash64(batch_id) * batch_rows) AS batch_checksum "
             "FROM (SELECT shape, toUInt32(toUnixTimestamp(bucket_start)) AS hour, batch_id, "
             "sum(row_count) AS batch_rows FROM ("
-            "SELECT shape, bucket_start, batch_id, row_count FROM ("
-            "SELECT service_id, shape, bucket_start, batch_id, row_count "
-            f"FROM {ROLLUP_BASE_TABLE} PREWHERE {pk_prewhere} WHERE {base_non_pk_scope}"
-            ") AS b WHERE (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
+            "SELECT shape, bucket_start, batch_id, row_count "
+            f"FROM {ROLLUP_BASE_TABLE} AS b PREWHERE {pk_prewhere} WHERE {base_non_pk_scope} "
+            "AND b.bucket_start NOT IN (SELECT DISTINCT bucket_start FROM latest_markers) "
+            "UNION ALL "
+            "SELECT shape, bucket_start, batch_id, row_count "
+            f"FROM {ROLLUP_BASE_TABLE} AS b PREWHERE {pk_prewhere} WHERE {base_non_pk_scope} "
+            "AND b.bucket_start IN (SELECT DISTINCT bucket_start FROM latest_markers) "
+            "AND (b.service_id, b.bucket_start, b.batch_id) NOT IN ("
             "SELECT service_id, bucket_start, batch_id FROM latest_markers) "
             "UNION ALL "
             "SELECT r.shape, r.bucket_start, r.batch_id, r.row_count FROM ("
             "SELECT service_id, bucket_start, batch_id, repair_generation, shape, row_count "
-            f"FROM {ROLLUP_REPAIR_TABLE} FINAL PREWHERE {pk_prewhere} WHERE {non_pk_scope}"
+            f"FROM {ROLLUP_REPAIR_TABLE} FINAL PREWHERE {pk_prewhere} "
+            "AND (bucket_start, batch_id) IN (SELECT bucket_start, batch_id FROM latest_markers) "
+            f"WHERE {non_pk_scope}"
             ") AS r INNER JOIN latest_markers AS m "
             "ON r.service_id = m.service_id AND r.bucket_start = m.bucket_start "
             "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"

@@ -101,6 +101,8 @@ def test_evaluator_passes_rollup_span_and_uses_fast_coverage_settings(
                 for shape in ROLLUP_SHAPES
                 for h in hours
             ]
+        if "/* insight:error_spikes_window */" in sql:
+            return [{"url": "/err"}]
         return []
 
     client = _FakeClickHouseClient(_handler)
@@ -162,6 +164,8 @@ def test_coverage_query_respects_background_workload_thread_budget() -> None:
                 for shape in ROLLUP_SHAPES
                 for h in hours
             ]
+        if "/* insight:error_spikes_window */" in sql:
+            return [{"url": "/err"}]
         return []
 
     client = _FakeClickHouseClient(_handler)

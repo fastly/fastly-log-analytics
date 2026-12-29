@@ -273,11 +273,11 @@ SETTINGS ttl_only_drop_parts = 1;
 CREATE TABLE IF NOT EXISTS request_insight_hourly_v2_repair
 (
     service_id LowCardinality(String),
-    bucket_start DateTime('UTC'),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
     shape LowCardinality(String),
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
-    url String,
+    url String CODEC(ZSTD(1)),
     country LowCardinality(String),
     cf_status LowCardinality(String),
     cf_cache LowCardinality(String),

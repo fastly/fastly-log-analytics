@@ -7,7 +7,7 @@ import json
 import os
 import re as _re
 from collections.abc import Mapping
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
@@ -881,8 +881,10 @@ def _rum_analytics_compute(
     )
 
     if live_ch:
-        prefetched_error_rows: list[dict[str, Any]] | None = None
-        prefetched_rid_rows: list[dict[str, Any]] | None = None
+        ctx = contextvars.copy_context
+        pool: ThreadPoolExecutor | None = None
+        exc_fut: Future[Any] | None = None
+        rid_fut: Future[Any] | None = None
         if need_rate_probe:
 
             def _fetch_rate_probe() -> list[dict[str, Any]]:
@@ -896,8 +898,9 @@ def _rum_analytics_compute(
                     )
                 return list(service.client.execute(rate_probe_sql, params) or ())
 
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                ctx = contextvars.copy_context
+            # Start ctp_fut as soon as rate_fut returns instead of waiting for rid_fut.
+            pool = ThreadPoolExecutor(max_workers=4)
+            try:
                 rate_fut = pool.submit(ctx().run, _fetch_rate_probe)
                 exc_fut = pool.submit(ctx().run, service.client.execute, exceptions_sql, params)
                 rid_fut = (
@@ -906,8 +909,9 @@ def _rum_analytics_compute(
                     else None
                 )
                 sampled_kinds = {str(r.get("kind") or "") for r in rate_fut.result()}
-                prefetched_error_rows = exc_fut.result()
-                prefetched_rid_rows = rid_fut.result() if rid_fut is not None else None
+            except BaseException:
+                pool.shutdown(wait=True)
+                raise
             vitals_sub_sampled = "vitals" in sampled_kinds
             errors_sub_sampled = "errors" in sampled_kinds
             ttlb_sub_sampled = "ttlb" in sampled_kinds
@@ -1170,9 +1174,7 @@ def _rum_analytics_compute(
                 edge_bounds = captured_edge_bounds
             else:
                 rid_rows = (
-                    prefetched_rid_rows
-                    if prefetched_rid_rows is not None
-                    else (service.client.execute(rid_probe_sql, params) or ())
+                    rid_fut.result() if rid_fut is not None else (service.client.execute(rid_probe_sql, params) or ())
                 )
                 rids = list(dict.fromkeys(str(rid) for r in rid_rows for rid in (r.get("sample_rids") or ()) if rid))
                 edge_bounds = _extract_ttlb_bounds(rid_rows)
@@ -1208,22 +1210,19 @@ def _rum_analytics_compute(
                 or []
             )
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            ctx = contextvars.copy_context
+        try:
+            if pool is None:
+                pool = ThreadPoolExecutor(max_workers=3)
             ctp_fut = pool.submit(ctx().run, service.client.execute, counts_trends_pages_sql, params)
-            exc_phase2_fut = (
-                pool.submit(ctx().run, service.client.execute, exceptions_sql, params)
-                if prefetched_error_rows is None
-                else None
-            )
+            if exc_fut is None:
+                exc_fut = pool.submit(ctx().run, service.client.execute, exceptions_sql, params)
             slowest_fut = pool.submit(ctx().run, _run_slowest)
             events_rows = ctp_fut.result()
-            error_rows = (
-                prefetched_error_rows
-                if prefetched_error_rows is not None
-                else (exc_phase2_fut.result() if exc_phase2_fut is not None else [])
-            )
+            error_rows = exc_fut.result()
             slowest_rows = slowest_fut.result()
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
         count_rows = [r for r in events_rows if r.get("kind") == "count"]
         trend_rows = [r for r in events_rows if r.get("kind") == "trend"]
         page_rows = sorted(

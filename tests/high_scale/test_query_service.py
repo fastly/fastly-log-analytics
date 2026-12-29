@@ -3897,6 +3897,14 @@ class _InsightsClient:
             ]
         if name == "crawler_disparity_candidates":
             return self._rows.get(name, [])
+        if name == "error_spikes_window":
+            rows = [{"url": row["url"]} for row in self._rows.get("error_spikes", []) if row.get("url") is not None]
+            return rows or [{"url": "/x"}]
+        if name == "new_probe_urls_window":
+            rows = [{"url": row["url"]} for row in self._rows.get("new_probe_urls", []) if row.get("url")]
+            return rows or [{"url": "/.env"}]
+        if name == "new_probe_urls_prior":
+            return []
         if name == "low_and_slow_candidates":
             return [{"ip": row["ip"]} for row in self._rows.get("low_and_slow", []) if row.get("ip")]
         if name.endswith("_candidates"):

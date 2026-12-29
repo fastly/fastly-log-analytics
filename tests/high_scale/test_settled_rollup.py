@@ -1155,6 +1155,8 @@ def test_settled_hours_combined_with_mixed_unsettled_marker_split() -> None:
                     or "/* insight:rollup_coverage */" in sql
                 ):
                     return client.execute(sql, params)
+                if "/* insight:error_spikes_window */" in sql:
+                    return [{"url": "/err"}]
                 return []
 
         from types import SimpleNamespace

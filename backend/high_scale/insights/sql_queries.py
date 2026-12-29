@@ -1668,6 +1668,174 @@ def rewrite_materialized_cf(
     return rewrite_materialized_cf_sql(sql, params, table=table) if use_cf else sql
 
 
+def _orphaned_deep_crawl_where(target: str, row_filter_sql: str) -> str:
+    ref_col = _column_expr("referer", target)
+    od_ref_cond = (
+        f"(({ref_col} = '' AND (bitAnd(capture_v1, 32768) != 0 "
+        f"OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR {ref_col} = '-')"
+        if "mapContains(custom_fields, 'referer')" in row_filter_sql
+        else f"(({ref_col} = '' AND bitAnd(capture_v1, 32768) != 0) OR {ref_col} = '-')"
+    )
+    return f"startsWith(url, '/') AND countSubstrings(url, '/') >= 3 AND position(url, '.') = 0 AND {od_ref_cond}"
+
+
+def _orphaned_deep_crawl_subwindow_clause(
+    *,
+    row_sample_stride: int,
+    window_start: datetime | None,
+    window_end: datetime | None,
+    est_window_rows: float | None,
+) -> str:
+    if row_sample_stride <= 1 or window_start is None or window_end is None:
+        return ""
+    sub_s = trailing_subwindow_seconds(
+        _to_utc_epoch_s(window_end) - _to_utc_epoch_s(window_start),
+        est_window_rows,
+        min_seconds=1200,
+    )
+    if sub_s is None:
+        return ""
+    return f" AND event_timestamp >= toDateTime({_to_utc_epoch_s(window_end) - sub_s}, 'UTC')"
+
+
+def orphaned_deep_crawl_window_sql(
+    detection: Detection,
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    row_sample_stride: int = 1,
+    est_window_rows: float | None = None,
+    filter_clause: str = "",
+    table: str | None = None,
+) -> str:
+    """Phase 1: window-only qualifying IPs with request and distinct URL counts."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    ip_col = _column_expr("ip", target)
+    ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
+    od_hash = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
+    od_sub_clause = _orphaned_deep_crawl_subwindow_clause(
+        row_sample_stride=row_sample_stride,
+        window_start=window_start,
+        window_end=window_end,
+        est_window_rows=est_window_rows,
+    )
+    prewhere_sql = _prewhere_for_table("orphaned_deep_crawl", detection.prewhere, target)
+    row_filter_sql = _row_filter_for_table("orphaned_deep_crawl", detection.row_filter, target)
+    od_where = _orphaned_deep_crawl_where(target, row_filter_sql)
+    if filter_clause:
+        od_where = f"{od_where} AND ({filter_clause})"
+    weighted = weight_counts and not constant_sample_weight
+    w_cnt_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
+    sql = (
+        "/* insight:orphaned_deep_crawl_window */ "
+        f"SELECT {ip_col} AS ip, {w_cnt_expr} AS w_reqs, uniqExact(url) AS w_distinct_urls "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{od_sub_clause} "
+        f"{ip_guard}AND ({prewhere_sql}){od_hash} "
+        f"WHERE {od_where} "
+        "GROUP BY ip HAVING w_reqs >= 50 AND w_distinct_urls >= 10 "
+        "ORDER BY w_reqs DESC LIMIT 15"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def orphaned_deep_crawl_baseline_sql(
+    detection: Detection,
+    ip_in_sql: str,
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+    filter_clause: str = "",
+    table: str | None = None,
+) -> str:
+    """Phase 2: baseline-only request counts for qualifying IPs without re-scanning the window."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    ip_col = _column_expr("ip", target)
+    ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
+    b_stride = baseline_sample_stride(baseline_hours) if baseline_sample_plan is None else 1
+    b_sample = (
+        build_pk_time_sample_clause(
+            b_stride=b_stride,
+            w_stride=1,
+            window_only=False,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_start,
+            baseline_sample_plan=baseline_sample_plan,
+        )
+        if (baseline_sample_plan is not None or b_stride > 1)
+        else ""
+    )
+    prewhere_sql = _prewhere_for_table("orphaned_deep_crawl", detection.prewhere, target)
+    row_filter_sql = _row_filter_for_table("orphaned_deep_crawl", detection.row_filter, target)
+    od_where = _orphaned_deep_crawl_where(target, row_filter_sql)
+    if filter_clause:
+        od_where = f"{od_where} AND ({filter_clause})"
+    weighted = weight_counts and not constant_sample_weight
+    b_cnt_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
+    sql = (
+        "/* insight:orphaned_deep_crawl */ "
+        f"SELECT {ip_col} AS ip, {b_cnt_expr} AS b_reqs "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_sample} "
+        f"{ip_guard}AND {ip_in_sql} AND ({prewhere_sql}) "
+        f"WHERE {od_where} "
+        "GROUP BY ip"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def error_spikes_window_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+) -> str:
+    """Phase 1: distinct URLs with status >= 500 in the evaluation window only."""
+    target = request_facts_read_table() if table is None else table
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    sql = (
+        "/* insight:error_spikes_window */ "
+        f"SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
+        f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
 def _base_sql(
     detection: Detection,
     insight_id: str,
@@ -1779,32 +1947,22 @@ def _base_sql(
             f"{rtt_var_expr} AS rtt_var, {retrans_expr} AS retrans"
         )
     elif window_start is not None and insight_id == "orphaned_deep_crawl":
-        ref_col = _column_expr("referer", target)
         ip_col = _column_expr("ip", target)
-        od_ref_cond = (
-            f"(({ref_col} = '' AND (bitAnd(capture_v1, 32768) != 0 "
-            f"OR (capture_v1 = 0 AND mapContains(custom_fields, 'referer')))) OR {ref_col} = '-')"
-            if "mapContains(custom_fields, 'referer')" in row_filter_sql
-            else f"(({ref_col} = '' AND bitAnd(capture_v1, 32768) != 0) OR {ref_col} = '-')"
-        )
         ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
         od_hash = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
-        od_sub_clause = ""
-        if row_sample_stride > 1 and window_end is not None:
-            sub_s = trailing_subwindow_seconds(
-                _to_utc_epoch_s(window_end) - _to_utc_epoch_s(window_start),
-                est_window_rows,
-                min_seconds=1200,
-            )
-            if sub_s is not None:
-                od_sub_clause = f" AND event_timestamp >= toDateTime({_to_utc_epoch_s(window_end) - sub_s}, 'UTC')"
+        od_sub_clause = _orphaned_deep_crawl_subwindow_clause(
+            row_sample_stride=row_sample_stride,
+            window_start=window_start,
+            window_end=window_end,
+            est_window_rows=est_window_rows,
+        )
+        od_where = _orphaned_deep_crawl_where(target, row_filter_sql)
         win_od_sql = (
             f"SELECT client_ip FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{od_sub_clause} "
             f"{ip_guard}AND ({prewhere_sql}){od_hash} "
-            "WHERE startsWith(url, '/') AND countSubstrings(url, '/') >= 3 AND position(url, '.') = 0 "
-            f"AND {od_ref_cond} GROUP BY client_ip HAVING count() >= 50 AND uniqExact(url) >= 10"
+            f"WHERE {od_where} GROUP BY client_ip HAVING count() >= 50 AND uniqExact(url) >= 10"
         )
         cand_prewhere = (
             f" AND isNotNull(client_ip){od_hash} AND client_ip IN ({win_od_sql})"
