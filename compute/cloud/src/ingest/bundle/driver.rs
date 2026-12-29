@@ -1187,6 +1187,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .enumerate()
             .map(|(i, k)| (i, 1, name_rows(k), k.clone()))
             .collect();
+        let entered_with_prior_work = self.has_prior_work();
         let mut wrote_any = false;
         loop {
             let mut covered_nodes: Vec<(usize, usize, u64, String)> = Vec::new();
@@ -1405,6 +1406,19 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             // it, one node covering the hour is saved and the next execution only writes that.
             let whole = can_finish && folded_nodes == tail.len();
             let room = self.vcpu() < finish_vcpu_stop && !self.final_memory_stop();
+            let prior_spent =
+                wrote_any || entered_with_prior_work || self.reserve >= STAGE_CALL_RESERVE;
+            if whole && folded_nodes == 1 && !room && prior_spent {
+                self.report.more_pending = true;
+                self.report
+                    .stopped
+                    .get_or_insert(if self.final_memory_stop() {
+                        "heap"
+                    } else {
+                        "vcpu"
+                    });
+                return Ok(Step::Pending);
+            }
             if whole && (folded_nodes == 1 || room) {
                 let is_sub_final = parse_name(final_key).is_some_and(|n| n.kind == NameKind::Sub);
                 if !is_sub_final {
