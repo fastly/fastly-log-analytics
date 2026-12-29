@@ -6657,10 +6657,11 @@ def test_console_view_merges_promoted_cf_columns_without_exposing_or_unmasking()
             "INSERT INTO request_facts VALUES "
             "('svc', 'b1', 'visible', map('lt_run', 'r1'), map(), '200', 'GET', 'IAD', 'MISS', '192.0.2.1')"
         )
+        current_db = json.loads(str(db.query("SELECT currentDatabase() AS db", "JSON")))["data"][0]["db"]
         for masked in (False, True):
             view_name = f"cv_{int(masked)}"
             db.query(
-                f"CREATE VIEW {view_name} AS {_view_select('default', 'request_facts', cols, 'svc', masked, promoted_cf_cols=promoted)}"
+                f"CREATE VIEW {view_name} AS {_view_select(current_db, 'request_facts', cols, 'svc', masked, promoted_cf_cols=promoted)}"
             )
             row = json.loads(
                 str(
