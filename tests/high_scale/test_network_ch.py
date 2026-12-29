@@ -541,11 +541,11 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
     )
     assert [(p.protocol, p.requests) for p in res_pop.protocol_distribution] == [("HTTP/2", 1000)]
 
-    # 2g: Sub-2h window hits minute table directly with a single GROUP BY clause.
+    # 2g: Sub-hour window (no whole UTC hour) hits minute table directly with a single GROUP BY clause.
     hs_network._invalidate_network_caches("all")
-    start_1h = end - timedelta(hours=1)
+    start_45m = end - timedelta(minutes=45)
 
-    def _proto_1h(sql: str, _p: dict) -> list[dict]:
+    def _proto_45m(sql: str, _p: dict) -> list[dict]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 1000}]
         if "/* hs_network:proto_rollup */" in sql:
@@ -561,16 +561,29 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
             }
         ]
 
-    c_1h = _RecordingCHClient(_proto_1h)
+    c_45m = _RecordingCHClient(_proto_45m)
+    s_45m = HighScaleService(service_id="svc-tr-proto-45m", client=c_45m, cursor_secret=b"s", request_watermark=None)
+    pop_45m_key = hs_network._pop_fact_key(s_45m, start_45m, end, {})
+    assert pop_45m_key is not None
+    hs_network._pop_fact_cache[pop_45m_key] = ([], 1)
+    res_45m = get_transport_metrics(s_45m, start_45m.isoformat(), end.isoformat(), {})
+    proto_45m_sql = next(s for s, _, _ in c_45m.calls if "/* hs_network:proto_rollup */" in s)
+    assert "request_aggregates_1h_v2" not in proto_45m_sql
+    assert proto_45m_sql.count("GROUP BY proto_clean") == 1
+    assert "ORDER BY reqs DESC" in proto_45m_sql
+    assert [(p.protocol, p.requests) for p in res_45m.protocol_distribution] == [("HTTP/2", 1000)]
+
+    # Aligned 1h window uses the hourly rollup.
+    hs_network._invalidate_network_caches("all")
+    start_1h = end - timedelta(hours=1)
+    c_1h = _RecordingCHClient(_proto_45m)
     s_1h = HighScaleService(service_id="svc-tr-proto-1h", client=c_1h, cursor_secret=b"s", request_watermark=None)
     pop_1h_key = hs_network._pop_fact_key(s_1h, start_1h, end, {})
     assert pop_1h_key is not None
     hs_network._pop_fact_cache[pop_1h_key] = ([], 1)
     res_1h = get_transport_metrics(s_1h, start_1h.isoformat(), end.isoformat(), {})
     proto_1h_sql = next(s for s, _, _ in c_1h.calls if "/* hs_network:proto_rollup */" in s)
-    assert "request_aggregates_1h_v2" not in proto_1h_sql
-    assert proto_1h_sql.count("GROUP BY proto_clean") == 1
-    assert "ORDER BY reqs DESC" in proto_1h_sql
+    assert "request_aggregates_1h_v2" in proto_1h_sql
     assert [(p.protocol, p.requests) for p in res_1h.protocol_distribution] == [("HTTP/2", 1000)]
 
 

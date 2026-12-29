@@ -1918,18 +1918,37 @@ def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shar
             ],
         )
     client = server.client()
-    scans = _explained(client, " AS edge FROM request_facts")
+    executed: list[str] = []
+    real_execute = client.execute
+
+    def _capture(sql: str, params: dict[str, Any] | None = None, **kwargs: Any) -> list[dict[str, Any]]:
+        executed.append(sql)
+        return real_execute(sql, params, **kwargs)
+
+    client.execute = _capture  # type: ignore[method-assign]
     for service_id, first, last, count in ((busy, -30, 30, 7), (idle, -2, 3, 3)):
         total, earliest, latest = _query_all_source_extents(client, service_id)["request"]
         assert total == count
         assert earliest is not None and datetime.fromisoformat(earliest) == base + timedelta(hours=first)
         assert latest is not None and datetime.fromisoformat(latest) == base + timedelta(hours=last)
-    assert all("Read type: InOrder" in scan or "Read type: InReverseOrder" in scan for scan in scans)
-    # Each far end is looked for once, not on every refresh of the header.
-    assert len(scans) >= 2
-    looked_for = len(scans)
+    assert all("system.parts" not in sql and " AS edge FROM request_facts" not in sql for sql in executed)
+    edge_subqueries = re.findall(
+        r"\((SELECT event_timestamp FROM request_facts WHERE service_id=\{service_id:String\} "
+        r"ORDER BY toStartOfHour\(event_timestamp\) (?:ASC|DESC), event_timestamp (?:ASC|DESC) LIMIT 1)\) "
+        r"AS (?:earliest|latest)_log_at",
+        executed[-1],
+    )
+    assert len(edge_subqueries) == 2
+    plans = [
+        "\n".join(row["explain"] for row in real_execute(f"EXPLAIN actions = 1 {subq}", {"service_id": idle}))
+        for subq in edge_subqueries
+    ]
+    assert "Read type: InOrder" in plans[0] and "Read type: InReverseOrder" in plans[1]
+    before_refresh = len(executed)
     assert _query_all_source_extents(client, idle)["request"] == (total, earliest, latest)
-    assert len(scans) == looked_for
+    assert all(
+        "system.parts" not in sql and " AS edge FROM request_facts" not in sql for sql in executed[before_refresh:]
+    )
 
 
 @_CH_GATE

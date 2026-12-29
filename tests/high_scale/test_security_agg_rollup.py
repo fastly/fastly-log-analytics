@@ -126,13 +126,33 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
     assert "request_aggregates_1h_v2" not in vb_sql
     assert "request_facts" not in vb_sql
 
-    # 3. 1h window with 5-min bucket_seconds folds all 4 into one minute-level rollup query.
+    # 3. Aligned 1h window with 5-min bucket_seconds keeps fp/proxy/ipv6 on hourly rollup and verified_bots_ts on minute table.
     _clear_caches()
     client = _RecordingRealClient()
     hs_security.security_aggregates(
         _service(client),
         SimpleNamespace(filters={}, bucket_seconds=300),
         start_1h,
+        end_1h,
+        sections={"fingerprint_coverage", "proxy_dist", "ipv6_adoption", "verified_bots_ts"},
+    )
+    tags = {sql.split("*/", 1)[0].strip() for sql, _ in client.calls}
+    assert tags == {"/* hs_security:security_agg_rollup", "/* hs_security:verified_bots_ts"}
+    rollup_sql = next(sql for sql, _ in client.calls if "/* hs_security:security_agg_rollup */" in sql)
+    vb_sql = next(sql for sql, _ in client.calls if "/* hs_security:verified_bots_ts */" in sql)
+    assert "request_aggregates_1h_v2" in rollup_sql
+    assert "waf_sig_ind" not in rollup_sql
+    assert "FROM request_aggregates " in vb_sql
+    assert "request_aggregates_1h_v2" not in vb_sql
+    assert "request_facts" not in vb_sql
+
+    # 3b. Sub-hour window with 5-min bucket_seconds folds all 4 into one minute-level rollup query.
+    _clear_caches()
+    client = _RecordingRealClient()
+    hs_security.security_aggregates(
+        _service(client),
+        SimpleNamespace(filters={}, bucket_seconds=300),
+        "2026-12-20T01:15:00Z",
         end_1h,
         sections={"fingerprint_coverage", "proxy_dist", "ipv6_adoption", "verified_bots_ts"},
     )
