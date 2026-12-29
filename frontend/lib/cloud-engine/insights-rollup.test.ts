@@ -6878,4 +6878,120 @@ describe("round 9 exact-weighted v4 insights sampling", () => {
     expect(mixedRes.deferred_reasons?.ddos_detection_events).not.toBe("sampling_unknown");
     expect(mixedRes.deferred_reasons?.cache_hit_cliff).toBe("sampling_unknown");
   });
+
+  it("reports sampling_untrusted via describeRejection and caches recovered baselines with raw-etag invalidation", async () => {
+    const H3 = H2 + 3_600_000;
+    const untrustedV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+    ];
+    const exactV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+      { key: "flp_summary_weights_exact", value: "1" },
+    ];
+    const makeUnsampledSummary = (startMs: number) =>
+      parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["dims", "dim_totals", "dim_totals"] },
+          { name: "bucket", type: "INT64", data: [BigInt(startMs), null, null] },
+          { name: "field", type: "STRING", data: ["proto", "proto", "!sampling:unsampled_v2"] },
+          { name: "value", type: "STRING", data: ["h2", "dims", "ins_source"] },
+          { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+          { name: "requests", type: "INT64", data: [BigInt(100), BigInt(100), BigInt(0)] },
+          { name: "count", type: "INT64", data: [null, null, null] },
+        ],
+      });
+    const b0Key = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=10-c1-n10-hsamprec0.parquet";
+    const b1Key = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=11-c1-n10-hsamprec1.parquet";
+    const wKey = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=12-c1-n10-hsamprec2.parquet";
+    const rKey = "processed/request/year=2026/month=12/day=21/hour=11/window=1797850800-1797854400-rrec1-n2.parquet";
+    const b0Buf = makeUnsampledSummary(H0);
+    const b1Buf = makeSamplingSummary(H1, untrustedV4);
+    const wBuf = makeSamplingSummary(H2, exactV4);
+    const rawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(H1 + 60_000), new Date(H1 + 120_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(200)] },
+        { name: "cache", type: "STRING", data: ["HIT", "MISS"] },
+        { name: "resp_bytes", type: "INT64", data: [BigInt(100), BigInt(200)] },
+      ],
+    });
+    const summaryFiles = [
+      { key: b0Key, start: new Date(H0).toISOString(), end: new Date(H1).toISOString(), size: b0Buf.byteLength, rows: 10, etag: '"srec-b0"', kind: "hour" as const, sources: 1 },
+      { key: b1Key, start: new Date(H1).toISOString(), end: new Date(H2).toISOString(), size: b1Buf.byteLength, rows: 10, etag: '"srec-b1"', kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(H2).toISOString(), end: new Date(H3).toISOString(), size: wBuf.byteLength, rows: 10, etag: '"srec-w1"', kind: "hour" as const, sources: 1 },
+    ];
+    let rawEtag = '"rrec-v1"';
+    const bufs: Record<string, ArrayBuffer> = { [b0Key]: b0Buf, [b1Key]: b1Buf, [wKey]: wBuf, [rKey]: rawBuf };
+    const sharedDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const makeSource = (cacheScope: string, telemetry: unknown[], fetched: string[]) => ({
+      cacheScope,
+      onRollupTelemetry: (sample: unknown) => telemetry.push(sample),
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        const pool = isSummary
+          ? summaryFiles
+          : [{ key: rKey, start: new Date(H1).toISOString(), end: new Date(H2).toISOString(), size: rawBuf.byteLength, rows: 2, etag: rawEtag }];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        fetched.push(key);
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+      async readDerivedFile(key: string, identity: string) {
+        const hit = sharedDerived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(key: string, identity: string, bytes: ArrayBuffer, meta: string) {
+        sharedDerived.set(`${key}|${identity}`, { bytes: bytes.slice(0), meta });
+      },
+    });
+    const req = withSettings({
+      service_id: "example",
+      window_size_hrs: 1,
+      baseline_hours: 2,
+      clamp_end: new Date(H3).toISOString(),
+      earliest_log_at: new Date(H0).toISOString(),
+    });
+    const scope = `r21-rec-${Math.random().toString(36).slice(2)}`;
+    clearRollupQueryCache();
+    const coldTelemetry: { rejectedReason?: string | null; rejectedCounts?: Record<string, number> }[] = [];
+    const coldFetched: string[] = [];
+    const coldRes = await insightsFromRollup(req, [], makeSource(scope, coldTelemetry, coldFetched), new AbortController().signal);
+    expect(coldRes).not.toBeNull();
+    expect(coldTelemetry.some((t) => t.rejectedReason === "sampling_untrusted" || (t.rejectedCounts?.sampling_untrusted ?? 0) > 0)).toBe(true);
+    expect(coldFetched).toContain(rKey);
+    await flushIdleWrites();
+    const baselineEntry = [...sharedDerived.entries()].find(([k]) => k.includes("insights-baseline"));
+    expect(baselineEntry).toBeDefined();
+    expect(JSON.parse(baselineEntry![1].meta).recoveredIntervals).toHaveLength(1);
+    expect(JSON.parse(baselineEntry![1].meta).resolvedRaw).toEqual([[rKey, rawBuf.byteLength, '"rrec-v1"', ""]]);
+
+    // Warm reload: must hit the derived baseline cache without re-reading baseline summaries or recovered raw file.
+    clearRollupQueryCache();
+    const warmTelemetry: unknown[] = [];
+    const warmFetched: string[] = [];
+    const warmRes = await insightsFromRollup(req, [], makeSource(scope, warmTelemetry, warmFetched), new AbortController().signal);
+    expect(warmRes).not.toBeNull();
+    expect(warmFetched).not.toContain(b0Key);
+    expect(warmFetched).not.toContain(b1Key);
+    expect(warmFetched).not.toContain(rKey);
+
+    // Mutating the recovered raw file's etag must invalidate the derived baseline cache and re-read raw.
+    clearRollupQueryCache();
+    rawEtag = '"rrec-v2"';
+    const staleFetched: string[] = [];
+    const staleRes = await insightsFromRollup(req, [], makeSource(scope, [], staleFetched), new AbortController().signal);
+    expect(staleRes).not.toBeNull();
+    expect(staleFetched).toContain(rKey);
+  });
 });

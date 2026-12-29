@@ -46,9 +46,9 @@ describe("runDashboard", () => {
     );
   });
 
-  it("reads 2.5 MiB hour_bundles whole without a footer range probe while keeping 512 KiB projection for >8 unbundled files", async () => {
+  it("projects 2.5 MiB hour_bundles at the default 1 MiB threshold, reads <=1 MiB whole, and keeps 512 KiB for >8 unbundled files", async () => {
     clearDashboardMemo();
-    expect(DASHBOARD_SUMMARY_SPEC.wholeBelowBytes).toBe(3 * 1024 * 1024);
+    expect(DASHBOARD_SUMMARY_SPEC.wholeBelowBytes).toBeUndefined();
     const prevLimit = summaryProjectionLimits.wholeBelowBytes;
     summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
     try {
@@ -57,7 +57,7 @@ describe("runDashboard", () => {
       const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
       const sizedHour = { ...hour08, size: 2.5 * 1024 * 1024 };
       const fetchRange = vi.fn(async () => {
-        throw new Error("unexpected footer probe on 2.5 MiB dashboard hour bundle");
+        throw new Error("expected footer probe on 2.5 MiB dashboard hour bundle");
       });
       const base = fixtureSource(
         [{ files: raw08, next_cursor: null, complete: true }],
@@ -65,7 +65,6 @@ describe("runDashboard", () => {
         undefined,
         [{ files: [sizedHour], next_cursor: null, complete: true }],
       );
-      const fetchFile = vi.spyOn(base, "fetchFile");
       const ranged = {
         ...base,
         fetchRange,
@@ -80,8 +79,36 @@ describe("runDashboard", () => {
         },
       );
       expect(result.totalRequests).toBe(800);
-      expect(fetchRange).not.toHaveBeenCalled();
-      expect(fetchFile).toHaveBeenCalledTimes(1);
+      expect(fetchRange).toHaveBeenCalled();
+
+      clearDashboardMemo();
+      const smallHour = { ...hour08, size: 900 * 1024 };
+      const smallRange = vi.fn(async () => {
+        throw new Error("unexpected footer probe on 900 KiB dashboard hour bundle");
+      });
+      const smallBase = fixtureSource(
+        [{ files: raw08, next_cursor: null, complete: true }],
+        buffers,
+        undefined,
+        [{ files: [smallHour], next_cursor: null, complete: true }],
+      );
+      const smallFetchFile = vi.spyOn(smallBase, "fetchFile");
+      const smallRanged = {
+        ...smallBase,
+        fetchRange: smallRange,
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      const smallResult = await runDashboard(
+        smallRanged,
+        {
+          from: "2027-01-15T08:00:00Z",
+          to: "2027-01-15T09:00:00Z",
+        },
+      );
+      expect(smallResult.totalRequests).toBe(800);
+      expect(smallRange).not.toHaveBeenCalled();
+      expect(smallFetchFile).toHaveBeenCalledTimes(1);
 
       const unbundledRaw = Array.from({ length: 9 }, (_, i) => ({
         ...raw08[0],

@@ -71,8 +71,6 @@ import {
 
 export type Scalar = string | number | boolean;
 
-const DASHBOARD_WHOLE_BELOW_BYTES = 3 * 1024 * 1024;
-
 /** The summary groups and columns `readDashboardSummaryViaRollup` reads. */
 export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
   groups: ["overview", "time_series", "field_totals", "all_fields", "dim_totals", "ins_source"],
@@ -89,7 +87,6 @@ export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
     cache_total: ["time_series"],
     resp_bytes_sum: ["time_series"],
   },
-  wholeBelowBytes: DASHBOARD_WHOLE_BELOW_BYTES,
 });
 
 /** `DASHBOARD_SUMMARY_SPEC` plus the pivot slices that answer filtered runs. */

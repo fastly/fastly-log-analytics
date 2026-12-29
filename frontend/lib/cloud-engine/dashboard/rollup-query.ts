@@ -2090,7 +2090,8 @@ export type RollupRejectedReason =
   | "asset_recipe"
   | "asset_status_recipe"
   | "source_coverage"
-  | "missing_parts";
+  | "missing_parts"
+  | "sampling_untrusted";
 
 export type RollupBundleKind = "day" | "hour" | "open" | "summary";
 
@@ -2916,7 +2917,7 @@ export function decodeCached(
           const cached = deserializeDecodedRollup(rawBytes, spec);
           if (telemetry) recordInterval(telemetry.cacheIntervals, cacheStart, perfNow());
           if (cached) {
-            decodedReadStats.set(key, { byteLength: file.size || rawBytes.byteLength, cached: true, downloadedBytes: 0, cdn: null });
+            decodedReadStats.set(key, { byteLength: rawBytes.byteLength, cached: true, downloadedBytes: 0, cdn: null });
             return cached;
           }
         }
@@ -3535,16 +3536,9 @@ async function runRollup(
       const execute = async (): Promise<RollupResult | null> => {
         const readResidualSafe = () => {
           if (!residual || !plan.residual?.length) return Promise.resolve({ ok: true as const, value: null });
-          const resStart = telemetry ? perfNow() : 0;
-          return readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive, plan.residualWindows).then(
-            (value) => {
-              if (telemetry) recordInterval(telemetry.fetchIntervals, resStart, perfNow());
-              return { ok: true as const, value };
-            },
-            (error: unknown) => {
-              if (telemetry) recordInterval(telemetry.fetchIntervals, resStart, perfNow());
-              return { ok: false as const, error };
-            },
+          return readResidual(source, residual, plan.residual, fromMs, toMs, sharedSignal, assertSharedActive, plan.residualWindows, telemetry).then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error }),
           );
         };
         const residualPromise = acceptPart ? null : readResidualSafe();
@@ -3760,6 +3754,7 @@ async function readResidual(
   signal: AbortSignal,
   assertActive: () => void,
   residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
+  telemetry?: RollupTelemetryCollector,
 ): Promise<Rollup> {
   const wholeProject = !residualWindows && source.fetchRange
     ? projectedReader(source, residual.columns, signal, { fromMs, toMs })
@@ -3778,53 +3773,63 @@ async function readResidual(
         ? (residualWindows.get(file.key) ?? [{ startMs: fromMs, endMs: toMs }])
         : [{ startMs: fromMs, endMs: toMs }];
       if (intervals.length === 0) continue;
-      let bytes: ArrayBuffer;
-      if (source.fetchRange && file.size > 0) {
-        const project = wholeProject ?? projectedReader(source, residual.columns, signal, {
-          fromMs: intervals[0].startMs,
-          toMs: intervals[intervals.length - 1].endMs,
-          intervals,
-        });
-        const projected = await project(file);
-        if (projected.empty) continue;
-        bytes = (await projected.read()).bytes;
-      } else {
-        bytes = (
-          await fetchLanes.run(
-            rawLaneForBytes(file.size),
-            () => {
-              assertActive();
-              const lane = rawLaneForBytes(file.size);
-              return source.fetchFile(
-                file.key,
-                signal,
-                {
-                  priority: lane === "large" ? "low" : undefined,
-                  identity: wholeFileIdentity(source.cacheScope, file),
-                  expectedEtag: file.etag,
-                },
-              );
-            },
-            signal,
-          )
-        ).bytes;
+      let bytes: ArrayBuffer | null = null;
+      const fetchStart = telemetry ? perfNow() : 0;
+      try {
+        if (source.fetchRange && file.size > 0) {
+          const project = wholeProject ?? projectedReader(source, residual.columns, signal, {
+            fromMs: intervals[0].startMs,
+            toMs: intervals[intervals.length - 1].endMs,
+            intervals,
+          });
+          const projected = await project(file);
+          if (projected.empty) continue;
+          bytes = (await projected.read()).bytes;
+        } else {
+          bytes = (
+            await fetchLanes.run(
+              rawLaneForBytes(file.size),
+              () => {
+                assertActive();
+                const lane = rawLaneForBytes(file.size);
+                return source.fetchFile(
+                  file.key,
+                  signal,
+                  {
+                    priority: lane === "large" ? "low" : undefined,
+                    identity: wholeFileIdentity(source.cacheScope, file),
+                    expectedEtag: file.etag,
+                  },
+                );
+              },
+              signal,
+            )
+          ).bytes;
+        }
+      } finally {
+        if (telemetry) recordInterval(telemetry.fetchIntervals, fetchStart, perfNow());
       }
       assertActive();
       // Decoding one file at a time bounds the decoded columns held at once.
       const add = added.then(async () => {
         assertActive();
-        if (wholeInto) {
-          await wholeInto.add(bytes);
-          return;
-        }
-        for (const iv of intervals) {
-          const ivKey = `${iv.startMs}:${iv.endMs}`;
-          let acc = accumulators!.get(ivKey);
-          if (!acc) {
-            acc = residual.accumulate(iv.startMs, iv.endMs);
-            accumulators!.set(ivKey, acc);
+        const decodeStart = telemetry ? perfNow() : 0;
+        try {
+          if (wholeInto) {
+            await wholeInto.add(bytes!);
+            return;
           }
-          await acc.add(bytes);
+          for (const iv of intervals) {
+            const ivKey = `${iv.startMs}:${iv.endMs}`;
+            let acc = accumulators!.get(ivKey);
+            if (!acc) {
+              acc = residual.accumulate(iv.startMs, iv.endMs);
+              accumulators!.set(ivKey, acc);
+            }
+            await acc.add(bytes!);
+          }
+        } finally {
+          if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
         }
       });
       added = add;
@@ -3839,10 +3844,15 @@ async function readResidual(
     ),
   );
   assertActive();
-  if (wholeInto) return markCacheClassified(wholeInto.finish());
-  if (accumulators!.size === 0) return markCacheClassified(residual.accumulate(fromMs, toMs).finish());
-  const built = [...accumulators!.values()].map((acc) => acc.finish());
-  return markCacheClassified(built.length === 1 ? built[0] : mergeRollups(built, residual.keys));
+  const mergeStart = telemetry ? perfNow() : 0;
+  try {
+    if (wholeInto) return markCacheClassified(wholeInto.finish());
+    if (accumulators!.size === 0) return markCacheClassified(residual.accumulate(fromMs, toMs).finish());
+    const built = [...accumulators!.values()].map((acc) => acc.finish());
+    return markCacheClassified(built.length === 1 ? built[0] : mergeRollups(built, residual.keys));
+  } finally {
+    if (telemetry) telemetry.mergeMs += perfNow() - mergeStart;
+  }
 }
 
 /**

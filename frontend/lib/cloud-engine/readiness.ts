@@ -3639,6 +3639,7 @@ const ROLLUP_REJECTED_REASONS = new Set([
   "asset_status_recipe",
   "source_coverage",
   "missing_parts",
+  "sampling_untrusted",
 ]);
 const ROLLUP_REJECTED_KINDS = new Set(["day", "hour", "open", "summary"]);
 

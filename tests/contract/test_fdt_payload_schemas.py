@@ -53,6 +53,23 @@ def test_cloud_event_schema_covers_every_readiness_event() -> None:
         "totalRows",
     ]
     assert "rangedFiles" in schema["$defs"]["loading"]["properties"]["progress"]["properties"]
+    worker_props = schema["$defs"]["worker"]["properties"]
+    for field in (
+        "planMs",
+        "cacheLookupMs",
+        "fetchWaitMs",
+        "decodeMs",
+        "mergeMs",
+        "replanCount",
+        "rejectedCount",
+        "rejectedReason",
+        "rejectedCounts",
+        "rejectedKinds",
+    ):
+        assert field in worker_props
+    assert "sampling_untrusted" in worker_props["rejectedReason"]["enum"]
+    assert "sampling_untrusted" in worker_props["rejectedCounts"]["properties"]
+    assert set(worker_props["rejectedKinds"]["properties"]) == {"day", "hour", "open", "summary"}
 
 
 def test_routes_schema_names_all_consumer_flags_and_catalog_stays_generated() -> None:
