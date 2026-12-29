@@ -17,16 +17,21 @@ import {
 } from "./dashboard/rollup-query";
 import { hasLegacyUncatalogedFiles } from "./dashboard/catalog-manifest";
 import { readColumns } from "./dashboard/parquet";
-import { wholeFileIdentity } from "./dashboard/projected-read";
+import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
+import { canonicalSampleProb } from "./dashboard/sampling";
+import type { SummaryProjectionSource } from "./dashboard/summary-projection";
 import { mapLimit } from "./dashboard/sources";
 import { parseEpochMs, roundTo } from "./engine-utils";
-import { fetchLanes } from "./fetch-lanes";
+import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
 import { hasFilterValues, singleLowCardFilter, type CmcdAggregateSection } from "./rollup-sections";
 export { getCmcdResidualSections, isCmcdPartial, type CmcdAggregateSection } from "./rollup-sections";
 import { formatAsnDisplayLabel, loadAsnNames } from "./asn-names";
+import { sourceFieldsFromMarker } from "./source-coverage";
 
 const CMCD_FETCH_CONCURRENCY = 16;
+const CMCD_RESIDUAL_READ_CONCURRENCY = 4;
 const CMCD_ROLLUP_BUCKET_MS = 300_000;
+const DAY_MS = 86_400_000;
 const MAX_CMCD_LIST_PAGES = 64;
 const MAX_DECODED_CMCD_FILES = 256;
 /**
@@ -38,7 +43,7 @@ export const MAX_CMCD_ROLLUP_FILES = 2048;
 export const MAX_CMCD_WINDOW_BYTES = 32 * 1024 * 1024;
 
 export type CmcdRollupSource = Pick<FileSource, "fetchJson" | "fetchFile"> &
-  Partial<Pick<FileSource, "cacheScope">> & {
+  Partial<Pick<SummaryProjectionSource, "cacheScope" | "hasFile" | "fetchRange" | "readDerivedFile" | "writeDerivedFile">> & {
     onRollupTelemetry?: (telemetry: RollupTelemetry) => void;
   };
 
@@ -347,6 +352,682 @@ const STATUS_PIVOT_KINDS = new Set([
   "s_bucket", "s_session", "s_content", "s_country", "s_asn", "s_ot", "s_sf",
 ]);
 
+const CMCD_RESIDUAL_COLUMNS = [
+  "timestamp", "ts_ms", "status", "sample_prob", "_fla_source_fields_v1",
+  "cmcd_sid", "cmcd_cid", "cmcd_br", "cmcd_bl", "cmcd_bs", "cmcd_mtp",
+  "cmcd_ot", "cmcd_sf", "cmcd_st", "cmcd_tb", "cmcd_su",
+  "geo_country", "country", "client_asn", "asn", "as_name",
+  "ttfb_ms", "ttfb", "time_elapsed_usec", "elapsed",
+] as const;
+
+const CMCD_RESIDUAL_ANY_KEYS = ["cmcd_sid", "cmcd_br", "cmcd_bl", "cmcd_ot"] as const;
+const CMCD_SID_FIELD_SET = new Set(["cmcd_sid"]);
+
+const isoFloor = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
+const isoCeil = (ms: number) => new Date(Math.ceil(ms / 1000) * 1000).toISOString();
+
+function matchesStatus(rawStatus: unknown, statusFilter: string): boolean {
+  if (rawStatus == null) return false;
+  if (typeof rawStatus === "bigint") return rawStatus.toString() === statusFilter;
+  if (typeof rawStatus === "number") {
+    return Number.isFinite(rawStatus) && Number.isInteger(rawStatus) && String(rawStatus) === statusFilter;
+  }
+  return String(rawStatus) === statusFilter;
+}
+
+function toFiniteNum(v: unknown): number | null {
+  if (typeof v === "bigint") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+  if (typeof v === "number") return Number.isFinite(v) ? v : null;
+  return null;
+}
+
+function toFiniteMs(v: unknown): number | null {
+  if (v instanceof Date) {
+    const ms = v.getTime();
+    return Number.isFinite(ms) ? ms : null;
+  }
+  return toFiniteNum(v);
+}
+
+function toNonEmptyStr(v: unknown): string | null {
+  if (v == null) return null;
+  const s = String(v);
+  return s === "" ? null : s;
+}
+
+function toBool(v: unknown): boolean | null {
+  return v === true ? true : v === false ? false : null;
+}
+
+function isRawRequestFile(file: ManifestFile): boolean {
+  return (
+    !file.key.includes("/cmcd_summary/") &&
+    !file.key.includes("/summary_bundle/") &&
+    !file.key.includes("/summary=") &&
+    file.kind !== "hour" &&
+    file.kind !== "day"
+  );
+}
+
+function splitIntervalsByDay(intervals: readonly TimeInterval[]): TimeInterval[] {
+  const out: TimeInterval[] = [];
+  for (const iv of mergeTimeIntervals(intervals)) {
+    let cursor = iv.startMs;
+    while (cursor < iv.endMs) {
+      const nextDay = (Math.floor(cursor / DAY_MS) + 1) * DAY_MS;
+      const endMs = Math.min(iv.endMs, nextDay);
+      out.push({ startMs: cursor, endMs });
+      cursor = endMs;
+    }
+  }
+  return out;
+}
+
+function clippedFileInterval(file: ManifestFile, fromMs: number, toMs: number): TimeInterval | null {
+  const s = Date.parse(file.start);
+  const e = Date.parse(file.end);
+  if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+  const startMs = Math.max(fromMs, s);
+  const endMs = Math.min(toMs, e);
+  return endMs > startMs ? { startMs, endMs } : null;
+}
+
+async function fetchCmcdRawFilesForIntervals(
+  fetchJson: CmcdRollupSource["fetchJson"],
+  intervals: readonly TimeInterval[],
+  signal?: AbortSignal,
+): Promise<ManifestFile[] | null> {
+  const chunks = splitIntervalsByDay(intervals);
+  if (chunks.length === 0) return [];
+  const results = await Promise.all(
+    chunks.map(async (chunk) => {
+      signal?.throwIfAborted();
+      try {
+        const raw = await fetchManifest(
+          fetchJson,
+          isoFloor(chunk.startMs),
+          isoCeil(chunk.endMs),
+          signal,
+          "request",
+          "raw",
+        );
+        if (!raw.complete) return null;
+        if (raw.files.some((file) => !isRawRequestFile(file))) return null;
+        return raw.files;
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return null;
+      }
+    }),
+  );
+  if (results.some((files) => files === null)) return null;
+  const byKey = new Map<string, ManifestFile>();
+  for (const files of results) {
+    for (const file of files!) byKey.set(file.key, file);
+  }
+  const all = [...byKey.values()];
+  for (const iv of intervals) {
+    if (filesOverlapping(all, iv.startMs, iv.endMs).length === 0) return null;
+  }
+  return all;
+}
+
+async function fetchRawCmcdFile(
+  source: CmcdRollupSource,
+  file: ManifestFile,
+  signal?: AbortSignal,
+): Promise<{ bytes: ArrayBuffer; cached: boolean }> {
+  const identity = wholeFileIdentity(source.cacheScope, file);
+  const lane = rawLaneForBytes(file.size);
+  const fetchMode = {
+    identity,
+    expectedEtag: file.etag,
+    ...(lane === "large" ? { priority: "low" as const } : {}),
+  };
+  const hasWhole = source.hasFile
+    ? await source.hasFile(file.key, { identity, expectedEtag: file.etag })
+    : false;
+  signal?.throwIfAborted();
+  return hasWhole
+    ? await source.fetchFile(file.key, signal, fetchMode)
+    : await fetchLanes.run(
+        lane,
+        () => {
+          signal?.throwIfAborted();
+          return source.fetchFile(file.key, signal, fetchMode);
+        },
+        signal,
+      );
+}
+
+type PivotMaps = {
+  buckets: Map<number, BucketAgg>;
+  sessions: Map<string, { firstTs: number; lastTs: number; reqs: number }>;
+  contents: Map<string, ContentAgg>;
+  countries: Map<string, CountryAgg>;
+  asns: Map<number, AsnAgg>;
+  ots: Map<string, number>;
+  sfs: Map<string, { reqs: number; sidHll: Hll }>;
+};
+
+function newPivotMaps(): PivotMaps {
+  return {
+    buckets: new Map(),
+    sessions: new Map(),
+    contents: new Map(),
+    countries: new Map(),
+    asns: new Map(),
+    ots: new Map(),
+    sfs: new Map(),
+  };
+}
+
+function mergeBucketAgg(dst: BucketAgg, src: BucketAgg): void {
+  dst.reqs += src.reqs;
+  dst.sidHll.merge(src.sidHll);
+  dst.rebufferEvents += src.rebufferEvents;
+  dst.rebufferSidHll.merge(src.rebufferSidHll);
+  dst.hasBs += src.hasBs;
+  dst.hasSu += src.hasSu;
+  dst.hasOt += src.hasOt;
+  dst.hasBl += src.hasBl;
+  dst.hasBr += src.hasBr;
+  dst.hasMtp += src.hasMtp;
+  dst.hasCid += src.hasCid;
+  dst.brSum += src.brSum;
+  dst.brN += src.brN;
+  dst.tbSum += src.tbSum;
+  dst.tbN += src.tbN;
+  dst.blSum += src.blSum;
+  dst.blN += src.blN;
+  dst.mtpSum += src.mtpSum;
+  dst.mtpN += src.mtpN;
+  dst.vBrSum += src.vBrSum;
+  dst.vBrN += src.vBrN;
+  dst.vTbSum += src.vTbSum;
+  dst.vTbN += src.vTbN;
+  dst.vBlSum += src.vBlSum;
+  dst.vBlN += src.vBlN;
+  dst.utilSum += src.utilSum;
+  dst.utilN += src.utilN;
+  dst.utilAllSum += src.utilAllSum;
+  dst.utilAllN += src.utilAllN;
+  dst.startupRequests += src.startupRequests;
+  dst.suBlSum += src.suBlSum;
+  dst.suBlN += src.suBlN;
+  dst.suTtfbSum += src.suTtfbSum;
+  dst.suTtfbN += src.suTtfbN;
+  dst.vBlHist.merge(src.vBlHist);
+  dst.blHist.merge(src.blHist);
+  dst.vMtpHist.merge(src.vMtpHist);
+  dst.mtpHist.merge(src.mtpHist);
+  dst.minTs = Math.min(dst.minTs, src.minTs);
+  dst.maxTs = Math.max(dst.maxTs, src.maxTs);
+}
+
+function mergePivotMaps(dst: PivotMaps, src: PivotMaps): void {
+  for (const [bMs, agg] of src.buckets) {
+    let into = dst.buckets.get(bMs);
+    if (!into) {
+      into = newBucketAgg();
+      dst.buckets.set(bMs, into);
+    }
+    mergeBucketAgg(into, agg);
+  }
+  for (const [sid, s] of src.sessions) {
+    const cur = dst.sessions.get(sid);
+    if (cur) {
+      cur.firstTs = Math.min(cur.firstTs, s.firstTs);
+      cur.lastTs = Math.max(cur.lastTs, s.lastTs);
+      cur.reqs += s.reqs;
+    } else {
+      dst.sessions.set(sid, { ...s });
+    }
+  }
+  for (const [cid, c] of src.contents) {
+    let into = dst.contents.get(cid);
+    if (!into) {
+      into = {
+        reqs: 0, sidHll: new Hll(), rebufferSidHll: new Hll(), hasBs: 0,
+        vBrSum: 0, vBrN: 0, brSum: 0, brN: 0, vBlSum: 0, vBlN: 0, blSum: 0, blN: 0,
+      };
+      dst.contents.set(cid, into);
+    }
+    into.reqs += c.reqs;
+    into.sidHll.merge(c.sidHll);
+    into.rebufferSidHll.merge(c.rebufferSidHll);
+    into.hasBs += c.hasBs;
+    into.vBrSum += c.vBrSum;
+    into.vBrN += c.vBrN;
+    into.brSum += c.brSum;
+    into.brN += c.brN;
+    into.vBlSum += c.vBlSum;
+    into.vBlN += c.vBlN;
+    into.blSum += c.blSum;
+    into.blN += c.blN;
+  }
+  for (const [country, c] of src.countries) {
+    let into = dst.countries.get(country);
+    if (!into) {
+      into = {
+        reqs: 0, sidHll: new Hll(), rebufferEvents: 0, rebufferSidHll: new Hll(),
+        hasBs: 0, vMtpHist: new Histogram(), mtpHist: new Histogram(),
+      };
+      dst.countries.set(country, into);
+    }
+    into.reqs += c.reqs;
+    into.sidHll.merge(c.sidHll);
+    into.rebufferEvents += c.rebufferEvents;
+    into.rebufferSidHll.merge(c.rebufferSidHll);
+    into.hasBs += c.hasBs;
+    into.vMtpHist.merge(c.vMtpHist);
+    into.mtpHist.merge(c.mtpHist);
+  }
+  for (const [asn, a] of src.asns) {
+    let into = dst.asns.get(asn);
+    if (!into) {
+      into = {
+        reqs: 0, label: null, sidHll: new Hll(), rebufferEvents: 0, rebufferSidHll: new Hll(),
+        hasBs: 0, vBrSum: 0, vBrN: 0, brSum: 0, brN: 0, vBlSum: 0, vBlN: 0, blSum: 0, blN: 0,
+        mtpSum: 0, mtpN: 0,
+      };
+      dst.asns.set(asn, into);
+    }
+    into.reqs += a.reqs;
+    if (a.label && (!into.label || a.label < into.label)) into.label = a.label;
+    into.sidHll.merge(a.sidHll);
+    into.rebufferEvents += a.rebufferEvents;
+    into.rebufferSidHll.merge(a.rebufferSidHll);
+    into.hasBs += a.hasBs;
+    into.vBrSum += a.vBrSum;
+    into.vBrN += a.vBrN;
+    into.brSum += a.brSum;
+    into.brN += a.brN;
+    into.vBlSum += a.vBlSum;
+    into.vBlN += a.vBlN;
+    into.blSum += a.blSum;
+    into.blN += a.blN;
+    into.mtpSum += a.mtpSum;
+    into.mtpN += a.mtpN;
+  }
+  for (const [ot, n] of src.ots) dst.ots.set(ot, (dst.ots.get(ot) ?? 0) + n);
+  for (const [sf, s] of src.sfs) {
+    let into = dst.sfs.get(sf);
+    if (!into) {
+      into = { reqs: 0, sidHll: new Hll() };
+      dst.sfs.set(sf, into);
+    }
+    into.reqs += s.reqs;
+    into.sidHll.merge(s.sidHll);
+  }
+}
+
+async function accumulateCmcdRawResidual(
+  source: CmcdRollupSource,
+  rawFiles: ManifestFile[],
+  intervals: readonly TimeInterval[],
+  statusFilter: string,
+  target: PivotMaps,
+  signal?: AbortSignal,
+  telemetry?: CmcdTelemetryState,
+): Promise<{
+  minSampleProb: number;
+  sawMatchingRow: boolean;
+  allSidCaptured: boolean;
+  sidReqs: number;
+  brReqs: number;
+  stReqs: number;
+} | null> {
+  const mergedIntervals = mergeTimeIntervals(intervals);
+  const work: Array<{ file: ManifestFile; intervals: TimeInterval[] }> = [];
+  const seen = new Set<string>();
+  for (const iv of mergedIntervals) {
+    for (const file of filesOverlapping(rawFiles, iv.startMs, iv.endMs)) {
+      if (file.rows === 0 || seen.has(file.key)) continue;
+      seen.add(file.key);
+      const fileIvs = mergedIntervals
+        .map((span) => clippedFileInterval(file, span.startMs, span.endMs))
+        .filter((span): span is TimeInterval => span !== null);
+      if (fileIvs.length > 0) work.push({ file, intervals: mergeTimeIntervals(fileIvs) });
+    }
+  }
+  if (work.length === 0) {
+    return { minSampleProb: 1, sawMatchingRow: false, allSidCaptured: true, sidReqs: 0, brReqs: 0, stReqs: 0 };
+  }
+
+  let invalidRaw = false;
+  let minSampleProb = 1;
+  let sawMatchingRow = false;
+  let allSidCaptured = true;
+  let sidReqs = 0;
+  let brReqs = 0;
+  let stReqs = 0;
+
+  await mapLimit(work, CMCD_RESIDUAL_READ_CONCURRENCY, async ({ file, intervals: fileIvs }) => {
+    if (invalidRaw) return;
+    signal?.throwIfAborted();
+    let bytes: ArrayBuffer;
+    let cached = false;
+    const fetchT0 = telemetry ? cmcdPerfNow() : 0;
+    if (source.fetchRange && file.size > 0) {
+      const project = projectedReader(source, CMCD_RESIDUAL_COLUMNS, signal, {
+        fromMs: fileIvs[0].startMs,
+        toMs: fileIvs[fileIvs.length - 1].endMs,
+        intervals: fileIvs,
+      });
+      const projected = await project(file);
+      if (projected.empty) {
+        if (telemetry) recordInterval(telemetry.fetchIntervals, fetchT0, cmcdPerfNow());
+        return;
+      }
+      const read = await projected.read();
+      bytes = read.bytes;
+      cached = Boolean(read.cached);
+    } else {
+      const read = await fetchRawCmcdFile(source, file, signal);
+      bytes = read.bytes;
+      cached = read.cached;
+    }
+    if (telemetry) {
+      recordInterval(cached ? telemetry.cacheIntervals : telemetry.fetchIntervals, fetchT0, cmcdPerfNow());
+    }
+    if (invalidRaw) return;
+    signal?.throwIfAborted();
+
+    const decodeT0 = telemetry ? cmcdPerfNow() : 0;
+    const metadata = parquetMetadata(bytes);
+    if (
+      metadata.key_value_metadata?.some(
+        (kv) => kv.key === "flp_cmcd_summary" || kv.key === "flp_summary",
+      )
+    ) {
+      invalidRaw = true;
+      if (telemetry) telemetry.decodeMs += cmcdPerfNow() - decodeT0;
+      return;
+    }
+    const schemaNames = new Set(metadata.schema.map((s) => s.name));
+    if (!schemaNames.has("status") || !CMCD_RESIDUAL_ANY_KEYS.some((col) => schemaNames.has(col))) {
+      if (telemetry) telemetry.decodeMs += cmcdPerfNow() - decodeT0;
+      return;
+    }
+    const colsToRead = CMCD_RESIDUAL_COLUMNS.filter((col) => schemaNames.has(col));
+    const parsed = await readColumns(bytes, colsToRead, true, { metadata });
+    if (telemetry) telemetry.decodeMs += cmcdPerfNow() - decodeT0;
+
+    const mergeT0 = telemetry ? cmcdPerfNow() : 0;
+    const c = parsed.columns;
+    const tsMsCol = c.get("ts_ms");
+    const tsCol = c.get("timestamp");
+    const statusCol = c.get("status");
+    const sampleProbCol = c.get("sample_prob");
+    const sourceCol = c.get("_fla_source_fields_v1");
+    const sidCol = c.get("cmcd_sid");
+    const cidCol = c.get("cmcd_cid");
+    const brCol = c.get("cmcd_br");
+    const blCol = c.get("cmcd_bl");
+    const bsCol = c.get("cmcd_bs");
+    const mtpCol = c.get("cmcd_mtp");
+    const otCol = c.get("cmcd_ot");
+    const sfCol = c.get("cmcd_sf");
+    const stCol = c.get("cmcd_st");
+    const tbCol = c.get("cmcd_tb");
+    const suCol = c.get("cmcd_su");
+    const geoCountryCol = c.get("geo_country");
+    const countryCol = c.get("country");
+    const clientAsnCol = c.get("client_asn");
+    const asnCol = c.get("asn");
+    const asNameCol = c.get("as_name");
+    const ttfbMsCol = c.get("ttfb_ms");
+    const ttfbCol = c.get("ttfb");
+    const timeElapsedUsecCol = c.get("time_elapsed_usec");
+    const elapsedCol = c.get("elapsed");
+
+    for (let i = 0; i < parsed.rows; i++) {
+      const sid = toNonEmptyStr(sidCol?.[i]);
+      const br = toFiniteNum(brCol?.[i]);
+      const bl = toFiniteNum(blCol?.[i]);
+      const ot = toNonEmptyStr(otCol?.[i]);
+      if (sid === null && br === null && bl === null && ot === null) continue;
+      const tsMs = toFiniteMs(tsMsCol?.[i]) ?? toFiniteMs(tsCol?.[i]);
+      if (tsMs === null || !fileIvs.some((iv) => tsMs >= iv.startMs && tsMs < iv.endMs)) continue;
+      if (!matchesStatus(statusCol?.[i], statusFilter)) continue;
+
+      sawMatchingRow = true;
+      const prob = canonicalSampleProb(toFiniteNum(sampleProbCol?.[i]));
+      const w = 1 / prob;
+      if (prob < 1) minSampleProb = Math.min(minSampleProb, prob);
+      const marker = sourceCol?.[i];
+      allSidCaptured &&=
+        sid !== null || (typeof marker === "string" && sourceFieldsFromMarker(marker, CMCD_SID_FIELD_SET).has("cmcd_sid"));
+      if (sid !== null) sidReqs += w;
+      if (br !== null) brReqs += w;
+      const st = toNonEmptyStr(stCol?.[i]);
+      if (st !== null) stReqs += w;
+
+      const isVideo = ot === "v";
+      const bs = toBool(bsCol?.[i]);
+      const isRebuf = bs === true;
+      const su = toBool(suCol?.[i]);
+      const isSu = su === true;
+      const tb = toFiniteNum(tbCol?.[i]);
+      const mtp = toFiniteNum(mtpCol?.[i]);
+      const cid = toNonEmptyStr(cidCol?.[i]);
+      const sf = toNonEmptyStr(sfCol?.[i]);
+      const country = toNonEmptyStr(geoCountryCol?.[i]) ?? toNonEmptyStr(countryCol?.[i]);
+      const asnNum = toFiniteNum(clientAsnCol?.[i]) ?? toFiniteNum(asnCol?.[i]);
+      const asName = toNonEmptyStr(asNameCol?.[i]);
+      const ttfbMs = isSu
+        ? (toFiniteNum(ttfbMsCol?.[i]) ??
+            (toFiniteNum(ttfbCol?.[i]) !== null ? toFiniteNum(ttfbCol?.[i])! * 1000 : null) ??
+            (toFiniteNum(timeElapsedUsecCol?.[i]) !== null ? toFiniteNum(timeElapsedUsecCol?.[i])! / 1000 : null) ??
+            (toFiniteNum(elapsedCol?.[i]) !== null ? toFiniteNum(elapsedCol?.[i])! / 1000 : null))
+        : null;
+
+      const bucketMs = Math.floor(tsMs / CMCD_ROLLUP_BUCKET_MS) * CMCD_ROLLUP_BUCKET_MS;
+      let b = target.buckets.get(bucketMs);
+      if (!b) {
+        b = newBucketAgg();
+        target.buckets.set(bucketMs, b);
+      }
+      b.reqs += w;
+      b.minTs = Math.min(b.minTs, tsMs);
+      b.maxTs = Math.max(b.maxTs, tsMs);
+      if (sid !== null) {
+        b.sidHll.add(sid);
+        if (isRebuf) b.rebufferSidHll.add(sid);
+      }
+      if (isRebuf) b.rebufferEvents += w;
+      if (bs !== null) b.hasBs += w;
+      if (su !== null) b.hasSu += w;
+      if (ot !== null) b.hasOt += w;
+      if (bl !== null) b.hasBl += w;
+      if (br !== null) b.hasBr += w;
+      if (mtp !== null) b.hasMtp += w;
+      if (cid !== null) b.hasCid += w;
+      if (br !== null) {
+        b.brSum += br * w;
+        b.brN += w;
+        if (isVideo) {
+          b.vBrSum += br * w;
+          b.vBrN += w;
+        }
+      }
+      if (tb !== null) {
+        b.tbSum += tb * w;
+        b.tbN += w;
+        if (isVideo) {
+          b.vTbSum += tb * w;
+          b.vTbN += w;
+        }
+      }
+      if (bl !== null) {
+        b.blSum += bl * w;
+        b.blN += w;
+        const hv = Math.round(bl * 1000);
+        b.blHist.addWeight(hv, w);
+        if (isVideo) {
+          b.vBlSum += bl * w;
+          b.vBlN += w;
+          b.vBlHist.addWeight(hv, w);
+        }
+      }
+      if (mtp !== null) {
+        b.mtpSum += mtp * w;
+        b.mtpN += w;
+        const hv = Math.round(mtp * 1000);
+        b.mtpHist.addWeight(hv, w);
+        if (isVideo) b.vMtpHist.addWeight(hv, w);
+      }
+      if (br !== null && tb !== null && tb > 0) {
+        const ratio = br / tb;
+        b.utilAllSum += ratio * w;
+        b.utilAllN += w;
+        if (isVideo) {
+          b.utilSum += ratio * w;
+          b.utilN += w;
+        }
+      }
+      if (isSu) {
+        b.startupRequests += w;
+        if (bl !== null) {
+          b.suBlSum += bl * w;
+          b.suBlN += w;
+        }
+        if (ttfbMs !== null) {
+          b.suTtfbSum += ttfbMs * w;
+          b.suTtfbN += w;
+        }
+      }
+
+      if (sid !== null) {
+        const cur = target.sessions.get(sid);
+        if (cur) {
+          cur.firstTs = Math.min(cur.firstTs, tsMs);
+          cur.lastTs = Math.max(cur.lastTs, tsMs);
+          cur.reqs += w;
+        } else {
+          target.sessions.set(sid, { firstTs: tsMs, lastTs: tsMs, reqs: w });
+        }
+      }
+
+      if (cid !== null) {
+        let agg = target.contents.get(cid);
+        if (!agg) {
+          agg = {
+            reqs: 0, sidHll: new Hll(), rebufferSidHll: new Hll(), hasBs: 0,
+            vBrSum: 0, vBrN: 0, brSum: 0, brN: 0, vBlSum: 0, vBlN: 0, blSum: 0, blN: 0,
+          };
+          target.contents.set(cid, agg);
+        }
+        agg.reqs += w;
+        if (sid !== null) {
+          agg.sidHll.add(sid);
+          if (isRebuf) agg.rebufferSidHll.add(sid);
+        }
+        if (bs !== null) agg.hasBs += w;
+        if (br !== null) {
+          agg.brSum += br * w;
+          agg.brN += w;
+          if (isVideo) {
+            agg.vBrSum += br * w;
+            agg.vBrN += w;
+          }
+        }
+        if (bl !== null) {
+          agg.blSum += bl * w;
+          agg.blN += w;
+          if (isVideo) {
+            agg.vBlSum += bl * w;
+            agg.vBlN += w;
+          }
+        }
+      }
+
+      if (country !== null) {
+        let agg = target.countries.get(country);
+        if (!agg) {
+          agg = {
+            reqs: 0, sidHll: new Hll(), rebufferEvents: 0, rebufferSidHll: new Hll(),
+            hasBs: 0, vMtpHist: new Histogram(), mtpHist: new Histogram(),
+          };
+          target.countries.set(country, agg);
+        }
+        agg.reqs += w;
+        if (sid !== null) {
+          agg.sidHll.add(sid);
+          if (isRebuf) agg.rebufferSidHll.add(sid);
+        }
+        if (isRebuf) agg.rebufferEvents += w;
+        if (bs !== null) agg.hasBs += w;
+        if (mtp !== null) {
+          const hv = Math.round(mtp * 1000);
+          agg.mtpHist.addWeight(hv, w);
+          if (isVideo) agg.vMtpHist.addWeight(hv, w);
+        }
+      }
+
+      if (asnNum !== null) {
+        const asn = Math.trunc(asnNum);
+        let agg = target.asns.get(asn);
+        if (!agg) {
+          agg = {
+            reqs: 0, label: null, sidHll: new Hll(), rebufferEvents: 0, rebufferSidHll: new Hll(),
+            hasBs: 0, vBrSum: 0, vBrN: 0, brSum: 0, brN: 0, vBlSum: 0, vBlN: 0, blSum: 0, blN: 0,
+            mtpSum: 0, mtpN: 0,
+          };
+          target.asns.set(asn, agg);
+        }
+        agg.reqs += w;
+        if (asName && (!agg.label || asName < agg.label)) agg.label = asName;
+        if (sid !== null) {
+          agg.sidHll.add(sid);
+          if (isRebuf) agg.rebufferSidHll.add(sid);
+        }
+        if (isRebuf) agg.rebufferEvents += w;
+        if (bs !== null) agg.hasBs += w;
+        if (br !== null) {
+          agg.brSum += br * w;
+          agg.brN += w;
+          if (isVideo) {
+            agg.vBrSum += br * w;
+            agg.vBrN += w;
+          }
+        }
+        if (bl !== null) {
+          agg.blSum += bl * w;
+          agg.blN += w;
+          if (isVideo) {
+            agg.vBlSum += bl * w;
+            agg.vBlN += w;
+          }
+        }
+        if (mtp !== null) {
+          agg.mtpSum += mtp * w;
+          agg.mtpN += w;
+        }
+      }
+
+      if (ot !== null) target.ots.set(ot, (target.ots.get(ot) ?? 0) + w);
+      if (sf !== null) {
+        let agg = target.sfs.get(sf);
+        if (!agg) {
+          agg = { reqs: 0, sidHll: new Hll() };
+          target.sfs.set(sf, agg);
+        }
+        agg.reqs += w;
+        if (sid !== null) agg.sidHll.add(sid);
+      }
+    }
+    if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
+  });
+
+  if (invalidRaw) return null;
+  return { minSampleProb, sawMatchingRow, allSidCaptured, sidReqs, brReqs, stReqs };
+}
+
 function cmcdStatusFilter(params: CmcdQueryParams): string | null {
   const single = singleLowCardFilter(params.filters, params.custom_filters);
   if (!single || single.field !== "status" || !STATUS_CODE_RE.test(single.value)) {
@@ -565,25 +1246,24 @@ async function cmcdFromFiles(
   const statusFilter = cmcdStatusFilter(params);
   const statusKeyPrefix = statusFilter !== null ? `["${statusFilter}",` : null;
   const asnNamesReady = loadAsnNames();
-  const buckets = new Map<number, BucketAgg>();
-  const sessions = new Map<string, { firstTs: number; lastTs: number; reqs: number }>();
-  const contents = new Map<string, ContentAgg>();
-  const countries = new Map<string, CountryAgg>();
-  const asns = new Map<number, AsnAgg>();
-  const ots = new Map<string, number>();
-  const sfs = new Map<string, { reqs: number; sidHll: Hll }>();
-  const truncated = new Set<string>();
+  const globalMaps = newPivotMaps();
+  const { buckets, sessions, contents, countries, asns, ots, sfs } = globalMaps;
   const fileDimTotals: Array<Map<string, number>> = [];
   const fileStatusDimTotals: Array<{ sawStatusBucket: boolean; dims: Map<string, number> }> = [];
+  const offendingFiles: Array<{ file: ManifestFile; interval: TimeInterval | null }> = [];
   let minSampleProb = 1;
-  let statusPivotUnavailable = false;
+  let warnedStatusPivot = false;
+  let rawRecoveryImpossible = false;
+  let rawProbePromise: Promise<boolean> | null = null;
 
   await mapLimit(files, CMCD_FETCH_CONCURRENCY, async (file) => {
-    if (statusPivotUnavailable) return;
+    if (rawRecoveryImpossible) return;
+    if (rawProbePromise && !(await rawProbePromise)) return;
+    const target = statusFilter !== null ? newPivotMaps() : globalMaps;
     const dims = new Map<string, number>();
-    fileDimTotals.push(dims);
     const statusDims = new Map<string, number>();
     let sawStatusBucket = false;
+    let statusPivotTruncated = false;
     signal?.throwIfAborted();
     const cacheKey = cmcdFileCacheKey(source, file);
     let decoded = getCachedCmcdFile(cacheKey);
@@ -599,7 +1279,7 @@ async function cmcdFromFiles(
       if (telemetry) {
         recordInterval(cached ? telemetry.cacheIntervals : telemetry.fetchIntervals, fetchT0, cmcdPerfNow());
       }
-      if (statusPivotUnavailable) return;
+      if (rawRecoveryImpossible) return;
       const decodeT0 = telemetry ? cmcdPerfNow() : 0;
       const metadata = parquetMetadata(bytes);
       const rawMinProb = metadata.key_value_metadata?.find(
@@ -621,10 +1301,9 @@ async function cmcdFromFiles(
         minSampleProb: fileMinSampleProb,
       };
       setCachedCmcdFile(cacheKey, decoded);
-      if (statusPivotUnavailable) return;
+      if (rawRecoveryImpossible) return;
     }
     const mergeT0 = telemetry ? cmcdPerfNow() : 0;
-    minSampleProb = Math.min(minSampleProb, decoded.minSampleProb);
     const c = decoded.columns;
     const rowCount = decoded.rows;
     const kindCol = c.get("kind");
@@ -680,16 +1359,9 @@ async function cmcdFromFiles(
       const rawKey = str(keyCol, i);
       if (rawKind === "totals") {
         if (rawKey && truncCol?.[i] === true) {
-          truncated.add(rawKey);
           if (statusFilter !== null && rawKey === "status_pivot") {
-            const kind = cmcdBundleKind(file);
-            if (!statusPivotUnavailable) {
-              console.warn(`fla: cmcd status_pivot rejected kind=${kind} reason=truncated`);
-            }
-            statusPivotUnavailable = true;
-            noteCmcdRejection(telemetry, "missing_parts", kind);
-            if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
-            return;
+            statusPivotTruncated = true;
+            break;
           }
         }
         continue;
@@ -724,10 +1396,10 @@ async function cmcdFromFiles(
         if (bucketMs + CMCD_ROLLUP_BUCKET_MS <= fromMs || bucketMs >= toMs) {
           continue;
         }
-        let agg = buckets.get(bucketMs);
+        let agg = target.buckets.get(bucketMs);
         if (!agg) {
           agg = newBucketAgg();
-          buckets.set(bucketMs, agg);
+          target.buckets.set(bucketMs, agg);
         }
         agg.reqs += num(reqsCol, i);
         mergeHll(agg.sidHll, sidHllCol?.[i]);
@@ -774,22 +1446,22 @@ async function cmcdFromFiles(
         const lastTs = num(lastTsCol, i);
         if (lastTs < fromMs || firstTs >= toMs) continue;
         const reqs = num(reqsCol, i);
-        const cur = sessions.get(key);
+        const cur = target.sessions.get(key);
         if (cur) {
           cur.firstTs = Math.min(cur.firstTs, firstTs);
           cur.lastTs = Math.max(cur.lastTs, lastTs);
           cur.reqs += reqs;
         } else {
-          sessions.set(key, { firstTs, lastTs, reqs });
+          target.sessions.set(key, { firstTs, lastTs, reqs });
         }
       } else if (kind === "content" && key) {
-        let agg = contents.get(key);
+        let agg = target.contents.get(key);
         if (!agg) {
           agg = {
             reqs: 0, sidHll: new Hll(), rebufferSidHll: new Hll(), hasBs: 0,
             vBrSum: 0, vBrN: 0, brSum: 0, brN: 0, vBlSum: 0, vBlN: 0, blSum: 0, blN: 0,
           };
-          contents.set(key, agg);
+          target.contents.set(key, agg);
         }
         agg.reqs += num(reqsCol, i);
         mergeHll(agg.sidHll, sidHllCol?.[i]);
@@ -804,13 +1476,13 @@ async function cmcdFromFiles(
         agg.blSum += num(blSumCol, i);
         agg.blN += num(blNCol, i);
       } else if (kind === "country" && key) {
-        let agg = countries.get(key);
+        let agg = target.countries.get(key);
         if (!agg) {
           agg = {
             reqs: 0, sidHll: new Hll(), rebufferEvents: 0, rebufferSidHll: new Hll(),
             hasBs: 0, vMtpHist: new Histogram(), mtpHist: new Histogram(),
           };
-          countries.set(key, agg);
+          target.countries.set(key, agg);
         }
         agg.reqs += num(reqsCol, i);
         mergeHll(agg.sidHll, sidHllCol?.[i]);
@@ -821,14 +1493,14 @@ async function cmcdFromFiles(
         mergeHist(agg.mtpHist, mtpHistCol?.[i]);
       } else if (kind === "asn" && key) {
         const asn = Number(key);
-        let agg = asns.get(asn);
+        let agg = target.asns.get(asn);
         if (!agg) {
           agg = {
             reqs: 0, label: null, sidHll: new Hll(), rebufferEvents: 0, rebufferSidHll: new Hll(),
             hasBs: 0, vBrSum: 0, vBrN: 0, brSum: 0, brN: 0, vBlSum: 0, vBlN: 0, blSum: 0, blN: 0,
             mtpSum: 0, mtpN: 0,
           };
-          asns.set(asn, agg);
+          target.asns.set(asn, agg);
         }
         agg.reqs += num(reqsCol, i);
         const label = str(labelCol, i);
@@ -848,32 +1520,94 @@ async function cmcdFromFiles(
         agg.mtpSum += num(mtpSumCol, i);
         agg.mtpN += num(mtpNCol, i);
       } else if (kind === "ot" && key) {
-        ots.set(key, (ots.get(key) ?? 0) + num(reqsCol, i));
+        target.ots.set(key, (target.ots.get(key) ?? 0) + num(reqsCol, i));
       } else if (kind === "sf" && key) {
-        let agg = sfs.get(key);
+        let agg = target.sfs.get(key);
         if (!agg) {
           agg = { reqs: 0, sidHll: new Hll() };
-          sfs.set(key, agg);
+          target.sfs.set(key, agg);
         }
         agg.reqs += num(reqsCol, i);
         mergeHll(agg.sidHll, sidHllCol?.[i]);
       }
     }
     if (statusFilter !== null) {
-      if (!dims.has("status_pivot")) {
+      if (statusPivotTruncated || !dims.has("status_pivot")) {
         const kind = cmcdBundleKind(file);
-        if (!statusPivotUnavailable) {
-          console.warn(`fla: cmcd status_pivot rejected kind=${kind} reason=missing`);
+        const reason = statusPivotTruncated ? "truncated" : "missing";
+        if (!warnedStatusPivot) {
+          warnedStatusPivot = true;
+          console.warn(`fla: cmcd status_pivot rejected kind=${kind} reason=${reason}`);
         }
-        statusPivotUnavailable = true;
         noteCmcdRejection(telemetry, "missing_parts", kind);
+        const interval = clippedFileInterval(file, fromMs, toMs);
+        offendingFiles.push({ file, interval });
         if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
+        if (!interval) {
+          rawRecoveryImpossible = true;
+          return;
+        }
+        if (!rawProbePromise) {
+          rawProbePromise = fetchCmcdRawFilesForIntervals(source.fetchJson, [interval], signal)
+            .then((raw) => raw !== null);
+        }
+        if (!(await rawProbePromise)) {
+          rawRecoveryImpossible = true;
+        }
         return;
       }
+      mergePivotMaps(globalMaps, target);
+      minSampleProb = Math.min(minSampleProb, decoded.minSampleProb);
+      fileDimTotals.push(dims);
       fileStatusDimTotals.push({ sawStatusBucket, dims: statusDims });
+    } else {
+      minSampleProb = Math.min(minSampleProb, decoded.minSampleProb);
+      fileDimTotals.push(dims);
     }
     if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
   });
+
+  if (statusFilter !== null && offendingFiles.length > 0) {
+    if (rawRecoveryImpossible) return null;
+    const rawIntervals: TimeInterval[] = [];
+    for (const { interval } of offendingFiles) {
+      if (!interval) return null;
+      rawIntervals.push(interval);
+    }
+    const mergedIntervals = mergeTimeIntervals(rawIntervals);
+    const planT0 = telemetry ? cmcdPerfNow() : 0;
+    const rawFiles = await fetchCmcdRawFilesForIntervals(source.fetchJson, mergedIntervals, signal);
+    if (telemetry) telemetry.planMs += cmcdPerfNow() - planT0;
+    if (!rawFiles) return null;
+    if (telemetry) telemetry.replanCount += 1;
+    const residual = await accumulateCmcdRawResidual(
+      source,
+      rawFiles,
+      mergedIntervals,
+      statusFilter,
+      globalMaps,
+      signal,
+      telemetry,
+    );
+    if (!residual) return null;
+    minSampleProb = Math.min(minSampleProb, residual.minSampleProb);
+    if (residual.sawMatchingRow) {
+      const residualDims = new Map<string, number>([
+        ["status_pivot", 1],
+        ["bitrate_ladder", residual.brReqs],
+        ["stream_type_dist", residual.stReqs],
+      ]);
+      if (residual.allSidCaptured) residualDims.set("cmcd_sid", residual.sidReqs);
+      fileDimTotals.push(residualDims);
+      fileStatusDimTotals.push({
+        sawStatusBucket: true,
+        dims: new Map([
+          ["bitrate_ladder", residual.brReqs],
+          ["stream_type_dist", residual.stReqs],
+        ]),
+      });
+    }
+  }
 
   const allFilesHaveDim = (name: string): { present: boolean; reqs: number } => {
     if (fileDimTotals.length === 0) return { present: false, reqs: 0 };
@@ -885,11 +1619,6 @@ async function cmcdFromFiles(
     }
     return { present: true, reqs: total };
   };
-  if (statusFilter !== null) {
-    if (statusPivotUnavailable || !allFilesHaveDim("status_pivot").present || truncated.has("status_pivot")) {
-      return null;
-    }
-  }
   const finalMergeT0 = telemetry ? cmcdPerfNow() : 0;
 
   const overall = newBucketAgg();
