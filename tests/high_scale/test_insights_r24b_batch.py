@@ -606,7 +606,8 @@ def test_fingerprint_spread_baseline_only_no_array_join_chdb_parity(
         assert "ARRAY JOIN" not in fp_b_sql
         assert "GROUP BY GROUPING SETS ((fp_k), (c_k))" in fp_b_sql
         pre, where = fp_b_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert pre.index("service_id={service_id:String}") < pre.index("cand_fp_0")
+        assert fp_b_sql.index("cand_fp_0") < fp_b_sql.index(" PREWHERE ")
+        assert pre.index("service_id={service_id:String}") < pre.index("_fp_keys")
         assert "batch_id" not in pre and ("batch_id" in where or "high_scale_batch_publications" in where)
         assert fp_b_sql.count("cand_fp_0") == 1
         assert fp_b_sql.count("cand_cipher_0") == 1
@@ -696,7 +697,7 @@ def test_network_asn_baseline_grouping_sets_and_alias_dedupe() -> None:
     assert not ov and set(specs) == {"combined"}
     sql, params = specs["combined"]
     assert "ARRAY JOIN" not in sql
-    assert "GROUP BY GROUPING SETS ((nah_k), (amp_asn, amp_metro), (mdd_m))" in sql
+    assert "GROUP BY GROUPING SETS ((nah_k), (is_amp), (mdd_m))" in sql
     for pname in params:
         assert sql.count(pname) == 1
     pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
