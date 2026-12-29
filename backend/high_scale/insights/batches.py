@@ -2694,47 +2694,72 @@ def _build_ip_outlier(
         has_ca = "connection_abuse" in active
         if not has_rs and not has_ca:
             has_rs = has_ca = True
-        sp_proj: list[tuple[str, str]] = [("ip", ip_expr)]
+        ip_out_expr = ip_expr.replace("client_ip", "b.raw_ip") if is_v2 else "b.raw_ip"
+        raw_cols = ["client_ip AS raw_ip"]
         non_empty_parts: list[str] = []
         pos_parts: list[str] = []
-        agg_cols = ["ip"]
+        win_agg_cols = ["raw_ip"]
+        win_having_parts: list[str] = []
+        outer_cols = [f"{ip_out_expr} AS ip"]
+        b_gate_parts: list[str] = []
         having_parts: list[str] = []
         if has_rs:
-            sp_proj.append(("rs_val", _column_expr("req_header_bytes", table)))
+            raw_cols.append(f"{_column_expr('req_header_bytes', table)} AS rs_val")
             non_empty_parts.append(
                 "isNotNull(`_cf_req_header_bytes`)" if is_v2 else "custom_fields['req_header_bytes'] != ''"
             )
             pos_parts.append("rs_val > 0")
-            agg_cols.extend(
+            win_agg_cols.extend(
                 [
-                    "maxIf(rs_val, is_w AND rs_val > 0) AS max_bytes",
-                    "avgIf(rs_val, is_w AND rs_val > 0) AS avg_bytes",
-                    f"countIf(is_w AND rs_val > 0){w_scale} AS rs_w_total",
-                    "quantileTDigestIf(0.95)(rs_val, is_b AND rs_val > 0) AS rs_b_p95",
-                    f"countIf(is_b AND rs_val > 0){b_scale} AS rs_b_total",
+                    "maxIf(rs_val, rs_val > 0) AS max_bytes",
+                    "avgIf(rs_val, rs_val > 0) AS avg_bytes",
+                    f"countIf(rs_val > 0){w_scale} AS rs_w_total",
+                ]
+            )
+            win_having_parts.append("rs_w_total >= 3")
+            rs_b_cond = "w.rs_w_total >= 3 AND b.rs_val > 0" if has_ca else "b.rs_val > 0"
+            b_gate_parts.append(f"({rs_b_cond})" if has_ca else rs_b_cond)
+            outer_cols.extend(
+                [
+                    "any(w.max_bytes) AS max_bytes",
+                    "any(w.avg_bytes) AS avg_bytes",
+                    "any(w.rs_w_total) AS rs_w_total",
+                    f"quantileTDigestIf(0.95)(b.rs_val, {rs_b_cond}) AS rs_b_p95",
+                    f"countIf({rs_b_cond}){b_scale} AS rs_b_total",
                 ]
             )
             having_parts.append("(rs_w_total >= 3 AND rs_b_total > 0 AND max_bytes > rs_b_p95 * 3)")
         if has_ca:
-            sp_proj.append(("ca_val", _column_expr("conn_requests", table)))
+            raw_cols.append(f"{_column_expr('conn_requests', table)} AS ca_val")
             non_empty_parts.append(
                 "isNotNull(`_cf_conn_requests`)" if is_v2 else "custom_fields['conn_requests'] != ''"
             )
             pos_parts.append("ca_val > 0")
-            agg_cols.extend(
+            win_agg_cols.extend(
                 [
-                    "maxIf(ca_val, is_w AND ca_val > 0) AS max_reqs",
-                    "avgIf(ca_val, is_w AND ca_val > 0) AS avg_reqs",
-                    f"countIf(is_w AND ca_val > 0){w_scale} AS ca_w_total",
-                    "quantileTDigestIf(0.95)(ca_val, is_b AND ca_val > 0) AS ca_b_p95",
-                    f"countIf(is_b AND ca_val > 0){b_scale} AS ca_b_total",
+                    "maxIf(ca_val, ca_val > 0) AS max_reqs",
+                    "avgIf(ca_val, ca_val > 0) AS avg_reqs",
+                    f"countIf(ca_val > 0){w_scale} AS ca_w_total",
+                ]
+            )
+            win_having_parts.append("(ca_w_total >= 5 AND max_reqs >= 50)")
+            ca_b_cond = "w.ca_w_total >= 5 AND w.max_reqs >= 50 AND b.ca_val > 0" if has_rs else "b.ca_val > 0"
+            b_gate_parts.append(f"({ca_b_cond})" if has_rs else ca_b_cond)
+            outer_cols.extend(
+                [
+                    "any(w.max_reqs) AS max_reqs",
+                    "any(w.avg_reqs) AS avg_reqs",
+                    "any(w.ca_w_total) AS ca_w_total",
+                    f"quantileTDigestIf(0.95)(b.ca_val, {ca_b_cond}) AS ca_b_p95",
+                    f"countIf({ca_b_cond}){b_scale} AS ca_b_total",
                 ]
             )
             having_parts.append("(ca_w_total >= 5 AND ca_b_total > 0 AND max_reqs >= 50 AND max_reqs > ca_b_p95 * 3)")
         sp_non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
         sp_pos = pos_parts[0] if len(pos_parts) == 1 else f"({' OR '.join(pos_parts)})"
-        # Pure client_ip window filter avoids allocating quantileTDigestIf states for baseline-only IPs
-        # without reading req_header_bytes/conn_requests twice, including when stride > 1.
+        b_pos_gate = b_gate_parts[0] if len(b_gate_parts) == 1 else f"({' OR '.join(b_gate_parts)})"
+        # Single window pass enforces the exact metric thresholds before joining baseline-only rows
+        # and gates each baseline T-Digest on its metric's window predicate without referencing win twice.
         pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
         win_sample = (
             f" AND {_pk_range_or_expr(w_plan_windows)}"
@@ -2746,44 +2771,30 @@ def _build_ip_outlier(
                 window_end=window_end,
             )
         )
-        min_w_rows = 3 if has_rs else 5
-        win_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
-        win_where = f" WHERE {' AND '.join(win_where_parts)}" if win_where_parts else ""
-        win_having = (
-            ""
-            if (window_sample_plan is None and w_stride >= min_w_rows)
-            else f" HAVING count(){w_scale} >= {min_w_rows}"
-        )
-        win_ips = (
-            f"SELECT client_ip FROM {table} "
-            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
-            f"AND ({ip_hash_pre or ip_not_empty}){win_where} "
-            f"GROUP BY client_ip{win_having}"
-        )
-        sp_row_filter = f"client_ip IN ({win_ips})"
-        sp_pre = f"{sp_non_empty} AND {ip_hash_pre}" if ip_hash_pre else f"{sp_non_empty} AND {ip_not_empty}"
-        cte, source = _base_cte(
-            "ip_outlier",
-            sp_proj,
-            row_filter=sp_row_filter,
-            prewhere_clause=sp_pre,
-            filter_clause=filter_clause,
-            baseline_sample_stride=b_stride,
-            window_sample_stride=1 if window_sample_plan is not None else w_stride,
-            baseline_start=baseline_start,
-            window_start=window_start,
-            window_end=window_end,
-            table=table,
+        _, _, b_sample = _baseline_pk_sample_clause(
+            baseline_hours,
+            baseline_start,
+            window_start,
             baseline_sample_plan=baseline_sample_plan,
-            window_sample_plan=window_sample_plan,
-            split_batch_fence=True,
         )
-        return (
-            f"{cte} SELECT {', '.join(agg_cols)} FROM base WHERE {sp_pos} "
-            f"GROUP BY ip HAVING {' OR '.join(having_parts)}",
-            source,
+        sp_pre = f"{sp_non_empty} AND {ip_hash_pre}" if ip_hash_pre else f"{sp_non_empty} AND {ip_not_empty}"
+        shared_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+        shared_where = f" WHERE {' AND '.join(shared_where_parts)}" if shared_where_parts else ""
+        sql = (
+            f"/* insight:batch_ip_outlier */ WITH win AS ("
+            f"SELECT {', '.join(win_agg_cols)} FROM ("
+            f"SELECT {', '.join(raw_cols)} FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} AND ({sp_pre}){shared_where}"
+            f") WHERE {sp_pos} GROUP BY raw_ip HAVING {' OR '.join(win_having_parts)}"
+            f") SELECT {', '.join(outer_cols)} FROM ("
+            f"SELECT {', '.join(raw_cols)} FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_sample} AND ({sp_pre}){shared_where}"
+            f") AS b INNER JOIN win AS w ON b.raw_ip = w.raw_ip "
+            f"WHERE {b_pos_gate} GROUP BY b.raw_ip HAVING {' OR '.join(having_parts)}"
         )
+        return sql, "fact"
     cte, source = _base_cte(
         "ip_outlier",
         proj,

@@ -299,13 +299,13 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "FROM base WHERE is_w" not in ip_out_sql
-    assert "AND (client_ip IN (SELECT client_ip " in ip_out_sql
-    ip_pre, ip_where = ip_out_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert "batch_id" not in ip_pre
-    assert "batch_id" in ip_where or "high_scale_batch_publications" in ip_where
-    win_ips_sql = ip_where.split("client_ip IN (", 1)[1].split("GROUP BY client_ip", 1)[0]
-    assert "req_header_bytes" not in win_ips_sql
-    assert "conn_requests" not in win_ips_sql
+    assert "INNER JOIN win AS w ON b.raw_ip = w.raw_ip" in ip_out_sql
+    ip_win, ip_base = ip_out_sql.split(") SELECT ", 1)
+    for branch in (ip_win, ip_base):
+        ip_pre, ip_where = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in ip_pre
+        assert "batch_id" in ip_where or "high_scale_batch_publications" in ip_where
+    assert "HAVING rs_w_total >= 3 OR (ca_w_total >= 5 AND max_reqs >= 50)" in ip_win
 
     ip_out_sampled_sql, _ = _build_ip_outlier(
         {"request_size_anomaly", "connection_abuse"},
@@ -314,14 +314,14 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         filter_clause="",
         row_sample_stride=100,
     )
-    assert "AND (client_ip IN (SELECT client_ip " in ip_out_sampled_sql
-    sampled_pre, sampled_where = ip_out_sampled_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert "batch_id" not in sampled_pre
-    assert "batch_id" in sampled_where or "high_scale_batch_publications" in sampled_where
-    sampled_win_ips = sampled_where.split("client_ip IN (", 1)[1].split("GROUP BY client_ip", 1)[0]
-    assert "cityHash64(client_ip) % 100 = 0" in sampled_win_ips
-    assert "req_header_bytes" not in sampled_win_ips
-    assert "conn_requests" not in sampled_win_ips
+    assert "INNER JOIN win AS w ON b.raw_ip = w.raw_ip" in ip_out_sampled_sql
+    sampled_win, sampled_base = ip_out_sampled_sql.split(") SELECT ", 1)
+    for branch in (sampled_win, sampled_base):
+        sampled_pre, sampled_where = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in sampled_pre
+        assert "batch_id" in sampled_where or "high_scale_batch_publications" in sampled_where
+        assert "cityHash64(client_ip) % 100 = 0" in sampled_pre
+    assert "HAVING rs_w_total >= 3 OR (ca_w_total >= 5 AND max_reqs >= 50)" in sampled_win
     assert "win_cands AS (" not in ip_out_sql
     assert "WITH base AS (" in ip_out_sql
     assert ip_out_sql.count("FROM request_facts") == 2
