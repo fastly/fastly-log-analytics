@@ -4726,18 +4726,18 @@ def test_linear_time_dos_union_with_and_in_rhs() -> None:
         small_samples: list[float] = []
         large_samples: list[float] = []
         for _ in range(rounds):
-            t0 = time.perf_counter()
+            t0 = time.process_time()
             try:
                 small_fn()
             except (PermissionError, SQLValidationError):
                 pass
-            small_samples.append((time.perf_counter() - t0) * 1000.0)
-            t1 = time.perf_counter()
+            small_samples.append((time.process_time() - t0) * 1000.0)
+            t1 = time.process_time()
             try:
                 large_fn()
             except (PermissionError, SQLValidationError):
                 pass
-            large_samples.append((time.perf_counter() - t1) * 1000.0)
+            large_samples.append((time.process_time() - t1) * 1000.0)
         return min(small_samples), min(large_samples)
 
     try:
