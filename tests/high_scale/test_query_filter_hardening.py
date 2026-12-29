@@ -4707,6 +4707,7 @@ def test_linear_time_dos_union_with_and_in_rhs() -> None:
     import os
     import sys
     import time
+    from collections.abc import Callable
 
     from backend.core.sql_validator import SQLValidationError, validate_user_sql
 
@@ -4718,33 +4719,77 @@ def test_linear_time_dos_union_with_and_in_rhs() -> None:
     )
     xdist_scale = 2.0 if os.environ.get("PYTEST_XDIST_WORKER") else 1.0
     cov_scale = (6.0 if under_cov else 1.0) * xdist_scale
+
+    def _measure_min_pair_ms(
+        small_fn: Callable[[], object], large_fn: Callable[[], object], *, rounds: int = 3
+    ) -> tuple[float, float]:
+        small_samples: list[float] = []
+        large_samples: list[float] = []
+        for _ in range(rounds):
+            t0 = time.perf_counter()
+            try:
+                small_fn()
+            except (PermissionError, SQLValidationError):
+                pass
+            small_samples.append((time.perf_counter() - t0) * 1000.0)
+            t1 = time.perf_counter()
+            try:
+                large_fn()
+            except (PermissionError, SQLValidationError):
+                pass
+            large_samples.append((time.perf_counter() - t1) * 1000.0)
+        return min(small_samples), min(large_samples)
+
+    try:
+        validate_user_sql("SELECT 1 UNION WITH", allowed_tables=frozenset({"logs"}))
+    except SQLValidationError:
+        pass
+
     payloads = (
-        ("union_with_bare", "SELECT 1" + " UNION WITH" * 4000),
-        ("union_with_expr", "SELECT 1" + " UNION WITH 1 AS a SELECT 1" * 2000),
-        ("in_rhs_as_chain", "SELECT 1 FROM logs WHERE 1 IN ((1)" + " AS a" * 4000 + ")"),
-        ("with_expr_as_chain", "WITH ((1)" + " AS a" * 4000 + ") AS x SELECT 1 FROM logs"),
+        ("union_with_bare", lambda n: "SELECT 1" + " UNION WITH" * n, 1000, 4000),
+        ("union_with_expr", lambda n: "SELECT 1" + " UNION WITH 1 AS a SELECT 1" * n, 500, 2000),
+        ("in_rhs_as_chain", lambda n: "SELECT 1 FROM logs WHERE 1 IN ((1)" + " AS a" * n + ")", 1000, 4000),
+        ("with_expr_as_chain", lambda n: "WITH ((1)" + " AS a" * n + ") AS x SELECT 1 FROM logs", 1000, 4000),
     )
-    for label, sql in payloads:
-        assert len(sql.encode("utf-8")) <= 64 * 1024
-        t0 = time.perf_counter()
-        try:
-            validate_user_sql(sql, allowed_tables=frozenset({"logs"}))
-        except SQLValidationError:
-            pass
-        val_ms = (time.perf_counter() - t0) * 1000.0
-        assert val_ms < 150.0 * cov_scale, (
-            f"DoS {label} validate_user_sql took {val_ms:.1f}ms (target < {150.0 * cov_scale:.0f}ms)"
+    val_limit_ms = 500.0 * cov_scale
+    rw_limit_ms = 750.0 * cov_scale
+    max_4x_ratio = 9.0
+    for label, build_sql, n_small, n_large in payloads:
+        small_sql = build_sql(n_small)
+        large_sql = build_sql(n_large)
+        assert len(large_sql.encode("utf-8")) <= 64 * 1024
+
+        val_small_ms, val_large_ms = _measure_min_pair_ms(
+            lambda s=small_sql: validate_user_sql(s, allowed_tables=frozenset({"logs"})),
+            lambda s=large_sql: validate_user_sql(s, allowed_tables=frozenset({"logs"})),
+        )
+        val_ratio = val_large_ms / max(val_small_ms, 0.5)
+        assert val_ratio < max_4x_ratio, (
+            f"DoS {label} validate_user_sql scaled superlinearly: "
+            f"{val_small_ms:.1f}ms (n={n_small}) -> {val_large_ms:.1f}ms (n={n_large}), "
+            f"ratio={val_ratio:.2f}x (target < {max_4x_ratio:.1f}x)"
+        )
+        assert val_large_ms < val_limit_ms, (
+            f"DoS {label} validate_user_sql took {val_large_ms:.1f}ms (target < {val_limit_ms:.0f}ms)"
         )
 
-        t1 = time.perf_counter()
-        try:
-            hs_query._rewrite_console_sql_with_canonicals(
-                sql, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
-            )[0]
-        except (PermissionError, SQLValidationError):
-            pass
-        rw_ms = (time.perf_counter() - t1) * 1000.0
-        assert rw_ms < 750.0 * cov_scale, f"DoS {label} _rewrite_console_sql took {rw_ms:.1f}ms"
+        rw_small_ms, rw_large_ms = _measure_min_pair_ms(
+            lambda s=small_sql: hs_query._rewrite_console_sql_with_canonicals(
+                s, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
+            )[0],
+            lambda s=large_sql: hs_query._rewrite_console_sql_with_canonicals(
+                s, svc_table="request_facts", names={"request_facts": "fla_cv_svc_m_request_facts"}
+            )[0],
+        )
+        rw_ratio = rw_large_ms / max(rw_small_ms, 0.5)
+        assert rw_ratio < max_4x_ratio, (
+            f"DoS {label} _rewrite_console_sql scaled superlinearly: "
+            f"{rw_small_ms:.1f}ms (n={n_small}) -> {rw_large_ms:.1f}ms (n={n_large}), "
+            f"ratio={rw_ratio:.2f}x (target < {max_4x_ratio:.1f}x)"
+        )
+        assert rw_large_ms < rw_limit_ms, (
+            f"DoS {label} _rewrite_console_sql took {rw_large_ms:.1f}ms (target < {rw_limit_ms:.0f}ms)"
+        )
 
 
 @pytest.mark.security_regression

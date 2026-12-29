@@ -2872,10 +2872,40 @@ class HighScaleWorkerCoordinator:
                             else:
                                 failed += len(valid_payloads)
                         except Exception as exc:
-                            logger.exception(
-                                "high-scale batch ingest failed",
-                                extra={"service_id": service_id, "domain": domain, "count": len(valid_payloads)},
-                            )
+                            err_text = str(exc)
+                            if isinstance(exc, _BatchDecodedLimitExceeded) and len(valid_payloads) == 1:
+                                src_desc, src_payload = valid_payloads[0]
+                                err_text = (
+                                    "single source object exceeds HIGH_SCALE_BATCH_DECODED_MAX_BYTES "
+                                    f"({HIGH_SCALE_BATCH_DECODED_MAX_BYTES})"
+                                )
+                                logger.warning(
+                                    "high-scale single source object exceeds HIGH_SCALE_BATCH_DECODED_MAX_BYTES; "
+                                    "leaving object retriable without dropping rows",
+                                    extra={
+                                        "service_id": service_id,
+                                        "domain": domain,
+                                        "object_key": src_desc.object_key,
+                                        "compressed_bytes": len(src_payload),
+                                        "decoded_max_bytes": HIGH_SCALE_BATCH_DECODED_MAX_BYTES,
+                                    },
+                                )
+                            elif isinstance(exc, _BatchDecodedLimitExceeded):
+                                logger.warning(
+                                    "high-scale batch decoded size exceeds HIGH_SCALE_BATCH_DECODED_MAX_BYTES; "
+                                    "split batch or isolate oversized object",
+                                    extra={
+                                        "service_id": service_id,
+                                        "domain": domain,
+                                        "count": len(valid_payloads),
+                                        "decoded_max_bytes": HIGH_SCALE_BATCH_DECODED_MAX_BYTES,
+                                    },
+                                )
+                            else:
+                                logger.exception(
+                                    "high-scale batch ingest failed",
+                                    extra={"service_id": service_id, "domain": domain, "count": len(valid_payloads)},
+                                )
                             if (
                                 isinstance(exc, ValueError)
                                 and not isinstance(exc, _BatchDecodedLimitExceeded)
@@ -2887,7 +2917,7 @@ class HighScaleWorkerCoordinator:
                                         object_key=valid_payloads[0][0].object_key,
                                         expected_owner=current_owner,
                                         expected_epoch=epoch,
-                                        error=str(exc),
+                                        error=err_text,
                                         now=now,
                                     )
                                     failed += 1
@@ -2907,7 +2937,7 @@ class HighScaleWorkerCoordinator:
                                         service_id,
                                         unreleased_keys,
                                         expected_owner_epoch=epoch,
-                                        error=str(exc),
+                                        error=err_text,
                                         claim_tokens=tuple(
                                             claim_tokens_by_key[key]
                                             for key in unreleased_keys
@@ -2923,7 +2953,7 @@ class HighScaleWorkerCoordinator:
                                     cur = self._ledger.source(service_id, src.object_key)
                                     if cur is not None:
                                         self._ledger.mark_failed(
-                                            service_id, src.object_key, cur.lease_generation, str(exc)
+                                            service_id, src.object_key, cur.lease_generation, err_text
                                         )
                             failed += len(valid_payloads)
                     break

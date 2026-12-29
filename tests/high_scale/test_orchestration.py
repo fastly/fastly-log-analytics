@@ -5752,6 +5752,187 @@ def test_failed_batch_cleanup_skips_sources_ingest_batch_already_released(monkey
 
 
 @pytest.mark.no_postgres
+def test_single_object_decoded_limit_logs_warning_and_never_marks_missing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+
+    payload = b'{"timestamp":"2026-10-09T12:00:00Z","url":"/huge","status":200}\n'
+    key = "raw/request/huge.log"
+
+    class _Control:
+        def __init__(self) -> None:
+            self.status: dict[str, str] = {}
+            self.missing_calls: list[str] = []
+            self.fail_calls: list[tuple[tuple[str, ...], str]] = []
+
+        def owner(self, service_id: str):
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1, source_cursor="cursor-0")
+
+        def source_cursor_for(self, service_id: str, domain: str) -> str:
+            return "cursor-0"
+
+        def expired_claims(self, service_id: str, domain: str, *, limit: int):
+            return ()
+
+        def discover_sources_batch(self, service_id: str, domain: str, objects, **kwargs: object) -> dict[str, Any]:
+            for s in objects:
+                self.status.setdefault(s.object_key, "discovered")
+            return {s.object_key: SimpleNamespace(status=self.status[s.object_key]) for s in objects}
+
+        def claim_sources_batch(self, service_id: str, object_keys, worker_id: str, **kwargs: object):
+            for k in object_keys:
+                self.status[k] = "claimed"
+            return [
+                SimpleNamespace(
+                    object_key=k,
+                    claim_token=SimpleNamespace(object_key=k, owner=worker_id, owner_epoch=1, lease_generation=1),
+                )
+                for k in object_keys
+            ]
+
+        def mark_source_missing(self, service_id: str, object_key: str, **kwargs: object) -> None:
+            self.missing_calls.append(object_key)
+
+        def fail_sources_batch(self, service_id: str, object_keys, *, expected_owner_epoch, error, claim_tokens):
+            self.fail_calls.append((tuple(object_keys), error))
+            for k in object_keys:
+                self.status[k] = "discovered"
+
+    class _OneLister:
+        def list_source_objects(self, service_id: str, domain: str, *, page_size: int, cursor: str | None):
+            return SourceObjectPage((SourceObjectDescriptor(key, "sha256:huge", len(payload), "v1"),), "cursor-1")
+
+    class _Reader:
+        def read_source_object(self, service_id: str, domain: str, object_key: str) -> bytes:
+            return payload
+
+    class _LimitController:
+        def ingest_batch(self, **kwargs: object) -> Any:
+            raise bc_mod._BatchDecodedLimitExceeded("high-scale batch decoded size exceeds maximum 10")
+
+    monkeypatch.setattr(bc_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", 10)
+    control = _Control()
+    coordinator = HighScaleWorkerCoordinator(
+        lister=_OneLister(),
+        reader=_Reader(),
+        controller=_LimitController(),  # type: ignore[arg-type]
+        ownership=control,
+        ledger=MagicMock(),
+        worker_id="worker-1",
+        control_plane=control,  # type: ignore[arg-type]
+        page_size=10,
+    )
+
+    with caplog.at_level("WARNING", logger=bc_mod.logger.name):
+        run = coordinator.run_page(service_id="svc", domain="request")
+
+    assert run.failed == 1
+    assert control.missing_calls == []
+    assert control.fail_calls == [((key,), "single source object exceeds HIGH_SCALE_BATCH_DECODED_MAX_BYTES (10)")]
+    assert control.status == {key: "discovered"}
+    warn = next(r for r in caplog.records if "single source object exceeds HIGH_SCALE_BATCH_DECODED_MAX_BYTES" in r.msg)
+    assert warn.levelname == "WARNING"
+    assert getattr(warn, "object_key") == key
+    assert getattr(warn, "compressed_bytes") == len(payload)
+    assert getattr(warn, "decoded_max_bytes") == 10
+
+
+@pytest.mark.no_postgres
+def test_multi_object_decoded_limit_logs_batch_warning_and_never_marks_missing(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+
+    payloads = {
+        "raw/request/a.log": b'{"timestamp":"2026-10-09T12:00:00Z","url":"/a","status":200}\n',
+        "raw/request/b.log": b'{"timestamp":"2026-10-09T12:00:01Z","url":"/b","status":200}\n',
+    }
+
+    class _Control:
+        def __init__(self) -> None:
+            self.status: dict[str, str] = {}
+            self.missing_calls: list[str] = []
+            self.fail_calls: list[tuple[tuple[str, ...], str]] = []
+
+        def owner(self, service_id: str):
+            return SimpleNamespace(current_owner="high_scale", owner_epoch=1, source_cursor="cursor-0")
+
+        def source_cursor_for(self, service_id: str, domain: str) -> str:
+            return "cursor-0"
+
+        def expired_claims(self, service_id: str, domain: str, *, limit: int):
+            return ()
+
+        def discover_sources_batch(self, service_id: str, domain: str, objects, **kwargs: object) -> dict[str, Any]:
+            for s in objects:
+                self.status.setdefault(s.object_key, "discovered")
+            return {s.object_key: SimpleNamespace(status=self.status[s.object_key]) for s in objects}
+
+        def claim_sources_batch(self, service_id: str, object_keys, worker_id: str, **kwargs: object):
+            for k in object_keys:
+                self.status[k] = "claimed"
+            return [
+                SimpleNamespace(
+                    object_key=k,
+                    claim_token=SimpleNamespace(object_key=k, owner=worker_id, owner_epoch=1, lease_generation=1),
+                )
+                for k in object_keys
+            ]
+
+        def mark_source_missing(self, service_id: str, object_key: str, **kwargs: object) -> None:
+            self.missing_calls.append(object_key)
+
+        def fail_sources_batch(self, service_id: str, object_keys, *, expected_owner_epoch, error, claim_tokens):
+            self.fail_calls.append((tuple(object_keys), error))
+            for k in object_keys:
+                self.status[k] = "discovered"
+
+    class _TwoLister:
+        def list_source_objects(self, service_id: str, domain: str, *, page_size: int, cursor: str | None):
+            return SourceObjectPage(
+                tuple(SourceObjectDescriptor(k, f"sha256:{k}", len(v), "v1") for k, v in payloads.items()),
+                "cursor-1",
+            )
+
+    class _Reader:
+        def read_source_object(self, service_id: str, domain: str, object_key: str) -> bytes:
+            return payloads[object_key]
+
+    class _LimitController:
+        def ingest_batch(self, **kwargs: object) -> Any:
+            raise bc_mod._BatchDecodedLimitExceeded("high-scale batch decoded size exceeds maximum 10")
+
+    monkeypatch.setattr(bc_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", 10)
+    control = _Control()
+    coordinator = HighScaleWorkerCoordinator(
+        lister=_TwoLister(),
+        reader=_Reader(),
+        controller=_LimitController(),  # type: ignore[arg-type]
+        ownership=control,
+        ledger=MagicMock(),
+        worker_id="worker-1",
+        control_plane=control,  # type: ignore[arg-type]
+        page_size=10,
+    )
+
+    with caplog.at_level("WARNING", logger=bc_mod.logger.name):
+        run = coordinator.run_page(service_id="svc", domain="request")
+
+    assert run.failed == 2
+    assert control.missing_calls == []
+    assert control.fail_calls == [
+        (("raw/request/a.log", "raw/request/b.log"), "high-scale batch decoded size exceeds maximum 10")
+    ]
+    warn = next(
+        r for r in caplog.records if "split batch or isolate oversized object" in r.msg
+    )
+    assert warn.levelname == "WARNING"
+    assert getattr(warn, "count") == 2
+    assert getattr(warn, "decoded_max_bytes") == 10
+
+
+@pytest.mark.no_postgres
 def test_worker_loop_and_reader_pool_set_process_context_instead_of_untagged() -> None:
     from backend.high_scale.worker import HighScaleWorkerLoop
     from backend.utils.telemetry import get_process_context
