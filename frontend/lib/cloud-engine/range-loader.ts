@@ -50,6 +50,10 @@ const MAX_RANGE_BYTES = MAX_REGISTERED_BYTES;
 const PREFETCH_CONCURRENCY = 6;
 // Projected ranges are mostly a few KiB, so their round trips, not bandwidth, bound a cold load.
 const RANGE_CONCURRENCY = 16;
+const SEVERE_FANOUT_FALLBACK_MAX_BYTES = 12 * 1024 * 1024;
+const SEVERE_FANOUT_MIN_RANGES = 12;
+const SEVERE_FANOUT_MIN_RATIO = 0.25;
+const EXTREME_RANGE_FANOUT_MIN_RATIO = 0.20;
 const MAX_SKIPPED_FILE_MEMO_ENTRIES = 2048;
 const source = browserSource("");
 const requestReads = new WeakMap<Request, DuckDBReadContext>();
@@ -610,21 +614,41 @@ export async function ensureCloudRange(
           && !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, rangeWindow)))
         || (projectedColumns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
         || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
+      const suppressedSevereFallback = new Set<string>();
+      let earlyAbortOnBudget = false;
       const shouldFallbackToWholeForFile = (
         file: typeof files[number],
         targetPlan: { ranges: readonly { start: number; end: number }[] },
         plannedBytes: number,
         fullPlan: ParquetProjection,
         cachedSavedBytes = 0,
-      ): boolean => {
-        if (shouldFallbackToWhole(targetPlan, file.size, plannedBytes)) return true;
-        if (fullPlan.rowGroups.length === 0) return false;
-        if (requiredAnyColumns && !fullPlan.presentColumns.some((col) => requiredAnyColumns.has(col))) return false;
-        if (wholeReadLimits.closedHourUpToBytes <= 0 || file.size > wholeReadLimits.closedHourUpToBytes) return false;
+      ): { fallback: boolean; severe: boolean } => {
+        if (shouldFallbackToWhole(targetPlan, file.size, plannedBytes)) return { fallback: true, severe: false };
+        if (fullPlan.rowGroups.length === 0) return { fallback: false, severe: false };
+        if (requiredAnyColumns && !fullPlan.presentColumns.some((col) => requiredAnyColumns.has(col))) {
+          return { fallback: false, severe: false };
+        }
+        if (wholeReadLimits.closedHourUpToBytes <= 0) return { fallback: false, severe: false };
         // Keep ranged Pass 2 reads when cached Pass 1 bytes already cover at least as much as the uncovered delta.
-        if (cachedSavedBytes > 0 && cachedSavedBytes >= plannedBytes) return false;
-        return targetPlan.ranges.length > MAX_PASS1_FALLBACK_RANGES
-          && readsWholeFirst(file, projectionNow, null);
+        if (cachedSavedBytes > 0 && cachedSavedBytes >= plannedBytes) return { fallback: false, severe: false };
+        const rangeCount = targetPlan.ranges.length;
+        if (file.size <= wholeReadLimits.closedHourUpToBytes) {
+          return {
+            fallback: rangeCount > MAX_PASS1_FALLBACK_RANGES && readsWholeFirst(file, projectionNow, null),
+            severe: false,
+          };
+        }
+        if (
+          earlyAbortOnBudget
+          || suppressedSevereFallback.has(file.scopedKey)
+          || file.size > SEVERE_FANOUT_FALLBACK_MAX_BYTES
+          || file.size > byteLimit
+        ) {
+          return { fallback: false, severe: false };
+        }
+        const severe = (rangeCount >= SEVERE_FANOUT_MIN_RANGES && plannedBytes >= file.size * SEVERE_FANOUT_MIN_RATIO)
+          || (rangeCount >= MAX_PASS1_FALLBACK_RANGES && plannedBytes >= file.size * EXTREME_RANGE_FANOUT_MIN_RATIO);
+        return { fallback: severe, severe };
       };
       const planWholeFallback = (file: typeof files[number], plan: ParquetProjection) => {
         const plannedRangeBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
@@ -632,14 +656,21 @@ export async function ensureCloudRange(
         const useCached = Boolean(cachedPlan && cachedPlan.savedBytes > 0);
         const targetRanges = useCached ? cachedPlan!.ranges : plan.ranges;
         const targetBytes = useCached ? cachedPlan!.bytes : plannedRangeBytes;
-        const fallback = targetRanges.length > 0 && shouldFallbackToWholeForFile(
-          file,
-          { ranges: targetRanges },
-          targetBytes,
-          plan,
-          useCached ? cachedPlan!.savedBytes : 0,
-        );
-        return { fallback, wireBytes: fallback ? file.size : targetBytes };
+        const decision = targetRanges.length > 0
+          ? shouldFallbackToWholeForFile(
+              file,
+              { ranges: targetRanges },
+              targetBytes,
+              plan,
+              useCached ? cachedPlan!.savedBytes : 0,
+            )
+          : { fallback: false, severe: false };
+        return {
+          fallback: decision.fallback,
+          severe: decision.severe,
+          wireBytes: decision.fallback ? file.size : targetBytes,
+          rangeWireBytes: targetBytes,
+        };
       };
       if (projectedColumns) {
         loading.update({ stage: "files" });
@@ -676,7 +707,7 @@ export async function ensureCloudRange(
           !requiredAnyColumns &&
           totalUnknownListedBytes > byteLimit * EXTREME_OVER_BUDGET_FACTOR;
         const initialProbeBatch = isExtremeOverBudget ? SMALL_EARLY_PROBE_BATCH : EARLY_PROBE_BATCH;
-        const earlyAbortOnBudget =
+        earlyAbortOnBudget =
           projection?.maxBytes !== undefined && !requiredAnyColumns && unknown.length > initialProbeBatch;
         // When `earlyAbortOnBudget` is set, read footers first on larger files so over-budget scans
         // abort before downloading whole compacts. Small files <= `anyUpToBytes` are still admitted
@@ -1047,7 +1078,23 @@ export async function ensureCloudRange(
             packFileChunks(activeFiles, (file) => Math.max(projectedBytesOf(file as typeof activeFiles[number]), wireBytesOf(file as typeof activeFiles[number])), fileLimit, byteLimit, listFrom, listTo),
           );
         }
-        const wireNeeded = activeFiles.reduce((total, file) => total + wireBytesOf(file), 0);
+        let wireNeeded = activeFiles.reduce((total, file) => total + wireBytesOf(file), 0);
+        if (wireNeeded > byteLimit) {
+          const severeCandidates = activeFiles
+            .map((file) => {
+              const plan = plans.get(file.scopedKey);
+              if (!plan || wholes.get(file.scopedKey)) return null;
+              const info = planWholeFallback(file, plan);
+              return info.severe ? { scopedKey: file.scopedKey, savings: info.wireBytes - info.rangeWireBytes } : null;
+            })
+            .filter((item): item is { scopedKey: string; savings: number } => item !== null && item.savings > 0)
+            .sort((a, b) => b.savings - a.savings);
+          for (const candidate of severeCandidates) {
+            suppressedSevereFallback.add(candidate.scopedKey);
+            wireNeeded -= candidate.savings;
+            if (wireNeeded <= byteLimit) break;
+          }
+        }
         if (wireNeeded > byteLimit) {
           throw overBudget(
             { unit: "bytes", needed: wireNeeded, limit: byteLimit },

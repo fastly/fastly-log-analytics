@@ -118,8 +118,19 @@ describe("Cloud deterministic bounded-scan & file/range work gates", () => {
       size: wholeReadLimits.closedHourUpToBytes + 1024,
     };
 
+    const compactAt12MiB = {
+      ...compactAtCap,
+      size: 12 * 1024 * 1024,
+    };
+    const compactOver12MiB = {
+      ...compactAtCap,
+      size: 12 * 1024 * 1024 + 1024,
+    };
+
     expect(prefersWholeForWideProjection(compactOverCap, 16, overlappedWindow)).toBe(false);
-    expect(prefersWholeForWideProjection(compactOverCap, 25, overlappedWindow)).toBe(false);
+    expect(prefersWholeForWideProjection(compactOverCap, 25, overlappedWindow)).toBe(true);
+    expect(prefersWholeForWideProjection(compactAt12MiB, 25, overlappedWindow)).toBe(true);
+    expect(prefersWholeForWideProjection(compactOver12MiB, 25, overlappedWindow)).toBe(false);
     expect(prefersWholeForWideProjection(compactAtCap, 16, overlappedWindow)).toBe(false);
     expect(prefersWholeForWideProjection(compactAtCap, 25, overlappedWindow)).toBe(true);
     expect(prefersWholeForWideProjection(compactAtCap, 25, narrowWindow)).toBe(false);
