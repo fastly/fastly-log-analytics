@@ -615,3 +615,176 @@ def test_real_postgres_batch_manifests_round_trip_conflicts_and_tx_count(
     stored = control.get_batch_manifests([b.batch_id for b in batches])
     assert len(stored) == 9
     assert all(m.status is PublicationStatus.VISIBLE and m.source_keys == sorted_keys for m in stored.values())
+
+
+def test_real_postgres_fail_sources_batch_backoff_deferred_and_completion_reset(
+    control: PostgresControlPlane,
+) -> None:
+    from backend.high_scale.ingest_controller import HighScaleWorkerCoordinator
+
+    service_id, owner_epoch = _initialize(control)
+    # Verify catalog-guarded migration adds failure_count and retry_after if dropped.
+    with control.transaction() as conn:
+        conn.execute(
+            "ALTER TABLE high_scale_source_objects DROP COLUMN IF EXISTS failure_count, DROP COLUMN IF EXISTS retry_after"
+        )
+    control.create_schema()
+
+    transient = _discover_claim(control, service_id, owner_epoch, "raw/request/transient.log")
+    deferred = _discover_claim(control, service_id, owner_epoch, "raw/request/deferred.log")
+    legacy_old = _discover_claim(control, service_id, owner_epoch, "raw/request/legacy-old.log")
+    legacy_recent = _discover_claim(control, service_id, owner_epoch, "raw/request/legacy-recent.log")
+
+    # 1. Transient errors increment failure_count and apply exponential backoff (30s, 60s, 120s, capped at 3600s).
+    expected_delays = [30.0, 60.0, 120.0]
+    for step, expected_delay in enumerate(expected_delays, start=1):
+        rec = control.source(service_id, transient.object_key)
+        if rec.status == "discovered":
+            rec = control.claim_sources_batch(
+                service_id, [transient.object_key], "w1", expected_owner_epoch=owner_epoch
+            )[0]
+        with control.transaction(read_only=True) as conn:
+            before_ts = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        control.fail_sources_batch(
+            service_id,
+            [transient.object_key],
+            expected_owner_epoch=owner_epoch,
+            error="transient clickhouse timeout",
+            claim_tokens=[rec.claim_token],
+        )
+        after = control.source(service_id, transient.object_key)
+        assert after.failure_count == step
+        assert after.retry_after is not None
+        delta_s = (after.retry_after - before_ts).total_seconds()
+        assert expected_delay - 2.0 <= delta_s <= expected_delay + 5.0
+
+    # Cap at 3600s even at high failure_count.
+    with control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_source_objects SET failure_count=20 WHERE service_id=%s AND object_key=%s",
+            (service_id, transient.object_key),
+        )
+    rec = control.claim_sources_batch(service_id, [transient.object_key], "w1", expected_owner_epoch=owner_epoch)[0]
+    with control.transaction(read_only=True) as conn:
+        before_ts = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+    control.fail_sources_batch(
+        service_id,
+        [transient.object_key],
+        expected_owner_epoch=owner_epoch,
+        error="still failing",
+        claim_tokens=[rec.claim_token],
+    )
+    capped = control.source(service_id, transient.object_key)
+    assert capped.failure_count == 21
+    assert capped.retry_after is not None
+    assert 3595.0 <= (capped.retry_after - before_ts).total_seconds() <= 3605.0
+
+    # 2. deferred: does not increment failure_count and uses a short non-exponential delay (~2s).
+    for _ in range(3):
+        rec = control.source(service_id, deferred.object_key)
+        if rec.status == "discovered":
+            rec = control.claim_sources_batch(
+                service_id, [deferred.object_key], "w1", expected_owner_epoch=owner_epoch
+            )[0]
+        with control.transaction(read_only=True) as conn:
+            before_ts = conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        control.fail_sources_batch(
+            service_id,
+            [deferred.object_key],
+            expected_owner_epoch=owner_epoch,
+            error="deferred: high-scale batch decoded byte budget reached",
+            claim_tokens=[rec.claim_token],
+        )
+        after = control.source(service_id, deferred.object_key)
+        assert after.failure_count == 0
+        assert after.retry_after is not None
+        delta_s = (after.retry_after - before_ts).total_seconds()
+        assert 0.0 <= delta_s <= 10.0
+
+    # 3. _queued_discovered_descriptors honors retry_after and keeps legacy retry_after IS NULL 30s fallback.
+    with control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_source_objects SET status='discovered', owner=NULL, lease_until=NULL, "
+            "last_error='legacy err', retry_after=NULL, updated_at=clock_timestamp() - interval '60 seconds' "
+            "WHERE service_id=%s AND object_key=%s",
+            (service_id, legacy_old.object_key),
+        )
+        conn.execute(
+            "UPDATE high_scale_source_objects SET status='discovered', owner=NULL, lease_until=NULL, "
+            "last_error='legacy err', retry_after=NULL, updated_at=clock_timestamp() "
+            "WHERE service_id=%s AND object_key=%s",
+            (service_id, legacy_recent.object_key),
+        )
+    coord = HighScaleWorkerCoordinator(
+        lister=object(),  # type: ignore[arg-type]
+        reader=object(),  # type: ignore[arg-type]
+        controller=object(),  # type: ignore[arg-type]
+        ownership=control,
+        ledger=control,
+        worker_id="w1",
+        control_plane=control,
+        page_size=20,
+    )
+    queued_keys = {d.object_key for d in coord._queued_discovered_descriptors(service_id, "request")}
+    assert queued_keys == {legacy_old.object_key}
+
+    # Moving retry_after into the past unlocks the row across all workers.
+    with control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_source_objects SET retry_after=clock_timestamp() - interval '1 second' "
+            "WHERE service_id=%s AND object_key=%s",
+            (service_id, deferred.object_key),
+        )
+    queued_keys = {d.object_key for d in coord._queued_discovered_descriptors(service_id, "request")}
+    assert queued_keys == {legacy_old.object_key, deferred.object_key}
+
+    # 4. Completion transitions reset failure_count=0 and retry_after=NULL.
+    rec_appended = control.claim_sources_batch(
+        service_id, [transient.object_key], "w1", expected_owner_epoch=owner_epoch
+    )[0]
+    control.mark_sources_appended_batch(
+        service_id,
+        [transient.object_key],
+        expected_owner_epoch=owner_epoch,
+        claim_tokens=[rec_appended.claim_token],
+    )
+    cleared_appended = control.source(service_id, transient.object_key)
+    assert cleared_appended.failure_count == 0
+    assert cleared_appended.retry_after is None
+
+    # Also verify attach_archive_manifest_to_sources resets failure_count and retry_after.
+    manifest = _committed_manifest(control, service_id, owner_epoch)
+    with control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_source_objects SET failure_count=4, retry_after=clock_timestamp() + interval '5 minutes' "
+            "WHERE service_id=%s AND object_key=%s",
+            (service_id, transient.object_key),
+        )
+    control.attach_archive_manifest_to_sources(
+        service_id,
+        [transient.object_key],
+        manifest_id=manifest.manifest_id,
+        expected_owner_epoch=owner_epoch,
+    )
+    cleared_attached = control.source(service_id, transient.object_key)
+    assert cleared_attached.failure_count == 0
+    assert cleared_attached.retry_after is None
+
+    # And verify acknowledge_sources_batch resets failure_count and retry_after.
+    rec_ack = control.claim_sources_batch(service_id, [deferred.object_key], "w1", expected_owner_epoch=owner_epoch)[0]
+    with control.transaction() as conn:
+        conn.execute(
+            "UPDATE high_scale_source_objects SET failure_count=3, retry_after=clock_timestamp() + interval '5 minutes' "
+            "WHERE service_id=%s AND object_key=%s",
+            (service_id, deferred.object_key),
+        )
+    control.acknowledge_sources_batch(
+        service_id,
+        [deferred.object_key],
+        manifest_id=manifest.manifest_id,
+        expected_owner_epoch=owner_epoch,
+        claim_tokens=[rec_ack.claim_token],
+    )
+    cleared_ack = control.source(service_id, deferred.object_key)
+    assert cleared_ack.failure_count == 0
+    assert cleared_ack.retry_after is None

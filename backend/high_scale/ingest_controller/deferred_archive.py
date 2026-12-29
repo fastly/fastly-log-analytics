@@ -46,12 +46,15 @@ from backend.high_scale.query_service import DecodeResult, decode_source_object
 logger = logging.getLogger("backend.high_scale.ingest_controller")
 
 
+HIGH_SCALE_BATCH_DECODED_HARD_MAX_BYTES = 1024 * 1024 * 1024
+
+
 def _resolve_batch_decoded_max_bytes() -> int:
     try:
         raw = int(os.environ.get("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", 64 * 1024 * 1024))
     except ValueError:
         raw = 64 * 1024 * 1024
-    return max(1, min(raw, MAX_DECOMPRESSED_OBJECT_BYTES))
+    return max(1, min(raw, HIGH_SCALE_BATCH_DECODED_HARD_MAX_BYTES))
 
 
 HIGH_SCALE_PAGE_MAX_BYTES = 64 * 1024 * 1024

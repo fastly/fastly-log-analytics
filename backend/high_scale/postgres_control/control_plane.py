@@ -35,6 +35,9 @@ from backend.high_scale.ingest_controller import (
 )
 
 logger = logging.getLogger("backend.high_scale.postgres_control")
+_SOURCE_RETRY_BASE_SECONDS = 30.0
+_SOURCE_RETRY_MAX_SECONDS = 3600.0
+_DEFERRED_SOURCE_RETRY_DELAY_SECONDS = 2.0
 
 # Bucket labels match the legacy ``ingested_files`` log-activity shape the usage page joins with Fastly stats.
 # About 130 flushes on a ~35-node service: the average settles within ~1% of a 4x larger sample.
@@ -186,6 +189,8 @@ CREATE TABLE IF NOT EXISTS high_scale_source_objects (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
     decoded_bytes BIGINT CHECK (decoded_bytes >= 0),
     log_lines BIGINT CHECK (log_lines >= 0),
+    failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0),
+    retry_after TIMESTAMPTZ,
     UNIQUE (service_id, object_key)
 );
 -- A NULL log_lines marks an hour stored as decoded rows, which is counted again. accepted_rows repeats log_lines
@@ -226,6 +231,18 @@ BEGIN
         WHERE attrelid = 'high_scale_source_objects'::regclass AND attname = 'log_lines' AND NOT attisdropped
     ) THEN
         ALTER TABLE high_scale_source_objects ADD COLUMN IF NOT EXISTS log_lines BIGINT CHECK (log_lines >= 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'high_scale_source_objects'::regclass AND attname = 'failure_count' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE high_scale_source_objects ADD COLUMN IF NOT EXISTS failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0);
+    END IF;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_attribute
+        WHERE attrelid = 'high_scale_source_objects'::regclass AND attname = 'retry_after' AND NOT attisdropped
+    ) THEN
+        ALTER TABLE high_scale_source_objects ADD COLUMN IF NOT EXISTS retry_after TIMESTAMPTZ;
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_attribute
@@ -719,6 +736,8 @@ class SourceObjectRecord:
     last_error: str | None = None
     discovered_at: datetime | None = None
     updated_at: datetime | None = None
+    failure_count: int = 0
+    retry_after: datetime | None = None
 
     @property
     def claim_token(self) -> SourceClaimToken:
@@ -3921,7 +3940,7 @@ class PostgresControlPlane:
             if object_keys:
                 connection.execute(
                     "UPDATE high_scale_source_objects SET status='acknowledged', archive_manifest_id=%s, "
-                    "lease_until=NULL, last_error=NULL, updated_at=clock_timestamp() "
+                    "lease_until=NULL, last_error=NULL, failure_count=0, retry_after=NULL, updated_at=clock_timestamp() "
                     "WHERE service_id=%s AND object_key = ANY(%s)",
                     (manifest_id, service_id, list(object_keys)),
                 )
@@ -3963,7 +3982,7 @@ class PostgresControlPlane:
             if object_keys:
                 connection.execute(
                     "UPDATE high_scale_source_objects SET status='appended', archive_manifest_id=NULL, "
-                    "owner=NULL, lease_until=NULL, last_error=NULL, updated_at=clock_timestamp() "
+                    "owner=NULL, lease_until=NULL, last_error=NULL, failure_count=0, retry_after=NULL, updated_at=clock_timestamp() "
                     "WHERE service_id=%s AND object_key = ANY(%s)",
                     (service_id, list(object_keys)),
                 )
@@ -4130,7 +4149,7 @@ class PostgresControlPlane:
                 connection.execute(
                     "UPDATE high_scale_source_objects "
                     "SET status='acknowledged', archive_manifest_id=%s, owner_epoch=%s, owner=NULL, lease_until=NULL, "
-                    "last_error=NULL, updated_at=clock_timestamp() "
+                    "last_error=NULL, failure_count=0, retry_after=NULL, updated_at=clock_timestamp() "
                     "WHERE service_id=%s AND object_key = ANY(%s) "
                     "AND status='appended' AND archive_manifest_id IS NULL AND owner=%s",
                     (manifest_id, expected_owner_epoch, service_id, list(object_keys), worker_id),
@@ -4139,7 +4158,7 @@ class PostgresControlPlane:
                 connection.execute(
                     "UPDATE high_scale_source_objects "
                     "SET status='acknowledged', archive_manifest_id=%s, owner_epoch=%s, owner=NULL, lease_until=NULL, "
-                    "last_error=NULL, updated_at=clock_timestamp() "
+                    "last_error=NULL, failure_count=0, retry_after=NULL, updated_at=clock_timestamp() "
                     "WHERE service_id=%s AND object_key = ANY(%s) "
                     "AND status='appended' AND archive_manifest_id IS NULL",
                     (manifest_id, expected_owner_epoch, service_id, list(object_keys)),
@@ -4167,12 +4186,38 @@ class PostgresControlPlane:
                 expected_owner_epoch=expected_owner_epoch,
             )
             if object_keys:
-                connection.execute(
-                    "UPDATE high_scale_source_objects SET status='discovered', owner=NULL, lease_until=NULL, "
-                    "last_error=%s, updated_at=clock_timestamp() "
-                    "WHERE service_id=%s AND object_key = ANY(%s) AND status='claimed' AND owner_epoch=%s",
-                    (error, service_id, list(object_keys), expected_owner_epoch),
-                )
+                if error.startswith("deferred:"):
+                    connection.execute(
+                        "UPDATE high_scale_source_objects SET status='discovered', owner=NULL, lease_until=NULL, "
+                        "last_error=%s, retry_after=clock_timestamp() + make_interval(secs => %s::double precision), "
+                        "updated_at=clock_timestamp() "
+                        "WHERE service_id=%s AND object_key = ANY(%s) AND status='claimed' AND owner_epoch=%s",
+                        (
+                            error,
+                            _DEFERRED_SOURCE_RETRY_DELAY_SECONDS,
+                            service_id,
+                            list(object_keys),
+                            expected_owner_epoch,
+                        ),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE high_scale_source_objects SET status='discovered', owner=NULL, lease_until=NULL, "
+                        "last_error=%s, failure_count=failure_count + 1, "
+                        "retry_after=clock_timestamp() + make_interval("
+                        "secs => LEAST(%s::double precision, "
+                        "%s::double precision * power(2.0::double precision, LEAST(failure_count, 10)::double precision))"
+                        "), updated_at=clock_timestamp() "
+                        "WHERE service_id=%s AND object_key = ANY(%s) AND status='claimed' AND owner_epoch=%s",
+                        (
+                            error,
+                            _SOURCE_RETRY_MAX_SECONDS,
+                            _SOURCE_RETRY_BASE_SECONDS,
+                            service_id,
+                            list(object_keys),
+                            expected_owner_epoch,
+                        ),
+                    )
 
     def bind_sources_to_archive_manifest(
         self,
@@ -4751,6 +4796,8 @@ def _source_from_row(row: Mapping[str, Any] | Any) -> SourceObjectRecord:
         _row_value(row, "last_error", 15),
         _parse_iso_or_dt(_row_value_optional(row, "discovered_at", 16)),
         _parse_iso_or_dt(_row_value_optional(row, "updated_at", 17)),
+        int(_row_value_optional(row, "failure_count", 20) or 0),
+        _parse_iso_or_dt(_row_value_optional(row, "retry_after", 21)),
     )
 
 

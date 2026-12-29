@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     )
 
 _worker_logger = logging.getLogger("backend.high_scale.worker")
+HIGH_SCALE_ARCHIVE_FLUSH_MAX_ITERATIONS = 8
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,7 @@ class HighScaleWorkerLoop:
         publication_retry_limit: int = 4,
         snapshot_interval_loader: Callable[[str], int] | None = None,
         archive_flush_check_interval_seconds: float = 30.0,
+        archive_flush_max_iterations: int = HIGH_SCALE_ARCHIVE_FLUSH_MAX_ITERATIONS,
         refresh_fn: Callable[
             [],
             tuple[
@@ -181,6 +183,8 @@ class HighScaleWorkerLoop:
             raise ValueError("worker interval must be non-negative")
         if publication_retry_interval_seconds < 0 or publication_retry_limit <= 0:
             raise ValueError("publication retry interval must be non-negative and its limit positive")
+        if archive_flush_max_iterations <= 0:
+            raise ValueError("archive flush max iterations must be positive")
         self._coordinator = coordinator
         self._coordinators = resolved_coordinators
         self._service_ids = resolved_service_ids
@@ -203,6 +207,7 @@ class HighScaleWorkerLoop:
         self._last_publication_retry: float | None = None
         self._snapshot_interval_loader = snapshot_interval_loader or self._default_snapshot_interval_minutes
         self._archive_flush_check_interval_seconds = max(0.0, float(archive_flush_check_interval_seconds))
+        self._archive_flush_max_iterations = int(archive_flush_max_iterations)
         self._last_archive_flush_check: float | None = None
         self._pages_per_tick = pages_per_tick
         self._service_weights = service_weights
@@ -308,25 +313,68 @@ class HighScaleWorkerLoop:
             and now - self._last_archive_flush_check < self._archive_flush_check_interval_seconds
         ):
             return
+        from backend.high_scale.ingest_controller.deferred_archive import (
+            HIGH_SCALE_PAGE_MAX_BYTES,
+            HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_BYTES,
+            HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_OBJECTS,
+        )
+
         self._last_archive_flush_check = now
+        max_objects = max(
+            1,
+            int(os.getenv("HIGH_SCALE_SNAPSHOT_MAX_OBJECTS", str(HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_OBJECTS))),
+        )
+        max_bytes = min(
+            HIGH_SCALE_PAGE_MAX_BYTES,
+            max(
+                1,
+                int(os.getenv("HIGH_SCALE_SNAPSHOT_MAX_BYTES", str(HIGH_SCALE_SNAPSHOT_DEFAULT_MAX_BYTES))),
+            ),
+        )
         for service_id, coordinator in self._coordinators:
             flush_fn = getattr(coordinator, "flush_archive_snapshot", None)
             if flush_fn is None:
                 continue
             interval_mins = self._snapshot_interval_loader(service_id)
+            source_store = (
+                self._control_plane
+                if getattr(self._control_plane, "unarchived_appended_summary", None) is not None
+                else getattr(coordinator, "_control", None) or getattr(coordinator, "_ledger", None)
+            )
+            summary_fn = getattr(source_store, "unarchived_appended_summary", None)
             for domain in self._domains:
-                try:
-                    with process_context_scope(f"worker:archive_flush:{domain}"):
-                        flush_fn(
-                            service_id=service_id,
-                            domain=domain,
-                            snapshot_interval_minutes=interval_mins,
+                for iteration in range(self._archive_flush_max_iterations):
+                    if self._stop_event.is_set():
+                        return
+                    try:
+                        with process_context_scope(f"worker:archive_flush:{domain}"):
+                            result = flush_fn(
+                                service_id=service_id,
+                                domain=domain,
+                                snapshot_interval_minutes=interval_mins,
+                            )
+                    except Exception:
+                        _worker_logger.exception(
+                            "high-scale archive snapshot flush failed",
+                            extra={"service_id": service_id, "domain": domain},
                         )
-                except Exception:
-                    _worker_logger.exception(
-                        "high-scale archive snapshot flush failed",
-                        extra={"service_id": service_id, "domain": domain},
-                    )
+                        break
+                    sources_flushed = int(getattr(result, "sources_flushed", 0) or 0)
+                    if sources_flushed <= 0 or iteration + 1 >= self._archive_flush_max_iterations:
+                        break
+                    if not callable(summary_fn):
+                        break
+                    try:
+                        count, total_bytes, _oldest_at = summary_fn(service_id, domain)
+                    except Exception:
+                        _worker_logger.debug(
+                            "high-scale archive backlog check failed",
+                            extra={"service_id": service_id, "domain": domain},
+                            exc_info=True,
+                        )
+                        break
+                    if count < max_objects and total_bytes < max_bytes:
+                        break
 
     def _run_publication_retries(self) -> None:
         now = time.monotonic()
@@ -488,6 +536,10 @@ class HighScaleWorkerLoop:
                 "SELECT 1 FROM unnest(%s::text[], %s::text[]) AS p(service_id, domain) CROSS JOIN LATERAL ("
                 "SELECT 1 FROM high_scale_source_objects s WHERE s.service_id=p.service_id AND s.domain=p.domain "
                 "AND s.status='discovered' AND s.lease_until IS NULL "
+                "AND ("
+                "(s.retry_after IS NOT NULL AND s.retry_after <= clock_timestamp()) "
+                "OR (s.retry_after IS NULL AND (s.last_error IS NULL OR s.updated_at <= clock_timestamp() - interval '30 seconds'))"
+                ") "
                 "ORDER BY s.discovered_at, s.object_key LIMIT 1) queued LIMIT 1",
                 ([service_id for service_id, _ in pairs], [domain for _, domain in pairs]),
             ).fetchone()

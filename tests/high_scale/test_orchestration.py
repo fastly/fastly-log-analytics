@@ -6858,3 +6858,189 @@ def test_console_view_merges_promoted_cf_columns_without_exposing_or_unmasking()
             assert row["ip"] == (REDACTED if masked else "192.0.2.1")
             desc = json.loads(str(db.query(f"DESCRIBE TABLE {view_name}", "JSON")))["data"]
             assert not any(col["name"].startswith("_cf_") for col in desc)
+
+
+@pytest.mark.no_postgres
+def test_batch_decoded_max_bytes_decoupled_from_single_object_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.ingest_controller import deferred_archive as da_mod
+
+    assert da_mod.MAX_DECOMPRESSED_OBJECT_BYTES == 128 * 1024 * 1024
+    assert da_mod.HIGH_SCALE_BATCH_DECODED_HARD_MAX_BYTES == 1024 * 1024 * 1024
+
+    monkeypatch.delenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", raising=False)
+    assert da_mod._resolve_batch_decoded_max_bytes() == 64 * 1024 * 1024
+
+    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", str(512 * 1024 * 1024))
+    assert da_mod._resolve_batch_decoded_max_bytes() == 512 * 1024 * 1024
+
+    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", str(4 * 1024 * 1024 * 1024))
+    assert da_mod._resolve_batch_decoded_max_bytes() == 1024 * 1024 * 1024
+
+    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", "not-an-int")
+    assert da_mod._resolve_batch_decoded_max_bytes() == 64 * 1024 * 1024
+
+
+@pytest.mark.no_postgres
+def test_rolling_decoded_ratio_sizes_chunks_and_bounds_extremes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+
+    ctrl = HighScaleIngestController(
+        ownership=MagicMock(),
+        ledger=MagicMock(),
+        archive=MagicMock(),
+        serving=MagicMock(),
+        worker_id="w1",
+    )
+    assert ctrl.estimated_decoded_ratio("svc-r", "request") == bc_mod.HIGH_SCALE_DEFAULT_DECODED_RATIO
+    ctrl._record_decoded_ratio("svc-r", "request", 0, 1000)
+    ctrl._record_decoded_ratio("svc-r", "request", 1000, 0)
+    assert ctrl.estimated_decoded_ratio("svc-r", "request") == bc_mod.HIGH_SCALE_DEFAULT_DECODED_RATIO
+
+    # Observe high compression ratio (32:1); first observation seeds directly, subsequent ones smooth via EMA.
+    ctrl._record_decoded_ratio("svc-r", "request", 1000, 32_000)
+    assert ctrl.estimated_decoded_ratio("svc-r", "request") == pytest.approx(32.0)
+    ctrl._record_decoded_ratio("svc-r", "request", 1000, 16_000)
+    assert ctrl.estimated_decoded_ratio("svc-r", "request") == pytest.approx(32.0 * 0.7 + 16.0 * 0.3)
+    for _ in range(30):
+        ctrl._record_decoded_ratio("svc-r", "request", 1000, 10_000_000)
+    assert ctrl.estimated_decoded_ratio("svc-r", "request") <= 100.0
+    for _ in range(30):
+        ctrl._record_decoded_ratio("svc-low", "request", 1000, 100)
+    assert ctrl.estimated_decoded_ratio("svc-low", "request") >= 1.0
+
+    # High ratio shrinks compressed batch size below HIGH_SCALE_MAX_BATCH_BYTES to avoid immediate deferral.
+    monkeypatch.setenv("HIGH_SCALE_MAX_BATCH_BYTES", str(6 * 1024 * 1024))
+    monkeypatch.setenv("HIGH_SCALE_MAX_BATCH_OBJECTS", "50")
+    monkeypatch.setattr(bc_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", 64 * 1024 * 1024)
+    ctrl._decoded_ratios[("svc-r", "request")] = 32.0  # 64 MiB / 32 = 2 MiB compressed budget.
+    coord = HighScaleWorkerCoordinator(
+        lister=MagicMock(),
+        reader=MagicMock(),
+        controller=ctrl,
+        ownership=MagicMock(),
+        ledger=MagicMock(),
+        worker_id="w1",
+        page_size=100,
+    )
+    items = [SourceObjectDescriptor(f"k-{i}", f"c-{i}", 1024 * 1024, "v1") for i in range(5)]
+    chunks = coord._chunk_active_sources(items, service_id="svc-r", domain="request")
+    assert [len(c) for c in chunks] == [2, 2, 1]
+
+    # Single object larger than effective compressed cap still gets its own 1-object chunk.
+    big = [SourceObjectDescriptor("k-big", "c-big", 5 * 1024 * 1024, "v1")]
+    assert [len(c) for c in coord._chunk_active_sources(big, service_id="svc-r", domain="request")] == [1]
+
+
+@pytest.mark.no_postgres
+def test_native_request_batch_decouples_budget_and_enforces_single_object_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale.archive import ClickHousePublication
+    from backend.high_scale.ingest_controller import HighScaleIngestController
+    from backend.high_scale.ingest_controller import batch_coordinator as bc_mod
+
+    seen_budgets: list[int] = []
+
+    class _FakePrepared:
+        def __init__(self, sources_meta):
+            self.deferred_from_index = None
+            self.sources = [
+                SimpleNamespace(
+                    error=None,
+                    accepted_rows=1,
+                    quarantined_rows=0,
+                    decoded_bytes=size,
+                    log_lines=1,
+                    waf_req_ids=(),
+                )
+                for _key, _ver, size in sources_meta
+            ]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_prepare(native_sources, *, service_id, transform_version, max_batch_decoded_bytes):
+        seen_budgets.append(max_batch_decoded_bytes)
+        return _FakePrepared([(k, v, 200 * 1024 * 1024 if k == "oversized" else 1024) for k, v, _ in native_sources])
+
+    serving = MagicMock(spec=ClickHousePublication)
+    serving.supports_request_facts_v2_dual_write.return_value = False
+    serving.request_facts_max_chunk_bytes.return_value = 1024 * 1024
+    control = MagicMock()
+    control.owner.return_value = SimpleNamespace(current_owner="high_scale", owner_epoch=1)
+    ctrl = HighScaleIngestController(
+        control_plane=control,
+        archive=MagicMock(),
+        serving=serving,
+        worker_id="w1",
+        defer_archive_flush=True,
+    )
+    monkeypatch.setattr(bc_mod, "HIGH_SCALE_BATCH_DECODED_MAX_BYTES", 512 * 1024 * 1024)
+    monkeypatch.setattr(bc_mod, "prepare_request_batch", _fake_prepare)
+    monkeypatch.setattr(ctrl, "_finalize_native_request_batch", lambda **kw: None)
+
+    d_single = SourceObjectDescriptor("single", "c1", 100, "v1")
+    ctrl._try_ingest_request_native(
+        service_id="svc",
+        domain="request",
+        sources_payloads=[(d_single, b"x" * 100)],
+        owner_epoch=1,
+        use_batch_counts=False,
+        tokens_by_key={},
+        next_cursor=None,
+        partition_id="default",
+        observed=datetime(2026, 12, 29, 0, 0, tzinfo=UTC),
+        max_dead_letter_ratio=0.05,
+        released=set(),
+        make_claim_fence=lambda _keys: None,
+    )
+    # Single source remains clamped to MAX_DECOMPRESSED_OBJECT_BYTES (128 MiB).
+    assert seen_budgets == [128 * 1024 * 1024]
+
+    # If every source exceeds MAX_DECOMPRESSED_OBJECT_BYTES, ValueError is raised.
+    d_big = SourceObjectDescriptor("oversized", "c3", 100, "v1")
+    with pytest.raises(ValueError, match="Decompressed payload exceeds maximum allowed size"):
+        ctrl._try_ingest_request_native(
+            service_id="svc",
+            domain="request",
+            sources_payloads=[(d_big, b"y" * 100)],
+            owner_epoch=1,
+            use_batch_counts=False,
+            tokens_by_key={},
+            next_cursor=None,
+            partition_id="default",
+            observed=datetime(2026, 12, 29, 0, 0, tzinfo=UTC),
+            max_dead_letter_ratio=0.05,
+            released=set(),
+            make_claim_fence=lambda _keys: None,
+        )
+
+    # Multi-source passes decoupled 512 MiB budget and isolates the >128 MiB object while keeping the healthy one.
+    d_good = SourceObjectDescriptor("good", "c2", 100, "v1")
+    released: set[str] = set()
+    res = ctrl._try_ingest_request_native(
+        service_id="svc",
+        domain="request",
+        sources_payloads=[(d_good, b"x" * 100), (d_big, b"y" * 100)],
+        owner_epoch=1,
+        use_batch_counts=True,
+        tokens_by_key={},
+        next_cursor=None,
+        partition_id="default",
+        observed=datetime(2026, 12, 29, 0, 0, tzinfo=UTC),
+        max_dead_letter_ratio=0.05,
+        released=released,
+        make_claim_fence=lambda _keys: None,
+    )
+    assert res is None
+    assert seen_budgets == [128 * 1024 * 1024, 128 * 1024 * 1024, 512 * 1024 * 1024]
+    assert released == {"oversized"}
+    control.fail_sources_batch.assert_called_once()
+    assert control.fail_sources_batch.call_args.args[1] == ("oversized",)
+    assert "Decompressed payload exceeds maximum allowed size" in control.fail_sources_batch.call_args.kwargs["error"]
+    # Ratio updated from the healthy single and multi-source observations (both 1024 / 100 = 10.24).
+    assert ctrl.estimated_decoded_ratio("svc", "request") == pytest.approx(10.24)
