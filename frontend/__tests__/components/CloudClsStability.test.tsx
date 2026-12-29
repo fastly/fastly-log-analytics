@@ -11,7 +11,9 @@ import { getApiBase, queryKeys } from '@/lib/api'
 import { setCloudModeRuntime } from '@/lib/cloud-engine/mode'
 import { useServiceStore, useTimezoneStore } from '@/stores/filterStore'
 import { SessionsClient } from '@/app/sessions/_sections/SessionsClient'
+import SessionsLoading from '@/app/sessions/loading'
 import { ScoringControls, SessionsTable } from '@/app/sessions/_sections/SessionsTable'
+import { ReportShell } from '@/components/ReportLayout'
 import PerformanceClient from '@/app/performance/_sections/PerformanceClient'
 import OriginClient from '@/app/origin/_sections/OriginClient'
 import AssetsClient from '@/app/assets-shield/_sections/AssetsClient'
@@ -174,6 +176,80 @@ describe('Cloud CLS stability across report routes', () => {
     )
     const headerRow = screen.getByTestId('sessions-table-container').querySelector('thead tr')
     expect(headerRow?.className).toContain('invisible')
+  })
+
+  it('reserves /sessions optional columns during initial load when expectedColumns are known and matches data afterwards', () => {
+    const baseProps = {
+      activeServiceId: 'svc-1',
+      labelBySid: new Map(),
+      idBySid: new Map(),
+      onFlagged: () => {},
+      onRowClick: () => {},
+    }
+    const { rerender } = render(
+      <SessionsTable
+        {...baseProps}
+        data={undefined}
+        isLoadingInitial={true}
+        isFetching={true}
+        expectedColumns={{ hasRtt: true, hasJa4: true, hasEdge: true, hasEdgeSid: true }}
+      />,
+    )
+    const container = screen.getByTestId('sessions-table-container')
+    const headerRow = container.querySelector('thead tr')
+    expect(headerRow?.className).toContain('invisible')
+    const loadingHeaders = Array.from(container.querySelectorAll('thead th')).map((th) => th.textContent?.trim())
+    expect(loadingHeaders).toEqual(expect.arrayContaining(['Med. RTT', 'JA4', 'Edge / Shield', 'Flag']))
+
+    rerender(
+      <SessionsTable
+        {...baseProps}
+        data={{
+          _is_cached: false,
+          asn_names: {},
+          sessions: [],
+          total: 0,
+          page: 1,
+          limit: 100,
+          has_rtt: false,
+          has_ja4: true,
+          has_edge: false,
+          has_edge_sid: false,
+          has_cmcd: false,
+        }}
+        isLoadingInitial={false}
+        isFetching={false}
+        expectedColumns={{ hasRtt: true, hasJa4: true, hasEdge: true, hasEdgeSid: true }}
+      />,
+    )
+    const loadedHeaders = Array.from(container.querySelectorAll('thead th')).map((th) => th.textContent?.trim())
+    expect(loadedHeaders).toContain('JA4')
+    expect(loadedHeaders).not.toContain('Med. RTT')
+    expect(loadedHeaders).not.toContain('Edge / Shield')
+    expect(loadedHeaders).not.toContain('Flag')
+  })
+
+  it('renders session-shaped skeleton matching controls, table, and pagination slots during loading', () => {
+    const { unmount } = render(<SessionsLoading hideHeader />)
+    const skeleton = screen.getByTestId('sessions-skeleton')
+    expect(skeleton.innerHTML).toContain('min-h-[58px]')
+    expect(skeleton.innerHTML).toContain('min-h-[min(774px,calc(100dvh-26px))]')
+    expect(skeleton.innerHTML).toContain('min-h-[46px]')
+    unmount()
+
+    renderWithQuery(
+      <ReportShell
+        title="User Sessions"
+        isReadyOverride={false}
+        requireService={false}
+        loadingFallback={<SessionsLoading hideHeader />}
+      >
+        <div>Loaded</div>
+      </ReportShell>,
+      { queryClient: seededCloudClient(), withNuqs: true },
+    )
+    expect(screen.getByTestId('sessions-skeleton')).toBeInTheDocument()
+    expect(screen.queryByTestId('skeleton')).toBeNull()
   })
 
   it('reserves /performance waterfall note line and caps ranking cards to min-h-[560px]', async () => {

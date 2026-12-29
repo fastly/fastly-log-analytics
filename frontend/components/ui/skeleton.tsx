@@ -73,6 +73,38 @@ export function DashboardSkeleton({ title, description, showIcon, children }: Pa
   )
 }
 
+export function SessionsSkeleton({ title, description }: PageSkeletonHeaderProps = {}) {
+  return (
+    <div className="space-y-6">
+      {title ? <SkeletonHeader title={title} description={description} /> : null}
+      <div data-testid="sessions-skeleton" className="space-y-4">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 p-3 border rounded-lg bg-muted/30 min-h-[58px]">
+          <Skeleton className="h-5 w-28" />
+          <Skeleton className="h-8 w-24" />
+          <Skeleton className="h-8 w-24" />
+          <Skeleton className="h-8 w-24 ml-auto" />
+        </div>
+        <div className="flex flex-col border rounded-lg min-h-[min(774px,calc(100dvh-26px))] [contain-intrinsic-size:500px]">
+          <div className="flex items-center justify-between min-h-[45px] px-4 py-2 border-b bg-muted/20">
+            <Skeleton className="h-4 w-20" />
+            <Skeleton className="h-7 w-7 rounded-md" />
+          </div>
+          <div className="py-4 px-4">
+            <Skeleton className="h-8 w-64" />
+          </div>
+          <div className="mx-4 mb-4 flex-1 border rounded-md overflow-hidden min-h-[min(600px,calc(100dvh-200px))] max-h-[min(600px,calc(100dvh-200px))]">
+            <Skeleton className="h-10 w-full rounded-none" />
+            <div className="divide-y">
+              <SkeletonGrid count={11} height="3rem" className="rounded-none" />
+            </div>
+          </div>
+        </div>
+        <div className="min-h-[46px]" />
+      </div>
+    </div>
+  )
+}
+
 export function TableSkeleton({ rows = 12, title, description }: PageSkeletonHeaderProps & { rows?: number } = {}) {
   return (
     <div className="space-y-4">

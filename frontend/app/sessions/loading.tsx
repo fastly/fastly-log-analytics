@@ -1,4 +1,4 @@
-import { TableSkeleton } from '@/components/ui/skeleton'
+import { SessionsSkeleton } from '@/components/ui/skeleton'
 
 interface LoadingProps {
   hideHeader?: boolean
@@ -6,10 +6,10 @@ interface LoadingProps {
 
 export default function Loading({ hideHeader = false }: LoadingProps) {
   if (hideHeader) {
-    return <TableSkeleton rows={12} />
+    return <SessionsSkeleton />
   }
   return (
-    <TableSkeleton
+    <SessionsSkeleton
       title="User Sessions"
       description="Track IP addresses and JA4 fingerprints generating high request volumes or errors."
     />

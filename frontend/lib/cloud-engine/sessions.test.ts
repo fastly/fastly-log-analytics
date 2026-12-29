@@ -515,4 +515,67 @@ describe("cloud-engine sessions & session scoring module", () => {
       await engine.reset();
     }
   });
+
+  it("computes exact median_rtt_ms in Pass 2 streamRange fallback across chunks without LIST()", async () => {
+    const engine = new DuckDBAnalyticalEngine();
+    try {
+      await engine.executeSql(`INSERT INTO requests (scoped_key, ts_ms, "timestamp", ip, ja4, url, ua, tcp_rtt, status) VALUES
+        ('s1', ${Date.parse("2026-11-21T01:00:00Z")}, '2026-11-21T01:00:00Z'::TIMESTAMPTZ, '192.0.2.7', 'j7', '/a', 'Agent/1', 10000, 200),
+        ('s1', ${Date.parse("2026-11-21T01:01:00Z")}, '2026-11-21T01:01:00Z'::TIMESTAMPTZ, '192.0.2.7', 'j7', '/a', 'Agent/1', 10000, 200),
+        ('s1', ${Date.parse("2026-11-21T01:40:00Z")}, '2026-11-21T01:40:00Z'::TIMESTAMPTZ, '192.0.2.7', 'j7', '/b', 'Agent/1', 20000, 200),
+        ('s1', ${Date.parse("2026-11-21T01:50:00Z")}, '2026-11-21T01:50:00Z'::TIMESTAMPTZ, '192.0.2.7', 'j7', '/c', 'Agent/1', 80000, 200)`);
+      const chunkSqls: string[] = [];
+      const res = await handleSessionsList(
+        {
+          start_time: "2026-11-21T00:00:00Z",
+          end_time: "2026-11-22T00:00:00Z",
+          limit: 25,
+          sort_by: "session_start",
+          sort_dir: "desc",
+        },
+        {
+          availableColumns: new Set(["timestamp", "ts_ms", "ip", "ja4", "url", "ua", "tcp_rtt", "status"]),
+          loadedFromMs: 0,
+          runSql: async () => [
+            {
+              ip: "192.0.2.7",
+              ja4: "j7",
+              session_start: "2026-11-21T01:00:00Z",
+              session_end: "2026-11-21T01:50:00Z",
+              req_count: 4,
+              reqs_4xx: 0,
+              reqs_5xx: 0,
+              streaming_reqs: 0,
+            },
+          ],
+          loadRange: async () => {
+            throw new CloudBudgetError("budget", { unit: "files", needed: 300, limit: 256 });
+          },
+          streamRange: async (_from, _to, _cols, onChunk) => {
+            await onChunk({
+              presentColumns: async () => new Set(["timestamp", "ts_ms", "ip", "ja4", "url", "ua", "tcp_rtt"]),
+              runSql: async (sql) => {
+                chunkSqls.push(sql);
+                return engine.executeSql(sql.replace("FROM requests", "FROM (SELECT * FROM requests WHERE timestamp < '2026-11-21T01:30:00Z'::TIMESTAMPTZ) AS requests"));
+              },
+            });
+            await onChunk({
+              presentColumns: async () => new Set(["timestamp", "ts_ms", "ip", "ja4", "url", "ua", "tcp_rtt"]),
+              runSql: async (sql) => {
+                chunkSqls.push(sql);
+                return engine.executeSql(sql.replace("FROM requests", "FROM (SELECT * FROM requests WHERE timestamp >= '2026-11-21T01:30:00Z'::TIMESTAMPTZ) AS requests"));
+              },
+            });
+          },
+        },
+      );
+      expect(chunkSqls.some((sql) => /\bLIST\s*\(/i.test(sql))).toBe(false);
+      expect(res.status).toBe(200);
+      if ("sessions" in res.body) {
+        expect(res.body.sessions[0]).toMatchObject({ ip: "192.0.2.7", ua: "Agent/1", unique_urls: 3, median_rtt_ms: 15 });
+      }
+    } finally {
+      await engine.reset();
+    }
+  });
 });

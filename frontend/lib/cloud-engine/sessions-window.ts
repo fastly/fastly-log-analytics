@@ -17,9 +17,9 @@ const ENRICH_MERGE_GAP_MS = SESSIONS_FIRST_SLICE_MS;
 const MAX_ENRICH_LOADS = 8;
 
 /** Request columns only page rows need. */
-export const SESSIONS_PAGE_ONLY_COLUMNS = ["ua", "url"] as const;
+export const SESSIONS_PAGE_ONLY_COLUMNS = ["ua", "url", "tcp_rtt"] as const;
 /** Request columns pass 2 reads, besides filtered fields. */
-export const SESSIONS_ENRICH_COLUMNS = ["timestamp", "ts_ms", "ip", "ja4", "ua", "url"] as const;
+export const SESSIONS_ENRICH_COLUMNS = ["timestamp", "ts_ms", "ip", "ja4", "ua", "url", "tcp_rtt"] as const;
 
 /** A loaded slice of request files, released once its reads are done. */
 export interface SessionsRead {
@@ -108,6 +108,7 @@ function buildSessionsEnrichBase(options: {
   filterSql: string;
   ua: boolean;
   urls: boolean;
+  rtt?: boolean;
 }): string {
   const tableName = requireSafeIdent(options.tableName ?? "requests", "tableName");
   const text = (value: string | null) => value == null ? "CAST(NULL AS VARCHAR)" : `CAST(${duckSqlString(value)} AS VARCHAR)`;
@@ -120,7 +121,7 @@ function buildSessionsEnrichBase(options: {
       SELECT * FROM (VALUES ${values.join(", ")}) AS v(i, ip, ja4, s, e)
     ),
     page_rows AS (
-      SELECT ${options.msSql} AS t, "ip", ${options.hasJa4 ? `"ja4"` : `NULL AS "ja4"`}${options.ua ? `, "ua"` : ""}${options.urls ? `, "url"` : ""}
+      SELECT ${options.msSql} AS t, "ip", ${options.hasJa4 ? `"ja4"` : `NULL AS "ja4"`}${options.ua ? `, "ua"` : ""}${options.urls ? `, "url"` : ""}${options.rtt ? `, "tcp_rtt"` : ""}
       FROM ${tableName}
       WHERE "ip" IS NOT NULL AND "ip" != ''
         AND ${options.msSql} >= ${Math.trunc(fromMs)}
@@ -137,10 +138,12 @@ export function buildSessionsEnrichSql(options: {
   filterSql: string;
   ua: boolean;
   urls: boolean;
+  rtt?: boolean;
 }): string {
   const stats = [
     options.ua ? `MIN(r."ua") AS ua` : null,
     options.urls ? `COUNT(DISTINCT r."url") AS unique_urls` : null,
+    options.rtt ? `MEDIAN(r."tcp_rtt") / 1000.0 AS median_rtt_ms` : null,
   ].filter(Boolean);
   return `
     ${buildSessionsEnrichBase(options)}
@@ -169,5 +172,25 @@ export function buildSessionsEnrichUrlHashesSql(options: {
     JOIN page_rows r ON r."ip" = p.ip AND r."ja4" IS NOT DISTINCT FROM p.ja4 AND r.t BETWEEN p.s AND p.e
     WHERE r."url" IS NOT NULL
     GROUP BY p.i, h
+  `;
+}
+
+/**
+ * Chunked Pass 2 exact RTT histogram without materializing an Arrow LIST vector.
+ */
+export function buildSessionsEnrichRttCountsSql(options: {
+  tableName?: string;
+  keys: readonly SessionsPageKey[];
+  hasJa4: boolean;
+  msSql: string;
+  filterSql: string;
+}): string {
+  return `
+    ${buildSessionsEnrichBase({ ...options, ua: false, urls: false, rtt: true })}
+    SELECT p.i, r."tcp_rtt" AS rtt, COUNT(*)::BIGINT AS c
+    FROM page_keys p
+    JOIN page_rows r ON r."ip" = p.ip AND r."ja4" IS NOT DISTINCT FROM p.ja4 AND r.t BETWEEN p.s AND p.e
+    WHERE r."tcp_rtt" IS NOT NULL
+    GROUP BY p.i, r."tcp_rtt"
   `;
 }

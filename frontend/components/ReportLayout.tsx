@@ -91,6 +91,7 @@ interface ReportShellProps {
   hideHeader?: boolean
   className?: string
   queryError?: { message: string; onRetry?: () => void } | null
+  loadingFallback?: React.ReactNode
 }
 
 export function ReportShell({
@@ -103,7 +104,8 @@ export function ReportShell({
   requireService = true,
   hideHeader = false,
   className,
-  queryError
+  queryError,
+  loadingFallback,
 }: ReportShellProps) {
   const activeServiceId = useEffectiveServiceId()
   const isDataReady = useIsDataReady()
@@ -149,7 +151,7 @@ export function ReportShell({
       ) : null}
 
       {!isReady ? (
-        <DashboardSkeleton />
+        loadingFallback ?? <DashboardSkeleton />
       ) : (
         children
       )}
@@ -297,6 +299,7 @@ interface ReportLayoutProps {
   hideHeader?: boolean
   /** Set false when the child page owns the ?metric= URL query param directly via nuqs (e.g. /origin). */
   syncMetricFromUrl?: boolean
+  loadingFallback?: React.ReactNode
   children: (props: ReportLayoutRenderProps) => React.ReactNode
 }
 
@@ -310,6 +313,7 @@ export function ReportLayout({
   serviceId,
   hideHeader = false,
   syncMetricFromUrl = true,
+  loadingFallback,
   children
 }: ReportLayoutProps) {
   const { startTime, endTime } = useTimeRange()
@@ -349,6 +353,7 @@ export function ReportLayout({
       icon={icon}
       headerActions={headerActions}
       hideHeader={hideHeader}
+      loadingFallback={loadingFallback}
     >
       {children({
         config,

@@ -7,15 +7,17 @@ import { parseAsBoolean, parseAsInteger, useQueryState } from 'nuqs'
 import { ChevronLeft, ChevronRight, Users } from 'lucide-react'
 
 import { client, extractApiError, unwrapClient, queryKeys } from '@/lib/api'
+import { activeLogFieldIds } from '@/lib/apiLogFields'
 import { formatCount, resolveRangeWire } from '@/lib/utils'
 import { measureCloudQuery } from '@/lib/cloud-engine/readiness'
-import { useIsDataReady, useServiceSwitchReset } from '@/hooks/useBootstrap'
+import { useBootstrapCacheSelector, useIsDataReady, useServiceSwitchReset } from '@/hooks/useBootstrap'
 import { useReportRangeAnchor } from '@/hooks/useDashboardCards'
 import { useReportCancelQueries } from '@/hooks/useReportPageState'
 import { useScoringLabels } from '@/components/SessionScoring/scoringHooks'
 import { useServiceStore } from '@/stores/filterStore'
 import { ReportLayout } from '@/components/ReportLayout'
 import { Button } from '@/components/ui/button'
+import { SessionsSkeleton } from '@/components/ui/skeleton'
 import {
   ScoringControls,
   SessionsTable,
@@ -129,6 +131,21 @@ function SessionsBody({
     void qc.cancelQueries({ queryKey: queryKeys.scoringLabels(prev) })
   })
 
+  const activeFieldIds = useBootstrapCacheSelector(
+    (bootstrap) => activeLogFieldIds(bootstrap as BootstrapResponse | undefined, activeServiceId),
+    undefined,
+  )
+  const expectedColumns = React.useMemo(() => {
+    if (!Array.isArray(activeFieldIds)) return undefined
+    const fields = new Set(activeFieldIds)
+    return {
+      hasRtt: fields.has('tcp_rtt') || fields.has('client_rtt_us'),
+      hasJa4: fields.has('ja4'),
+      hasEdge: fields.has('edge'),
+      hasEdgeSid: fields.has('edge_sid'),
+    }
+  }, [activeFieldIds])
+
   if (rangeExceedsSevenDays) {
     return (
       <div className="rounded-md border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
@@ -153,6 +170,7 @@ function SessionsBody({
 
       <SessionsTable
         data={data} activeServiceId={activeServiceId} isLoadingInitial={isLoadingInitial} isFetching={isFetching}
+        expectedColumns={expectedColumns}
         error={isError ? extractApiError(error) : null} onRetry={() => { void refetch() }}
         labelBySid={labelBySid} idBySid={idBySid} onFlagged={onFlagged} onRowClick={setSelectedSession}
       />
@@ -221,6 +239,7 @@ export function SessionsClient({ hideHeader = false }: SessionsClientProps) {
       description="Track IP addresses and JA4 fingerprints generating high request volumes or errors."
       icon={Users}
       hideHeader={hideHeader}
+      loadingFallback={<SessionsSkeleton />}
     >
       {({ startTime, endTime, activeServiceId, filterPayload }) => (
         <SessionsBody startTime={startTime} endTime={endTime} activeServiceId={activeServiceId} filterPayload={filterPayload} />
