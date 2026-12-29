@@ -16,6 +16,7 @@ import { useFilterStore } from '@/stores/filterStore'
 import type { FiltersPayload, PlotlyTrace } from '@/types/api'
 import { CHART_COLORS, formatCountMaybe, formatDate, formatDuration, resolveRangeWire } from '@/lib/utils'
 import { analyticsReportQueryKey } from '@/lib/report-query-key'
+import { isCloudMode } from '@/lib/cloud-engine/mode'
 import { measureCloudQuery } from '@/lib/cloud-engine/readiness'
 import { AnalyticsCard, type AnalyticsCardError, useInViewOnce } from '@/components/AnalyticsCard'
 import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
@@ -40,6 +41,7 @@ export {
 } from './StreamingConstants'
 
 const CMCD_CANCEL_KEYS: ReadonlyArray<readonly unknown[]> = [queryKeys.cmcdAll()]
+const DEFAULT_APPROX_NOTE = 'Throughput percentiles use approximate quantiles.'
 const ROLLUP_APPROX_DETAIL =
   'Session counts (Total Sessions, Peak Viewers, Top Content, Streaming Formats, Rebuffer by Country, Rebuffer by ASN), rebuffer rates (rebuffer_rate, rebuffer_session_pct), buffer percentiles (p10/p50/p95), and country median throughput are estimated from HLL sketches and rollup histograms.'
 const DEFAULT_ROLLUP_APPROX_NOTE = `Throughput percentiles are reconstructed from rollup histograms. ${ROLLUP_APPROX_DETAIL}`
@@ -282,17 +284,20 @@ function StreamingBody({
     )
   }
 
+  const cloudMode = isCloudMode()
   const showInitialApprox = !data && !cmcdQuery.isError
   const isApprox = showInitialApprox || data?._approx === true
   const isRollupApprox =
     data?._approx === true && Boolean(data?._approx_note?.includes('rollup histograms'))
-  const showRollupApproxBadges = showInitialApprox || isRollupApprox
+  const showRollupApproxBadges = cloudMode ? showInitialApprox || isRollupApprox : isRollupApprox
   const approxNote = showInitialApprox
-    ? DEFAULT_ROLLUP_APPROX_NOTE
+    ? cloudMode
+      ? DEFAULT_ROLLUP_APPROX_NOTE
+      : DEFAULT_APPROX_NOTE
     : data?._approx === true
       ? isRollupApprox
         ? `${data?._approx_note} ${ROLLUP_APPROX_DETAIL}`
-        : (data?._approx_note || 'Throughput percentiles use approximate quantiles.')
+        : (data?._approx_note || DEFAULT_APPROX_NOTE)
       : null
   const approxPrefix = isRollupApprox ? '≈' : ''
 
@@ -340,7 +345,7 @@ function StreamingBody({
           Inspect Streaming Sessions
         </Link>
       </div>
-      <div className="min-h-8">
+      <div className={cloudMode ? 'min-h-12' : 'min-h-4'}>
         {(showInitialApprox || (hasStreamingData && isApprox)) && approxNote && (
           <p className="text-xs text-muted-foreground leading-4" role="note">
             {approxNote}

@@ -915,16 +915,59 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
-  test('renders non-skeleton Streaming toolbar heading and static rollup disclosure while query is pending', () => {
+  test('renders concise High-Scale disclosure and reserves 1-line slot without rollup badges while query is pending and after load', async () => {
+    setCloudModeRuntime(false)
+    let resolveQuery!: (value: unknown) => void
+    mockPost.mockReturnValue(new Promise((resolve) => { resolveQuery = resolve }) as never)
+    renderWithQuery(<StreamingClient />, { queryClient })
+    const heading = screen.getByRole('heading', { name: 'Streaming Quality Overview' })
+    expect(heading).toBeInTheDocument()
+    const toolbar = heading.closest('div.space-y-2')!
+    expect(toolbar.querySelector('.min-h-4')).not.toBeNull()
+    expect(screen.getByRole('note')).toHaveTextContent('Throughput percentiles use approximate quantiles.')
+    expect(screen.queryByText(/HLL sketches and rollup histograms/i)).not.toBeInTheDocument()
+    expect(within(toolbar as HTMLElement).getByText('Approximate')).toBeInTheDocument()
+    const cardHeader = (title: string) => screen.getByText(title).closest('.flex.items-center.justify-between.gap-4') as HTMLElement
+    expect(within(cardHeader('Measured Throughput')).getByText('Approximate')).toBeInTheDocument()
+    expect(within(cardHeader('Active Viewers')).queryByText('Approximate')).not.toBeInTheDocument()
+    expect(within(cardHeader('Buffer Health')).queryByText('Approximate')).not.toBeInTheDocument()
+    expect(screen.queryByText(/≈/)).not.toBeInTheDocument()
+    expect(screen.getByText('Loading Active Viewers...')).toBeInTheDocument()
+
+    resolveQuery({
+      data: {
+        ...CMCD_FIXTURE,
+        _approx: true,
+        _approx_note: 'Throughput percentiles use approximate quantiles.',
+      },
+    })
+    expect(await screen.findByText('1,234')).toBeInTheDocument()
+    expect(toolbar.querySelector('.min-h-4')).not.toBeNull()
+    expect(screen.getByRole('note')).toHaveTextContent('Throughput percentiles use approximate quantiles.')
+    expect(within(toolbar as HTMLElement).getByText('Approximate')).toBeInTheDocument()
+    expect(within(cardHeader('Measured Throughput')).getByText('Approximate')).toBeInTheDocument()
+    expect(within(cardHeader('Active Viewers')).queryByText('Approximate')).not.toBeInTheDocument()
+    expect(within(cardHeader('Buffer Health')).queryByText('Approximate')).not.toBeInTheDocument()
+  })
+
+  test('renders full Cloud rollup disclosure and reserves 3-line slot with rollup badges while query is pending', () => {
+    setCloudModeRuntime(true)
     mockPost.mockReturnValue(new Promise(() => {}) as never)
     renderWithQuery(<StreamingClient />, { queryClient })
     const heading = screen.getByRole('heading', { name: 'Streaming Quality Overview' })
     expect(heading).toBeInTheDocument()
-    const toolbar = heading.closest('div.space-y-2')
-    expect(toolbar).not.toBeNull()
-    expect(toolbar!.querySelector('.min-h-8')).not.toBeNull()
-    expect(screen.getByRole('note')).toHaveTextContent(/HLL sketches and rollup histograms/i)
-    expect(screen.getAllByText('Approximate').length).toBeGreaterThan(0)
+    const toolbar = heading.closest('div.space-y-2')!
+    expect(toolbar.querySelector('.min-h-12')).not.toBeNull()
+    const note = screen.getByRole('note')
+    expect(note).toHaveTextContent(/Throughput percentiles are reconstructed from rollup histograms\./)
+    expect(note).toHaveTextContent(/HLL sketches and rollup histograms/i)
+    expect(note).toHaveTextContent(/rebuffer_session_pct/i)
+    expect(note).toHaveTextContent(/country median throughput/i)
+    const cardHeader = (title: string) => screen.getByText(title).closest('.flex.items-center.justify-between.gap-4') as HTMLElement
+    expect(within(toolbar as HTMLElement).getByText('Approximate')).toBeInTheDocument()
+    expect(within(cardHeader('Active Viewers')).getByText('Approximate')).toBeInTheDocument()
+    expect(within(cardHeader('Buffer Health')).getByText('Approximate')).toBeInTheDocument()
+    expect(within(cardHeader('Measured Throughput')).getByText('Approximate')).toBeInTheDocument()
     expect(screen.queryByText(/≈/)).not.toBeInTheDocument()
     expect(screen.getByText('Loading Active Viewers...')).toBeInTheDocument()
   })
@@ -1117,9 +1160,9 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
       },
     } as never)
     renderWithQuery(<StreamingClient />, { queryClient })
-    expect(await screen.findByText('Throughput percentiles use approximate quantiles.')).toBeInTheDocument()
+    expect(await screen.findByText('1,234')).toBeInTheDocument()
+    expect(screen.getByText('Throughput percentiles use approximate quantiles.')).toBeInTheDocument()
     expect(screen.queryByText(/HLL sketches and rollup histograms/i)).not.toBeInTheDocument()
-    expect(screen.getByText('1,234')).toBeInTheDocument()
   })
 
   describe('CostCalculator calc logic with RUM', () => {
