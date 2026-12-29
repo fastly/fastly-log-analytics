@@ -8280,3 +8280,237 @@ fn merge_deduplicates_sample_rows_even_under_sample_k() {
     assert_eq!(keys.len(), 2);
     assert_ne!(keys[0], keys[1]);
 }
+
+#[test]
+fn bundle_write_uses_zstd_level_minus_one_losslessly() {
+    use parquet::file::reader::ChunkReader;
+
+    let base = 1_800_000_000;
+    let w0 = rich_window(0);
+    let w1 = rich_window(300);
+    let h0 = merge(&[&w0, &w1], base, Unit::Hour).unwrap();
+    let h1 = merge(&[&rich_window(HOUR_S)], base + HOUR_S, Unit::Hour).unwrap();
+    let day_start = base - base.rem_euclid(DAY_S);
+    let day = merge(&[&h0, &h1], day_start, Unit::Day).unwrap();
+
+    for (label, fast_bytes) in [("hour", &h0), ("day", &day)] {
+        let pq = bytes::Bytes::copy_from_slice(fast_bytes);
+        let builder = ParquetRecordBatchReaderBuilder::try_new(pq.clone()).unwrap();
+        let meta = builder.metadata().clone();
+        let schema = builder.schema().clone();
+        let kv: Vec<KeyValue> = meta
+            .file_metadata()
+            .key_value_metadata()
+            .into_iter()
+            .flatten()
+            .filter(|kv| kv.key != "ARROW:schema")
+            .cloned()
+            .collect();
+
+        let mut fast_batches = Vec::new();
+        let mut level1 = convert::SummaryBatchWriter::try_new(schema.clone(), kv, false).unwrap();
+        for rg in 0..meta.num_row_groups() {
+            let rg_rows = meta.row_group(rg).num_rows() as usize;
+            let rg_batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(pq.clone())
+                .unwrap()
+                .with_row_groups(vec![rg])
+                .with_batch_size(rg_rows.max(1))
+                .build()
+                .unwrap()
+                .map(|b| b.unwrap())
+                .collect();
+            for b in &rg_batches {
+                level1.write_row_group(b).unwrap();
+                fast_batches.push(b.clone());
+            }
+        }
+        let level1_bytes = level1.finish().unwrap();
+
+        let level1_batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(level1_bytes.clone()))
+                .unwrap()
+                .build()
+                .unwrap()
+                .map(|b| b.unwrap())
+                .collect();
+        let fast_all: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(pq.clone())
+            .unwrap()
+            .build()
+            .unwrap()
+            .map(|b| b.unwrap())
+            .collect();
+        assert_eq!(fast_all.len(), level1_batches.len(), "{label}");
+        for (a, b) in fast_all.iter().zip(&level1_batches) {
+            assert_eq!(a.columns(), b.columns(), "{label}");
+        }
+        assert!(!fast_batches.is_empty(), "{label}");
+
+        let mut differs_from_one = false;
+        let mut frames = 0usize;
+        for group in meta.row_groups() {
+            for column in group.columns() {
+                let start = column
+                    .dictionary_page_offset()
+                    .unwrap_or(column.data_page_offset()) as u64;
+                let chunk = pq
+                    .get_bytes(start, column.compressed_size() as usize)
+                    .unwrap();
+                let mut at = 0;
+                while at + 4 <= chunk.len() {
+                    if chunk[at..at + 4] != [0x28, 0xb5, 0x2f, 0xfd] {
+                        at += 1;
+                        continue;
+                    }
+                    let len = zstd::zstd_safe::find_frame_compressed_size(&chunk[at..]).unwrap();
+                    let frame = &chunk[at..at + len];
+                    let raw = zstd::stream::decode_all(frame).unwrap();
+                    let one = zstd::bulk::compress(&raw, 1).unwrap();
+                    differs_from_one |= one != frame;
+                    frames += 1;
+                    at += len;
+                }
+            }
+        }
+        assert!(frames > 0, "{label}");
+        assert!(differs_from_one, "{label} frames matched level 1");
+    }
+}
+
+#[test]
+fn day_defer_hist_repack_keeps_cell_h_until_memory_pressure_and_matches_packed_output() {
+    let base = 1_800_000_000;
+    let h0 = merge(&[&rich_window(0)], base, Unit::Hour).unwrap();
+    let h1 = merge(&[&rich_window(HOUR_S)], base + HOUR_S, Unit::Hour).unwrap();
+    let day_start = base - base.rem_euclid(DAY_S);
+    let dims_idx = group_index("dims").unwrap();
+
+    let mut day = Acc::new(Unit::Day);
+    day.fold(h0.clone(), 1).unwrap();
+    day.prune();
+    let packed = day.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+
+    let mut deferred = Acc::decode_packed_partial(packed.clone(), Unit::Day).unwrap();
+    deferred.set_hist_repack_mode(true, false);
+    deferred.fold(h1.clone(), 1).unwrap();
+    deferred.prune();
+    assert!(deferred.groups[dims_idx]
+        .values()
+        .flat_map(|g| g.values.untimed().values())
+        .flatten()
+        .any(|cell| matches!(cell, Cell::H(_))));
+
+    let mut pressured = Acc::decode_packed_partial(packed, Unit::Day).unwrap();
+    pressured.set_hist_repack_mode(false, true);
+    pressured.fold(h1.clone(), 1).unwrap();
+    pressured.prune();
+    assert!(!pressured.groups[dims_idx]
+        .values()
+        .flat_map(|g| g.values.untimed().values())
+        .flatten()
+        .any(|cell| matches!(cell, Cell::H(_))));
+
+    deferred.set_hist_repack_mode(false, true);
+    deferred.prune();
+    assert!(!deferred.groups[dims_idx]
+        .values()
+        .flat_map(|g| g.values.untimed().values())
+        .flatten()
+        .any(|cell| matches!(cell, Cell::H(_))));
+
+    let expected = merge(&[&h0, &h1], day_start, Unit::Day).unwrap();
+    assert_eq!(
+        deferred.write(day_start, Some(Unit::Day), "day").unwrap(),
+        expected
+    );
+    assert_eq!(
+        pressured.write(day_start, Some(Unit::Day), "day").unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn resumed_partial_with_prior_work_seeds_fold_ms_from_decode() {
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 4));
+    let day_start = TreeHour::START - TreeHour::START.rem_euclid(DAY_S);
+    let day_folder = "processed/summary_bundles/day=1800000000/";
+    let names = names(&hour.sources[..2]);
+    let fp = partial_fp(&Acc::layout(), names);
+    let linear = format!("{day_folder}partial=c2-n2-h{fp:016x}.parquet");
+    let mut acc = Acc::fresh(Unit::Day);
+    for _ in 0..2 {
+        acc.fold(window(0, false), 1).unwrap();
+    }
+    let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+    let body = objects.pop().unwrap();
+    hour.rt.objects.borrow_mut().insert(linear.clone(), body);
+    // decode_ms=180 leaves vcpu_seen=180 (< DAY_VCPU_STOP_MS=350), while 180 + 180 >= 350.
+    hour.rt.read_ms.set(180);
+    hour.rt.remaining.set(32);
+    hour.rt.vcpu.set(0);
+    let service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let store = Store {
+        runtime: &hour.rt,
+        service: &service,
+        access_key: "ak".into(),
+        secret_key: "sk".into(),
+        started: std::time::Instant::now(),
+        vcpu_start: 0,
+    };
+    let mut ctx = Ctx {
+        store: &store,
+        cdn_key: "cdn",
+        reserve: hour.rt.reserve.get(),
+        windows: "processed/summary/request/".into(),
+        bundles: "processed/summary_bundles/".into(),
+        marker: "summary=",
+        now: 1_800_004_000,
+        present: HashMap::new(),
+        prefetched_lists: HashMap::new(),
+        report: BundleReport {
+            bytes_written: 1,
+            ..BundleReport::default()
+        },
+        catalog: crate::ingest::catalog::Head::default(),
+        catalog_day_cache: HashMap::new(),
+        publication: None,
+        referenced: None,
+        vcpu_seen: 0,
+        entry_vcpu_ms: 0,
+    };
+    let final_key = day_bundle_key("processed/summary_bundles/", day_start, &hour.sources);
+    let step = ctx
+        .build::<Acc>(
+            Job {
+                sources: hour.sources.clone(),
+                partials: vec![linear],
+                final_key: Some(&final_key),
+                folder: day_folder.into(),
+                start: day_start,
+                unit: Unit::Day,
+                coverage: None,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(ctx.report.stopped, Some("vcpu"));
+    assert!(
+        ctx.report
+            .stop_detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("day:resumed=2/4:done=2:decode_ms=180:")),
+        "unexpected stop_detail: {:?}",
+        ctx.report.stop_detail
+    );
+}

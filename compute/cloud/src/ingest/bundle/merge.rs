@@ -911,7 +911,7 @@ pub(super) fn merge_cell(into: &mut Cell, from: Cell, op: Op) {
             let Cell::PackedHist(bytes) = &*cell else {
                 return;
             };
-            if let Some(mut hist) = Hist::from_bytes(bytes) {
+            if let Some(mut hist) = Hist::from_bytes_for_merge(bytes) {
                 match &from {
                     Cell::PackedHist(other) => {
                         hist.merge_bytes(other);
@@ -1142,7 +1142,7 @@ impl<'a> Cols<'a> {
                         let Some(blob) = self.bin(*c, i) else {
                             continue;
                         };
-                        if let Some(mut hist) = Hist::from_bytes(bytes) {
+                        if let Some(mut hist) = Hist::from_bytes_for_merge(bytes) {
                             hist.merge_bytes_with(blob, &mut scratch.hist);
                             *cell = if repack_merged {
                                 hist.to_bytes()
@@ -1672,6 +1672,8 @@ pub(super) struct Acc {
     pub(super) sources: u64,
     /// Sources that prove they contain no requests, and therefore require no field coverage.
     pub(super) empty_sources: u64,
+    defer_hist_repack: bool,
+    hist_memory_pressure: bool,
 }
 
 impl Default for Acc {
@@ -1908,6 +1910,8 @@ impl Acc {
             },
             sources: 0,
             empty_sources: 0,
+            defer_hist_repack: false,
+            hist_memory_pressure: false,
         }
     }
 
@@ -2230,7 +2234,7 @@ impl Acc {
         bundle: &str,
         scratch: &mut MergeScratch,
     ) {
-        let repack_merged = self.step == HOUR_S * 1000;
+        let repack_merged = self.step == HOUR_S * 1000 && self.hist_memory_pressure;
         let f_str = cols.s(C::FieldName, i).unwrap_or_default();
         let v_str = cols.s(C::Value, i).unwrap_or_default();
         match bundle {
@@ -2508,6 +2512,49 @@ impl Acc {
                 }
             }
         }
+        if self.step == HOUR_S * 1000 && (!self.defer_hist_repack || self.hist_memory_pressure) {
+            self.repack_hists();
+        }
+    }
+
+    pub(super) fn repack_hists(&mut self) {
+        let mut scratch = Vec::new();
+        let pack_row = |cells: &mut [Cell], scratch: &mut Vec<u8>| {
+            for cell in cells {
+                if let Cell::H(h) = cell {
+                    scratch.clear();
+                    *cell = if h.encode_into(scratch) {
+                        Cell::PackedHist(scratch.as_slice().into())
+                    } else {
+                        Cell::Null
+                    };
+                }
+            }
+        };
+        for (cells, _, _) in self.overview.values_mut() {
+            pack_row(cells, &mut scratch);
+        }
+        for (group, fields) in GROUPS.iter().zip(&mut self.groups) {
+            if !group.cols.iter().any(|(_, op)| matches!(op, Merge)) {
+                continue;
+            }
+            for acc in fields.values_mut() {
+                match &mut acc.values {
+                    GroupRows::Untimed(map) => {
+                        for cells in map.values_mut() {
+                            pack_row(cells, &mut scratch);
+                        }
+                    }
+                    GroupRows::Timed(map) => {
+                        for rows in map.values_mut() {
+                            for cells in rows.values_mut() {
+                                pack_row(cells, &mut scratch);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// A final bundle of `unit` or a partial (`None`: the whole state, flags as folded).
@@ -2587,8 +2634,12 @@ impl Acc {
                 "1".to_string(),
             ));
         }
-        let mut writer =
-            crate::ingest::convert::SummaryBatchWriter::try_new(summary::schema(), kv, false)?;
+        let mut writer = crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
+            summary::schema(),
+            kv,
+            false,
+            -1,
+        )?;
         let mut out = Out::new();
         let mut layout_rg: Vec<&'static [&'static str]> = Vec::new();
         let flush_group = |out: &mut Out,
@@ -3133,6 +3184,7 @@ impl Acc {
 /// into the bundle starting at `start` (seconds). The stage folds sources in file-name order.
 pub fn merge(sources: &[&[u8]], start: i64, unit: Unit) -> Result<Vec<u8>, String> {
     let mut acc = Acc::new(unit);
+    acc.defer_hist_repack = true;
     for source in sources {
         acc.fold(source.to_vec(), 1)?;
         acc.prune();
@@ -3158,6 +3210,7 @@ pub(super) trait Fold: Sized {
         Err("partial_unreadable".into())
     }
     fn prune_state(&mut self);
+    fn set_hist_repack_mode(&mut self, _defer_repack: bool, _memory_pressure: bool) {}
     /// A raw partial, starting with [`PARTIAL_MAGIC`].
     fn encode(&self) -> Result<Vec<u8>, String>;
     fn decode(raw: &[u8], unit: Unit) -> Result<Self, String>;
@@ -3209,6 +3262,10 @@ impl Fold for Acc {
     }
     fn prune_state(&mut self) {
         self.prune()
+    }
+    fn set_hist_repack_mode(&mut self, defer_repack: bool, memory_pressure: bool) {
+        self.defer_hist_repack = defer_repack;
+        self.hist_memory_pressure = memory_pressure;
     }
     fn encode(&self) -> Result<Vec<u8>, String> {
         Ok(self.encode_partial())

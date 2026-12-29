@@ -51,6 +51,9 @@ pub struct BundleReport {
     pub stopped: Option<&'static str>,
     /// Compact diagnostic context recorded when `stopped` is set inside `build` or `day`.
     pub stop_detail: Option<String>,
+    pub unit: Option<&'static str>,
+    pub fold_ms: u64,
+    pub write_ms: u64,
     pub backend_calls: u32,
     pub cas_conflicts: u64,
     pub errors: Vec<String>,
@@ -821,6 +824,16 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 .is_some_and(|b| b >= FINAL_LINEAR_MEMORY_STOP_BYTES)
     }
 
+    fn memory_approaching(&self) -> bool {
+        let runtime = self.store.runtime;
+        runtime
+            .heap_mib()
+            .is_some_and(|m| m >= HEAP_STOP_MIB.saturating_sub(16))
+            || runtime.linear_memory_high_water_bytes().is_some_and(|b| {
+                b >= FINAL_LINEAR_MEMORY_STOP_BYTES.saturating_sub(16 * 1024 * 1024)
+            })
+    }
+
     fn list_all(
         &self,
         prefix: &str,
@@ -1238,6 +1251,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 }
                 fold_from = Some(self.vcpu());
                 let source = file_name(key);
+                self.report.unit = Some(unit.label());
+                if unit == Unit::Day {
+                    let pressure = self.memory_approaching();
+                    acc.set_hist_repack_mode(!pressure, pressure);
+                }
                 if level == 0 {
                     let Some(bytes) = self
                         .store
@@ -1250,15 +1268,28 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         self.report.more_pending = true;
                         return Ok(Step::Pending);
                     };
+                    let fold_started_raw = self.store.runtime.vcpu_ms();
                     acc.fold_source(bytes)
                         .map_err(|e| format!("{e}:{source}"))?;
+                    self.report.fold_ms += self
+                        .store
+                        .runtime
+                        .vcpu_ms()
+                        .saturating_sub(fold_started_raw);
                 } else {
                     let has_existing_work = folded_nodes > 0 || self.has_prior_work();
                     let Some(objects) = self.partial_objects(key, has_existing_work)? else {
                         self.report.more_pending = true;
                         return Ok(Step::Pending);
                     };
-                    if let Err(error) = objects.and_then(|objects| acc.absorb_packed(objects)) {
+                    let fold_started_raw = self.store.runtime.vcpu_ms();
+                    let absorbed = objects.and_then(|objects| acc.absorb_packed(objects));
+                    self.report.fold_ms += self
+                        .store
+                        .runtime
+                        .vcpu_ms()
+                        .saturating_sub(fold_started_raw);
+                    if let Err(error) = absorbed {
                         let vanished = error == "partial_vanished";
                         // A node that fails once may be a transient corrupt upload: delete it so
                         // the next pass rebuilds. Repeating on the same key means a deterministic
@@ -1318,7 +1349,17 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         return Ok(Step::Pending);
                     }
                 }
+                if unit == Unit::Day {
+                    let pressure = self.memory_approaching();
+                    acc.set_hist_repack_mode(!pressure, pressure);
+                }
+                let prune_started_raw = self.store.runtime.vcpu_ms();
                 acc.prune_state();
+                self.report.fold_ms += self
+                    .store
+                    .runtime
+                    .vcpu_ms()
+                    .saturating_sub(prune_started_raw);
                 folded_nodes += 1;
                 folded_count += c;
                 folded_rows = folded_rows.saturating_add(rows);
@@ -1342,7 +1383,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         *flag |= changed;
                     }
                 }
+                let write_started_raw = self.store.runtime.vcpu_ms();
                 let body = acc.finish(start_s, unit)?;
+                self.report.write_ms += self
+                    .store
+                    .runtime
+                    .vcpu_ms()
+                    .saturating_sub(write_started_raw);
                 self.report.bytes_written += body.len() as u64;
                 if let Some(mut coverage) = coverage {
                     let hash = compute_common::crypto::sha256_hex(&body);
@@ -1390,7 +1437,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     file_name(&key)
                 ));
             }
+            let write_started_raw = self.store.runtime.vcpu_ms();
             let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT)?;
+            self.report.write_ms += self
+                .store
+                .runtime
+                .vcpu_ms()
+                .saturating_sub(write_started_raw);
             if !self.room(objects.len() as u32) {
                 self.report.more_pending = true;
                 return Ok(Step::Pending);
@@ -1633,6 +1686,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let mut extra = 0;
         let mut resumed_key: Option<String> = None;
         let mut decode_ms = 0u64;
+        let mut decode_started_raw = 0u64;
         let mut partials = job.partials;
         let cache_partials = (open_from.is_some() || job.unit == Unit::Day)
             && self.catalog.version == crate::ingest::catalog::VERSION;
@@ -1650,6 +1704,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if !self.room(3 + seam(count)) {
                 return Ok(Step::Pending);
             }
+            let started_raw = self.store.runtime.vcpu_ms();
             let decode_started = self.vcpu();
             match self.read_partial::<A>(key, job.unit, prior_work)? {
                 Some(Ok((state, parts))) => {
@@ -1657,6 +1712,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     done = count;
                     extra = parts - 1;
                     resumed_key = Some(key.to_owned());
+                    decode_started_raw = started_raw;
                     decode_ms = self.vcpu().saturating_sub(decode_started);
                     self.report.sources += 1;
                     break;
@@ -1730,7 +1786,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             sources.len()
         };
         let max_sources = self.max_sources(open_from.is_some());
-        let mut fold_ms = 0;
+        let may_seed_from_decode = resumed > 0
+            && decode_ms > 0
+            && (prior_work
+                || decode_started_raw > self.entry_vcpu_ms
+                || job.final_key.is_none()
+                || (A::supports_tree_fold() && sources.len() >= job.unit.sub_bundle_min()));
+        let mut fold_ms = if may_seed_from_decode { decode_ms } else { 0 };
         let mut fold_from = None;
         while done < limit {
             if done - resumed >= max_sources || self.stop() {
@@ -1780,9 +1842,24 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     .push(format!("summary_vanished:{source}"));
                 break;
             };
+            self.report.unit = Some(job.unit.label());
+            if job.unit == Unit::Day {
+                let pressure = self.memory_approaching();
+                acc.set_hist_repack_mode(!pressure, pressure);
+            }
+            let fold_started_raw = self.store.runtime.vcpu_ms();
             acc.fold_source(bytes)
                 .map_err(|e| format!("{e}:{source}"))?;
+            if job.unit == Unit::Day {
+                let pressure = self.memory_approaching();
+                acc.set_hist_repack_mode(!pressure, pressure);
+            }
             acc.prune_state();
+            self.report.fold_ms += self
+                .store
+                .runtime
+                .vcpu_ms()
+                .saturating_sub(fold_started_raw);
             done += 1;
             self.report.sources += 1;
         }
@@ -1830,7 +1907,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         *flag |= changed;
                     }
                 }
+                self.report.unit = Some(job.unit.label());
+                let write_started_raw = self.store.runtime.vcpu_ms();
                 let body = acc.finish(job.start, job.unit)?;
+                self.report.write_ms += self
+                    .store
+                    .runtime
+                    .vcpu_ms()
+                    .saturating_sub(write_started_raw);
                 (Some(final_key.to_owned()), vec![body], true)
             }
             None if done > resumed => {
@@ -1848,6 +1932,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     && !open_defer
                     && !self.memory_stop()
                     && !self.final_memory_stop();
+                self.report.unit = Some(job.unit.label());
+                let write_started_raw = self.store.runtime.vcpu_ms();
                 let objects = if keep_for_open {
                     acc.as_ref()
                         .ok_or("bundle_acc_missing")?
@@ -1857,6 +1943,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         .ok_or("bundle_acc_missing")?
                         .encode_packed_owned(PARTIAL_PART_LIMIT)?
                 };
+                self.report.write_ms += self
+                    .store
+                    .runtime
+                    .vcpu_ms()
+                    .saturating_sub(write_started_raw);
                 if !self.room(objects.len() as u32) {
                     return Ok(Step::Pending);
                 }
@@ -2039,7 +2130,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 let open_key = open_bundle_key(&self.bundles, job.start, end_ms, &sources[..done]);
                 let mut acc = acc.take().ok_or("bundle_acc_missing")?;
                 let _ = self.join_hours(&mut acc, job.start, Unit::Hour, false, false)?;
+                self.report.unit = Some(Unit::Hour.label());
+                let write_started_raw = self.store.runtime.vcpu_ms();
                 let body = acc.finish(job.start, Unit::Hour)?;
+                self.report.write_ms += self
+                    .store
+                    .runtime
+                    .vcpu_ms()
+                    .saturating_sub(write_started_raw);
                 self.report.bytes_written += body.len() as u64;
                 if self.catalog.version == crate::ingest::catalog::VERSION {
                     let hash = compute_common::crypto::sha256_hex(&body);
@@ -3542,6 +3640,12 @@ pub struct WorkerBundleReport {
     pub stopped: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub fold_ms: u64,
+    #[serde(default)]
+    pub write_ms: u64,
     pub backend_calls: u32,
     #[serde(default)]
     pub cas_conflicts: u64,
@@ -3564,6 +3668,9 @@ impl From<BundleReport> for WorkerBundleReport {
             more_pending: r.more_pending,
             stopped: r.stopped.map(str::to_owned),
             stop_detail: r.stop_detail,
+            unit: r.unit.map(str::to_owned),
+            fold_ms: r.fold_ms,
+            write_ms: r.write_ms,
             backend_calls: r.backend_calls,
             cas_conflicts: r.cas_conflicts,
             errors: r.errors,
@@ -9292,16 +9399,30 @@ mod tests {
         assert!(report.more_pending);
 
         let worker_report = WorkerBundleReport::from(BundleReport {
+            unit: Some("day"),
+            fold_ms: 120,
+            write_ms: 45,
             cas_conflicts: 2,
             ..BundleReport::default()
         });
+        assert_eq!(worker_report.unit.as_deref(), Some("day"));
+        assert_eq!(worker_report.fold_ms, 120);
+        assert_eq!(worker_report.write_ms, 45);
         assert_eq!(worker_report.cas_conflicts, 2);
+        let roundtrip: WorkerBundleReport =
+            serde_json::from_value(serde_json::to_value(&worker_report).unwrap()).unwrap();
+        assert_eq!(roundtrip.unit.as_deref(), Some("day"));
+        assert_eq!(roundtrip.fold_ms, 120);
+        assert_eq!(roundtrip.write_ms, 45);
         let legacy: WorkerBundleReport = serde_json::from_value(serde_json::json!({
             "hours": 0, "days": 0, "partials": 0, "sources": 0,
             "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
             "more_pending": false, "backend_calls": 0,
         }))
         .unwrap();
+        assert_eq!(legacy.unit, None);
+        assert_eq!(legacy.fold_ms, 0);
+        assert_eq!(legacy.write_ms, 0);
         assert_eq!(legacy.cas_conflicts, 0);
     }
 

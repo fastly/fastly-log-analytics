@@ -2829,6 +2829,9 @@ fn bundle_stage<R: Runtime>(
                 dst.more_pending = src.more_pending;
                 dst.stopped = src.stopped.clone().or(dst.stopped.take());
                 dst.stop_detail = src.stop_detail.clone().or(dst.stop_detail.take());
+                dst.unit = src.unit.clone().or(dst.unit.take());
+                dst.fold_ms += src.fold_ms;
+                dst.write_ms += src.write_ms;
                 dst.backend_calls += src.backend_calls;
                 dst.cas_conflicts += src.cas_conflicts;
                 dst.errors.extend(src.errors.iter().cloned());
@@ -3026,6 +3029,9 @@ fn bundle_stage<R: Runtime>(
                 "cas_conflicts": combined.cas_conflicts,
                 "stopped": req_report.stopped,
                 "stop_detail": req_report.stop_detail,
+                "unit": req_report.unit,
+                "fold_ms": req_report.fold_ms,
+                "write_ms": req_report.write_ms,
                 "cmcd_first": cmcd_first,
                 "cmcd": cmcd_report.as_ref().map(|c| json!({
                     "hours": c.hours,
