@@ -18,7 +18,8 @@ import {
 } from "./manifest";
 import { projectedReader, wholeFileIdentity } from "./projected-read";
 import {
-  readSummaryColumns, readSummaryProjection, summaryFileIdentity, type SummaryProjectionSource, type SummarySpec,
+  parseInsSourceMeta, readSummaryColumns, readSummaryProjection, summaryFileIdentity,
+  type SummaryProjectionSource, type SummarySpec,
 } from "./summary-projection";
 import {
   CARD_FIELDS,
@@ -1002,6 +1003,14 @@ export async function decodeRollup(
   const minSampleProb = parseSummaryMinSampleProb(kvMetadata);
   const hasWeightsExactMeta =
     kvMetadata?.find((kv) => kv.key === "flp_summary_weights_exact")?.value === "1";
+  const insSourceFields = parseInsSourceMeta(metas[0]);
+  const readSpec =
+    spec &&
+    insSourceFields !== null &&
+    spec.groups.has("ins_source") &&
+    [...spec.groups].some((group) => group !== "dim_totals" && group !== "ins_source")
+      ? { ...spec, groups: new Set([...spec.groups].filter((group) => group !== "ins_source")) }
+      : spec;
   const sumNames = Object.values(SUM_COLUMNS);
   const read = (names: string[]) => (spec ? names.filter((name) => spec.columns.has(name)) : names);
   const textWanted = read([...new Set([
@@ -1031,7 +1040,7 @@ export async function decodeRollup(
   const binaryWanted = read([...Object.values(HIST_COLUMNS), ...Object.values(SKETCH_COLUMNS), "ip_sketch"]);
   const binarySet = binaryWanted.length ? new Set(binaryWanted) : undefined;
   const wanted = binaryWanted.length ? [...textWanted, ...binaryWanted] : textWanted;
-  const { rows, columns } = await readSummaryColumns(parts, wanted, true, spec, metas, binarySet);
+  const { rows, columns } = await readSummaryColumns(parts, wanted, true, readSpec, metas, binarySet);
   // A column the spec left out reads as NaN; one the file lacks (an older summary) as 0.
   const skipped = (name: string) => spec !== undefined && !spec.columns.has(name);
   const colNum = (name: string, i: number) => {
@@ -1155,6 +1164,13 @@ export async function decodeRollup(
   if (ottfbUsCol) (rollup.present ??= new Set()).add("sample/ottfb_us");
   const groups = spec?.groups;
   const allowedFields = spec?.fields;
+  if (insSourceFields !== null && (!groups || (groups.has("dim_totals") && groups.has("ins_source")))) {
+    const allowedIns = allowedFields?.get("ins_source");
+    for (const name of insSourceFields) {
+      if (allowedIns && !allowedIns.has(name)) continue;
+      rollup.present!.add(`ins_source/${name}`);
+    }
+  }
   const readAgg = (i: number) => {
     const agg = emptyAgg();
     for (let s = 0; s < skippedSumKeys.length; s++) agg[skippedSumKeys[s]] = NaN;
@@ -1186,6 +1202,7 @@ export async function decodeRollup(
     const name = String(field[i] ?? "");
     if (groups && (!groups.has(gStr)
       || g === "dim_totals" && !groups.has(String(value[i])))) continue;
+    if (g === "dim_totals" && value[i] === "ins_source" && insSourceFields !== null) continue;
     const fieldGroup = g === "dim_totals"
       ? String(value[i])
       : g === "field_totals"

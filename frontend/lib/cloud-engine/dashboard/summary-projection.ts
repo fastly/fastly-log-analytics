@@ -251,6 +251,30 @@ function planCachedRange(fileId: string, start: number, end: number): {
 }
 
 const LAYOUT_KEY = "flp_summary_layout";
+export const INS_SOURCE_META_KEY = "flp_ins_source";
+
+/**
+ * Exact `ins_source` coverage keys from the bundle writer's `flp_ins_source`
+ * footer metadata (`{"v":1,"f":[field…]}`). Returns null when absent or
+ * malformed so readers fall back to the `ins_source` row group.
+ */
+export function parseInsSourceMeta(
+  metadata: Pick<FileMetaData, "key_value_metadata">,
+): string[] | null {
+  const value = metadata.key_value_metadata?.find((entry) => entry.key === INS_SOURCE_META_KEY)?.value;
+  if (value === undefined) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const { v, f } = parsed as { v?: unknown; f?: unknown };
+  if (v !== 1 || !Array.isArray(f)) return null;
+  if (!f.every((field) => typeof field === "string" && field.length > 0)) return null;
+  return f as string[];
+}
 
 /**
  * The groups in each row group, from the bundle writer's `flp_summary_layout`
@@ -387,6 +411,9 @@ function planSummary(footer: ParquetFooter, spec: SummarySpec): Read {
   const { metadata, size } = footer;
   const layout = summaryLayout(metadata);
   const wanted = new Set([...spec.groups].filter((group) => group !== "dim_totals"));
+  if (wanted.size > 1 && parseInsSourceMeta(metadata) !== null) {
+    wanted.delete("ins_source");
+  }
   const rowGroups = metadata.row_groups.map((_, index) => index);
   const keep = layout ? rowGroups.filter((index) => intersects(layout[index], wanted)) : rowGroups;
   if (!keep.length) keep.push(0);
@@ -683,10 +710,12 @@ export async function readSummaryProjection(
     probeBytes: footerProbeBytes,
   });
   assertProjectionActive();
+  const insSourceMeta = parseInsSourceMeta(footer.metadata);
   if (spec.requiredGroups?.size) {
     const layout = summaryLayout(footer.metadata);
     if (layout !== null) {
       for (const group of spec.requiredGroups) {
+        if (group === "ins_source" && insSourceMeta !== null) continue;
         if (!layout.some((rg) => rg.has(group))) {
           return { parts: [], whole: false, cached: false, downloadedBytes: 0 };
         }
@@ -711,7 +740,7 @@ export async function readSummaryProjection(
     void writeDerivedFile(file.key, wholeDerivedId, full, "whole").catch(() => {});
     return { parts: [full], whole: true, cached: downloadedBytes === 0, downloadedBytes };
   }
-  if (file.etag) {
+  if (file.etag && spec.groups.has("ins_source") && insSourceMeta === null) {
     insSpan = isolatedInsSourceSpan(footer);
     if (insSpan) {
       insId = insSourceRangeIdentity(source, file, insSpan.start, insSpan.end);

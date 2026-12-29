@@ -1462,3 +1462,72 @@ describe("R26 summary projection optimizations", () => {
     expect(await probeFor(dayKey)).toBe(LARGE_FOOTER_PROBE_BYTES);
   });
 });
+
+describe("R28 flp_ins_source footer metadata", () => {
+  const buildBundle = (insMeta?: string) => {
+    const groups = ["overview", "ins_source", "middle_gap", "filtered_net", "asset_urls"];
+    const kvMetadata = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+      ...(insMeta !== undefined ? [{ key: "flp_ins_source", value: insMeta }] : []),
+    ];
+    return parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata,
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", "!sampling:unsampled_v2", "", "status:country", ""] },
+        { name: "value", type: "STRING", data: ["", "ins_source", "", "US", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(10), BigInt(0), BigInt(99), BigInt(7), BigInt(1)] },
+        { name: "payload", type: "STRING", data: ["o".repeat(8 * 1024), "", "m".repeat(1200 * 1024), "n".repeat(120 * 1024), "a".repeat(400 * 1024)] },
+      ],
+    });
+  };
+
+  const spec = defineSummarySpec({
+    groups: ["filtered_net", "ins_source", "dim_totals"],
+    columns: ["requests", "payload"],
+    only: { requests: ["filtered_net"], payload: ["filtered_net"] },
+  });
+
+  it("skips the ins_source row-group range read and derived cache when flp_ins_source is valid", async () => {
+    const bundle = buildBundle(JSON.stringify({ v: 1, f: ["!sampling:unsampled_v2", "country"] }));
+    const file: ManifestFile = { ...manifestFile(bundle), size: bundle.byteLength, etag: '"r28-valid"' };
+    const source = fakeSource(bundle);
+    const read = await readSummaryProjection(source, file, spec);
+    expect(read.whole).toBe(false);
+    const data = dataRanges(source.net, bundle);
+    expect(data).toHaveLength(1);
+    const insRg = spans(bundle, 1);
+    for (const range of data) expect(overlaps(range, insRg)).toBe(false);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect([...source.derived.values()].some((entry) => entry.meta === "ins-source-v1")).toBe(false);
+    expect(metaOf(read.parts[0]).key_value_metadata?.find((kv) => kv.key === "flp_ins_source")?.value)
+      .toBe(JSON.stringify({ v: 1, f: ["!sampling:unsampled_v2", "country"] }));
+  });
+
+  it("falls back to reading the ins_source row group when flp_ins_source is absent or malformed", async () => {
+    for (const [label, meta] of [
+      ["absent", undefined],
+      ["invalid-json", "{bad"],
+      ["wrong-version", JSON.stringify({ v: 2, f: ["!sampling:unsampled_v2"] })],
+      ["non-string", JSON.stringify({ v: 1, f: [123] })],
+      ["empty-field", JSON.stringify({ v: 1, f: [""] })],
+    ] as const) {
+      resetSummaryProjectionRangeCache();
+      resetSharedFooterCache();
+      const bundle = buildBundle(meta);
+      const file: ManifestFile = { ...manifestFile(bundle), size: bundle.byteLength, etag: `"r28-${label}"` };
+      const source = fakeSource(bundle);
+      const read = await readSummaryProjection(source, file, spec);
+      expect(read.whole, label).toBe(false);
+      const data = dataRanges(source.net, bundle);
+      expect(data, label).toHaveLength(2);
+      const insRg = spans(bundle, 1);
+      expect(data.some((range) => overlaps(range, insRg)), label).toBe(true);
+    }
+  });
+});
