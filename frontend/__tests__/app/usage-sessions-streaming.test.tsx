@@ -915,6 +915,19 @@ describe('Usage, Sessions, Streaming & CostCalculator', () => {
     expect(errorSpy).not.toHaveBeenCalled()
   })
 
+  test('renders non-skeleton Streaming toolbar heading and reserves approxNote slot while query is pending', () => {
+    mockPost.mockReturnValue(new Promise(() => {}) as never)
+    renderWithQuery(<StreamingClient />, { queryClient })
+    const heading = screen.getByRole('heading', { name: 'Streaming Quality Overview' })
+    expect(heading).toBeInTheDocument()
+    const toolbar = heading.closest('div.space-y-2')
+    expect(toolbar).not.toBeNull()
+    expect(toolbar!.querySelector('.min-h-8')).not.toBeNull()
+    expect(screen.queryByRole('note')).not.toBeInTheDocument()
+    expect(screen.queryByText(/≈/)).not.toBeInTheDocument()
+    expect(screen.getByText('Loading Active Viewers...')).toBeInTheDocument()
+  })
+
   test('shows the CMCD-not-enabled state when the service has no CMCD data', async () => {
     mockPost.mockResolvedValue({ data: { available: false, has_data: false } } as never)
     renderWithQuery(<StreamingClient />, { queryClient })

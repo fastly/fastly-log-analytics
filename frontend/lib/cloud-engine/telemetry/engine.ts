@@ -12,11 +12,15 @@ import {
   assembleProjectedParquet,
   fetchProjectedRanges,
   filterRowGroupFilter,
+  parquetFooterIdentity,
   planParquetProjection,
-  readParquetFooter,
   timestampBoundsFromFooter,
   type RowGroupFilterPredicate,
 } from "../dashboard/parquet-projection";
+import {
+  evictCachedFooters,
+  readSharedParquetFooter,
+} from "../dashboard/projected-read";
 import {
   compactTag,
   fnv1a32,
@@ -1138,8 +1142,12 @@ async function fetchParquetWithOptionalRange(params: {
       let anyCdnHit = false;
       let downloaded = 0;
       let cachedBytes = 0;
-      const fetchRangeBytes = async (start: number, end: number) => {
-        const part = await source.fetchRange!(file, start, end, loadSignal);
+      const fetchRangeBytes = async (
+        start: number,
+        end: number,
+        signal: AbortSignal | undefined = loadSignal,
+      ) => {
+        const part = await source.fetchRange!(file, start, end, signal);
         if (part.cached) {
           cachedBytes += part.bytes.byteLength;
         } else {
@@ -1154,11 +1162,20 @@ async function fetchParquetWithOptionalRange(params: {
         maxProbe,
         Math.max(16 * 1024, Math.floor(file.size / (footerProbeBytes ? 8 : 4))),
       );
-      const footer = await readParquetFooter(
-        file.size,
-        fetchRangeBytes,
+      const footerKey = parquetFooterIdentity(source.cacheScope, file);
+      const { footer, fromCache } = await readSharedParquetFooter({
+        fileKey: file.key,
+        size: file.size,
+        footerKey,
+        fetchRange: (start, end, sharedSignal) => fetchRangeBytes(start, end, sharedSignal),
+        signal: loadSignal,
+        canPersist: () => !loadSignal?.aborted && Boolean(file.etag),
+        cacheInMemory: Boolean(source.cacheScope && file.etag),
         probeBytes,
-      );
+      });
+      if (fromCache && footer.tail) {
+        cachedBytes += footer.tail.bytes.byteLength;
+      }
       const keepRowGroup = rowGroupFilters && rowGroupFilters.length > 0
         ? filterRowGroupFilter(footer.metadata, rowGroupFilters)
         : undefined;
@@ -1209,6 +1226,7 @@ async function fetchParquetWithOptionalRange(params: {
       }
     } catch (err) {
       if (loadSignal?.aborted || isAbortOrAuthError(err)) throw err;
+      if (file.etag) evictCachedFooters(file.key);
     }
   }
   const { bytes, cached, cdn } = await source.fetchFile(file.key, loadSignal);
