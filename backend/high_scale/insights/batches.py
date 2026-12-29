@@ -82,8 +82,8 @@ def _parse_int(value: Any) -> int | None:
 _CANDIDATE_LIMIT = 500
 _URL_PERF_CANDIDATE_LIMIT = 2000
 _LATENCY_DIM_CANDIDATE_LIMIT = 2000
+_LATENCY_DIM_LITERAL_CAP = 32
 _IP_OUTLIER_CANDIDATE_LIMIT = 20000
-_IP_OUTLIER_PREWHERE_IP_CAP = 500
 _IP_ABUSE_CANDIDATE_LIMIT = 2000
 _FP_SPREAD_CANDIDATE_LIMIT = 2000
 _CANDIDATE_JSON_MAX_WIRE_BYTES = 65536
@@ -1745,6 +1745,22 @@ def _build_latency_dim_window(
     )
 
 
+def _scalar_in_or_eq(
+    col_expr: str,
+    values: list[str],
+    prefix: str,
+    params: dict[str, Any],
+) -> tuple[str, dict[str, str]]:
+    refs: dict[str, str] = {}
+    for idx, val in enumerate(values):
+        pname = f"{prefix}_{idx}"
+        params[pname] = val
+        refs[val] = f"{{{pname}:String}}"
+    if len(refs) == 1:
+        return f"{col_expr} = {next(iter(refs.values()))}", refs
+    return f"{col_expr} IN ({', '.join(refs.values())})", refs
+
+
 def _build_latency_dim_baseline(
     active: set[str],
     win_rows: list[dict[str, Any]],
@@ -1809,9 +1825,9 @@ def _build_latency_dim_baseline(
         where_parts.append(batch_fence)
     if filter_clause:
         where_parts.append(f"({filter_clause})")
-    where_parts.append("elapsed IS NOT NULL")
 
     single_pred = ""
+    city_where = ""
     if pops:
         pop_in = _candidate_in_clause(COLUMNS["pop"], pops, "lat_b_pop", params)
         single_pred = f"({pop_in})"
@@ -1823,9 +1839,28 @@ def _build_latency_dim_baseline(
         pre_flags.append(f"(({reg_in}) AS in_reg)")
         match_flags.append((1, "in_reg"))
     if cities:
-        city_zip = _chunked_json_zip_sql(cities, "lat_b_city", params, ch_types=("String", "String", "String"))
-        city_in = f"({COLUMNS['city']}, {COLUMNS['region']}, {COLUMNS['country']}) IN {city_zip}"
-        single_pred = f"({city_in})"
+        uniq_cities = list(dict.fromkeys(c for c, _, _ in cities))
+        if len(cities) <= _LATENCY_DIM_LITERAL_CAP:
+            uniq_regs = list(dict.fromkeys(r for _, r, _ in cities))
+            uniq_ctrys = list(dict.fromkeys(co for _, _, co in cities))
+            city_pre, city_refs = _scalar_in_or_eq(COLUMNS["city"], uniq_cities, "lat_b_city", params)
+            reg_pre, reg_refs = _scalar_in_or_eq(COLUMNS["region"], uniq_regs, "lat_b_creg", params)
+            ctry_pre, ctry_refs = _scalar_in_or_eq(COLUMNS["country"], uniq_ctrys, "lat_b_ctry", params)
+            if len(cities) == 1:
+                city_where = f"({reg_pre} AND {ctry_pre})"
+                city_in = f"{ctry_pre} AND {city_pre} AND {reg_pre}"
+            else:
+                tuples = ", ".join(f"({city_refs[c]}, {reg_refs[r]}, {ctry_refs[co]})" for c, r, co in cities)
+                city_tuple = f"({COLUMNS['city']}, {COLUMNS['region']}, {COLUMNS['country']}) IN ({tuples})"
+                city_where = f"({city_tuple})"
+                city_in = f"{ctry_pre} AND {city_pre} AND {reg_pre} AND ({city_tuple})"
+        else:
+            city_pre = _candidate_in_clause(COLUMNS["city"], uniq_cities, "lat_b_city_set", params)
+            city_zip = _chunked_json_zip_sql(cities, "lat_b_city", params, ch_types=("String", "String", "String"))
+            city_tuple = f"({COLUMNS['city']}, {COLUMNS['region']}, {COLUMNS['country']}) IN {city_zip}"
+            city_where = f"({city_tuple})"
+            city_in = f"{city_pre} AND ({city_tuple})"
+        single_pred = f"({city_pre})"
         pre_flags.append(f"(({city_in}) AS in_city)")
         match_flags.append((2, "in_city"))
 
@@ -1843,11 +1878,14 @@ def _build_latency_dim_baseline(
                     f"{COLUMNS['country']} AS country",
                 ]
             )
+            where_parts.append(city_where)
+        where_parts.append(elapsed_non_empty)
+        where_parts.append("elapsed IS NOT NULL")
         base_sql = (
             f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
             "AND event_timestamp >= {baseline_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
-            f"AND {single_pred} AND {elapsed_non_empty} "
+            f"AND {single_pred} "
             f"WHERE {' AND '.join(where_parts)}"
         )
         g_pop = "toUInt8(0)" if dim_code == 0 else "toUInt8(1)"
@@ -1887,11 +1925,13 @@ def _build_latency_dim_baseline(
         sets.append("(city_k, region_k, country_k)")
         having_parts.append("(grouping(city_k) = 0 AND city_k != '' AND b_total >= 50)")
 
+    where_parts.append(elapsed_non_empty)
+    where_parts.append("elapsed IS NOT NULL")
     base_sql = (
         f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
-        f"AND ({' OR '.join(pre_flags)}) AND {elapsed_non_empty} "
+        f"AND ({' OR '.join(pre_flags)}) "
         f"WHERE {' AND '.join(where_parts)}"
     )
     g_pop = "grouping(pop_k)" if pops else "toUInt8(1)"
@@ -2402,27 +2442,29 @@ def _build_ip_outlier_baseline(
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     ip_expr = _column_expr("ip", table)
-    fact_scope = " AND ".join(visible_fact_clauses("request", table=table))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
     _, _, sample_clause = _baseline_pk_sample_clause(
         baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
     )
     all_ips = sorted(set(rs_by_ip) | set(ca_by_ip))
     params: dict[str, Any] = {}
-    if len(all_ips) <= _IP_OUTLIER_PREWHERE_IP_CAP:
-        ip_pre = _ip_candidate_in_clause(all_ips, "io_b_ip", params, is_v2=is_v2)
-        pre_filter = f"({ip_pre})"
-    else:
-        pre_filter = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
-
-    zip_rows: list[tuple[Any, ...]] = []
-    ch_types: list[str] = ["String"]
+    with_defs = [f"{_chunked_json_array_sql(all_ips, 'io_b_t_c0', params, ch_type='String')} AS _io_ips"]
+    zip_args = ["_io_ips"]
+    ip_pre = (
+        "client_ip IN arrayFilter(x -> isNotNull(x), arrayMap(x -> toIPv6OrNull(x), _io_ips))"
+        if is_v2
+        else "client_ip IN _io_ips"
+    )
     join_cols = ["p.1 AS ip"]
     raw_cols = [f"{ip_expr} AS ip"]
     non_empty_parts: list[str] = []
     sel_cols = ["b.ip AS ip"]
     col_idx = 2
     if rs_by_ip:
-        ch_types.append("Float64")
+        with_defs.append(
+            f"{_chunked_json_array_sql([rs_by_ip.get(ip, 0.0) for ip in all_ips], 'io_b_t_c1', params, ch_type='Float64')} AS _io_rs"
+        )
+        zip_args.append("_io_rs")
         join_cols.append(f"p.{col_idx} AS rs_max")
         col_idx += 1
         rs_expr = "toInt64(`_cf_req_header_bytes`)" if is_v2 else _column_expr("req_header_bytes", table)
@@ -2437,7 +2479,11 @@ def _build_ip_outlier_baseline(
             ]
         )
     if ca_by_ip:
-        ch_types.append("Float64")
+        ca_prefix = f"io_b_t_c{col_idx - 1}"
+        with_defs.append(
+            f"{_chunked_json_array_sql([ca_by_ip.get(ip, 0.0) for ip in all_ips], ca_prefix, params, ch_type='Float64')} AS _io_ca"
+        )
+        zip_args.append("_io_ca")
         join_cols.append(f"p.{col_idx} AS ca_max")
         ca_expr = "toInt64(`_cf_conn_requests`)" if is_v2 else _column_expr("conn_requests", table)
         raw_cols.append(f"{ca_expr} AS ca_val")
@@ -2448,23 +2494,17 @@ def _build_ip_outlier_baseline(
                 "countIf(t.ca_max > 0 AND b.ca_val > 0 AND toFloat64(b.ca_val) * 3.0 >= t.ca_max) AS ca_b_hi",
             ]
         )
-    for ip in all_ips:
-        tup: list[Any] = [ip]
-        if rs_by_ip:
-            tup.append(rs_by_ip.get(ip, 0.0))
-        if ca_by_ip:
-            tup.append(ca_by_ip.get(ip, 0.0))
-        zip_rows.append(tuple(tup))
-    zip_sql = _chunked_json_zip_sql(zip_rows, "io_b_t", params, ch_types=tuple(ch_types))
     non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
-    where_parts = ([f"({filter_clause})"] if filter_clause else []) + [non_empty]
+    where_parts = (
+        ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else []) + [non_empty]
+    )
     sql = (
-        f"/* insight:batch_ip_outlier_baseline */ SELECT {', '.join(sel_cols)} "
-        f"FROM (SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {fact_scope} "
+        f"/* insight:batch_ip_outlier_baseline */ WITH {', '.join(with_defs)} SELECT {', '.join(sel_cols)} "
+        f"FROM (SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
-        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} AND {pre_filter} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} AND ({ip_pre}) "
         f"WHERE {' AND '.join(where_parts)}) AS b "
-        f"INNER JOIN (SELECT {', '.join(join_cols)} FROM (SELECT arrayJoin({zip_sql}) AS p)) AS t "
+        f"INNER JOIN (SELECT {', '.join(join_cols)} FROM (SELECT arrayJoin(arrayZip({', '.join(zip_args)})) AS p)) AS t "
         "ON b.ip = t.ip GROUP BY b.ip"
     )
     return sql, params

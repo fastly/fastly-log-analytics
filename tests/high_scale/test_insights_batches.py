@@ -6090,3 +6090,322 @@ def test_r28_fingerprint_spread_baseline_raw_ip_hash_and_u16_keys_chdb_parity(
             assert int(by_k[(0, 1, "fp1", "")]["res_b_ips"]) == 0
             assert int(by_k[(1, 0, "", "c1")]["b_ips"]) == 2
             assert int(by_k[(1, 0, "", "c2")]["b_ips"]) == 2
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+def test_r29_latency_dim_baseline_pruning_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, use_v2: bool, analyzer: int
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    b_start = datetime(2026, 12, 29, 9, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 29, 11, 0, tzinfo=UTC)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+
+    # Single-dim tiny city list: city-only PREWHERE, tuple literal in WHERE, elapsed non-empty in WHERE, no arrayZip.
+    city_rows = [
+        {
+            "g_pop": 1,
+            "g_reg": 1,
+            "g_city": 0,
+            "city": "Ashburn",
+            "region": "VA",
+            "country": "US",
+            "w_total": 15,
+            "w_p95": 800.0,
+        },
+        {
+            "g_pop": 1,
+            "g_reg": 1,
+            "g_city": 0,
+            "city": "O'Fallon",
+            "region": "MO",
+            "country": "US",
+            "w_total": 12,
+            "w_p95": 700.0,
+        },
+    ]
+    spec_city, ov_city = batches._build_latency_dim_baseline(
+        {"city_latency_regressions"},
+        city_rows,
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert spec_city is not None and not ov_city
+    c_sql, c_params = spec_city
+    c_pre, c_where = c_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "arrayZip(" not in c_sql
+    assert "JSONExtract(" not in c_sql
+    assert "elapsed" not in c_pre
+    assert "elapsed" in c_where
+    assert "country" not in c_pre
+    assert "region" not in c_pre
+    assert "city" in c_pre
+    assert "batch_id" not in c_pre and "high_scale_batch_publications" not in c_pre
+    assert "batch_id" in c_where or "high_scale_batch_publications" in c_where
+
+    # Single city uses exact scalar equality without tuple IN or arrayZip.
+    spec_one, ov_one = batches._build_latency_dim_baseline(
+        {"city_latency_regressions"},
+        city_rows[:1],
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert spec_one is not None and not ov_one
+    o_sql, _ = spec_one
+    o_pre, o_where = o_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "arrayZip(" not in o_sql and "JSONExtract(" not in o_sql
+    assert "elapsed" not in o_pre and "elapsed" in o_where
+    assert "city" in o_pre and "region" not in o_pre and "country" not in o_pre
+
+    # Large city list (> literal cap) keeps city-only PREWHERE and moves tuple check + elapsed check into WHERE.
+    many_cities = [
+        {
+            "g_pop": 1,
+            "g_reg": 1,
+            "g_city": 0,
+            "city": f"City{i}",
+            "region": f"R{i % 5}",
+            "country": "US",
+            "w_total": 12,
+            "w_p95": 700.0,
+        }
+        for i in range(40)
+    ]
+    spec_many, ov_many = batches._build_latency_dim_baseline(
+        {"city_latency_regressions"},
+        many_cities,
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert spec_many is not None and not ov_many
+    m_sql, _ = spec_many
+    m_pre, m_where = m_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "arrayZip(" in m_where and "arrayZip(" not in m_pre
+    assert "elapsed" not in m_pre and "elapsed" in m_where
+    assert "city" in m_pre and "region" not in m_pre and "country" not in m_pre
+
+    # Multi-dim puts component superset before tuple in PREWHERE and moves elapsed out of PREWHERE into WHERE.
+    multi_rows = [
+        {"g_pop": 0, "g_reg": 1, "g_city": 1, "pop": "IAD", "w_total": 25, "w_p95": 200.0},
+        *city_rows,
+    ]
+    spec_multi, ov_multi = batches._build_latency_dim_baseline(
+        {"pop_latency_regression", "city_latency_regressions"},
+        multi_rows,
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert spec_multi is not None and not ov_multi
+    mu_sql, mu_params = spec_multi
+    mu_pre, mu_where = mu_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "arrayZip(" not in mu_sql
+    assert "elapsed" not in mu_pre and "elapsed" in mu_where
+    assert "lat_b_ctry_" in mu_pre and "lat_b_city_" in mu_pre and "lat_b_creg_" in mu_pre
+
+    with chdb_session.Session(path=str(tmp_path / f"r29_lat_{int(use_v2)}_{analyzer}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{b_vis}', 'visible', 1), "
+            f"('svc1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+                "custom_fields Map(String, String), `_cf_pop` LowCardinality(String), "
+                "`_cf_server_region` LowCardinality(String), `_cf_city` LowCardinality(String), "
+                "`_cf_region` LowCardinality(String), `_cf_elapsed` Nullable(Float64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        vals: list[str] = []
+
+        def _add(pop: str, city: str, reg: str, ctry: str, el: int | None, bid: str = b_vis) -> None:
+            st = "visible" if bid == b_vis else "pending"
+            c_esc = city.replace("'", "\\'")
+            cf_el = f", 'elapsed', '{el}'" if el is not None else ""
+            cf = f"map('pop', '{pop}', 'server_region', 'us-east', 'city', '{c_esc}', 'region', '{reg}', 'country', '{ctry}'{cf_el})"
+            if use_v2:
+                vals.append(
+                    f"('svc1', '2026-12-29 10:00:00.000', '{bid}', '{st}', '{ctry}', {cf}, "
+                    f"'{pop}', 'us-east', '{c_esc}', '{reg}', {'NULL' if el is None else el})"
+                )
+            else:
+                vals.append(f"('svc1', '2026-12-29 10:00:00.000', '{bid}', '{st}', '{ctry}', {cf})")
+
+        for _ in range(55):
+            _add("IAD", "Ashburn", "VA", "US", 100_000)
+            _add("STL", "O'Fallon", "MO", "US", 120_000)
+            # Same city name in wrong region/country must NOT match city tuple.
+            _add("ORD", "Ashburn", "IL", "US", 9_000_000)
+            # Pending row must NOT match.
+            _add("IAD", "Ashburn", "VA", "US", 9_000_000, bid=b_pend)
+        _add("IAD", "Ashburn", "VA", "US", None)
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        base_p = {"service_id": "svc1", "baseline_start": b_start, "window_start": w_start}
+        for sql_s, extra_p, expect_keys in (
+            (c_sql, c_params, {("Ashburn", "VA", "US"), ("O'Fallon", "MO", "US")}),
+            (mu_sql, mu_params, {("Ashburn", "VA", "US"), ("O'Fallon", "MO", "US")}),
+        ):
+            bound = {
+                k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v)
+                for k, v in {**base_p, **extra_p}.items()
+            }
+            rows = json.loads(
+                str(
+                    db.query(
+                        f"{sql_queries.rewrite_materialized_cf(sql_s, bound, use_cf=use_v2, table=table)} "
+                        f"SETTINGS enable_analyzer={analyzer}",
+                        "JSON",
+                        params=bound,
+                    )
+                )
+            )["data"]
+            city_out = {(r["city"], r["region"], r["country"]): r for r in rows if int(r["g_city"]) == 0}
+            assert set(city_out) == expect_keys
+            assert float(city_out[("Ashburn", "VA", "US")]["b_p95"]) == pytest.approx(100.0)
+            assert int(city_out[("Ashburn", "VA", "US")]["b_total"]) == 55
+            assert float(city_out[("O'Fallon", "MO", "US")]["b_p95"]) == pytest.approx(120.0)
+            if sql_s == mu_sql:
+                pop_out = {r["pop"]: r for r in rows if int(r["g_pop"]) == 0}
+                assert set(pop_out) == {"IAD"}
+                assert int(pop_out["IAD"]["b_total"]) == 55
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+def test_r29_ip_outlier_baseline_split_fence_and_prewhere_ips_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, use_v2: bool, analyzer: int
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    b_start = datetime(2026, 12, 29, 9, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 29, 11, 0, tzinfo=UTC)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+
+    # Large candidate count (3,071 IPs) must split batch fence into WHERE and keep single-copy _io_ips in PREWHERE.
+    many_win = [
+        {
+            "k": f"10.{(i // 65536) % 256}.{(i // 256) % 256}.{i % 256}",
+            "rs_w_total": 5,
+            "max_bytes": 1000.0,
+            "avg_bytes": 500.0,
+            "ca_w_total": 6,
+            "max_reqs": 60.0,
+        }
+        for i in range(3071)
+    ]
+    spec = batches._build_ip_outlier_baseline(
+        {"request_size_anomaly", "connection_abuse"},
+        many_win,
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert spec is not None
+    b_sql, b_params = spec
+    assert b_sql.startswith("/* insight:batch_ip_outlier_baseline */ WITH ")
+    pre, where = b_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in pre and "high_scale_batch_publications" not in pre
+    assert "batch_id" in where or "high_scale_batch_publications" in where
+    assert "client_ip IN" in pre
+    assert "io_b_ip" not in b_sql
+    assert "client_ip != ''" not in pre
+    assert len(b_sql) < 4096
+    # Candidate IP list must only be bound once via io_b_t_c0_*.
+    assert not any(k.startswith("io_b_ip") for k in b_params)
+    assert sum(len(v) for k, v in b_params.items() if k.startswith("io_b_t_c0_")) < 65536
+
+    with chdb_session.Session(path=str(tmp_path / f"r29_io_{int(use_v2)}_{analyzer}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{b_vis}', 'visible', 1), "
+            f"('svc1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip Nullable(IPv6), "
+                "custom_fields Map(String, String), `_cf_req_header_bytes` Nullable(Int64), "
+                "`_cf_conn_requests` Nullable(Int64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+            db.query(
+                "INSERT INTO request_facts_v2 VALUES "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', toIPv6('::ffff:10.0.0.1'), map(), 400, 10), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', toIPv6('::ffff:10.0.0.1'), map(), 100, 30), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_pend}', 'pending', toIPv6('::ffff:10.0.0.1'), map(), 999, 999), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', toIPv6('::ffff:192.0.2.9'), map(), 999, 999), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', NULL, map(), 999, 999)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip String, "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+            db.query(
+                "INSERT INTO request_facts VALUES "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', '10.0.0.1', map('req_header_bytes', '400', 'conn_requests', '10')), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', '10.0.0.1', map('req_header_bytes', '100', 'conn_requests', '30')), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_pend}', 'pending', '10.0.0.1', map('req_header_bytes', '999', 'conn_requests', '999')), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', '192.0.2.9', map('req_header_bytes', '999', 'conn_requests', '999')), "
+                f"('svc1', '2026-12-29 10:00:00.000', '{b_vis}', 'visible', '', map('req_header_bytes', '999', 'conn_requests', '999'))"
+            )
+        merged_p = {"service_id": "svc1", "baseline_start": b_start, "window_start": w_start, **b_params}
+        bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in merged_p.items()}
+        rows = json.loads(
+            str(
+                db.query(
+                    f"{sql_queries.rewrite_materialized_cf(b_sql, bound, use_cf=use_v2, table=table)} "
+                    f"SETTINGS enable_analyzer={analyzer}",
+                    "JSON",
+                    params=bound,
+                )
+            )
+        )["data"]
+        assert len(rows) == 1
+        assert rows[0]["ip"] == "10.0.0.1"
+        assert int(rows[0]["rs_b_total"]) == 2 and int(rows[0]["rs_b_hi"]) == 1
+        assert int(rows[0]["ca_b_total"]) == 2 and int(rows[0]["ca_b_hi"]) == 1

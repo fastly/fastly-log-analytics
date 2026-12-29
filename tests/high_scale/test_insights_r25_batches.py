@@ -113,10 +113,9 @@ def test_latency_dim_baseline_floors_and_empty_skip() -> None:
     sql, _ = spec2
     assert "ARRAY JOIN" not in sql
     assert "GROUP BY GROUPING SETS ((pop_k), (reg_k), (city_k, region_k, country_k))" in sql
-    pre = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert pre.index("AS in_pop") < pre.index("elapsed")
-    assert pre.index("AS in_reg") < pre.index("elapsed")
-    assert pre.index("AS in_city") < pre.index("elapsed")
+    pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "AS in_pop" in pre and "AS in_reg" in pre and "AS in_city" in pre
+    assert "elapsed" not in pre and "elapsed" in where
     _assert_fence_in_where(sql)
 
 
@@ -219,7 +218,8 @@ def test_latency_dim_baseline_grouping_sets_chdb_parity(
         assert spec is not None and not ov
         b_sql, b_params = spec
         assert "FAST" not in b_params.get("lat_b_pop_0", "")
-        assert "FastCity" not in b_params.get("lat_b_city_c0_0", "")
+        assert "FastCity" not in json.dumps(b_params)
+        assert "FastCity" not in b_sql
         merged_p = {**base_params, **b_params}
         b_rows = _run_chdb(
             db, rewrite_materialized_cf(b_sql, merged_p, use_cf=use_v2, table=table), merged_p, analyzer=analyzer
@@ -469,8 +469,10 @@ def test_ip_outlier_high_cap_skips_prewhere_ip_in_and_uses_finalists_marker(
     b_sql, b_params = base_spec
     assert "io_b_ip" not in b_sql
     assert "INNER JOIN" in b_sql
-    pre = b_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert "client_ip IN" not in pre
+    pre, where = b_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "client_ip IN" in pre
+    assert "batch_id" not in pre and "high_scale_batch_publications" not in pre
+    assert "batch_id" in where or "high_scale_batch_publications" in where
 
     fin_spec = batches._build_ip_outlier_finalists(
         ["10.0.0.1"], [], filter_clause="", baseline_hours=2.0, baseline_start=b_start, window_start=w_start
