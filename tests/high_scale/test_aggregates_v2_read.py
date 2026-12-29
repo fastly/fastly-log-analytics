@@ -188,12 +188,28 @@ def _capture_site_sqls(label: str) -> dict[str, list[str]]:
             "hr_build_hour",
             lambda c: hr.build_hour(c, _SERVICE_ID, hour, now=now),
             handler=lambda sql, _p: (
-                [{"source_rows": 2, "total_requests": 5, "status_requests": 3, "batch_count": 1, "batch_xor": 9}]
-                if "groupBitXor" in sql
+                [{"pub_count": 1, "pub_xor": 5}]
+                if "AS pub_count" in sql
                 else (
-                    [{"status_requests": 3, "status_w_requests": 3.0}]
-                    if "sum(request_count) AS status_requests" in sql
-                    else []
+                    [{"dimension": "status"}]
+                    if "SELECT DISTINCT dimension" in sql
+                    else (
+                        [
+                            {
+                                "source_rows": 2,
+                                "total_requests": 5,
+                                "status_requests": 3,
+                                "batch_count": 1,
+                                "batch_xor": 9,
+                            }
+                        ]
+                        if "batch_xor" in sql
+                        else (
+                            [{"status_requests": 3, "status_w_requests": 3.0}]
+                            if "sum(request_count) AS status_requests" in sql
+                            else []
+                        )
+                    )
                 )
             ),
         )
@@ -287,7 +303,7 @@ def test_all_19_read_sites_switch_cleanly_between_v1_and_v2(monkeypatch: pytest.
         "aq_batch_hourly_edge": 4,  # fast live+edge + heavy live+edge
         "hr_digest": 1,
         "hr_unpublished": 1,
-        "hr_build_hour": 3,  # before digest + INSERT SELECT + after digest
+        "hr_build_hour": 3,  # before digest + list dims + INSERT SELECT
         "hr_candidates": 1,
         "dashboard_ts_hourly_edge": 3,  # hourly live+edge + empty-rows fallback
         "dashboard_ts_minute": 1,

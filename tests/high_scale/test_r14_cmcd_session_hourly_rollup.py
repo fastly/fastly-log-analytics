@@ -942,3 +942,62 @@ def test_scattered_empty_interior_with_subminute_edges_preserves_edge_stitch(
         assert not any("/* cmcd:timeseries */" in s for s in sqls)
         assert any(csh.CMCD_SESSION_CORE_MINUTE_V1_TABLE in s for s in sqls)
         _assert_response_parity(roll_res, raw_res)
+
+
+def test_cmcd_session_weighted_only_fast_path_and_lightweight_after_check() -> None:
+    now = datetime(2026, 12, 23, 12, 10, tzinfo=UTC)
+    hour = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+
+    class _FakeCmcdClient:
+        def __init__(self, min_ver: int) -> None:
+            self.executed: list[tuple[str, dict[str, Any]]] = []
+            self.inserted: list[tuple[str, list[str], list[tuple[Any, ...]]]] = []
+            self._min_ver = min_ver
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            bound = dict(params or {})
+            self.executed.append((sql, bound))
+            if "AS pub_count" in sql:
+                return [{"pub_count": 2, "pub_xor": 11}]
+            if "batch_xor" in sql:
+                assert "sipHash64(batch_id," in sql
+                assert "toString(batch_id)" not in sql
+                return [
+                    {
+                        "source_rows": 4,
+                        "unsupported_rows": 0,
+                        "min_semantic_version": self._min_ver,
+                        "source_events": 10,
+                        "source_w_events": 12.0,
+                        "country_w_events": 12.0,
+                        "asn_w_events": 12.0,
+                        "total_w_bs_true_cnt": 2.0,
+                        "batch_count": 1,
+                        "batch_xor": 7,
+                    }
+                ]
+            if f"FROM {csh.CMCD_SESSION_CORE_MINUTE_V1_TABLE}" in sql:
+                return [{"total_events": 12.0, "total_bs": 2.0}]
+            if (
+                f"FROM {csh.CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE}" in sql
+                or f"FROM {csh.CMCD_SESSION_HOURLY_ASN_V1_TABLE}" in sql
+            ):
+                return [{"total_events": 12.0}]
+            return []
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> None:
+            self.inserted.append((table, columns, rows))
+
+    v2_client = _FakeCmcdClient(min_ver=2)
+    assert csh.build_cmcd_session_hour(v2_client, _SERVICE_ID, hour, now=now).status == "rebuilt"
+    assert sum("batch_xor" in sql for sql, _ in v2_client.executed) == 1
+    v2_inserts = [sql for sql, _ in v2_client.executed if sql.startswith("INSERT INTO ")]
+    assert len(v2_inserts) == 3
+    assert all("if(semantic_version >= 2" not in sql for sql in v2_inserts)
+    country_v2 = next(sql for sql in v2_inserts if csh.CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE in sql)
+    assert "sumMap(w_mtp_hist_v)" in country_v2 and "CAST(mtp_hist_v" not in country_v2
+
+    mix_client = _FakeCmcdClient(min_ver=1)
+    assert csh.build_cmcd_session_hour(mix_client, _SERVICE_ID, hour, now=now).status == "rebuilt"
+    mix_inserts = [sql for sql, _ in mix_client.executed if sql.startswith("INSERT INTO ")]
+    assert all("if(semantic_version >= 2" in sql for sql in mix_inserts)

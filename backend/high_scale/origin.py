@@ -420,11 +420,12 @@ def _weighted_map_quantiles_sql(
     q_list = ", ".join(str(q) for q in quantiles)
     k_to_v = f64_key_to_val_expr("_k")
     return (
-        f"if(arraySum({map_alias}.2) > 0, "
+        "arrayElement(arrayMap((_wq_tot, _wq_cs) -> "
+        "if(_wq_tot > 0, "
         f"arrayMap(_k -> ({k_to_v}){scale}, "
-        f"arrayMap(_q -> arrayFirst((_p, _c) -> _c >= _q * arraySum({map_alias}.2), "
-        f"{map_alias}.1, arrayCumSum({map_alias}.2)), [{q_list}])), "
-        "CAST([], 'Array(Float64)'))"
+        f"arrayMap(_q -> arrayFirst((_p, _c) -> _c >= _q * _wq_tot, {map_alias}.1, _wq_cs), [{q_list}])), "
+        "CAST([], 'Array(Float64)')), "
+        f"[arraySum({map_alias}.2)], [arrayCumSum({map_alias}.2)]), 1)"
     )
 
 

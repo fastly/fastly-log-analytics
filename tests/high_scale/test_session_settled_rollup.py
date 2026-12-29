@@ -450,7 +450,9 @@ def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_e
             return None
 
     session_settled_rollup.compute_session_bucket_digest(_SettingsClient(), _SERVICE_ID, b_good)
-    assert seen_settings == [{"max_execution_time": "120", "max_bytes_before_external_group_by": "1073741824"}]
+    assert seen_settings == [
+        {"max_execution_time": "120", "max_threads": "2", "max_bytes_before_external_group_by": "1073741824"}
+    ]
 
     with _isolated_chdb() as (db, _):
         _seed_batch(
@@ -488,7 +490,11 @@ def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_e
             for i, q in enumerate(client.calls)
             if f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE}" in q and "settled_reqs" in q
         )
-        assert client.settings_log[verify_idx] == {"max_execution_time": "120"}
+        assert client.settings_log[verify_idx] == {
+            "max_execution_time": "120",
+            "max_threads": "2",
+            "max_bytes_before_external_group_by": "134217728",
+        }
 
         # backfill_settled_sessions(apply=True) skips digest scans for clean sealed buckets by default.
         client.calls.clear()

@@ -64,6 +64,7 @@ def _digest_row(
     *,
     source_rows: int = 4,
     legacy_rows: int = 0,
+    min_semantic_version: int = 2,
     total_requests: int = 20,
     raw_total_w_requests: float = 30.0,
     resolved_total_w_requests: float = 30.0,
@@ -76,6 +77,7 @@ def _digest_row(
     return {
         "source_rows": source_rows,
         "legacy_rows": legacy_rows,
+        "min_semantic_version": min_semantic_version,
         "total_requests": total_requests,
         "raw_total_w_requests": raw_total_w_requests,
         "resolved_total_w_requests": resolved_total_w_requests,
@@ -151,8 +153,12 @@ def test_build_origin_hour_ignores_retired_unpublished_batches() -> None:
     def handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "SELECT DISTINCT toString(batch_id)" in sql:
             return [{"batch_id": _BID_2}]
-        if "groupBitXor" in sql:
-            return [_digest_row()]
+        if "AS pub_count" in sql:
+            return [{"pub_count": 2, "pub_xor": 11}]
+        if "batch_xor" in sql:
+            assert "sipHash64(batch_id," in sql
+            assert "toString(batch_id)" not in sql
+            return [_digest_row(min_semantic_version=3)]
         if f"FROM {ohr.ORIGIN_HOURLY_V1_TABLE}" in sql:
             return [
                 {
@@ -167,6 +173,12 @@ def test_build_origin_hour_ignores_retired_unpublished_batches() -> None:
     client = _FakeClient(handler)
     res = ohr.build_origin_hour(client, _SVC, hour, now=now, retired_batch_uuids=frozenset({_BID_2}))
     assert res.status == "rebuilt"
+    assert sum("batch_xor" in sql for sql, _ in client.executed) == 1
+    inserts = [sql for sql, _p in client.executed if sql.startswith(f"INSERT INTO {ohr.ORIGIN_HOURLY_V1_TABLE}")]
+    assert len(inserts) == 1
+    assert "if(semantic_version >= 3" not in inserts[0]
+    assert "latency_sk_w)" not in inserts[0]
+    assert "latency_sk_wf" in inserts[0]
     assert client.inserted[0][0] == ohr.ORIGIN_HOURLY_V1_MARKER_TABLE
 
 
@@ -189,7 +201,7 @@ def test_build_origin_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None:
             ]
         if ohr.ORIGIN_HOURLY_V1_DIRTY_TABLE in sql:
             return [{"dirty_at": 900}]
-        if "groupBitXor" in sql:
+        if "batch_xor" in sql:
             return [_digest_row()]
         return []
 
@@ -212,7 +224,9 @@ def test_build_origin_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None:
         }
 
         def mismatch_handler(sql: str, _p: dict[str, Any], _verify: dict[str, float] = verify) -> list[dict[str, Any]]:
-            if "groupBitXor" in sql:
+            if "AS pub_count" in sql:
+                return [{"pub_count": 2, "pub_xor": 11}]
+            if "batch_xor" in sql:
                 return [_digest_row()]
             if f"FROM {ohr.ORIGIN_HOURLY_V1_TABLE}" in sql:
                 return [_verify]
@@ -222,10 +236,14 @@ def test_build_origin_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None:
         assert ohr.build_origin_hour(mismatch_client, _SVC, hour, now=now).status == "aborted_mismatch"
         assert mismatch_client.inserted == []
 
+    pub_calls = {"n": 0}
     calls = {"n": 0}
 
     def race_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "groupBitXor" in sql:
+        if "AS pub_count" in sql:
+            pub_calls["n"] += 1
+            return [{"pub_count": 2 if pub_calls["n"] == 1 else 3, "pub_xor": 11 if pub_calls["n"] == 1 else 99}]
+        if "batch_xor" in sql:
             calls["n"] += 1
             return [_digest_row(batch_xor=7 if calls["n"] == 1 else 99)]
         if f"FROM {ohr.ORIGIN_HOURLY_V1_TABLE}" in sql:
@@ -241,6 +259,11 @@ def test_build_origin_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None:
 
     race_client = _FakeClient(race_handler)
     assert ohr.build_origin_hour(race_client, _SVC, hour, now=now).status == "aborted_race"
+    assert any(
+        "if(semantic_version >= 3" in sql
+        for sql, _p in race_client.executed
+        if sql.startswith(f"INSERT INTO {ohr.ORIGIN_HOURLY_V1_TABLE}")
+    )
     assert race_client.inserted == []
 
 

@@ -645,3 +645,9 @@ def test_origin_pure_and_hybrid_sketch_parity_chdb(monkeypatch: pytest.MonkeyPat
         assert int(round(float(hyb_grouped["url"][0]["requests"]))) == 11
     finally:
         db.close()
+
+
+def test_weighted_map_quantiles_sql_hoists_array_sum_and_cumsum() -> None:
+    expr = hs_origin._weighted_map_quantiles_sql("_m_latency", (0.5, 0.95, 0.99))
+    assert expr.count("arraySum(") == 1
+    assert expr.count("arrayCumSum(") == 1

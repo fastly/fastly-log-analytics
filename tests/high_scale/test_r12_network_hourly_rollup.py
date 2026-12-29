@@ -65,6 +65,8 @@ def _digest_row(
     *,
     source_rows: int = 4,
     legacy_rows: int = 0,
+    min_semantic_version: int = 2,
+    dimensions: tuple[str, ...] = ("summary", "pop"),
     summary_requests: int = 10,
     raw_summary_w_requests: float = 15.0,
     resolved_summary_w_requests: float = 15.0,
@@ -76,6 +78,8 @@ def _digest_row(
     return {
         "source_rows": source_rows,
         "legacy_rows": legacy_rows,
+        "min_semantic_version": min_semantic_version,
+        "dimensions": list(dimensions),
         "summary_requests": summary_requests,
         "raw_summary_w_requests": raw_summary_w_requests,
         "resolved_summary_w_requests": resolved_summary_w_requests,
@@ -150,8 +154,12 @@ def test_build_network_hour_ignores_retired_unpublished_batches() -> None:
     def handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "SELECT DISTINCT toString(batch_id)" in sql:
             return [{"batch_id": _BID_2}]
-        if "groupBitXor" in sql:
-            return [_digest_row()]
+        if "AS pub_count" in sql:
+            return [{"pub_count": 2, "pub_xor": 11}]
+        if "batch_xor" in sql:
+            assert "sipHash64(batch_id," in sql
+            assert "toString(batch_id)" not in sql
+            return [_digest_row(min_semantic_version=3)]
         if f"FROM {nhr.NETWORK_HOURLY_V1_TABLE}" in sql:
             return [{"summary_requests": 15.0, "total_requests": 60.0, "total_tcp_rtt_count": 48.0}]
         return []
@@ -159,6 +167,11 @@ def test_build_network_hour_ignores_retired_unpublished_batches() -> None:
     client = _FakeClient(handler)
     res = nhr.build_network_hour(client, _SVC, hour, now=now, retired_batch_uuids=frozenset({_BID_2}))
     assert res.status == "rebuilt"
+    assert sum("batch_xor" in sql for sql, _ in client.executed) == 1
+    inserts = [(sql, p) for sql, p in client.executed if sql.startswith(f"INSERT INTO {nhr.NETWORK_HOURLY_V1_TABLE}")]
+    assert [p["dimension"] for _sql, p in inserts] == ["pop", "summary"]
+    assert all("if(semantic_version >= 3" not in sql and "_sk_w)" not in sql for sql, _p in inserts)
+    assert all("tcp_rtt_sk_wf" in sql for sql, _p in inserts)
     assert client.inserted[0][0] == nhr.NETWORK_HOURLY_V1_MARKER_TABLE
 
 
@@ -181,7 +194,7 @@ def test_build_network_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None
             ]
         if nhr.NETWORK_HOURLY_V1_DIRTY_TABLE in sql:
             return [{"dirty_at": 900}]
-        if "groupBitXor" in sql:
+        if "batch_xor" in sql:
             return [_digest_row()]
         return []
 
@@ -191,7 +204,9 @@ def test_build_network_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None
     assert clean_client.inserted == []
 
     def mismatch_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "groupBitXor" in sql:
+        if "AS pub_count" in sql:
+            return [{"pub_count": 2, "pub_xor": 11}]
+        if "batch_xor" in sql:
             return [_digest_row()]
         if f"FROM {nhr.NETWORK_HOURLY_V1_TABLE}" in sql:
             return [{"summary_requests": 15.0, "total_requests": 59.0, "total_tcp_rtt_count": 48.0}]
@@ -201,10 +216,14 @@ def test_build_network_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None
     assert nhr.build_network_hour(mismatch_client, _SVC, hour, now=now).status == "aborted_mismatch"
     assert mismatch_client.inserted == []
 
+    pub_calls = {"n": 0}
     calls = {"n": 0}
 
     def race_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "groupBitXor" in sql:
+        if "AS pub_count" in sql:
+            pub_calls["n"] += 1
+            return [{"pub_count": 2 if pub_calls["n"] == 1 else 3, "pub_xor": 11 if pub_calls["n"] == 1 else 99}]
+        if "batch_xor" in sql:
             calls["n"] += 1
             return [_digest_row(batch_xor=7 if calls["n"] == 1 else 99)]
         if f"FROM {nhr.NETWORK_HOURLY_V1_TABLE}" in sql:
@@ -213,6 +232,11 @@ def test_build_network_hour_skips_clean_and_aborts_on_mismatch_or_race() -> None
 
     race_client = _FakeClient(race_handler)
     assert nhr.build_network_hour(race_client, _SVC, hour, now=now).status == "aborted_race"
+    assert all(
+        "if(semantic_version >= 3" in sql
+        for sql, _p in race_client.executed
+        if sql.startswith(f"INSERT INTO {nhr.NETWORK_HOURLY_V1_TABLE}")
+    )
     assert race_client.inserted == []
 
 

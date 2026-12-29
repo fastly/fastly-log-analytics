@@ -34,7 +34,24 @@ from backend.high_scale._common import (
 from backend.utils.date_utils import floor_utc_hour
 
 logger = logging.getLogger(__name__)
-_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+
+
+def _rollup_query_settings() -> dict[str, str]:
+    raw_threads = os.getenv("CLICKHOUSE_ROLLUP_MAX_THREADS", "2").strip()
+    max_threads = raw_threads if raw_threads.isdigit() and int(raw_threads) > 0 else "2"
+    raw_ext = os.getenv(
+        "CLICKHOUSE_ROLLUP_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY",
+        os.getenv("CLICKHOUSE_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY", "134217728"),
+    ).strip()
+    ext_group_by = raw_ext if raw_ext.isdigit() and int(raw_ext) > 0 else "134217728"
+    return {
+        "max_execution_time": "120",
+        "max_threads": max_threads,
+        "max_bytes_before_external_group_by": ext_group_by,
+    }
+
+
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
 
 def _execute_with_optional_settings(
@@ -254,6 +271,60 @@ def get_hour_dirty_at(client: _RollupClient, service_id: str, hour_start: dateti
     return int(rows[0].get("dirty_at") or 0) if rows else 0
 
 
+def _compute_domain_publication_digest(
+    client: Any,
+    service_id: str,
+    domain: str,
+) -> tuple[int, int] | None:
+    rows = (
+        _execute_with_optional_settings(
+            client,
+            "SELECT count() AS pub_count, "
+            "groupBitXor(sipHash64(batch_id, generation, mv)) AS pub_xor "
+            "FROM ("
+            "SELECT batch_id, generation, "
+            "max(manifest_version) AS mv "
+            "FROM high_scale_batch_publications "
+            "WHERE service_id={service_id:String} AND domain={domain:String} "
+            "GROUP BY generation, batch_id "
+            "HAVING argMax(publication_state, manifest_version) = 'visible'"
+            ")",
+            {"service_id": service_id, "domain": domain},
+            _rollup_query_settings(),
+        )
+        or []
+    )
+    if not rows:
+        return None
+    row = rows[0]
+    return (int(row.get("pub_count") or 0), int(row.get("pub_xor") or 0))
+
+
+def _list_hour_dimensions(
+    client: Any,
+    table: str,
+    service_id: str,
+    h_start: datetime,
+    h_end: datetime,
+    fence: str,
+) -> list[str]:
+    rows = (
+        _execute_with_optional_settings(
+            client,
+            f"SELECT DISTINCT dimension FROM {table} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {h_start:DateTime64(3)} "
+            "AND bucket_start < {h_end:DateTime64(3)} "
+            f"AND {fence} "
+            "ORDER BY dimension ASC",
+            {"service_id": service_id, "h_start": h_start, "h_end": h_end},
+            _rollup_query_settings(),
+        )
+        or []
+    )
+    return [str(r["dimension"]) for r in rows if r.get("dimension") is not None]
+
+
 def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: datetime) -> HourDigest:
     h_start = _hour_utc(hour_start)
     h_end = h_start + timedelta(hours=1)
@@ -268,7 +339,7 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
             "sumIf(if(w_request_count > 0, w_request_count, toFloat64(request_count)), dimension = 'status') "
             "AS resolved_status_w_requests, "
             "uniqExact(batch_id) AS batch_count, "
-            "groupBitXor(sipHash64(toString(batch_id), dimension, value, request_count, "
+            "groupBitXor(sipHash64(batch_id, dimension, value, request_count, "
             "toUnixTimestamp(bucket_start))) AS batch_xor "
             f"FROM {request_aggregates_read_table()} "
             "WHERE service_id={service_id:String} "
@@ -277,7 +348,7 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
             "AND bucket_start < {h_end:DateTime64(3)} "
             f"AND {fence}",
             {"service_id": service_id, "h_start": h_start, "h_end": h_end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )
@@ -410,7 +481,7 @@ def has_unpublished_batch_in_hour(
         ),
         params={"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
         retired_batch_uuids=retired,
-        settings=_ROLLUP_QUERY_SETTINGS,
+        settings=_rollup_query_settings(),
     )
 
 
@@ -455,6 +526,10 @@ def build_hour(
 
     marker = get_hour_marker(client, service_id, h_start)
     initial_dirty_at = get_hour_dirty_at(client, service_id, h_start)
+    need_pub_digest = force or marker is None or initial_dirty_at >= marker.built_at
+    before_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN) if need_pub_digest else None
+    )
     before = compute_hour_digest(client, service_id, h_start)
     if (
         not force
@@ -475,31 +550,39 @@ def build_hour(
     generation = max(current_gen + 1, _now_ms(current))
     built_at = max(generation, initial_dirty_at + 1)
     h_end = h_start + timedelta(hours=1)
+    settings = _rollup_query_settings()
 
     if before.source_rows > 0:
+        source_table = request_aggregates_read_table()
         fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
-        _execute_with_optional_settings(
-            client,
-            f"INSERT INTO {HOURLY_V2_TABLE} "
-            "(service_id, bucket_start, dimension, value, request_count, w_request_count, generation) "
-            "SELECT service_id, toStartOfHour(bucket_start) AS hour_start, dimension, value, "
-            "sum(request_count) AS agg_requests, "
-            "sum(if(w_request_count > 0, w_request_count, toFloat64(request_count))) AS agg_w_requests, "
-            "{generation:UInt64} AS generation "
-            f"FROM {request_aggregates_read_table()} "
-            "WHERE service_id={service_id:String} "
-            "AND bucket_start >= {h_start:DateTime64(3)} "
-            "AND bucket_start < {h_end:DateTime64(3)} "
-            f"AND {fence} "
-            "GROUP BY service_id, toStartOfHour(bucket_start), dimension, value",
-            {
-                "service_id": service_id,
-                "h_start": h_start,
-                "h_end": h_end,
-                "generation": generation,
-            },
-            _ROLLUP_QUERY_SETTINGS,
-        )
+        dims = _list_hour_dimensions(client, source_table, service_id, h_start, h_end, fence)
+        if not dims:
+            return BuildHourResult(h_start, "aborted_race", generation)
+        for dim in dims:
+            _execute_with_optional_settings(
+                client,
+                f"INSERT INTO {HOURLY_V2_TABLE} "
+                "(service_id, bucket_start, dimension, value, request_count, w_request_count, generation) "
+                "SELECT service_id, toStartOfHour(bucket_start) AS hour_start, dimension, value, "
+                "sum(request_count) AS agg_requests, "
+                "sum(if(w_request_count > 0, w_request_count, toFloat64(request_count))) AS agg_w_requests, "
+                "{generation:UInt64} AS generation "
+                f"FROM {source_table} "
+                "WHERE service_id={service_id:String} "
+                "AND dimension={dimension:String} "
+                "AND bucket_start >= {h_start:DateTime64(3)} "
+                "AND bucket_start < {h_end:DateTime64(3)} "
+                f"AND {fence} "
+                "GROUP BY service_id, toStartOfHour(bucket_start), dimension, value",
+                {
+                    "service_id": service_id,
+                    "dimension": dim,
+                    "h_start": h_start,
+                    "h_end": h_end,
+                    "generation": generation,
+                },
+                settings,
+            )
         verify_rows = (
             _execute_with_optional_settings(
                 client,
@@ -511,7 +594,7 @@ def build_hour(
                 "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "h_start": h_start, "generation": generation},
-                _ROLLUP_QUERY_SETTINGS,
+                settings,
             )
             or []
         )
@@ -521,10 +604,18 @@ def build_hour(
         if built_status_requests != before.status_requests or abs(built_w - before_w) > max(1e-6, 1e-9 * before_w):
             return BuildHourResult(h_start, "aborted_mismatch", generation)
 
-    after = compute_hour_digest(client, service_id, h_start)
     after_dirty_at = get_hour_dirty_at(client, service_id, h_start)
-    if after.digest != before.digest or after_dirty_at != initial_dirty_at:
+    if after_dirty_at != initial_dirty_at:
         return BuildHourResult(h_start, "aborted_race", generation)
+    after_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN)
+        if before_pub_digest is not None
+        else None
+    )
+    if before_pub_digest is None or after_pub_digest != before_pub_digest:
+        after = compute_hour_digest(client, service_id, h_start)
+        if after.digest != before.digest:
+            return BuildHourResult(h_start, "aborted_race", generation)
 
     client.insert_rows(
         HOURLY_V2_MARKER_TABLE,
@@ -574,7 +665,7 @@ def list_candidate_hours(
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
             "ORDER BY hour DESC",
             {"service_id": service_id, "start": start, "end": end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )
@@ -597,6 +688,7 @@ def backfill_service(
     now: datetime | None = None,
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
     verify_clean: bool = False,
+    max_hours: int | None = None,
 ) -> BackfillReport:
     """Audit (and with ``apply=True`` populate) ``request_aggregates_1h_v2`` for one service."""
     _validate_service_id(service_id)
@@ -608,7 +700,10 @@ def backfill_service(
         if candidate_hours
         else frozenset()
     )
+    attempted = 0
     for hour in candidate_hours:
+        if max_hours is not None and attempted >= max_hours:
+            break
         try:
             if not _within_source_ttl(hour, current):
                 marker = get_hour_marker(client, service_id, hour)
@@ -629,6 +724,7 @@ def backfill_service(
                 report.open_or_unpublished.append(hour)
                 continue
             if apply:
+                attempted += 1
                 res = build_hour(
                     client,
                     service_id,

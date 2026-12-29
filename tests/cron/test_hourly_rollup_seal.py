@@ -13,7 +13,7 @@ pytestmark = pytest.mark.no_postgres
 
 def test_hourly_rollup_seal_seals_insights_with_durable_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     client = object()
-    agg_calls: list[tuple[str, int, bool]] = []
+    agg_calls: list[tuple[str, int, int | None, bool]] = []
     insight_calls: list[dict[str, object]] = []
     gen_factory = lambda: 7  # noqa: E731
 
@@ -24,8 +24,8 @@ def test_hourly_rollup_seal_seals_insights_with_durable_generation(monkeypatch: 
     monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: client)
     monkeypatch.setattr(
         "backend.high_scale.hourly_rollup.backfill_service",
-        lambda _c, sid, days=2, apply=True: (
-            agg_calls.append((sid, days, apply))
+        lambda _c, sid, days=2, max_hours=None, apply=True: (
+            agg_calls.append((sid, days, max_hours, apply))
             or SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=())
         ),
     )
@@ -41,7 +41,7 @@ def test_hourly_rollup_seal_seals_insights_with_durable_generation(monkeypatch: 
 
     _run_hourly_rollup_seal("svc-1")
 
-    assert agg_calls == [("svc-1", 2, True)]
+    assert agg_calls == [("svc-1", 2, 4, True)]
     fake_control.create_schema.assert_called_once()
     assert len(insight_calls) == 1
     assert insight_calls[0]["service_id"] == "svc-1"

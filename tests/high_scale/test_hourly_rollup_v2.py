@@ -161,7 +161,7 @@ def test_build_hour_rebuilds_publishes_marker_and_cleans_stale_generations() -> 
     hour = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
     prev_gen = int((now - timedelta(hours=1)).timestamp() * 1000)
 
-    def handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+    def handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         if "LIMIT 1" in sql:
             return []
         if hr.HOURLY_V2_MARKER_TABLE in sql:
@@ -176,9 +176,16 @@ def test_build_hour_rebuilds_publishes_marker_and_cleans_stale_generations() -> 
             ]
         if hr.HOURLY_V2_DIRTY_TABLE in sql:
             return [{"dirty_at": prev_gen + 50}]
-        if "groupBitXor" in sql:
+        if "AS pub_count" in sql:
+            return [{"pub_count": 2, "pub_xor": 11}]
+        if "SELECT DISTINCT dimension" in sql:
+            return [{"dimension": "cache"}, {"dimension": "status"}]
+        if "batch_xor" in sql:
+            assert "sipHash64(batch_id," in sql
+            assert "toString(batch_id)" not in sql
             return [_digest_row(source_rows=4, total=20, status=10, batches=2, xor=7)]
         if sql.startswith(f"INSERT INTO {hr.HOURLY_V2_TABLE}"):
+            assert "AND dimension={dimension:String}" in sql
             assert "GROUP BY service_id, toStartOfHour(bucket_start), dimension, value" in sql
             return []
         if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
@@ -193,6 +200,11 @@ def test_build_hour_rebuilds_publishes_marker_and_cleans_stale_generations() -> 
 
     assert res.status == "rebuilt"
     assert res.generation == int(now.timestamp() * 1000)
+    assert sum("batch_xor" in sql for sql, _ in client.executed) == 1
+    inserted_dims = [
+        p["dimension"] for sql, p in client.executed if sql.startswith(f"INSERT INTO {hr.HOURLY_V2_TABLE}")
+    ]
+    assert inserted_dims == ["cache", "status"]
     assert len(client.inserted) == 1
     table, cols, rows = client.inserted[0]
     assert table == hr.HOURLY_V2_MARKER_TABLE
@@ -208,7 +220,11 @@ def test_build_hour_aborts_on_status_mismatch_or_concurrent_race() -> None:
     hour = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
 
     def mismatch_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "groupBitXor" in sql:
+        if "AS pub_count" in sql:
+            return [{"pub_count": 2, "pub_xor": 11}]
+        if "SELECT DISTINCT dimension" in sql:
+            return [{"dimension": "status"}]
+        if "batch_xor" in sql:
             return [_digest_row(status=10)]
         if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
             return [{"status_requests": 9}]
@@ -218,19 +234,79 @@ def test_build_hour_aborts_on_status_mismatch_or_concurrent_race() -> None:
     assert hr.build_hour(mismatch_client, "svc-1", hour, now=now).status == "aborted_mismatch"
     assert mismatch_client.inserted == []
 
+    # Dirty change aborts immediately without a second full-table digest scan.
+    dirty_calls = {"n": 0}
+
+    def dirty_race_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if hr.HOURLY_V2_DIRTY_TABLE in sql:
+            dirty_calls["n"] += 1
+            return [{"dirty_at": 100 if dirty_calls["n"] == 1 else 200}]
+        if "AS pub_count" in sql:
+            return [{"pub_count": 2, "pub_xor": 11}]
+        if "SELECT DISTINCT dimension" in sql:
+            return [{"dimension": "status"}]
+        if "batch_xor" in sql:
+            return [_digest_row()]
+        if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
+            return [{"status_requests": 10, "status_w_requests": 10.0}]
+        return []
+
+    dirty_race_client = _FakeClient(dirty_race_handler)
+    assert hr.build_hour(dirty_race_client, "svc-1", hour, now=now).status == "aborted_race"
+    assert sum("batch_xor" in sql for sql, _ in dirty_race_client.executed) == 1
+    assert dirty_race_client.inserted == []
+
+    # Changed publication digest triggers the exact full-table fallback check.
+    pub_calls = {"n": 0}
     digest_calls = {"n": 0}
 
-    def race_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "groupBitXor" in sql:
+    def pub_fallback_race_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS pub_count" in sql:
+            pub_calls["n"] += 1
+            return [{"pub_count": 2 if pub_calls["n"] == 1 else 3, "pub_xor": 11 if pub_calls["n"] == 1 else 19}]
+        if "SELECT DISTINCT dimension" in sql:
+            return [{"dimension": "status"}]
+        if "batch_xor" in sql:
             digest_calls["n"] += 1
             return [_digest_row(xor=7 if digest_calls["n"] == 1 else 99)]
         if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
             return [{"status_requests": 10, "status_w_requests": 10.0}]
         return []
 
-    race_client = _FakeClient(race_handler)
+    race_client = _FakeClient(pub_fallback_race_handler)
     assert hr.build_hour(race_client, "svc-1", hour, now=now).status == "aborted_race"
+    assert digest_calls["n"] == 2
     assert race_client.inserted == []
+
+    # Unrelated open-hour publish changes pub digest but leaves hour digest identical -> still seals cleanly.
+    ok_pub_calls = {"n": 0}
+
+    def pub_fallback_ok_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS pub_count" in sql:
+            ok_pub_calls["n"] += 1
+            return [{"pub_count": 2 if ok_pub_calls["n"] == 1 else 3, "pub_xor": 11 if ok_pub_calls["n"] == 1 else 19}]
+        if "SELECT DISTINCT dimension" in sql:
+            return [{"dimension": "status"}]
+        if "batch_xor" in sql:
+            return [_digest_row(xor=7)]
+        if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
+            return [{"status_requests": 10, "status_w_requests": 10.0}]
+        return []
+
+    ok_client = _FakeClient(pub_fallback_ok_handler)
+    assert hr.build_hour(ok_client, "svc-1", hour, now=now).status == "rebuilt"
+    assert sum("batch_xor" in sql for sql, _ in ok_client.executed) == 2
+
+    # Missing dimensions when source_rows > 0 fails closed with aborted_race.
+    empty_dims_client = _FakeClient(
+        lambda sql, _p: (
+            [{"pub_count": 1, "pub_xor": 5}]
+            if "AS pub_count" in sql
+            else ([_digest_row()] if "batch_xor" in sql else [])
+        )
+    )
+    assert hr.build_hour(empty_dims_client, "svc-1", hour, now=now).status == "aborted_race"
+    assert empty_dims_client.inserted == []
 
 
 @pytest.mark.no_postgres
@@ -421,7 +497,12 @@ def test_backfill_service_dry_run_performs_no_writes() -> None:
 
 
 @pytest.mark.no_postgres
-def test_backfill_service_orders_newest_first_isolates_failures_and_skips_clean_digest() -> None:
+def test_backfill_service_orders_newest_first_isolates_failures_and_skips_clean_digest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CLICKHOUSE_ROLLUP_MAX_THREADS", raising=False)
+    monkeypatch.delenv("CLICKHOUSE_ROLLUP_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY", raising=False)
+    monkeypatch.delenv("CLICKHOUSE_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY", raising=False)
     now = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
     h_bad = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
     h_good = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
@@ -459,7 +540,11 @@ def test_backfill_service_orders_newest_first_isolates_failures_and_skips_clean_
                 if p["h_start"] == h_bad:
                     raise TimeoutError("HTTP 408")
                 return []
-            if "groupBitXor" in sql:
+            if "AS pub_count" in sql:
+                return [{"pub_count": 2, "pub_xor": 11}]
+            if "SELECT DISTINCT dimension" in sql:
+                return [{"dimension": "status"}]
+            if "batch_xor" in sql:
                 digest_hours.append(p["h_start"])
                 return [_digest_row()]
             if f"FROM {hr.HOURLY_V2_TABLE}" in sql:
@@ -475,17 +560,37 @@ def test_backfill_service_orders_newest_first_isolates_failures_and_skips_clean_
     assert report.rebuilt == [h_good]
     assert report.sealed == [h_clean]
     assert h_clean not in digest_hours
-    assert digest_hours == [h_good, h_good]
+    assert digest_hours == [h_good]
+    expected_settings = {
+        "max_execution_time": "120",
+        "max_threads": "2",
+        "max_bytes_before_external_group_by": "134217728",
+    }
     timeout_queries = [
         st for sql, st in seen_settings if hr.HOURLY_V2_MARKER_TABLE not in sql and hr.HOURLY_V2_DIRTY_TABLE not in sql
     ]
-    assert timeout_queries and all(st == {"max_execution_time": "120"} for st in timeout_queries)
+    assert timeout_queries and all(st == expected_settings for st in timeout_queries)
 
     # verify_clean=True forces full digest check even on clean sealed hours.
     digest_hours.clear()
     report_verify = hr.backfill_service(client, "svc-1", days=1, apply=True, now=now, verify_clean=True)
     assert h_clean in digest_hours
     assert h_clean in report_verify.rebuilt
+
+    # max_hours caps apply attempts.
+    digest_hours.clear()
+    capped = hr.backfill_service(client, "svc-1", days=1, apply=True, now=now, verify_clean=True, max_hours=1)
+    assert digest_hours == [h_good]
+    assert capped.rebuilt == [h_good]
+
+    # Env overrides flow through _rollup_query_settings().
+    monkeypatch.setenv("CLICKHOUSE_ROLLUP_MAX_THREADS", "1")
+    monkeypatch.setenv("CLICKHOUSE_ROLLUP_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY", "67108864")
+    assert hr._rollup_query_settings() == {
+        "max_execution_time": "120",
+        "max_threads": "1",
+        "max_bytes_before_external_group_by": "67108864",
+    }
 
 
 def _make_dual_write_batch(*, rows: tuple[dict[str, Any], ...] | None = None, before_visible=None) -> HighScaleBatch:

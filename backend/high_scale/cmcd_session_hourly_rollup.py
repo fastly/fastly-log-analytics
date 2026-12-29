@@ -36,6 +36,7 @@ from backend.high_scale._common import (
 from backend.high_scale.hourly_rollup import (
     DEFAULT_SETTLE_GRACE_SECONDS,
     MAX_BACKFILL_DAYS,
+    _compute_domain_publication_digest,
     _execute_with_optional_settings,
     _has_active_unpublished_batch,
     _hour_settled,
@@ -43,12 +44,13 @@ from backend.high_scale.hourly_rollup import (
     _load_retired_batch_uuids,
     _now_ms,
     _now_utc,
+    _rollup_query_settings,
     _validate_service_id,
     _within_source_ttl,
 )
 
 logger = logging.getLogger(__name__)
-_ROLLUP_QUERY_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
 CMCD_SESSION_MINUTE_TABLE = "cmcd_session_minute"
 CMCD_SESSION_CORE_MINUTE_V1_TABLE = "cmcd_session_core_minute_v1"
@@ -80,12 +82,16 @@ class _RollupClient(Protocol):
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> object: ...
 
 
-def _resolved_col(col: str, *, is_float: bool = False) -> str:
+def _resolved_col(col: str, *, is_float: bool = False, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"w_{col}"
     old_expr = col if is_float else f"toFloat64({col})"
     return f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, w_{col}, {old_expr})"
 
 
-def _resolved_hist(col: str) -> str:
+def _resolved_hist(col: str, *, weighted_only: bool = False) -> str:
+    if weighted_only:
+        return f"w_{col}"
     return f"if(semantic_version >= {_WEIGHTED_SEMANTIC_VERSION}, w_{col}, CAST({col}, 'Map(UInt16, Float64)'))"
 
 
@@ -110,6 +116,7 @@ class CmcdSessionHourDigest:
     total_w_bs_true_cnt: float
     batch_count: int
     batch_xor: int
+    min_semantic_version: int = 0
 
     @property
     def digest(self) -> str:
@@ -268,13 +275,14 @@ def compute_cmcd_session_hour_digest(
             client,
             "SELECT count() AS source_rows, "
             f"countIf(semantic_version NOT IN ({_MIN_SEMANTIC_VERSION}, {_WEIGHTED_SEMANTIC_VERSION})) AS unsupported_rows, "
+            "min(semantic_version) AS min_semantic_version, "
             "sum(events) AS source_events, "
             f"sum({res_events}) AS source_w_events, "
             f"sumIf({res_events}, country != '') AS country_w_events, "
             f"sumIf({res_events}, asn > 0) AS asn_w_events, "
             f"sum({res_bs}) AS total_w_bs_true_cnt, "
             "uniqExact(batch_id) AS batch_count, "
-            "groupBitXor(sipHash64(toString(batch_id), toUnixTimestamp(bucket_start), sid_h, cid, country, asn, "
+            "groupBitXor(sipHash64(batch_id, toUnixTimestamp(bucket_start), sid_h, cid, country, asn, "
             "sf, st, semantic_version, events, w_events, bs_true_cnt, w_bs_true_cnt)) AS batch_xor "
             f"FROM {CMCD_SESSION_MINUTE_TABLE} "
             "WHERE service_id={service_id:String} "
@@ -282,7 +290,7 @@ def compute_cmcd_session_hour_digest(
             "AND bucket_start < {h_end:DateTime64(3)} "
             f"AND {fence}",
             {"service_id": service_id, "h_start": h_start, "h_end": h_end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )
@@ -299,6 +307,7 @@ def compute_cmcd_session_hour_digest(
         total_w_bs_true_cnt=float(row.get("total_w_bs_true_cnt") or 0.0),
         batch_count=int(row.get("batch_count") or 0),
         batch_xor=int(row.get("batch_xor") or 0),
+        min_semantic_version=int(row.get("min_semantic_version") or 0),
     )
 
 
@@ -334,11 +343,11 @@ def has_unpublished_cmcd_session_batch_in_hour(
         ),
         params={"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
         retired_batch_uuids=retired,
-        settings=_ROLLUP_QUERY_SETTINGS,
+        settings=_rollup_query_settings(),
     )
 
 
-def _insert_core_minute_sql(fence: str) -> str:
+def _insert_core_minute_sql(fence: str, *, weighted_only: bool = False) -> str:
     return (
         f"INSERT INTO {CMCD_SESSION_CORE_MINUTE_V1_TABLE} "
         "(service_id, bucket_start, generation, sid_h, cid, sf, st, first_ts_ms, last_ts_ms, "
@@ -348,17 +357,17 @@ def _insert_core_minute_sql(fence: str) -> str:
         "SELECT service_id, bucket_start, {generation:UInt64} AS generation, sid_h, cid, sf, st, "
         "min(first_ts_ms) AS first_ts_ms, "
         "max(last_ts_ms) AS last_ts_ms, "
-        f"sum({_resolved_col('events')}) AS events, "
-        f"sum({_resolved_col('bs_true_cnt')}) AS bs_true_cnt, "
+        f"sum({_resolved_col('events', weighted_only=weighted_only)}) AS events, "
+        f"sum({_resolved_col('bs_true_cnt', weighted_only=weighted_only)}) AS bs_true_cnt, "
         "groupBitOr(ladder_mask) AS ladder_mask, "
-        f"sum({_resolved_col('br_sum_v', is_float=True)}) AS br_sum_v, "
-        f"sum({_resolved_col('br_cnt_v')}) AS br_cnt_v, "
-        f"sum({_resolved_col('br_sum_all', is_float=True)}) AS br_sum_all, "
-        f"sum({_resolved_col('br_cnt_all')}) AS br_cnt_all, "
-        f"sum({_resolved_col('bl_sum_v', is_float=True)}) AS bl_sum_v, "
-        f"sum({_resolved_col('bl_cnt_v')}) AS bl_cnt_v, "
-        f"sum({_resolved_col('bl_sum_all', is_float=True)}) AS bl_sum_all, "
-        f"sum({_resolved_col('bl_cnt_all')}) AS bl_cnt_all "
+        f"sum({_resolved_col('br_sum_v', is_float=True, weighted_only=weighted_only)}) AS br_sum_v, "
+        f"sum({_resolved_col('br_cnt_v', weighted_only=weighted_only)}) AS br_cnt_v, "
+        f"sum({_resolved_col('br_sum_all', is_float=True, weighted_only=weighted_only)}) AS br_sum_all, "
+        f"sum({_resolved_col('br_cnt_all', weighted_only=weighted_only)}) AS br_cnt_all, "
+        f"sum({_resolved_col('bl_sum_v', is_float=True, weighted_only=weighted_only)}) AS bl_sum_v, "
+        f"sum({_resolved_col('bl_cnt_v', weighted_only=weighted_only)}) AS bl_cnt_v, "
+        f"sum({_resolved_col('bl_sum_all', is_float=True, weighted_only=weighted_only)}) AS bl_sum_all, "
+        f"sum({_resolved_col('bl_cnt_all', weighted_only=weighted_only)}) AS bl_cnt_all "
         f"FROM {CMCD_SESSION_MINUTE_TABLE} "
         "WHERE service_id={service_id:String} "
         "AND bucket_start >= {h_start:DateTime64(3)} "
@@ -368,16 +377,16 @@ def _insert_core_minute_sql(fence: str) -> str:
     )
 
 
-def _insert_hourly_country_sql(fence: str) -> str:
+def _insert_hourly_country_sql(fence: str, *, weighted_only: bool = False) -> str:
     return (
         f"INSERT INTO {CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE} "
         "(service_id, bucket_start, generation, country, sid_h, events, bs_true_cnt, mtp_hist_v, mtp_hist_all) "
         "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, {generation:UInt64} AS generation, "
         "country, sid_h, "
-        f"sum({_resolved_col('events')}) AS events, "
-        f"sum({_resolved_col('bs_true_cnt')}) AS bs_true_cnt, "
-        f"sumMap({_resolved_hist('mtp_hist_v')}) AS mtp_hist_v, "
-        f"sumMap({_resolved_hist('mtp_hist_all')}) AS mtp_hist_all "
+        f"sum({_resolved_col('events', weighted_only=weighted_only)}) AS events, "
+        f"sum({_resolved_col('bs_true_cnt', weighted_only=weighted_only)}) AS bs_true_cnt, "
+        f"sumMap({_resolved_hist('mtp_hist_v', weighted_only=weighted_only)}) AS mtp_hist_v, "
+        f"sumMap({_resolved_hist('mtp_hist_all', weighted_only=weighted_only)}) AS mtp_hist_all "
         f"FROM {CMCD_SESSION_MINUTE_TABLE} "
         "WHERE service_id={service_id:String} "
         "AND bucket_start >= {h_start:DateTime64(3)} "
@@ -387,7 +396,7 @@ def _insert_hourly_country_sql(fence: str) -> str:
     )
 
 
-def _insert_hourly_asn_sql(fence: str) -> str:
+def _insert_hourly_asn_sql(fence: str, *, weighted_only: bool = False) -> str:
     return (
         f"INSERT INTO {CMCD_SESSION_HOURLY_ASN_V1_TABLE} "
         "(service_id, bucket_start, generation, asn, sid_h, events, bs_true_cnt, "
@@ -395,16 +404,16 @@ def _insert_hourly_asn_sql(fence: str) -> str:
         "bl_sum_v, bl_cnt_v, bl_sum_all, bl_cnt_all) "
         "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, {generation:UInt64} AS generation, "
         "asn, sid_h, "
-        f"sum({_resolved_col('events')}) AS events, "
-        f"sum({_resolved_col('bs_true_cnt')}) AS bs_true_cnt, "
-        f"sum({_resolved_col('br_sum_v', is_float=True)}) AS br_sum_v, "
-        f"sum({_resolved_col('br_cnt_v')}) AS br_cnt_v, "
-        f"sum({_resolved_col('br_sum_all', is_float=True)}) AS br_sum_all, "
-        f"sum({_resolved_col('br_cnt_all')}) AS br_cnt_all, "
-        f"sum({_resolved_col('bl_sum_v', is_float=True)}) AS bl_sum_v, "
-        f"sum({_resolved_col('bl_cnt_v')}) AS bl_cnt_v, "
-        f"sum({_resolved_col('bl_sum_all', is_float=True)}) AS bl_sum_all, "
-        f"sum({_resolved_col('bl_cnt_all')}) AS bl_cnt_all "
+        f"sum({_resolved_col('events', weighted_only=weighted_only)}) AS events, "
+        f"sum({_resolved_col('bs_true_cnt', weighted_only=weighted_only)}) AS bs_true_cnt, "
+        f"sum({_resolved_col('br_sum_v', is_float=True, weighted_only=weighted_only)}) AS br_sum_v, "
+        f"sum({_resolved_col('br_cnt_v', weighted_only=weighted_only)}) AS br_cnt_v, "
+        f"sum({_resolved_col('br_sum_all', is_float=True, weighted_only=weighted_only)}) AS br_sum_all, "
+        f"sum({_resolved_col('br_cnt_all', weighted_only=weighted_only)}) AS br_cnt_all, "
+        f"sum({_resolved_col('bl_sum_v', is_float=True, weighted_only=weighted_only)}) AS bl_sum_v, "
+        f"sum({_resolved_col('bl_cnt_v', weighted_only=weighted_only)}) AS bl_cnt_v, "
+        f"sum({_resolved_col('bl_sum_all', is_float=True, weighted_only=weighted_only)}) AS bl_sum_all, "
+        f"sum({_resolved_col('bl_cnt_all', weighted_only=weighted_only)}) AS bl_cnt_all "
         f"FROM {CMCD_SESSION_MINUTE_TABLE} "
         "WHERE service_id={service_id:String} "
         "AND bucket_start >= {h_start:DateTime64(3)} "
@@ -470,6 +479,10 @@ def build_cmcd_session_hour(
 
     marker = get_cmcd_session_hour_marker(client, service_id, h_start)
     initial_dirty_at = get_cmcd_session_hour_dirty_at(client, service_id, h_start)
+    need_pub_digest = force or marker is None or initial_dirty_at >= marker.built_at
+    before_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN) if need_pub_digest else None
+    )
     before = compute_cmcd_session_hour_digest(client, service_id, h_start)
     if before.unsupported_rows > 0:
         return BuildCmcdSessionHourResult(h_start, "unsupported")
@@ -492,9 +505,11 @@ def build_cmcd_session_hour(
     generation = max(current_gen + 1, _now_ms(current))
     built_at = max(generation, initial_dirty_at + 1)
     h_end = h_start + timedelta(hours=1)
+    settings = _rollup_query_settings()
 
     if before.source_rows > 0:
         fence = visible_publication_fence_sql(_ROLLUP_DOMAIN)
+        weighted_only = before.min_semantic_version >= _WEIGHTED_SEMANTIC_VERSION
         write_params = {
             "service_id": service_id,
             "h_start": h_start,
@@ -502,11 +517,11 @@ def build_cmcd_session_hour(
             "generation": generation,
         }
         for sql in (
-            _insert_core_minute_sql(fence),
-            _insert_hourly_country_sql(fence),
-            _insert_hourly_asn_sql(fence),
+            _insert_core_minute_sql(fence, weighted_only=weighted_only),
+            _insert_hourly_country_sql(fence, weighted_only=weighted_only),
+            _insert_hourly_asn_sql(fence, weighted_only=weighted_only),
         ):
-            _execute_with_optional_settings(client, sql, write_params, _ROLLUP_QUERY_SETTINGS)
+            _execute_with_optional_settings(client, sql, write_params, settings)
 
         core_rows = (
             _execute_with_optional_settings(
@@ -518,7 +533,7 @@ def build_cmcd_session_hour(
                 "AND bucket_start < toDateTime({h_end:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 write_params,
-                _ROLLUP_QUERY_SETTINGS,
+                settings,
             )
             or []
         )
@@ -530,7 +545,7 @@ def build_cmcd_session_hour(
                 "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "h_start": h_start, "generation": generation},
-                _ROLLUP_QUERY_SETTINGS,
+                settings,
             )
             or []
         )
@@ -542,7 +557,7 @@ def build_cmcd_session_hour(
                 "AND bucket_start=toDateTime({h_start:DateTime64(3, 'UTC')}) "
                 "AND generation={generation:UInt64}",
                 {"service_id": service_id, "h_start": h_start, "generation": generation},
-                _ROLLUP_QUERY_SETTINGS,
+                settings,
             )
             or []
         )
@@ -557,10 +572,18 @@ def build_cmcd_session_hour(
         ):
             return BuildCmcdSessionHourResult(h_start, "aborted_mismatch", generation)
 
-    after = compute_cmcd_session_hour_digest(client, service_id, h_start)
     after_dirty_at = get_cmcd_session_hour_dirty_at(client, service_id, h_start)
-    if after.digest != before.digest or after_dirty_at != initial_dirty_at:
+    if after_dirty_at != initial_dirty_at:
         return BuildCmcdSessionHourResult(h_start, "aborted_race", generation)
+    after_pub_digest = (
+        _compute_domain_publication_digest(client, service_id, _ROLLUP_DOMAIN)
+        if before_pub_digest is not None
+        else None
+    )
+    if before_pub_digest is None or after_pub_digest != before_pub_digest:
+        after = compute_cmcd_session_hour_digest(client, service_id, h_start)
+        if after.digest != before.digest:
+            return BuildCmcdSessionHourResult(h_start, "aborted_race", generation)
 
     client.insert_rows(
         CMCD_SESSION_HOURLY_V1_MARKER_TABLE,
@@ -610,7 +633,7 @@ def list_candidate_cmcd_session_hours(
             "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
             "ORDER BY hour DESC",
             {"service_id": service_id, "start": start, "end": end},
-            _ROLLUP_QUERY_SETTINGS,
+            _rollup_query_settings(),
         )
         or []
     )
