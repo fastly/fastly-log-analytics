@@ -40,6 +40,8 @@ logger = logging.getLogger(__name__)
 SESSION_SETTLED_TABLE = SESSION_GAP_BUCKETS_SETTLED_TABLE
 SESSION_SETTLED_MARKER_TABLE = SESSION_GAP_BUCKETS_SETTLED_MARKER_TABLE
 SESSION_SETTLED_DIRTY_TABLE = SESSION_GAP_BUCKETS_SETTLED_DIRTY_TABLE
+SESSION_GAP_BUCKET_JOINS_TABLE = "session_gap_bucket_joins_v1"
+SESSION_SETTLED_JOINS_TABLE = SESSION_GAP_BUCKET_JOINS_TABLE
 SESSION_SETTLED_MARKER_COLUMNS = (
     "service_id",
     "gap_bucket",
@@ -52,8 +54,18 @@ SESSION_SETTLED_MARKER_COLUMNS = (
     "source_w_requests",
 )
 SESSION_SETTLED_DIRTY_COLUMNS = ("service_id", "gap_bucket", "dirty_at")
+SESSION_SETTLED_JOINS_COLUMNS = (
+    "service_id",
+    "gap_bucket",
+    "cur_gen",
+    "prev_gen",
+    "bucket_rows",
+    "prev_continued_sessions",
+    "built_at",
+)
 
 _GAP_BUCKET_SECONDS = 1800
+_CANDIDATE_CHUNK_SIZE = 48
 _ROLLUP_DOMAIN = "session_gap_buckets"
 MAX_REBUILD_AGE_DAYS = 29
 MAX_BACKFILL_DAYS = 30
@@ -163,6 +175,16 @@ class SettledSessionBucketMarker:
     source_digest: str
     built_at: int
     source_w_requests: float = 0.0
+
+
+@dataclass(frozen=True)
+class SettledSessionBucketJoin:
+    bucket: int
+    cur_gen: int
+    prev_gen: int
+    bucket_rows: int
+    prev_continued_sessions: int
+    built_at: int
 
 
 @dataclass(frozen=True)
@@ -444,6 +466,294 @@ def bucket_coverage_matches_agg(
     return (sess_reqs == 0 and agg_reqs == 0) or (sess_reqs > 0 and agg_reqs > 0 and sess_reqs >= agg_reqs)
 
 
+def _get_clean_settled_marker(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+) -> SettledSessionBucketMarker | None:
+    marker = get_settled_session_marker(client, service_id, bucket_start)
+    if marker is None:
+        return None
+    if get_session_bucket_dirty_at(client, service_id, bucket_start) >= marker.built_at:
+        return None
+    return marker
+
+
+def _count_settled_bucket_rows(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+    generation: int,
+) -> int:
+    rows = (
+        _execute_with_optional_settings(
+            client,
+            f"SELECT count() AS bucket_rows FROM {SESSION_SETTLED_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            "AND generation={generation:UInt64}",
+            {"service_id": service_id, "b_start": _bucket_utc(bucket_start), "generation": generation},
+            _ROLLUP_QUERY_SETTINGS,
+        )
+        or []
+    )
+    return int(rows[0].get("bucket_rows") or 0) if rows else 0
+
+
+def _compute_prev_continued_sessions(
+    client: _SettledSessionClient,
+    service_id: str,
+    prev_bucket: datetime,
+    prev_gen: int,
+    cur_bucket: datetime,
+    cur_gen: int,
+) -> int:
+    rows = (
+        _execute_with_optional_settings(
+            client,
+            "SELECT count() AS cont "
+            "FROM ("
+            "SELECT has_ip, client_ip, ja4, b_max_ms "
+            f"FROM {SESSION_SETTLED_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({prev_b:DateTime64(3, 'UTC')}) "
+            "AND generation={prev_gen:UInt64}"
+            ") AS prev "
+            "INNER JOIN ("
+            "SELECT has_ip, client_ip, ja4, b_min_ms "
+            f"FROM {SESSION_SETTLED_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({cur_b:DateTime64(3, 'UTC')}) "
+            "AND generation={cur_gen:UInt64}"
+            ") AS cur "
+            "ON prev.has_ip = cur.has_ip AND prev.client_ip = cur.client_ip AND prev.ja4 = cur.ja4 "
+            "WHERE intDiv(cur.b_min_ms, 1000) - intDiv(prev.b_max_ms, 1000) <= 1800",
+            {
+                "service_id": service_id,
+                "prev_b": _bucket_utc(prev_bucket),
+                "prev_gen": prev_gen,
+                "cur_b": _bucket_utc(cur_bucket),
+                "cur_gen": cur_gen,
+            },
+            _ROLLUP_QUERY_SETTINGS,
+        )
+        or []
+    )
+    return int(rows[0].get("cont") or 0) if rows else 0
+
+
+def _write_bucket_join_row(
+    client: _SettledSessionClient,
+    service_id: str,
+    cur_bucket: datetime,
+    cur_gen: int,
+    prev_gen: int,
+    bucket_rows: int,
+    prev_continued_sessions: int,
+    built_at: int,
+) -> None:
+    client.insert_rows(
+        SESSION_SETTLED_JOINS_TABLE,
+        list(SESSION_SETTLED_JOINS_COLUMNS),
+        [
+            (
+                service_id,
+                _bucket_utc(cur_bucket),
+                cur_gen,
+                prev_gen,
+                bucket_rows,
+                prev_continued_sessions,
+                built_at,
+            )
+        ],
+    )
+
+
+def _lookup_existing_bucket_rows(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+    generation: int,
+) -> int | None:
+    rows = (
+        client.execute(
+            "SELECT argMax(bucket_rows, built_at) AS bucket_rows "
+            f"FROM {SESSION_SETTLED_JOINS_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            "AND cur_gen={generation:UInt64} "
+            "HAVING count() > 0",
+            {"service_id": service_id, "b_start": _bucket_utc(bucket_start), "generation": generation},
+        )
+        or []
+    )
+    return int(rows[0].get("bucket_rows") or 0) if rows else None
+
+
+def _publish_bucket_joins_after_compact(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+    generation: int,
+    source_rows: int,
+    bucket_rows: int,
+    *,
+    built_at: int,
+) -> None:
+    try:
+        prev_b = bucket_start - timedelta(seconds=_GAP_BUCKET_SECONDS)
+        prev_marker = _get_clean_settled_marker(client, service_id, prev_b)
+        if prev_marker is not None:
+            prev_cont = (
+                0
+                if (source_rows == 0 or prev_marker.source_rows == 0)
+                else _compute_prev_continued_sessions(
+                    client, service_id, prev_b, prev_marker.generation, bucket_start, generation
+                )
+            )
+            _write_bucket_join_row(
+                client, service_id, bucket_start, generation, prev_marker.generation, bucket_rows, prev_cont, built_at
+            )
+        else:
+            _write_bucket_join_row(client, service_id, bucket_start, generation, 0, bucket_rows, 0, built_at)
+
+        next_b = bucket_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+        next_marker = _get_clean_settled_marker(client, service_id, next_b)
+        if next_marker is not None:
+            if next_marker.source_rows == 0:
+                next_rows = 0
+                next_cont = 0
+            else:
+                existing_rows = _lookup_existing_bucket_rows(client, service_id, next_b, next_marker.generation)
+                next_rows = (
+                    existing_rows
+                    if existing_rows is not None
+                    else _count_settled_bucket_rows(client, service_id, next_b, next_marker.generation)
+                )
+                next_cont = (
+                    0
+                    if source_rows == 0
+                    else _compute_prev_continued_sessions(
+                        client, service_id, bucket_start, generation, next_b, next_marker.generation
+                    )
+                )
+            _write_bucket_join_row(
+                client, service_id, next_b, next_marker.generation, generation, next_rows, next_cont, built_at
+            )
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            logger.warning(
+                "settled session join table unavailable for %s during rolling deploy: %s",
+                service_id,
+                exc,
+            )
+            return
+        raise
+
+
+def ensure_settled_session_bucket_join(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+    marker: SettledSessionBucketMarker,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Populate missing ``session_gap_bucket_joins_v1`` metadata for an already-clean settled bucket."""
+    b_start = _bucket_utc(bucket_start)
+    try:
+        existing_rows = (
+            client.execute(
+                "SELECT cur_gen, prev_gen, max(bucket_rows) AS bucket_rows, max(built_at) AS built_at "
+                f"FROM {SESSION_SETTLED_JOINS_TABLE} "
+                "WHERE service_id={service_id:String} "
+                "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+                "AND cur_gen={cur_gen:UInt64} "
+                "GROUP BY cur_gen, prev_gen",
+                {"service_id": service_id, "b_start": b_start, "cur_gen": marker.generation},
+            )
+            or []
+        )
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            return False
+        raise
+    existing_prev_gens = {int(r.get("prev_gen") or 0) for r in existing_rows}
+    prev_b = b_start - timedelta(seconds=_GAP_BUCKET_SECONDS)
+    prev_marker = _get_clean_settled_marker(client, service_id, prev_b)
+    target_prev_gen = prev_marker.generation if prev_marker is not None else 0
+    if target_prev_gen in existing_prev_gens:
+        return False
+    built_at = max(_now_ms(_now_utc(now)), *(int(r.get("built_at") or 0) + 1 for r in existing_rows), 1)
+    if marker.source_rows == 0:
+        bucket_rows = 0
+        prev_cont = 0
+    else:
+        bucket_rows = (
+            max(int(r.get("bucket_rows") or 0) for r in existing_rows)
+            if existing_rows
+            else _count_settled_bucket_rows(client, service_id, b_start, marker.generation)
+        )
+        prev_cont = (
+            0
+            if (prev_marker is None or prev_marker.source_rows == 0)
+            else _compute_prev_continued_sessions(
+                client, service_id, prev_b, prev_marker.generation, b_start, marker.generation
+            )
+        )
+    _write_bucket_join_row(
+        client, service_id, b_start, marker.generation, target_prev_gen, bucket_rows, prev_cont, built_at
+    )
+    return True
+
+
+def read_settled_session_bucket_joins(
+    client: Any,
+    service_id: str,
+    start: datetime,
+    end: datetime,
+) -> dict[tuple[int, int, int], SettledSessionBucketJoin] | None:
+    """Read precomputed bucket row and adjacent-continuation metadata; return ``None`` if unavailable."""
+    if start >= end:
+        return {}
+    try:
+        rows = (
+            client.execute(
+                "/* sessions:bucket_joins */ SELECT "
+                "toUInt32(toUnixTimestamp(gap_bucket)) AS bucket, "
+                "cur_gen, prev_gen, bucket_rows, prev_continued_sessions, built_at "
+                f"FROM {SESSION_SETTLED_JOINS_TABLE} "
+                "WHERE service_id={service_id:String} "
+                "AND gap_bucket >= {start:DateTime64(3)} "
+                "AND gap_bucket < {end:DateTime64(3)}",
+                {"service_id": service_id, "start": start, "end": end},
+            )
+            or []
+        )
+    except Exception as exc:
+        logger.debug("settled session bucket joins unavailable for %s: %s", service_id, exc)
+        return None
+    out: dict[tuple[int, int, int], SettledSessionBucketJoin] = {}
+    for row in rows:
+        bucket = int(str(row["bucket"]))
+        cur_gen = int(row.get("cur_gen") or 0)
+        prev_gen = int(row.get("prev_gen") or 0)
+        built_at = int(row.get("built_at") or 0)
+        key = (bucket, cur_gen, prev_gen)
+        prev = out.get(key)
+        if prev is not None and prev.built_at >= built_at:
+            continue
+        out[key] = SettledSessionBucketJoin(
+            bucket=bucket,
+            cur_gen=cur_gen,
+            prev_gen=prev_gen,
+            bucket_rows=int(row.get("bucket_rows") or 0),
+            prev_continued_sessions=int(row.get("prev_continued_sessions") or 0),
+            built_at=built_at,
+        )
+    return out
+
+
 def _cleanup_stale_generations(
     client: _SettledSessionClient,
     service_id: str,
@@ -602,6 +912,15 @@ def compact_settled_session_bucket(
             )
         ],
     )
+    _publish_bucket_joins_after_compact(
+        client,
+        service_id,
+        b_start,
+        generation,
+        before.source_rows,
+        before.distinct_keys,
+        built_at=built_at,
+    )
     if current_gen > 0:
         _cleanup_stale_generations(client, service_id, b_start, generation)
     return CompactSessionBucketResult(
@@ -714,6 +1033,43 @@ def split_settled_session_spans(
     return tuple(settled_pairs), tuple(unsettled_spans)
 
 
+def _find_candidate_buckets_point_lookups(
+    client: _SettledSessionClient,
+    service_id: str,
+    slots: Sequence[int],
+    *,
+    table: str,
+    is_agg: bool,
+) -> set[int]:
+    found: set[int] = set()
+    for offset in range(0, len(slots), _CANDIDATE_CHUNK_SIZE):
+        chunk = slots[offset : offset + _CANDIDATE_CHUNK_SIZE]
+        if is_agg:
+            branches = [
+                f"SELECT * FROM (SELECT toUInt32({b}) AS b FROM {table} "
+                "WHERE service_id={service_id:String} "
+                "AND dimension = 'status' "
+                f"AND bucket_start >= toDateTime({b}, 'UTC') "
+                f"AND bucket_start < toDateTime({b + _GAP_BUCKET_SECONDS}, 'UTC') "
+                "LIMIT 1)"
+                for b in chunk
+            ]
+        else:
+            branches = [
+                f"SELECT * FROM (SELECT toUInt32({b}) AS b FROM {table} "
+                "WHERE service_id={service_id:String} "
+                f"AND gap_bucket = toDateTime({b}, 'UTC') "
+                "LIMIT 1)"
+                for b in chunk
+            ]
+        sql = " UNION ALL ".join(branches)
+        rows = _execute_with_optional_settings(client, sql, {"service_id": service_id}, _ROLLUP_QUERY_SETTINGS) or []
+        for row in rows:
+            if row.get("b") is not None:
+                found.add(int(str(row["b"])))
+    return found
+
+
 def list_candidate_buckets(
     client: _SettledSessionClient,
     service_id: str,
@@ -728,32 +1084,20 @@ def list_candidate_buckets(
     total_buckets = max(0, clamped_days * 48 - skip_recent_buckets)
     if total_buckets <= 0:
         return []
-    newest = current - timedelta(seconds=skip_recent_buckets * _GAP_BUCKET_SECONDS)
-    oldest = newest - timedelta(seconds=(total_buckets - 1) * _GAP_BUCKET_SECONDS)
-    end = newest + timedelta(seconds=_GAP_BUCKET_SECONDS)
-    agg_table = request_aggregates_read_table()
-    rows = (
-        _execute_with_optional_settings(
-            client,
-            "SELECT DISTINCT gap_bucket FROM ("
-            f"SELECT gap_bucket FROM {SESSION_GAP_BUCKETS_TABLE} "
-            "WHERE service_id={service_id:String} "
-            "AND gap_bucket >= {start:DateTime64(3)} "
-            "AND gap_bucket < {end:DateTime64(3)} "
-            "UNION ALL "
-            "SELECT toStartOfInterval(toDateTime(bucket_start, 'UTC'), INTERVAL 1800 SECOND) AS gap_bucket "
-            f"FROM {agg_table} "
-            "WHERE service_id={service_id:String} "
-            "AND bucket_start >= {start:DateTime64(3)} "
-            "AND bucket_start < {end:DateTime64(3)} "
-            "AND dimension = 'status'"
-            ") ORDER BY gap_bucket DESC",
-            {"service_id": service_id, "start": oldest, "end": end},
-            _ROLLUP_QUERY_SETTINGS,
-        )
-        or []
+    newest_s = int((current - timedelta(seconds=skip_recent_buckets * _GAP_BUCKET_SECONDS)).timestamp())
+    slots = [newest_s - idx * _GAP_BUCKET_SECONDS for idx in range(total_buckets)]
+    found_sess = _find_candidate_buckets_point_lookups(
+        client, service_id, slots, table=SESSION_GAP_BUCKETS_TABLE, is_agg=False
     )
-    return [_parse_bucket_utc(row["gap_bucket"]) for row in rows if row.get("gap_bucket") is not None]
+    missing = [b for b in slots if b not in found_sess]
+    found_agg = (
+        _find_candidate_buckets_point_lookups(
+            client, service_id, missing, table=request_aggregates_read_table(), is_agg=True
+        )
+        if missing
+        else set()
+    )
+    return [datetime.fromtimestamp(b, tz=UTC) for b in slots if b in found_sess or b in found_agg]
 
 
 def backfill_settled_sessions(
@@ -812,6 +1156,7 @@ def backfill_settled_sessions(
             if apply and not verify_clean:
                 marker = get_settled_session_marker(client, service_id, bucket)
                 if marker is not None and get_session_bucket_dirty_at(client, service_id, bucket) < marker.built_at:
+                    ensure_settled_session_bucket_join(client, service_id, bucket, marker, now=current)
                     report.settled.append(bucket)
                     continue
             if has_unpublished_batch_in_bucket(client, service_id, bucket, retired_batch_uuids=retired_batch_uuids):

@@ -68,3 +68,19 @@ ENGINE = ReplicatedReplacingMergeTree(dirty_at)
 ('/clickhouse/tables/{shard}/session_gap_buckets_settled_v1_dirty', '{replica}')
 ORDER BY (service_id, gap_bucket)
 TTL gap_bucket + INTERVAL 35 DAY;
+
+-- Precomputed per-bucket row counts and adjacent-bucket session continuations for exact O(1) total_sessions.
+CREATE TABLE IF NOT EXISTS session_gap_bucket_joins_v1
+(
+    service_id LowCardinality(String),
+    gap_bucket DateTime('UTC'),
+    cur_gen UInt64,
+    prev_gen UInt64,
+    bucket_rows UInt64 DEFAULT 0,
+    prev_continued_sessions UInt64 DEFAULT 0,
+    built_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(built_at)
+('/clickhouse/tables/{shard}/session_gap_bucket_joins_v1', '{replica}')
+ORDER BY (service_id, gap_bucket, cur_gen, prev_gen)
+TTL gap_bucket + INTERVAL 30 DAY;

@@ -495,7 +495,7 @@ def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_e
         skipped = session_settled_rollup.backfill_settled_sessions(client, _SERVICE_ID, days=1, apply=True, now=now)
         assert b_good in skipped.settled and b_bad in skipped.settled
         assert not any("groupBitXor" in q for q in client.calls)
-        assert not any("LIMIT 1" in q for q in client.calls)
+        assert not any("SELECT 1 AS found" in q for q in client.calls)
 
         # verify_clean=True forces full digest verification again.
         client.calls.clear()
@@ -822,7 +822,7 @@ def test_sessions_reader_union_parity_fallback_and_explain(monkeypatch: pytest.M
                     client.settings_log.clear()
                     got_mixed = sessions.sessions_endpoint(svc, req, *mixed_win)
                     assert got_mixed == raw_full, (analyzer, nulls, real_ch)
-                    page_m = next(s for s in client.calls if "/* sessions:page */" in s)
+                    page_m = [s for s in client.calls if "/* sessions:page */" in s][-1]
                     assert SESSION_GAP_BUCKETS_SETTLED_TABLE in page_m
                     assert SESSION_GAP_BUCKETS_TABLE in page_m
                     assert "request_facts_v2" in page_m
@@ -871,7 +871,7 @@ def test_sessions_reader_union_parity_fallback_and_explain(monkeypatch: pytest.M
         client.calls.clear()
         got_gap = sessions.sessions_endpoint(svc, req, *settled_win)
         assert got_gap == raw_settled
-        page_gap = next(s for s in client.calls if "/* sessions:page */" in s)
+        page_gap = [s for s in client.calls if "/* sessions:page */" in s][-1]
         assert "request_facts_v2" in page_gap
         assert b0.strftime("%Y-%m-%d %H:%M:%S") not in page_gap.split("gap_buckets AS (", 1)[0]
 
