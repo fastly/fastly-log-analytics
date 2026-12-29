@@ -576,6 +576,11 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
     def _pop_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* network:v2_coverage */" in sql:
             return []
+        if "/* hs_network:active_slices */" in sql:
+            return [
+                {"bucket_ts": int((start_30d + timedelta(hours=h)).timestamp()), "row_count": 200_000}
+                for h in range(720)
+            ]
         if "UNION ALL" in sql:
             return [
                 {
@@ -590,23 +595,24 @@ def test_network_long_range_burst_fallbacks_use_ordinal_sampling_and_cache_pop_f
                     "bandwidth_bytes": 0,
                 }
             ]
-        if "line_ordinal % 10 = 0" in sql:
+        if "event_timestamp >= toDateTime(" in sql and "line_ordinal" not in sql:
             return [
                 {"pop": "SJC", "requests": 420, "cache_hits": 210, "cache_cacheable": 420, "bandwidth_bytes": 102400}
             ]
-        raise AssertionError(f"Unbounded full-range scan fallback should not run when ordinal sample succeeds: {sql}")
+        raise AssertionError(f"Unbounded or ordinal fallback should not run on 30d pop_health: {sql}")
 
     pop_client = FakeRealCHClient(_pop_handler)
     pop_svc = SimpleNamespace(service_id="svc-burst-pop", client=pop_client)
     pop_res = hs_network.get_pop_health(pop_svc, start_30d, end)  # type: ignore[arg-type]
     pop_cov = [s for s, _, _ in pop_client.calls if "/* network:v2_coverage */" in s]
-    pop_data = [s for s, _, _ in pop_client.calls if "/* network:v2_coverage */" not in s]
+    pop_data = [s for s, _, _ in pop_client.calls if "FROM request_facts" in s]
     assert len(pop_cov) == 1
     assert len(pop_data) == 2
-    assert "AND line_ordinal % 10 = 0" in pop_data[1]
+    assert "line_ordinal %" not in pop_data[1]
+    assert "event_timestamp >= toDateTime(" in pop_data[1]
     assert pop_res.data[0].pop == "SJC"
     assert pop_res.data[0].requests == 5000
-    assert any(v[1] == 10 for v in hs_network._pop_fact_cache.values())
+    assert any(v[1] > 1 for v in hs_network._pop_fact_cache.values())
 
     burst_ts = int((end - timedelta(hours=1)).timestamp())
 

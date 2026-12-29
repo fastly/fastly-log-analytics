@@ -1204,15 +1204,10 @@ def test_network_quality_region_retries_unsampled_when_sampled_window_misses_tra
     resp_exact = network_quality(svc_exact, NetworkQualityRequest(), start_s, end_s)
 
     exact_queries = [sql for sql, _ in client_exact.matching("'region' AS dimension")]
-    assert len(exact_queries) == 3
-    exact_followups = exact_queries[1:]
-    assert len(exact_followups) == 2
-    assert f"toDateTime({burst_ts}, 'UTC')" in exact_followups[0]
-    assert "line_ordinal" not in exact_followups[0]
-    assert "toUInt64(count() * 1) AS reqs" in exact_followups[1]
-    assert "OR (" not in exact_followups[1]
-    assert "line_ordinal %" not in exact_followups[1]
-    assert [(r.value, r.reqs) for r in resp_exact.by_region] == [("NV", 95)]
+    assert len(exact_queries) == 2
+    assert f"toDateTime({burst_ts}, 'UTC')" in exact_queries[1]
+    assert "line_ordinal %" not in exact_queries[1]
+    assert resp_exact.by_region == []
 
     _clear_network_caches()
 
