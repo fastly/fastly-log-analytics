@@ -366,6 +366,20 @@ def test_valkey_backplane_renders_the_full_ingest_fleet():
     assert worker_env["HIGH_SCALE_WORKER_THREADS"]["value"] == "1"
     assert worker_env["HIGH_SCALE_MAX_BATCH_BYTES"]["value"] == "6291456"
     assert worker_env["HIGH_SCALE_MAX_BATCH_OBJECTS"]["value"] == "10"
+    assert worker_env["HIGH_SCALE_PUBLISH_MAX_WORKERS"]["value"] == "3"
+    assert worker_env["HIGH_SCALE_BATCH_DECODED_MAX_BYTES"]["value"] == "67108864"
+    assert "HIGH_SCALE_INSERT_MAX_CHUNK_BYTES" not in worker_env
+
+    override_docs = _render(
+        *VALKEY,
+        "workers.env.HIGH_SCALE_PUBLISH_MAX_WORKERS=2",
+        "workers.env.HIGH_SCALE_BATCH_DECODED_MAX_BYTES=33554432",
+        "workers.env.HIGH_SCALE_INSERT_MAX_CHUNK_BYTES=8912896",
+    )
+    override_env = _env(_deployment(override_docs, "worker"))
+    assert override_env["HIGH_SCALE_PUBLISH_MAX_WORKERS"]["value"] == "2"
+    assert override_env["HIGH_SCALE_BATCH_DECODED_MAX_BYTES"]["value"] == "33554432"
+    assert override_env["HIGH_SCALE_INSERT_MAX_CHUNK_BYTES"]["value"] == "8912896"
 
     secret = next(doc for doc in docs if doc["kind"] == "Secret")
     assert secret["stringData"]["METADATA_DSN"] == _PG
@@ -645,7 +659,7 @@ def test_clickhouse_single_node_default_renders():
 
 
 @pytest.mark.no_postgres
-def test_clickhouse_workloads_are_optional_and_mounted_when_enabled():
+def test_clickhouse_workloads_enabled_by_default_and_can_be_disabled():
     def workloads(*set_args: str) -> tuple[str | None, list[str]]:
         docs = _render_clickhouse("auth.password=test_password", *set_args)
         config = next(doc for doc in docs if doc["metadata"]["name"] == "test-release-clickhouse-config")
@@ -655,8 +669,8 @@ def test_clickhouse_workloads_are_optional_and_mounted_when_enabled():
             m["mountPath"] for m in mounts if m.get("subPath") == "workloads.xml"
         ]
 
-    assert workloads() == (None, [])
-    xml, mounts = workloads("workloads.enabled=true")
+    assert workloads("workloads.enabled=false") == (None, [])
+    xml, mounts = workloads()
     assert xml is not None
     assert mounts == ["/etc/clickhouse-server/config.d/workloads.xml"]
     statements = ElementTree.fromstring(xml).findtext("resources_and_workloads") or ""
@@ -665,6 +679,33 @@ def test_clickhouse_workloads_are_optional_and_mounted_when_enabled():
     assert "CREATE WORKLOAD default IN `all` " in statements
     assert "CREATE WORKLOAD fla_background IN `all` SETTINGS weight = 1, max_cpu_share = 0.5;" in statements
     assert "max_concurrent_threads_ratio_to_cores = 0.5" not in statements
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_background_pool_satisfies_mergetree_sanity_check():
+    docs = _render_clickhouse("auth.password=test_password")
+    config = next(doc for doc in docs if doc["metadata"]["name"] == "test-release-clickhouse-config")
+    sts = next(doc for doc in docs if doc["kind"] == "StatefulSet")
+    mounts = sts["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    assert [m["mountPath"] for m in mounts if m.get("subPath") == "background-pool.xml"] == [
+        "/etc/clickhouse-server/config.d/background-pool.xml"
+    ]
+    root = ElementTree.fromstring(config["data"]["background-pool.xml"])
+    pool = int(root.findtext("background_pool_size") or "0")
+    ratio = int(root.findtext("background_merges_mutations_concurrency_ratio") or "0")
+    assert pool == 8
+    assert ratio == 2
+    slots = pool * ratio
+    mt = root.find("merge_tree")
+    assert mt is not None
+    for name in (
+        "number_of_free_entries_in_pool_to_lower_max_size_of_merge",
+        "number_of_free_entries_in_pool_to_execute_mutation",
+        "number_of_free_entries_in_pool_to_execute_optimize_entire_partition",
+    ):
+        val = mt.findtext(name)
+        assert val is not None, name
+        assert int(val) <= slots, f"{name}={val} > background_pool_size*ratio={slots}"
 
 
 def _clickhouse_container_ports(sts: dict) -> dict[str, int]:

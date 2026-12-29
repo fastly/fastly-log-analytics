@@ -57,6 +57,14 @@ spec:
               value: {{ .Values.workers.env.HIGH_SCALE_MAX_BATCH_BYTES | default "6291456" | quote }}
             - name: HIGH_SCALE_MAX_BATCH_OBJECTS
               value: {{ .Values.workers.env.HIGH_SCALE_MAX_BATCH_OBJECTS | default "10" | quote }}
+            - name: HIGH_SCALE_PUBLISH_MAX_WORKERS
+              value: {{ .Values.workers.env.HIGH_SCALE_PUBLISH_MAX_WORKERS | default "3" | quote }}
+            - name: HIGH_SCALE_BATCH_DECODED_MAX_BYTES
+              value: {{ .Values.workers.env.HIGH_SCALE_BATCH_DECODED_MAX_BYTES | default "67108864" | quote }}
+            {{- if .Values.workers.env.HIGH_SCALE_INSERT_MAX_CHUNK_BYTES }}
+            - name: HIGH_SCALE_INSERT_MAX_CHUNK_BYTES
+              value: {{ .Values.workers.env.HIGH_SCALE_INSERT_MAX_CHUNK_BYTES | quote }}
+            {{- end }}
             - name: HIGH_SCALE_WORKER_ID
               valueFrom:
                 fieldRef:

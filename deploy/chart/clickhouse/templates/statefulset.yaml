@@ -139,6 +139,9 @@ spec:
           mountPath: /etc/clickhouse-server/config.d/dedup.xml
           subPath: dedup.xml
         - name: config
+          mountPath: /etc/clickhouse-server/config.d/background-pool.xml
+          subPath: background-pool.xml
+        - name: config
           mountPath: /etc/clickhouse-server/config.d/system-logs.xml
           subPath: system-logs.xml
         {{- if ($.Values.workloads).enabled }}

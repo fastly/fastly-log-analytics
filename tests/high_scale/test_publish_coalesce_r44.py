@@ -681,19 +681,20 @@ def test_native_ingest_separate_inmemory_stores_still_coalesce_ch_publications(
 
 def test_publish_max_workers_default_and_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HIGH_SCALE_PUBLISH_MAX_WORKERS", raising=False)
-    assert HIGH_SCALE_DEFAULT_PUBLISH_MAX_WORKERS == 8
+    assert HIGH_SCALE_DEFAULT_PUBLISH_MAX_WORKERS == 3
     assert _publish_max_workers(1) == 1
-    assert _publish_max_workers(6) == 6
-    assert _publish_max_workers(12) == 8
+    assert _publish_max_workers(2) == 2
+    assert _publish_max_workers(6) == 3
+    assert _publish_max_workers(12) == 3
 
-    monkeypatch.setenv("HIGH_SCALE_PUBLISH_MAX_WORKERS", "3")
-    assert _publish_max_workers(10) == 3
+    monkeypatch.setenv("HIGH_SCALE_PUBLISH_MAX_WORKERS", "5")
+    assert _publish_max_workers(10) == 5
     monkeypatch.setenv("HIGH_SCALE_PUBLISH_MAX_WORKERS", "12")
     assert _publish_max_workers(10) == 10
     monkeypatch.setenv("HIGH_SCALE_PUBLISH_MAX_WORKERS", "0")
     assert _publish_max_workers(10) == 1
     monkeypatch.setenv("HIGH_SCALE_PUBLISH_MAX_WORKERS", "not-an-int")
-    assert _publish_max_workers(10) == 8
+    assert _publish_max_workers(10) == 3
 
     monkeypatch.delenv("HIGH_SCALE_PUBLISH_MAX_WORKERS", raising=False)
     ctrl = _FakeControlPlane()
@@ -732,8 +733,7 @@ def test_publish_max_workers_default_and_env_override(monkeypatch: pytest.Monkey
     ok, err = controller._publish_aggregates_batch("svc-1", "request", "m-1", 1, events, row_count=2000)
     assert (ok, err) == (True, None)
     assert len(seen_workers) == 1
-    assert seen_workers[0] > 4
-    assert seen_workers[0] <= 8
+    assert seen_workers[0] == 3
 
 
 def test_count_rows_truncates_min_ts_for_request_facts_v2_only() -> None:
