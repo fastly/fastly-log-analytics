@@ -350,7 +350,8 @@ def test_rum_analytics_unit_weight_fast_path_and_subsampled_fallback(
     assert unit_probe.count("FROM rum_vitals_facts") == 1
     assert "if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind" in unit_probe
     unit_ctp = next(sql for sql in unit_calls if "rum_analytics_counts_trends_pages" in sql)
-    assert "uniqCombined64(" in unit_ctp and "uniqCombined64If(" in unit_ctp and "maxMapIf(" not in unit_ctp
+    assert "uniqCombined64(" in unit_ctp and "uniqCombined64StateIf(" in unit_ctp and "maxMapIf(" not in unit_ctp
+    assert "sample_rate" not in unit_ctp
     assert not any("rum_analytics_environments" in sql for sql in unit_calls)
     assert not any("rum_analytics_vitals" in sql for sql in unit_calls)
 
@@ -603,15 +604,128 @@ def test_rum_analytics_counts_trends_pages_splits_vital_and_env_branches(monkeyp
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         hs_rum.rum_analytics(_service(client, "svc-rum-split-branches"), "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z")
     ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-    assert ctp_sql.count("FROM rum_vitals_facts") == 3
+    assert ctp_sql.count("FROM rum_vitals_facts") == 1
     assert ctp_sql.count("FROM rum_error_facts") == 1
-    assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
-    assert "SELECT 'vital' AS kind" in ctp_sql
-    assert "GROUP BY metric_name_l" in ctp_sql
+    assert "vitals_base AS MATERIALIZED" in ctp_sql
+    assert "SETTINGS enable_materialized_cte = 1" in ctp_sql
+    assert "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" not in ctp_sql
+    assert "GROUP BY bucket_col, metric_name_l" in ctp_sql
     assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
-    vital_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[1].split("UNION ALL", 1)[0]
+    assert "sample_rate" not in ctp_sql
+    assert "countIf(w > 1)" not in ctp_sql
+    assert "quantileExactInclusiveOrNullIf(0.75)(metric_value, src = 'vitals')" not in ctp_sql
+    err_agg = ctp_sql.split("err_agg AS MATERIALIZED (", 1)[1].split("/* rum_analytics_counts_trends_pages */", 1)[0]
+    assert "quantileExactInclusive" not in err_agg
     env_branch = ctp_sql.split("GROUP BY GROUPING SETS ((browser), (os), (device))", 1)[0].rsplit("UNION ALL", 1)[1]
-    assert "uniqCombined64" not in vital_branch
     assert "quantileExactInclusive" not in env_branch
-    events_branch = ctp_sql.split("SELECT 'vital' AS kind", 1)[0]
-    assert "quantileExactInclusiveOrNullIf(0.75)(metric_value, src = 'vitals')" not in events_branch
+    beacons_branch = ctp_sql.split("SELECT 'beacons' AS kind", 1)[1].split("UNION ALL", 1)[0]
+    assert "quantileExactInclusive" not in beacons_branch
+
+
+def test_rum_analytics_unit_weight_materialized_single_scan_and_partial_subsampling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_rum._rum_probe_memo.cache.clear()
+
+    def _run(sampled_kinds: list[dict[str, Any]], svc_id: str) -> str:
+        def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* rum_analytics_sample_rate_probe */" in sql:
+                return sampled_kinds
+            if "/* rum_analytics_any_data */" in sql:
+                return [{"has_data": 1}]
+            return []
+
+        client = _FakeRealCHClient(_handler)
+        with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+            hs_rum.rum_analytics(_service(client, svc_id), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
+        return next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+
+    unit_sql = _run([], "svc-rum-unit-mcte")
+    assert "sample_rate" not in unit_sql
+    assert "countIf(w > 1)" not in unit_sql
+    assert "toUInt8(0) AS sampled" in unit_sql
+    assert "AS MATERIALIZED" in unit_sql
+    assert "SETTINGS enable_materialized_cte = 1" in unit_sql
+    assert unit_sql.count("FROM rum_vitals_facts") == 1
+    assert unit_sql.count("FROM rum_error_facts") == 1
+    assert "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" not in unit_sql
+    assert "quantileExactInclusiveOrNullState(0.75)(metric_value)" in unit_sql
+    assert "metric_value > 4000, 3, 0)" in unit_sql
+
+    err_only_sql = _run([{"kind": "errors"}], "svc-rum-err-sub")
+    assert "countIf(w > 1) > 0" in err_only_sql
+    vit_sub_err_only = err_only_sql.split("UNION ALL", 1)[0]
+    assert "sample_rate" not in vit_sub_err_only
+    _, rest = err_only_sql.split("FROM rum_error_facts", 1)
+    err_subquery = err_only_sql.split("UNION ALL", 1)[1].split("FROM rum_error_facts", 1)[0]
+    assert "sample_rate" in err_subquery
+    vital_branch = rest.split("SELECT 'vital' AS kind", 1)[1].split("UNION ALL", 1)[0]
+    assert "sample_rate" not in vital_branch
+    assert "toFloat64(count()) AS v_total" in vital_branch
+    env_branch = rest.split("GROUP BY GROUPING SETS ((browser), (os), (device))", 1)[0].rsplit("UNION ALL", 1)[1]
+    assert "sample_rate" not in env_branch
+    assert "maxMapIf(" in err_only_sql
+    assert "uniqCombined64If(" in err_only_sql
+
+    vit_only_sql = _run([{"kind": "vitals"}], "svc-rum-vit-sub")
+    assert "countIf(w > 1) > 0" in vit_only_sql
+    vit_subquery = vit_only_sql.split("WITH events AS (", 1)[1].split("FROM rum_vitals_facts", 1)[0]
+    err_subquery_2 = vit_only_sql.split("UNION ALL", 1)[1].split("FROM rum_error_facts", 1)[0]
+    assert "sample_rate" in vit_subquery
+    assert "sample_rate" not in err_subquery_2
+    assert "toFloat64(1) AS w" in err_subquery_2
+    assert "maxMapIf(" in vit_only_sql
+
+
+def test_rum_analytics_folds_decomposed_ctp_rows_with_error_only_bucket_and_null_load_sort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_rum._rum_probe_memo.cache.clear()
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [
+                {"kind": "beacons", "beacons": 15},
+                {"kind": "count_v", "views": 10, "pageviews": 7, "interactions": 3},
+                {"kind": "count_e", "errors": 5},
+                {"kind": "trend_v", "bucket": "2026-11-25 10:00:00", "views": 10, "pageviews": 7, "interactions": 3},
+                {"kind": "trend_q", "bucket": "2026-11-25 10:00:00", "path": "lcp", "v_p75": 2400.0},
+                {"kind": "trend_q", "bucket": "2026-11-25 10:00:00", "path": "cls", "v_p75": 0.08},
+                {"kind": "trend_q", "bucket": "2026-11-25 10:00:00", "path": "fcp", "v_p75": 1100.0},
+                {"kind": "trend_q", "bucket": "2026-11-25 10:00:00", "path": "ttfb", "v_p75": 350.0},
+                {"kind": "trend_e", "bucket": "2026-11-25 10:00:00", "errors": 2},
+                {"kind": "trend_e", "bucket": "2026-11-25 11:00:00", "errors": 3},
+                {"kind": "page_v", "path": "/zero-views", "views": 0, "avg_load": 5000.0, "lcp": 4000.0, "cls": 0.5},
+                {"kind": "page_v", "path": "/b-null", "views": 2, "avg_load": None, "lcp": 1500.0, "cls": 0.04},
+                {"kind": "page_v", "path": "/a-null", "views": 2, "avg_load": None, "lcp": 1400.0, "cls": 0.03},
+                {"kind": "page_v", "path": "/loaded", "views": 2, "avg_load": 800.0, "lcp": 1600.0, "cls": 0.05},
+                {"kind": "page_e", "path": "/b-null", "errors": 2},
+                {"kind": "page_e", "path": "/a-null", "errors": 2},
+                {"kind": "page_e", "path": "/loaded", "errors": 2},
+                {"kind": "page_e", "path": "/err-only", "errors": 1},
+                {"kind": "vital", "path": "lcp", "v_p75": 2400.0, "v_total": 10, "v_good": 8, "v_ni": 2, "v_poor": 0},
+                {"kind": "env_browser", "path": "Chrome", "views": 10},
+            ]
+        return []
+
+    client = _FakeRealCHClient(_handler)
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+        res = hs_rum.rum_analytics(
+            _service(client, "svc-rum-fold-decomposed"), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z"
+        )
+
+    assert res["estimated"] is False
+    assert res["beacon_count"] == 15
+    assert res["pageview_count"] == 7
+    assert res["interaction_count"] == 3
+    assert res["error_count"] == 5
+    assert res["trends"]["lcp"] == [2.4, None]
+    assert res["trends"]["cls"] == [0.08, None]
+    assert res["trends"]["fcp"] == [1.1, None]
+    assert res["trends"]["ttfb"] == [0.35, None]
+    assert res["trends"]["errors"] == [2, 3]
+    assert res["trends"]["error_rate"] == [16.67, 100.0]
+    assert [p["path"] for p in res["worst_pages"]] == ["/loaded", "/a-null", "/b-null"]
+    assert res["environments"]["browsers"] == {"Chrome": 10}

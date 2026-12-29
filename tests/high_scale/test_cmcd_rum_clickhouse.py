@@ -918,14 +918,15 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
     assert "if(metric_name = 'ttlb', 'ttlb', 'vitals') AS kind" in rate_probe_sql
 
     ctp_sql = next(sql for sql, _, _ in client.calls if "rum_analytics_counts_trends_pages" in sql)
-    assert ctp_sql.count("FROM rum_vitals_facts") == 3
+    assert ctp_sql.count("FROM rum_vitals_facts") == 1
     assert ctp_sql.count("FROM rum_error_facts") == 1
+    assert "vitals_base AS MATERIALIZED" in ctp_sql
+    assert "SETTINGS enable_materialized_cte = 1" in ctp_sql
+    assert "sample_rate" not in ctp_sql
     assert "uniqCombined64(" in ctp_sql and "maxMapIf(" not in ctp_sql
-    assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
-    assert "GROUP BY metric_name_l" in ctp_sql
+    assert "GROUP BY bucket_col, metric_name_l" in ctp_sql
     assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
     assert "cityHash64(" in ctp_sql
-    assert "WHERE kind != 'page' OR page_rn <= 5" in ctp_sql
 
     model = RumAnalyticsResponse.model_validate(res)
     assert model.beacon_count == 12
