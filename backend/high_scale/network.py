@@ -27,6 +27,7 @@ from backend.core.clickhouse.constants import (
 from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     HIST_BOUNDS_SQL,
+    clickhouse_string_literal,
     is_real_clickhouse_client,
     normalize_cache_bound,
     parse_time_window,
@@ -600,9 +601,11 @@ def _hourly_sketch_map_sql(col: str, *, cond: str | None = None) -> str:
     return f"sumMap({keys}, {weights})"
 
 
-def _weighted_sketch_merge_q_sql(map_alias: str, quantiles: tuple[float, ...], *, scale: str = "") -> str:
+def _weighted_sketch_merge_q_sql(
+    map_alias: str, quantiles: tuple[float, ...], *, scale: str = "", raw_float: bool = False
+) -> str:
     q_list = ", ".join(str(q) for q in quantiles)
-    k_to_v = _f64_key_to_val_expr("_k")
+    k_to_v = "if(_k = 0.0, 0.0, _k)" if raw_float else _f64_key_to_val_expr("_k")
     return (
         f"arrayFirst(_r -> true, arrayMap(_tot -> if(_tot > 0, "
         f"arrayFirst(_r2 -> true, arrayMap(_cs -> "
@@ -3311,11 +3314,168 @@ def network_health(
                         "ORDER BY total_reqs DESC, country ASC, city ASC, region ASC, metro ASC"
                     )
             elif not map_only:
-                if hourly_for_buckets and pure_hourly and health_hourly_plan is not None:
+                map_metro_hourly_two_step = hourly_for_buckets and health_hourly_plan is not None and not raw_spans
+                map_metro_sketches_sql_fn: Callable[[str], str] | None = None
+                if map_metro_hourly_two_step and health_hourly_plan is not None:
+                    h_bounds_sql = _network_hourly_bounds_sql(health_hourly_plan.clean_pairs)
+                    h_pairs_sql = _network_hourly_pairs_cond_sql(health_hourly_plan.clean_pairs)
+                    if pure_hourly:
+                        mm_s1_src = (
+                            "SELECT value, "
+                            f"{bucket_expr_dim} AS bucket_ts, "
+                            "lat AS i_lat, lon AS i_lon, "
+                            "ploss_sum AS p_sum, ploss_count AS p_cnt, "
+                            "errors AS i_errs, requests AS i_reqs "
+                            f"FROM {NETWORK_HOURLY_V1_TABLE} "
+                            f"PREWHERE service_id={{service_id:String}} AND {h_bounds_sql} "
+                            "AND dimension = 'geo' "
+                            f"WHERE {h_pairs_sql}"
+                        )
+                        mm_fallback_src = (
+                            "SELECT value, "
+                            f"{bucket_expr_dim} AS bucket_ts, "
+                            "lat AS i_lat, lon AS i_lon, "
+                            "tcp_rtt_sk_v AS sk_v, tcp_rtt_sk_wf AS sk_w, "
+                            "ploss_sum AS p_sum, ploss_count AS p_cnt, "
+                            "errors AS i_errs, requests AS i_reqs "
+                            f"FROM {NETWORK_HOURLY_V1_TABLE} "
+                            f"PREWHERE service_id={{service_id:String}} AND {h_bounds_sql} "
+                            "AND dimension = 'geo' "
+                            f"WHERE {h_pairs_sql}"
+                        )
+
+                        def _build_pure_hourly_sketches_sql(vals_in_sql: str) -> str:
+                            return (
+                                "/* hs_network:map_metro_v2_sketches */ "
+                                "SELECT is_metro, value, bucket_ts, "
+                                f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5), raw_float=True)} AS rtt_quants "
+                                "FROM ("
+                                "SELECT grouping(bucket_ts) AS is_metro, value, "
+                                f"{bucket_expr_dim} AS bucket_ts, "
+                                "sumMap(tcp_rtt_sk_v, tcp_rtt_sk_wf) AS rtt_m "
+                                f"FROM {NETWORK_HOURLY_V1_TABLE} "
+                                f"PREWHERE service_id={{service_id:String}} AND {h_bounds_sql} "
+                                "AND dimension = 'geo' "
+                                f"WHERE ({h_pairs_sql}) AND value IN ({vals_in_sql}) "
+                                "GROUP BY GROUPING SETS ((value, bucket_ts), (value)))"
+                            )
+
+                        map_metro_sketches_sql_fn = _build_pure_hourly_sketches_sql
+                    else:
+                        minute_bounds_sql = (
+                            f"{pk_range_or_expr(health_hourly_plan.minute_spans, column='bucket_start')}{v2_gap_excl}"
+                        )
+                        min_wf_expr = _net_sk_wf("tcp_rtt", v3_only=v3_only)
+                        mm_s1_src = (
+                            "SELECT value, "
+                            f"{bucket_expr_dim} AS bucket_ts, "
+                            "lat AS i_lat, lon AS i_lon, "
+                            "ploss_sum AS p_sum, ploss_count AS p_cnt, "
+                            "errors AS i_errs, requests AS i_reqs "
+                            f"FROM {NETWORK_HOURLY_V1_TABLE} "
+                            f"PREWHERE service_id={{service_id:String}} AND {h_bounds_sql} "
+                            "AND dimension = 'geo' "
+                            f"WHERE {h_pairs_sql} "
+                            "UNION ALL "
+                            "SELECT value, "
+                            f"{bucket_expr_dim} AS bucket_ts, "
+                            "anyIf(lat, isNotNull(lat) AND isFinite(lat)) AS i_lat, "
+                            "anyIf(lon, isNotNull(lon) AND isFinite(lon)) AS i_lon, "
+                            f"sum({_net_col('ploss_sum', is_float=True)}) AS p_sum, "
+                            f"sum({_net_col('ploss_count')}) AS p_cnt, "
+                            f"sum({_net_col('errors')}) AS i_errs, "
+                            f"sum({_net_col('requests')}) AS i_reqs "
+                            "FROM network_minute_dimensions "
+                            f"PREWHERE service_id={{service_id:String}} AND {minute_bounds_sql} "
+                            "AND dimension = 'geo' "
+                            f"WHERE {net_fence} "
+                            "GROUP BY value, bucket_ts"
+                        )
+                        mm_fallback_src = (
+                            "SELECT value, "
+                            f"{bucket_expr_dim} AS bucket_ts, "
+                            "lat AS i_lat, lon AS i_lon, "
+                            "tcp_rtt_sk_v AS sk_v, tcp_rtt_sk_wf AS sk_w, "
+                            "ploss_sum AS p_sum, ploss_count AS p_cnt, "
+                            "errors AS i_errs, requests AS i_reqs "
+                            f"FROM {NETWORK_HOURLY_V1_TABLE} "
+                            f"PREWHERE service_id={{service_id:String}} AND {h_bounds_sql} "
+                            "AND dimension = 'geo' "
+                            f"WHERE {h_pairs_sql} "
+                            "UNION ALL "
+                            "SELECT value, bucket_ts, i_lat, i_lon, rtt_m.1 AS sk_v, rtt_m.2 AS sk_w, "
+                            "p_sum, p_cnt, i_errs, i_reqs FROM ("
+                            "SELECT value, "
+                            f"{bucket_expr_dim} AS bucket_ts, "
+                            "anyIf(lat, isNotNull(lat) AND isFinite(lat)) AS i_lat, "
+                            "anyIf(lon, isNotNull(lon) AND isFinite(lon)) AS i_lon, "
+                            f"sumMap(tcp_rtt_sk_v, {min_wf_expr}) AS rtt_m, "
+                            f"sum({_net_col('ploss_sum', is_float=True)}) AS p_sum, "
+                            f"sum({_net_col('ploss_count')}) AS p_cnt, "
+                            f"sum({_net_col('errors')}) AS i_errs, "
+                            f"sum({_net_col('requests')}) AS i_reqs "
+                            "FROM network_minute_dimensions "
+                            f"PREWHERE service_id={{service_id:String}} AND {minute_bounds_sql} "
+                            "AND dimension = 'geo' "
+                            f"WHERE {net_fence} "
+                            "GROUP BY value, bucket_ts)"
+                        )
+
+                        def _build_hybrid_hourly_sketches_sql(vals_in_sql: str) -> str:
+                            return (
+                                "/* hs_network:map_metro_v2_sketches */ "
+                                "SELECT is_metro, value, bucket_ts, "
+                                f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5), raw_float=True)} AS rtt_quants "
+                                "FROM ("
+                                "SELECT grouping(bucket_ts) AS is_metro, value, bucket_ts, "
+                                "sumMap(sk_v, sk_w) AS rtt_m FROM ("
+                                "SELECT value, "
+                                f"{bucket_expr_dim} AS bucket_ts, "
+                                "tcp_rtt_sk_v AS sk_v, tcp_rtt_sk_wf AS sk_w "
+                                f"FROM {NETWORK_HOURLY_V1_TABLE} "
+                                f"PREWHERE service_id={{service_id:String}} AND {h_bounds_sql} "
+                                "AND dimension = 'geo' "
+                                f"WHERE ({h_pairs_sql}) AND value IN ({vals_in_sql}) "
+                                "UNION ALL "
+                                "SELECT value, bucket_ts, rtt_m.1 AS sk_v, rtt_m.2 AS sk_w FROM ("
+                                "SELECT value, "
+                                f"{bucket_expr_dim} AS bucket_ts, "
+                                f"sumMap(tcp_rtt_sk_v, {min_wf_expr}) AS rtt_m "
+                                "FROM network_minute_dimensions "
+                                f"PREWHERE service_id={{service_id:String}} AND {minute_bounds_sql} "
+                                "AND dimension = 'geo' "
+                                f"WHERE ({net_fence}) AND value IN ({vals_in_sql}) "
+                                "GROUP BY value, bucket_ts)"
+                                ") GROUP BY GROUPING SETS ((value, bucket_ts), (value)))"
+                            )
+
+                        map_metro_sketches_sql_fn = _build_hybrid_hourly_sketches_sql
                     combined_sql_v2 = (
                         "/* hs_network:map_metro_v2 */ "
+                        "SELECT is_metro, value, country, city, region, metro, bucket_ts, lat, lon, "
+                        "avg_ploss, error_pct, reqs FROM ("
+                        "SELECT is_metro, value, parts[1] AS country, parts[2] AS city, parts[3] AS region, parts[4] AS metro, "
+                        "bucket_ts, lat, lon, avg_ploss, error_pct, reqs FROM ("
+                        "SELECT grouping(bucket_ts) AS is_metro, "
+                        "value, "
+                        "splitByChar('\\t', value) AS parts, "
+                        "bucket_ts, "
+                        "anyIf(i_lat, isNotNull(i_lat) AND isFinite(i_lat)) AS lat, "
+                        "anyIf(i_lon, isNotNull(i_lon) AND isFinite(i_lon)) AS lon, "
+                        "sum(p_sum) / nullIf(sum(p_cnt), 0) AS avg_ploss, "
+                        "sum(i_errs) * 100.0 / nullIf(sum(i_reqs), 0) AS error_pct, "
+                        "sum(i_reqs) AS reqs "
+                        f"FROM ({mm_s1_src}) "
+                        "GROUP BY GROUPING SETS ((value, bucket_ts), (value)) "
+                        "HAVING reqs > 0)) "
+                        f"WHERE (is_metro = 1 AND {_VALID_METRO}) OR is_metro = 0 "
+                        "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC "
+                        "LIMIT 200 BY is_metro, bucket_ts LIMIT 40200"
+                    )
+                    map_metro_fallback_sql = (
+                        "/* hs_network:map_metro_v2 */ "
                         "SELECT is_metro, country, city, region, metro, bucket_ts, lat, lon, "
-                        f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5))} AS rtt_quants, "
+                        f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5), raw_float=True)} AS rtt_quants, "
                         "avg_ploss, error_pct, reqs FROM ("
                         "SELECT is_metro, country, city, region, metro, bucket_ts, lat, lon, rtt_m, avg_ploss, error_pct, reqs "
                         "FROM ("
@@ -3323,17 +3483,14 @@ def network_health(
                         "bucket_ts, lat, lon, rtt_m, avg_ploss, error_pct, reqs FROM ("
                         "SELECT grouping(bucket_ts) AS is_metro, "
                         "splitByChar('\\t', value) AS parts, "
-                        f"{bucket_expr_dim} AS bucket_ts, "
-                        "anyIf(lat, isNotNull(lat) AND isFinite(lat)) AS lat, "
-                        "anyIf(lon, isNotNull(lon) AND isFinite(lon)) AS lon, "
-                        f"{_hourly_sketch_map_sql('tcp_rtt')} AS rtt_m, "
-                        "sum(ploss_sum) / nullIf(sum(ploss_count), 0) AS avg_ploss, "
-                        "sum(errors) * 100.0 / nullIf(sum(requests), 0) AS error_pct, "
-                        "sum(requests) AS reqs "
-                        f"FROM {NETWORK_HOURLY_V1_TABLE} "
-                        f"PREWHERE service_id={{service_id:String}} AND {_network_hourly_bounds_sql(health_hourly_plan.clean_pairs)} "
-                        "AND dimension = 'geo' "
-                        f"WHERE {_network_hourly_pairs_cond_sql(health_hourly_plan.clean_pairs)} "
+                        "bucket_ts, "
+                        "anyIf(i_lat, isNotNull(i_lat) AND isFinite(i_lat)) AS lat, "
+                        "anyIf(i_lon, isNotNull(i_lon) AND isFinite(i_lon)) AS lon, "
+                        "sumMap(sk_v, sk_w) AS rtt_m, "
+                        "sum(p_sum) / nullIf(sum(p_cnt), 0) AS avg_ploss, "
+                        "sum(i_errs) * 100.0 / nullIf(sum(i_reqs), 0) AS error_pct, "
+                        "sum(i_reqs) AS reqs "
+                        f"FROM ({mm_fallback_src}) "
                         "GROUP BY GROUPING SETS ((value, bucket_ts), (value)) "
                         "HAVING reqs > 0)) "
                         f"WHERE (is_metro = 1 AND {_VALID_METRO}) OR is_metro = 0 "
@@ -3342,6 +3499,7 @@ def network_health(
                         "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC"
                     )
                 elif raw_spans or hourly_for_buckets:
+                    map_metro_fallback_sql = ""
                     combined_sql_v2 = (
                         f"/* hs_network:map_metro_v2 */ {raw_bounds_cte}"
                         "SELECT is_metro, country, city, region, metro, bucket_ts, lat, lon, "
@@ -3369,6 +3527,7 @@ def network_health(
                         "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC"
                     )
                 else:
+                    map_metro_fallback_sql = ""
                     combined_sql_v2 = (
                         "/* hs_network:map_metro_v2 */ "
                         "SELECT is_metro, country, city, region, metro, bucket_ts, lat, lon, "
@@ -3399,14 +3558,14 @@ def network_health(
                         "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC"
                     )
 
-                def _resolve_map_metro_v2() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-                    with _v2_fanout_sem:
-                        rows = service.client.execute(combined_sql_v2, v2_params)
+                def _split_map_metro_rows(
+                    raw_rows: list[dict[str, Any]],
+                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
                     map_rows: list[dict[str, Any]] = []
                     metro_rows: list[dict[str, Any]] = []
                     map_counts: dict[Any, int] = {}
-                    for r in rows:
-                        if r["is_metro"] == 1:
+                    for r in raw_rows:
+                        if int(r["is_metro"]) == 1:
                             if len(metro_rows) < 200:
                                 r["total_reqs"] = r.pop("reqs")
                                 r.pop("bucket_ts", None)
@@ -3421,6 +3580,34 @@ def network_health(
                                 r.pop("is_metro", None)
                                 map_rows.append(r)
                                 map_counts[b] = cnt + 1
+                    return map_rows, metro_rows
+
+                def _resolve_map_metro_v2() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+                    with _v2_fanout_sem:
+                        rows = service.client.execute(combined_sql_v2, v2_params)
+                        map_rows, metro_rows = _split_map_metro_rows(rows)
+                        if map_metro_sketches_sql_fn is not None and (map_rows or metro_rows):
+                            uniq_vals = sorted(
+                                {str(r["value"]) for r in map_rows} | {str(r["value"]) for r in metro_rows}
+                            )
+                            safe_vals = all("\x00" not in v and "\n" not in v and "\r" not in v for v in uniq_vals)
+                            vals_in_sql = (
+                                ", ".join(clickhouse_string_literal(v) for v in uniq_vals) if safe_vals else ""
+                            )
+                            if safe_vals and len(vals_in_sql) <= 32768:
+                                sk_rows = service.client.execute(map_metro_sketches_sql_fn(vals_in_sql), v2_params)
+                                quant_map: dict[tuple[int, str, int], Any] = {}
+                                for sr in sk_rows:
+                                    is_m = int(sr["is_metro"])
+                                    bkt_k = 0 if is_m == 1 else int(sr["bucket_ts"])
+                                    quant_map[(is_m, str(sr["value"]), bkt_k)] = sr["rtt_quants"]
+                                for r in metro_rows:
+                                    r["rtt_quants"] = quant_map.get((1, str(r.pop("value")), 0), [])
+                                for r in map_rows:
+                                    r["rtt_quants"] = quant_map.get((0, str(r.pop("value")), int(r["bucket_ts"])), [])
+                            else:
+                                fb_rows = service.client.execute(map_metro_fallback_sql, v2_params)
+                                map_rows, metro_rows = _split_map_metro_rows(fb_rows)
                     if len(map_rows) >= 20000:
                         v2_truncated_notes.append(
                             "Older map buckets truncated at display cap; latest buckets retained."
@@ -4736,7 +4923,7 @@ def network_health(
                         "country": ctry,
                         "city_idx": _intern_city(display_city, _flt(r["lat"]), _flt(r["lon"])),
                         "metro_code": metro_code,
-                        "rtt_med_us": _flt(r["rtt_med_us"]),
+                        "rtt_med_us": _flt(r.get("rtt_med_us")),
                         "avg_ploss": pkt,
                         "error_pct": _flt(err, 2),
                         "health_score": row_hs,
