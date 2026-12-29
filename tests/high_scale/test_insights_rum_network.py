@@ -181,7 +181,11 @@ def test_standalone_crawler_stale_shield_use_baseline_sampling_and_window_guards
     assert "countIf(event_timestamp < {window_start:DateTime64(3)}) * 8 AS b_reqs" in stale_sql
     assert f"sumIf({sample_weight}, event_timestamp >= {{window_start:DateTime64(3)}}) AS w_guard_reqs" in stale_sql
     assert "sum(w_guard_reqs) >= 500" in stale_sql
-    assert "IN (SELECT extract(custom_fields['ua']" not in stale_sql
+    assert (
+        r"AND _chrome_ver IN (SELECT extract(custom_fields['ua'], 'Chrome/([0-9]+)\.') "
+        "FROM request_facts PREWHERE "
+    ) in stale_sql
+    assert f"GROUP BY 1 HAVING sum({sample_weight}) >= 500)" in stale_sql
 
     shield_sql = _base_sql(DETECTIONS["shield_path_degradation"], "shield_path_degradation", baseline_hours=168.0)
     assert sample_clause in shield_sql

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -1426,7 +1427,7 @@ def test_value_summary_rewritten_pub_fence_moves_to_prewhere(
         assert "batch_id IN (" in where_part
 
 
-def test_value_summary_fold_p99_edge_cases_and_hourly_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_value_summary_fold_p99_edge_cases_and_hourly_merge(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     pytest.importorskip("chdb")
     import re
 
@@ -1446,7 +1447,7 @@ def test_value_summary_fold_p99_edge_cases_and_hourly_merge(monkeypatch: pytest.
 
         return re.sub(r"\{([A-Za-z0-9_]+):([A-Za-z0-9()]+)\}", _repl, sql)
 
-    with Session() as db:
+    with Session(str(tmp_path / "p99_edge")) as db:
         db.query("SET max_threads=1; SET session_timezone='UTC'; SET date_time_input_format='best_effort'")
         db.query(
             """
