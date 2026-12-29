@@ -369,8 +369,8 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     )
     assert (
         "((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
-        "OR (positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-        "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0))" in pre_min
+        "OR ((positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+        "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0) AS _ua_ref_cond))" in pre_min
     )
     assert "multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher'])" not in pre_min
     assert "AS _ref_stem" in pre_min
@@ -407,8 +407,8 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     )
     assert (
         "((`_cf_referer` != '' AND `_cf_referer` != '-') "
-        "OR (positionCaseInsensitive(`_cf_ua`, '-user') > 0 "
-        "OR positionCaseInsensitive(`_cf_ua`, '-externalfetcher') > 0))" in pre_full
+        "OR ((positionCaseInsensitive(`_cf_ua`, '-user') > 0 "
+        "OR positionCaseInsensitive(`_cf_ua`, '-externalfetcher') > 0) AS _ua_ref_cond))" in pre_full
     )
     assert "multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher'])" not in pre_full
     assert "AS _ref_stem" in pre_full
@@ -439,15 +439,9 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert pre_min.count("extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
     assert pre_full.count("extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
     assert (
-        "if((positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-        "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0), "
-        "lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
+        "if(_ua_ref_cond, lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
     ) in pre_min
-    assert (
-        "if((positionCaseInsensitive(`_cf_ua`, '-user') > 0 "
-        "OR positionCaseInsensitive(`_cf_ua`, '-externalfetcher') > 0), "
-        "lower(extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
-    ) in pre_full
+    assert "if(_ua_ref_cond, lower(extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')" in pre_full
 
     sql_precomputed = crawler_disparity_referrals_sql(
         cand_bots_arr="JSONExtract({cb:String}, 'Array(String)')",

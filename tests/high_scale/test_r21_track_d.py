@@ -79,7 +79,8 @@ def test_fingerprint_spread_candidates_single_scan_parity(
                 "CREATE TABLE request_facts_v2 ("
                 "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
                 "publication_state Enum8('pending' = 1, 'visible' = 2), client_ip Nullable(IPv6), "
-                "custom_fields Map(String, String), `_cf_ja4` String, `_cf_tls_ciphers_sha` String"
+                "custom_fields Map(String, String), `_cf_ja4` String, `_cf_tls_ciphers_sha` String, "
+                "`_cf_p_type` LowCardinality(String) DEFAULT '', `_cf_asn` Nullable(UInt32) DEFAULT NULL"
                 ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
             )
         else:
@@ -138,7 +139,13 @@ def test_fingerprint_spread_candidates_single_scan_parity(
                     f"('{_SVC}', '{ts}', '{_BID}', 'visible', '{ip}', "
                     "map('ja4', 'fp-low', 'tls_ciphers_sha', 'ci-low'))"
                 )
-        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+        if use_v2:
+            db.query(
+                f"INSERT INTO {table} (service_id, event_timestamp, batch_id, publication_state, client_ip, "
+                "custom_fields, `_cf_ja4`, `_cf_tls_ciphers_sha`) VALUES " + ", ".join(vals)
+            )
+        else:
+            db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
 
         params: dict[str, Any] = {"service_id": _SVC, "window_start": w_start, "window_end": now}
         got = {

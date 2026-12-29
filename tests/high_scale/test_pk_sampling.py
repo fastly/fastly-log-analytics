@@ -1427,10 +1427,21 @@ def test_evaluator_threads_single_density_plan_from_hour_requests(monkeypatch: p
     evaluator._evaluate(service, 6.0, 24.0, None, None, False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
 
     assert "hour_requests" in recorded
-    for key in ("stale_browser_version", "batch_latency_dim"):
-        assert key in recorded, f"missing query {key}; got {sorted(recorded)}"
-        assert _parse_windows(recorded[key]) == expected_windows_with_w, key
-        assert expected_scale in recorded[key], key
+    stale_q = recorded.get("stale_browser_version") or recorded.get("group_fact_baseline", "")
+    assert "stale_browser_version" in stale_q, f"missing stale_browser_version; got {sorted(recorded)}"
+    stale_branch = (
+        re.search(
+            r"SELECT 'stale_browser_version' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\)(?: UNION ALL|$)",
+            stale_q,
+            re.DOTALL,
+        )
+        if "group_fact_baseline" in recorded
+        else None
+    )
+    stale_sql = stale_branch.group(1) if stale_branch else stale_q
+    assert _parse_windows(stale_sql) == expected_windows_with_w, "stale_browser_version"
+    assert expected_scale in stale_sql, "stale_browser_version"
+    assert "group_candidates" in recorded and "batch_latency_dim_window" in recorded["group_candidates"]
     assert "batch_misc" in recorded
     assert _parse_windows(recorded["batch_misc"]) == expected_windows_with_w
     assert f"toFloat64({expected_num})" in recorded["batch_misc"]

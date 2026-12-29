@@ -142,7 +142,40 @@ _BACKGROUND_QUERY_MAX_THREADS = str(max(1, int(os.getenv("INSIGHTS_BG_MAX_THREAD
 _MAX_CONCURRENT_SCANS = max(1, int(os.getenv("INSIGHTS_MAX_CONCURRENT_SCANS", "2") or "2"))
 _HEAVY_SCAN_SEMAPHORE = threading.BoundedSemaphore(_MAX_CONCURRENT_SCANS)
 _INSIGHT_MARKER_RE = re.compile(r"^\s*/\*\s*insight:\w+\s*\*/\s*")
-_MULTIPLEX_GROUPS: tuple[tuple[str, frozenset[str]], ...] = ()
+_MULTIPLEX_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+    (
+        "group_fact_window",
+        frozenset({"batch_window_url", "batch_beaconing", "vary_fragmentation", "impossible_distance"}),
+    ),
+    (
+        "group_fact_baseline",
+        frozenset(
+            {
+                "origin_ip_failure",
+                "shield_path_degradation",
+                "stale_browser_version",
+                "fastly_error_spike",
+                "low_and_slow",
+                "residential_fingerprint_dispersion",
+            }
+        ),
+    ),
+    (
+        "group_candidates",
+        frozenset(
+            {
+                "batch_ip_outlier_candidates",
+                "batch_ip_abuse_candidates",
+                "batch_url_perf_candidates",
+                "batch_origin_perf_candidates",
+                "batch_network_asn_candidates",
+                "batch_fingerprint_spread_candidates",
+                "batch_latency_dim_window",
+                "crawler_disparity_candidates",
+            }
+        ),
+    ),
+)
 # Re-exported by the query_service compatibility facade.
 _FIELD_SAMPLE_ROWS = 1000
 _BASE_FIELDS = frozenset({"timestamp", "url", "country", "ip"})
@@ -1603,6 +1636,9 @@ def _evaluate(
             Callable[[list[dict[str, Any]]], tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]] | None
         ) = None
         settings: Mapping[str, str] | None = None
+        cand_key: str | None = None
+        cand_sql: str = ""
+        cand_source: Literal["fact", "mixed"] = "fact"
 
     def _error_card(definition: InsightDefinition, msg: str) -> tuple[str, dict[str, Any]]:
         return (
@@ -2379,7 +2415,7 @@ def _evaluate(
 
             def _run_crawler() -> list[tuple[str, dict[str, Any]]]:
                 try:
-                    cand_rows = trace.run(
+                    cand_rows = _take_prefetched_or_run(
                         "crawler_disparity_candidates",
                         lambda: _exec(cand_sql, query_params),
                         source="fact",
@@ -2421,33 +2457,45 @@ def _evaluate(
                     )
                     if not bot_rows:
                         return _finish([])
-                    ordered_bots = [str(r.get("bot_stem") or "") for r in bot_rows]
-                    ordered_cons = [re.sub(r"[aeiou]", "", s) for s in ordered_bots]
-                    ordered_doms = [str(r.get("ua_dom") or "") for r in bot_rows]
-                    doms_non_empty = sorted({d for d in ordered_doms if d})
-                    cons_ge3 = sorted({c for c in ordered_cons if len(c) >= 3})
-                    bots_ge3 = sorted({s for s in ordered_bots if len(s) >= 3})
-                    ref_params: dict[str, Any] = {}
-                    if bots_ge3:
-                        ref_params["max_bot_len"] = max(len(s.encode("utf-8")) for s in bots_ge3)
-                        ref_params["concat_bots"] = "\x00".join(bots_ge3)
-                    refs_sql = rewrite_materialized_cf(
+
+                    def _ref_args(
+                        target_bots: list[dict[str, Any]],
+                        prefix: str,
+                        out_params: dict[str, Any],
+                    ) -> dict[str, Any]:
+                        ordered_bots = [str(r.get("bot_stem") or "") for r in target_bots]
+                        ordered_cons = [re.sub(r"[aeiou]", "", s) for s in ordered_bots]
+                        ordered_doms = [str(r.get("ua_dom") or "") for r in target_bots]
+                        doms_non_empty = sorted({d for d in ordered_doms if d})
+                        cons_ge3 = sorted({c for c in ordered_cons if len(c) >= 3})
+                        bots_ge3 = sorted({s for s in ordered_bots if len(s) >= 3})
+                        max_len_k = "max_bot_len" if prefix == "cand_ref" else f"{prefix}_max_len"
+                        concat_k = "concat_bots" if prefix == "cand_ref" else f"{prefix}_concat"
+                        if bots_ge3:
+                            out_params[max_len_k] = max(len(s.encode("utf-8")) for s in bots_ge3)
+                            out_params[concat_k] = "\x00".join(bots_ge3)
+                        return {
+                            "cand_bots_arr": _arr_sql(ordered_bots, f"{prefix}_bot", out_params),
+                            "cand_cons_arr": _arr_sql(ordered_cons, f"{prefix}_cons", out_params),
+                            "cand_doms_arr": _arr_sql(ordered_doms, f"{prefix}_dom", out_params),
+                            "cand_doms_non_empty_arr": (
+                                _arr_sql(doms_non_empty, f"{prefix}_dom_ne", out_params) if doms_non_empty else None
+                            ),
+                            "cand_cons_ge3_arr": (
+                                _arr_sql(cons_ge3, f"{prefix}_cons3", out_params) if cons_ge3 else None
+                            ),
+                            "cand_bots_ge3_arr": (
+                                _arr_sql(bots_ge3, f"{prefix}_bot3", out_params) if bots_ge3 else None
+                            ),
+                            "cand_bots_ge3_max_len_sql": f"{{{max_len_k}:UInt32}}" if bots_ge3 else None,
+                            "cand_bots_ge3_concat_sql": f"{{{concat_k}:String}}" if bots_ge3 else None,
+                        }
+
+                    w_ref_params: dict[str, Any] = {}
+                    w_refs_sql = rewrite_materialized_cf(
                         _apply_filter(
                             crawler_disparity_referrals_sql(
-                                cand_bots_arr=_arr_sql(ordered_bots, "cand_ref_bot", ref_params),
-                                cand_cons_arr=_arr_sql(ordered_cons, "cand_ref_cons", ref_params),
-                                cand_doms_arr=_arr_sql(ordered_doms, "cand_ref_dom", ref_params),
-                                cand_doms_non_empty_arr=(
-                                    _arr_sql(doms_non_empty, "cand_ref_dom_ne", ref_params) if doms_non_empty else None
-                                ),
-                                cand_cons_ge3_arr=(
-                                    _arr_sql(cons_ge3, "cand_ref_cons3", ref_params) if cons_ge3 else None
-                                ),
-                                cand_bots_ge3_arr=(
-                                    _arr_sql(bots_ge3, "cand_ref_bot3", ref_params) if bots_ge3 else None
-                                ),
-                                cand_bots_ge3_max_len_sql="{max_bot_len:UInt32}" if bots_ge3 else None,
-                                cand_bots_ge3_concat_sql="{concat_bots:String}" if bots_ge3 else None,
+                                **_ref_args(bot_rows, "cand_ref", w_ref_params),
                                 baseline_hours=baseline_hours,
                                 window_hours=window_hours,
                                 baseline_start=baseline_start,
@@ -2457,25 +2505,20 @@ def _evaluate(
                                 row_sample_exact=is_row_sample_exact,
                                 table=table,
                                 baseline_sample_plan=baseline_sample_plan,
+                                phase="window",
                             )
                         ),
-                        {**query_params, **ref_params},
+                        {**query_params, **w_ref_params},
                         use_cf=use_cf,
                         table=table,
                     )
-                    ref_rows = trace.run(
+                    w_ref_rows = trace.run(
                         "crawler_disparity_referrals",
-                        lambda: _exec(refs_sql, {**query_params, **ref_params}),
+                        lambda: _exec(w_refs_sql, {**query_params, **w_ref_params}),
                         source="fact",
                     )
-                    ref_by_bot = {
-                        str(r.get("bot_stem") or ""): (
-                            int(r.get("w_referrals") or 0),
-                            int(r.get("b_referrals") or 0),
-                        )
-                        for r in ref_rows
-                    }
-                    raw_rows: list[dict[str, Any]] = []
+                    w_ref_by_bot = {str(r.get("bot_stem") or ""): int(r.get("w_referrals") or 0) for r in w_ref_rows}
+                    candidates_top: list[tuple[dict[str, Any], dict[str, Any]]] = []
                     for bot_row in bot_rows:
                         stem = str(bot_row.get("bot_stem") or "")
                         w_crawls = float(bot_row.get("w_crawls") or 0)
@@ -2484,44 +2527,89 @@ def _evaluate(
                         b_crawls = float(bot_row.get("b_crawls") or 0)
                         w_bytes = float(bot_row.get("w_bytes") or 0)
                         b_bytes = float(bot_row.get("b_bytes") or 0)
-                        w_refs, b_refs = ref_by_bot.get(stem, (0, 0))
+                        w_refs = w_ref_by_bot.get(stem, 0)
                         crawls_per_ref = w_crawls / max(w_refs, 1)
                         bytes_per_ref = w_bytes / max(w_refs, 1)
                         if w_refs == 0 or crawls_per_ref >= 100.0 or bytes_per_ref >= 1048576.0:
-                            raw_rows.append(
-                                {
-                                    "label": bot_row.get("raw_tok") or "",
-                                    "w_crawls": w_crawls,
-                                    "w_referrals": w_refs,
-                                    "w_bytes": w_bytes,
-                                    "crawls_per_referral": crawls_per_ref,
-                                    "baseline_crawls_per_referral": b_crawls / max(b_refs, 1),
-                                    "bytes_per_referral": bytes_per_ref,
-                                    "baseline_bytes_per_referral": b_bytes / max(b_refs, 1),
-                                    "bandwidth_share_pct": 0.0,
-                                }
+                            candidates_top.append(
+                                (
+                                    bot_row,
+                                    {
+                                        "label": bot_row.get("raw_tok") or "",
+                                        "w_crawls": w_crawls,
+                                        "w_referrals": w_refs,
+                                        "w_bytes": w_bytes,
+                                        "crawls_per_referral": crawls_per_ref,
+                                        "baseline_crawls_per_referral": b_crawls,
+                                        "bytes_per_referral": bytes_per_ref,
+                                        "baseline_bytes_per_referral": b_bytes,
+                                        "bandwidth_share_pct": 0.0,
+                                    },
+                                )
                             )
-                    raw_rows.sort(
-                        key=lambda r: (float(r["crawls_per_referral"]), float(r["w_bytes"])),
+                    candidates_top.sort(
+                        key=lambda pair: (
+                            float(pair[1]["crawls_per_referral"]),
+                            float(pair[1]["w_bytes"]),
+                        ),
                         reverse=True,
                     )
-                    raw_rows = raw_rows[:10]
-                    if raw_rows:
+                    candidates_top = candidates_top[:10]
+                    raw_rows: list[dict[str, Any]] = []
+                    if candidates_top:
+                        b_ref_by_bot: dict[str, int] = {}
+                        if baseline_hours > 0:
+                            top_bots = [bot_row for bot_row, _ in candidates_top]
+                            b_ref_params: dict[str, Any] = {}
+                            b_refs_sql = rewrite_materialized_cf(
+                                _apply_filter(
+                                    crawler_disparity_referrals_sql(
+                                        **_ref_args(top_bots, "cand_ref_b", b_ref_params),
+                                        baseline_hours=baseline_hours,
+                                        window_hours=window_hours,
+                                        baseline_start=baseline_start,
+                                        window_start=window_start,
+                                        window_end=now,
+                                        row_sample_stride=row_sample_stride,
+                                        row_sample_exact=is_row_sample_exact,
+                                        table=table,
+                                        baseline_sample_plan=baseline_sample_plan,
+                                        phase="baseline",
+                                    )
+                                ),
+                                {**query_params, **b_ref_params},
+                                use_cf=use_cf,
+                                table=table,
+                            )
+                            b_ref_rows = trace.run(
+                                "crawler_disparity_referrals_baseline",
+                                lambda: _exec(b_refs_sql, {**query_params, **b_ref_params}),
+                                source="fact",
+                            )
+                            b_ref_by_bot = {
+                                str(r.get("bot_stem") or ""): int(r.get("b_referrals") or 0) for r in b_ref_rows
+                            }
                         total_rows = trace.run(
                             "crawler_disparity_site_totals",
                             lambda: _exec(site_total_sql, query_params),
                             source="fact",
                         )
                         site_resp_total = max(int((total_rows[0].get("site_resp_total") if total_rows else 0) or 0), 1)
-                        raw_rows = [
-                            {
-                                **row,
-                                "bandwidth_share_pct": round(
-                                    float(row.get("w_bytes") or 0) * 100.0 / site_resp_total, 2
-                                ),
-                            }
-                            for row in raw_rows
-                        ]
+                        for bot_row, row in candidates_top:
+                            stem = str(bot_row.get("bot_stem") or "")
+                            b_refs = b_ref_by_bot.get(stem, 0)
+                            b_crawls = float(bot_row.get("b_crawls") or 0)
+                            b_bytes = float(bot_row.get("b_bytes") or 0)
+                            raw_rows.append(
+                                {
+                                    **row,
+                                    "baseline_crawls_per_referral": b_crawls / max(b_refs, 1),
+                                    "baseline_bytes_per_referral": b_bytes / max(b_refs, 1),
+                                    "bandwidth_share_pct": round(
+                                        float(row.get("w_bytes") or 0) * 100.0 / site_resp_total, 2
+                                    ),
+                                }
+                            )
                 except Exception as exc:
                     return [_error_card(definition, _failure_message(exc))]
                 return _finish(raw_rows)
@@ -2534,6 +2622,9 @@ def _evaluate(
                 finish=_finish,
                 on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
                 run_fn=_run_crawler,
+                cand_key="crawler_disparity_candidates",
+                cand_sql=cand_sql,
+                cand_source="fact",
             )
 
         return _QueryUnit(
@@ -2626,9 +2717,7 @@ def _evaluate(
         ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
             return _apply_partial_window(_finish(raw_rows), batch_partial_sub_s, window_span_s)
 
-        if batch.build_candidates_sql is not None and not (
-            batch.name == "ip_outlier" and window_hours >= 24.0 and row_sample_stride >= 50
-        ):
+        if batch.build_candidates_sql is not None:
             cand_kwargs: dict[str, Any] = {
                 "present": inputs,
                 "rollup_span": span,
@@ -2641,6 +2730,7 @@ def _evaluate(
                 ("window_end", now),
                 ("row_sample_stride", row_sample_stride),
                 ("est_window_rows", est_window_rows),
+                ("window_sample_plan", ip_outlier_window_sample_plan if batch.name == "ip_outlier" else None),
             ):
                 if kw_name in cand_params_sig:
                     cand_kwargs[kw_name] = kw_val
@@ -2650,17 +2740,51 @@ def _evaluate(
                 use_cf=use_cf,
                 table=table,
             )
+            cand_key = f"batch_{batch.name}_candidates"
 
             def _run_with_candidates() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
                 try:
-                    cand_rows = trace.run(
-                        f"batch_{batch.name}_candidates",
+                    cand_rows = _take_prefetched_or_run(
+                        cand_key,
                         lambda: _exec(cand_sql, params),
                         source="fact",
                     )
                     parsed = batch.parse_candidates(active_ids, cand_rows) if batch.parse_candidates else None
                     if parsed is None:
                         return _finish_batch_with_meta([])
+                    if (
+                        batch.name == "fingerprint_spread"
+                        and any("w_ips" in r for r in cand_rows)
+                        and parsed.get("fp") is not None
+                        and parsed.get("cipher") is not None
+                    ):
+                        from .batches import (
+                            _build_fingerprint_spread_baseline,
+                            _merge_fingerprint_spread_phase2,
+                        )
+
+                        fp_b_spec = _build_fingerprint_spread_baseline(
+                            active_ids,
+                            cand_rows,
+                            parsed,
+                            present=inputs,
+                            filter_clause=filter_clause,
+                            baseline_hours=baseline_hours,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                            baseline_sample_plan=baseline_sample_plan,
+                        )
+                        if fp_b_spec is None:
+                            return _finish(_merge_fingerprint_spread_phase2(active_ids, cand_rows, [], parsed)), None
+                        fp_b_sql, fp_b_params = fp_b_spec
+                        fp_b_merged = {**query_params, **fp_b_params}
+                        fp_b_sql = rewrite_materialized_cf(fp_b_sql, fp_b_merged, use_cf=use_cf, table=table)
+                        fp_b_rows = trace.run(
+                            "batch_fingerprint_spread_baseline",
+                            lambda: _exec(fp_b_sql, fp_b_merged),
+                            source="fact",
+                        )
+                        return _finish(_merge_fingerprint_spread_phase2(active_ids, cand_rows, fp_b_rows, parsed)), None
                     if (
                         batch.name == "ip_outlier"
                         and parsed.get("ip") is not None
@@ -2884,18 +3008,69 @@ def _evaluate(
                 finish_with_meta=_finish_batch_with_meta if batch_partial_sub_s is not None else None,
                 on_error=_on_error,
                 run_fn_with_meta=_run_with_candidates,
+                cand_key=cand_key,
+                cand_sql=cand_sql,
+                cand_source="fact",
             )
 
-        sql, source = batch.build_sql(active_ids, **build_kwargs)
-        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf, table=table)
-        if batch.name == "latency_dim" and "region_latency" in active_ids:
+        if batch.name == "latency_dim":
+            from .batches import (
+                _build_latency_dim_baseline,
+                _build_latency_dim_window,
+                _build_region_latency_ottfb,
+                _merge_latency_dim_phase2,
+            )
+
+            lat_win_sql, lat_win_source = _build_latency_dim_window(
+                active_ids,
+                filter_clause=filter_clause,
+                window_hours=window_hours,
+                window_start=window_start,
+                window_end=now,
+                row_sample_stride=row_sample_stride,
+            )
+            lat_win_sql = rewrite_materialized_cf(lat_win_sql, query_params, use_cf=use_cf, table=table)
 
             def _run_latency_dim() -> list[tuple[str, dict[str, Any]]]:
                 try:
-                    raw_rows = trace.run("batch_latency_dim", lambda: _exec(sql, query_params), source=source)
-                    if raw_rows and "ottfb" in window_captured & enabled_set:
-                        from .batches import _build_region_latency_ottfb
-
+                    win_rows = _take_prefetched_or_run(
+                        "batch_latency_dim_window",
+                        lambda: _exec(lat_win_sql, query_params),
+                        source=lat_win_source,
+                    )
+                    if not win_rows:
+                        return _finish([])
+                    raw_rows: list[dict[str, Any]] = []
+                    base_spec, overflow_ids = _build_latency_dim_baseline(
+                        active_ids,
+                        win_rows,
+                        filter_clause=filter_clause,
+                        baseline_hours=baseline_hours,
+                        baseline_start=baseline_start,
+                        window_start=window_start,
+                        baseline_sample_plan=baseline_sample_plan,
+                    )
+                    if base_spec is not None:
+                        base_sql, base_params = base_spec
+                        base_merged = {**query_params, **base_params}
+                        base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
+                        base_rows = trace.run(
+                            "batch_latency_dim_baseline",
+                            lambda: _exec(base_sql, base_merged),
+                            source="fact",
+                        )
+                        raw_rows.extend(_merge_latency_dim_phase2(win_rows, base_rows))
+                    if overflow_ids:
+                        ov_sql, ov_source = batch.build_sql(overflow_ids, **build_kwargs)
+                        ov_sql = rewrite_materialized_cf(ov_sql, query_params, use_cf=use_cf, table=table)
+                        raw_rows.extend(
+                            trace.run(
+                                "batch_latency_dim",
+                                lambda: _exec(ov_sql, query_params),
+                                source=ov_source,
+                            )
+                        )
+                    if raw_rows and "region_latency" in active_ids and "ottfb" in window_captured & enabled_set:
                         regressed = [
                             str(row[0])
                             for row in batch.extract_rows(
@@ -2938,14 +3113,20 @@ def _evaluate(
                 return _finish(raw_rows)
 
             return _QueryUnit(
-                key=f"batch_{batch.name}",
-                sql=sql,
+                key="batch_latency_dim",
+                sql=lat_win_sql,
                 query_params=query_params,
-                source=source,
+                source=lat_win_source,
                 finish=_finish,
                 on_error=_on_error,
                 run_fn=_run_latency_dim,
+                cand_key="batch_latency_dim_window",
+                cand_sql=lat_win_sql,
+                cand_source=lat_win_source,
             )
+
+        sql, source = batch.build_sql(active_ids, **build_kwargs)
+        sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf, table=table)
         return _QueryUnit(
             key=f"batch_{batch.name}",
             sql=sql,
@@ -3004,6 +3185,39 @@ def _evaluate(
             return unit.on_error(exc), None
         return _finish_unit(unit, raw_rows)
 
+    def _combine_sampling(base: dict[str, Any] | None, extra: dict[str, Any] | None) -> dict[str, Any] | None:
+        if extra is None:
+            return base
+        if base is None:
+            return extra
+        b_min = float((base.get("sampling") or {}).get("min_sample_prob") or 1.0)
+        e_min = float((extra.get("sampling") or {}).get("min_sample_prob") or 1.0)
+        merged_min = min(b_min, e_min)
+        notes: list[str] = []
+        if merged_min < 1.0:
+            notes.append("Request counts are inverse-probability estimates from sample_prob.")
+        for note in (base.get("_approx_note"), extra.get("_approx_note")):
+            if (
+                isinstance(note, str)
+                and note
+                and note != "Request counts are inverse-probability estimates from sample_prob."
+                and note not in notes
+            ):
+                notes.append(note)
+        return {
+            "_approx": True,
+            "_approx_note": " ".join(notes),
+            "sampling": {"weighted": merged_min < 1.0, "min_sample_prob": merged_min},
+        }
+
+    def _has_compatible_mux_params(unit: _QueryUnit) -> bool:
+        for k, v in unit.query_params.items():
+            if k in ("rollup_start", "rollup_end", "w_rollup_start", "w_rollup_end"):
+                continue
+            if k not in params or params[k] != v:
+                return False
+        return True
+
     def _run_group(
         group_name: str, group_units: list[_QueryUnit]
     ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
@@ -3014,56 +3228,64 @@ def _evaluate(
             for unit in group_units:
                 out_deferred.extend(unit.on_error(_InsightsDeferredError("Deferred: active API requests in flight")))
             return out_deferred, None
-        if any(unit.settings for unit in group_units) or (
-            group_name.startswith("group_rollup_") and not all(unit.source == "mixed" for unit in group_units)
-        ):
-            out_individual: list[tuple[str, dict[str, Any]]] = []
-            group_sampling: dict[str, Any] | None = None
+        direct_units: list[_QueryUnit] = []
+        mux_units: list[_QueryUnit] = []
+        if group_name.startswith("group_rollup_") and not all(unit.source == "mixed" for unit in group_units):
+            direct_units = list(group_units)
+        else:
             for unit in group_units:
-                unit_cards, unit_sampling = _run_unit(unit)
-                out_individual.extend(unit_cards)
-                if unit_sampling is not None:
-                    group_sampling = unit_sampling
-            return out_individual, group_sampling
-        combined_params = dict(params)
-        branches: list[str] = []
-        for idx, unit in enumerate(group_units):
-            branch_sql = _INSIGHT_MARKER_RE.sub("", unit.sql, count=1).strip()
-            for pname in ("rollup_start", "rollup_end"):
-                if pname in unit.query_params:
-                    aliased = f"{pname}_{idx}"
-                    branch_sql = branch_sql.replace(f"{{{pname}:", f"{{{aliased}:")
-                    combined_params[aliased] = unit.query_params[pname]
-            branches.append(f"SELECT '{unit.key}' AS _q, formatRow('JSONEachRow', *) AS _r FROM ({branch_sql})")
-        combined_sql = f"/* insight:{group_name} */ " + " UNION ALL ".join(branches)
-        group_source: Literal["fact", "mixed"] = (
-            "mixed" if any(unit.source == "mixed" for unit in group_units) else "fact"
-        )
-        try:
-            raw_rows = trace.run(group_name, lambda: _exec(combined_sql, combined_params), source=group_source)
-            by_key: dict[str, list[dict[str, Any]]] = {}
-            for row in raw_rows:
-                tag = str(row.get("_q") or "")
-                raw_json = row.get("_r")
-                decoded = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
-                if isinstance(decoded, dict):
-                    by_key.setdefault(tag, []).append(decoded)
-        except Exception:
-            out: list[tuple[str, dict[str, Any]]] = []
-            group_sampling = None
-            for unit in group_units:
-                unit_cards, unit_sampling = _run_unit(unit)
-                out.extend(unit_cards)
-                if unit_sampling is not None:
-                    group_sampling = unit_sampling
-            return out, group_sampling
-        out = []
-        group_sampling = None
-        for unit in group_units:
-            unit_cards, unit_sampling = _finish_unit(unit, by_key.get(unit.key, []))
+                if (
+                    unit.run_fn is not None
+                    or unit.run_fn_with_meta is not None
+                    or bool(unit.settings)
+                    or not unit.sql
+                    or not _has_compatible_mux_params(unit)
+                ):
+                    direct_units.append(unit)
+                else:
+                    mux_units.append(unit)
+        out: list[tuple[str, dict[str, Any]]] = []
+        group_sampling: dict[str, Any] | None = None
+        if len(mux_units) == 1:
+            direct_units.append(mux_units.pop())
+        if mux_units:
+            combined_params = dict(params)
+            branches: list[str] = []
+            for idx, unit in enumerate(mux_units):
+                branch_sql = _INSIGHT_MARKER_RE.sub("", unit.sql, count=1).strip()
+                for pname in ("rollup_start", "rollup_end", "w_rollup_start", "w_rollup_end"):
+                    if pname in unit.query_params:
+                        aliased = f"{pname}_{idx}"
+                        branch_sql = branch_sql.replace(f"{{{pname}:", f"{{{aliased}:")
+                        combined_params[aliased] = unit.query_params[pname]
+                branches.append(f"SELECT '{unit.key}' AS _q, formatRow('JSONEachRow', *) AS _r FROM ({branch_sql})")
+            combined_sql = f"/* insight:{group_name} */ " + " UNION ALL ".join(branches)
+            group_source: Literal["fact", "mixed"] = (
+                "mixed" if any(unit.source == "mixed" for unit in mux_units) else "fact"
+            )
+            try:
+                raw_rows = trace.run(group_name, lambda: _exec(combined_sql, combined_params), source=group_source)
+                by_key: dict[str, list[dict[str, Any]]] = {}
+                for row in raw_rows:
+                    tag = str(row.get("_q") or "")
+                    raw_json = row.get("_r")
+                    decoded = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                    if isinstance(decoded, dict):
+                        by_key.setdefault(tag, []).append(decoded)
+            except Exception:
+                for unit in mux_units:
+                    unit_cards, unit_sampling = _run_unit(unit)
+                    out.extend(unit_cards)
+                    group_sampling = _combine_sampling(group_sampling, unit_sampling)
+            else:
+                for unit in mux_units:
+                    unit_cards, unit_sampling = _finish_unit(unit, by_key.get(unit.key, []))
+                    out.extend(unit_cards)
+                    group_sampling = _combine_sampling(group_sampling, unit_sampling)
+        for unit in direct_units:
+            unit_cards, unit_sampling = _run_unit(unit)
             out.extend(unit_cards)
-            if unit_sampling is not None:
-                group_sampling = unit_sampling
+            group_sampling = _combine_sampling(group_sampling, unit_sampling)
         return out, group_sampling
 
     def _insufficient_history(definition: InsightDefinition) -> dict[str, Any]:
@@ -3180,6 +3402,60 @@ def _evaluate(
         if definition.id in ROLLUP_DETECTIONS:
             rollup_dependent_groups.add(_group_name_for(definition.id))
 
+    prefetched_cands: dict[str, list[dict[str, Any]] | Exception] = {}
+
+    def _take_prefetched_or_run(
+        key: str,
+        fn: Callable[[], list[dict[str, Any]]],
+        *,
+        source: Literal["fact", "mixed"],
+    ) -> list[dict[str, Any]]:
+        if key in prefetched_cands:
+            val = prefetched_cands.pop(key)
+            if isinstance(val, Exception):
+                raise val
+            return val
+        return trace.run(key, fn, source=source)
+
+    def _prefetch_candidate_groups(grouped: Mapping[str, list[_QueryUnit]]) -> None:
+        by_group: dict[str, list[_QueryUnit]] = {}
+        for units in grouped.values():
+            for unit in units:
+                if unit.cand_key and unit.cand_sql:
+                    gname = _group_name_for(unit.cand_key)
+                    if gname != unit.cand_key:
+                        by_group.setdefault(gname, []).append(unit)
+        for gname, c_units in by_group.items():
+            if len(c_units) < 2:
+                continue
+            if should_defer is not None and should_defer():
+                exc = _InsightsDeferredError("Deferred: active API requests in flight")
+                for unit in c_units:
+                    if unit.cand_key:
+                        prefetched_cands[unit.cand_key] = exc
+                continue
+            branches = [
+                f"SELECT '{unit.cand_key}' AS _q, formatRow('JSONEachRow', *) AS _r "
+                f"FROM ({_INSIGHT_MARKER_RE.sub('', unit.cand_sql, count=1).strip()})"
+                for unit in c_units
+            ]
+            combined_sql = f"/* insight:{gname} */ " + " UNION ALL ".join(branches)
+            try:
+                raw_rows = trace.run(gname, lambda: _exec(combined_sql, params), source="fact")
+                by_key: dict[str, list[dict[str, Any]]] = {unit.cand_key: [] for unit in c_units if unit.cand_key}
+                for row in raw_rows:
+                    tag = str(row.get("_q") or "")
+                    if tag not in by_key:
+                        continue
+                    raw_json = row.get("_r")
+                    decoded = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                    if isinstance(decoded, dict):
+                        by_key[tag].append(decoded)
+                prefetched_cands.update(by_key)
+            except Exception:
+                # Leave prefetched_cands empty so each unit retries its candidate scan individually for isolation.
+                continue
+
     rollup_multi_spans: dict[str, list[tuple[datetime, datetime]]] = {}
     window_rollup_multi_spans: dict[str, list[tuple[datetime, datetime]]] = {}
     early_grouped: dict[str, list[_QueryUnit]] = {}
@@ -3199,6 +3475,7 @@ def _evaluate(
             early_grouped.setdefault(gname, []).append(_prepare_standalone(definition, detection))
 
     with ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="hs-insights") as pool:
+        _prefetch_candidate_groups(early_grouped)
         early_futures = [
             pool.submit(contextvars.copy_context().run, partial(_run_group, g, u)) for g, u in early_grouped.items()
         ]

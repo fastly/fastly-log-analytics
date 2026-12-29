@@ -83,35 +83,42 @@ class _BatchFakeClient:
             return []
         if name == "error_spikes_window":
             return [{"url": "/err"}]
-        if name.endswith("_candidates"):
-            base = name.removesuffix("_candidates")
-            if base in self._fail:
-                raise RuntimeError(f"boom:{name}")
-            base_rows = self._rows.get(base, [])
-            if base == "batch_fingerprint_spread":
-                out: list[dict[str, Any]] = []
-                for row in base_rows:
-                    if row.get("fp_val"):
-                        out.append({"kind": "fp", "k": row["fp_val"]})
-                    if row.get("tls_ciphers_sha"):
-                        out.append({"kind": "cipher", "k": row["tls_ciphers_sha"]})
-                return out
-            if base == "batch_network_asn":
-                out_nasn: list[dict[str, Any]] = []
-                for row in base_rows:
-                    if row.get("asn_str"):
-                        out_nasn.append({"kind": "asn", "k": str(row["asn_str"])})
-                    if row.get("metro"):
-                        out_nasn.append({"kind": "metro", "k": str(row["metro"])})
-                return out_nasn
-            if base == "batch_origin_perf":
-                return [{"ok": 1}] if base_rows else []
-            return [{"k": row.get("ip") or row.get("url") or "cand"} for row in base_rows]
+        if name == "batch_latency_dim_window":
+            return self._rows.get("batch_latency_dim", [])
+        if name == "batch_latency_dim_baseline":
+            return self._rows.get("batch_latency_dim", [])
         if name.startswith("group_"):
-            tags = re.findall(r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r", sql)
+            matches = list(
+                re.finditer(
+                    r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\)(?= UNION ALL SELECT '|$)",
+                    sql,
+                    re.DOTALL,
+                )
+            )
+            tags = [m.group(1) for m in matches]
             if any(tag in self._fail for tag in tags):
                 raise RuntimeError(f"boom:{name}")
-            return [{"_q": tag, "_r": json.dumps(row)} for tag in tags for row in self._rows.get(tag, [])]
+            out_g: list[dict[str, Any]] = []
+            has_override = type(self).execute is not _BatchFakeClient.execute
+            for m in matches:
+                tag, branch_sql = m.group(1), m.group(2)
+                if has_override:
+                    saved_calls = list(self.calls)
+                    try:
+                        rows_g = self.execute(f"/* insight:{tag} */ {branch_sql}", params)
+                    finally:
+                        self.calls = saved_calls
+                elif tag.endswith("_candidates"):
+                    rows_g = self._candidate_rows(tag.removesuffix("_candidates"))
+                elif tag == "batch_latency_dim_window":
+                    rows_g = self._rows.get("batch_latency_dim", [])
+                else:
+                    rows_g = self._rows.get(tag, [])
+                for row in rows_g:
+                    out_g.append({"_q": tag, "_r": json.dumps(row)})
+            return out_g
+        if name.endswith("_candidates"):
+            return self._candidate_rows(name.removesuffix("_candidates"))
         if name == "compression_snapshot" and name not in self._rows:
             return [
                 {
@@ -130,12 +137,45 @@ class _BatchFakeClient:
             ]
         return self._rows.get(name, [])
 
+    def _candidate_rows(self, base: str) -> list[dict[str, Any]]:
+        if base in self._fail:
+            raise RuntimeError(f"boom:{base}_candidates")
+        base_rows = self._rows.get(base, [])
+        if base == "batch_fingerprint_spread":
+            out: list[dict[str, Any]] = []
+            for row in base_rows:
+                if row.get("fp_val"):
+                    out.append({"kind": "fp", "k": row["fp_val"]})
+                if row.get("tls_ciphers_sha"):
+                    out.append({"kind": "cipher", "k": row["tls_ciphers_sha"]})
+            return out
+        if base == "batch_network_asn":
+            out_nasn: list[dict[str, Any]] = []
+            for row in base_rows:
+                if row.get("asn_str"):
+                    out_nasn.append({"kind": "asn", "k": str(row["asn_str"])})
+                if row.get("metro"):
+                    out_nasn.append({"kind": "metro", "k": str(row["metro"])})
+            return out_nasn
+        if base == "batch_origin_perf":
+            return [{"ok": 1}] if base_rows else []
+        return [{"k": row.get("ip") or row.get("url") or "cand"} for row in base_rows]
+
     def queries(self) -> dict[str, tuple[str, dict[str, Any]]]:
-        return {
-            re.search(r"/\* insight:(\w+) \*/", sql).group(1): (sql, params)  # type: ignore[union-attr]
-            for sql, params in self.calls
-            if "/* hs_network:window_rows */" not in sql
-        }
+        out: dict[str, tuple[str, dict[str, Any]]] = {}
+        for sql, params in self.calls:
+            if "/* hs_network:window_rows */" in sql:
+                continue
+            name = re.search(r"/\* insight:(\w+) \*/", sql).group(1)  # type: ignore[union-attr]
+            out[name] = (sql, params)
+            if name.startswith("group_"):
+                for match in re.finditer(
+                    r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\)(?= UNION ALL SELECT '|$)",
+                    sql,
+                    re.DOTALL,
+                ):
+                    out[match.group(1)] = (f"/* insight:{match.group(1)} */ {match.group(2)}", params)
+        return out
 
 
 def _run(client: _BatchFakeClient, *, mask_ips: bool = False, window: float = 24.0, baseline: float = 168.0):
@@ -367,8 +407,12 @@ def test_full_evaluation_consolidates_queries_by_at_least_half() -> None:
     assert "group_rollup_standalone" not in queries
     assert "group_window_perf" not in queries
     # Includes settled_hours + baseline + window rollup_repair_markers/coverage pre-checks and 2-phase new_probe_urls.
-    assert len(client.calls) <= 37, f"Expected <= 37 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
-    assert evaluator._MULTIPLEX_GROUPS == ()
+    assert len(client.calls) <= 25, f"Expected <= 25 ClickHouse queries, got {len(client.calls)}: {list(queries)}"
+    assert {name for name, _ in evaluator._MULTIPLEX_GROUPS} == {
+        "group_fact_window",
+        "group_fact_baseline",
+        "group_candidates",
+    }
     assert evaluator._MAX_WORKERS == 2
     assert evaluator._BACKGROUND_MAX_WORKERS == 2
     assert evaluator._COLD_POOL._max_workers == 1
@@ -1172,7 +1216,7 @@ def test_non_rollup_detector_groups_overlap_rollup_coverage_read() -> None:
             name = marker.group(1) if marker else ""
             if name == "rollup_coverage":
                 barrier.wait()
-            elif name == "batch_window_url" and not non_rollup_started.is_set():
+            elif name == "group_fact_window" and not non_rollup_started.is_set():
                 non_rollup_started.set()
                 barrier.wait()
             return super().execute(sql, params)
@@ -2342,10 +2386,10 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "toDateTime(" not in low_exact
         assert "cityHash64(" not in low_exact
 
-        lat_exact = exact_q["batch_latency_dim"][0]
+        lat_exact = exact_q["batch_latency_dim_window"][0]
         assert "toDateTime(" not in lat_exact
         assert "countIf(is_w) AS w_total" in lat_exact
-        assert "ottfb" not in lat_exact.split("CAST(NULL AS Nullable(Float64)) AS ottfb_p95", 1)[0]
+        assert "ottfb" not in lat_exact
 
         orig_exact = exact_q["batch_origin_perf"][0]
         assert "toDateTime(" not in orig_exact
@@ -2401,13 +2445,13 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "intDiv(toUnixTimestamp(event_timestamp)" not in low_sql
         assert "cityHash64(client_ip) % 20 = 0" in low_sql
 
-        lat_sql = dense_q["batch_latency_dim"][0]
+        lat_sql = dense_q["batch_latency_dim_window"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 2
-        assert int(lat_wins[1][1]) - int(lat_wins[1][0]) == 180
+        assert len(lat_wins) == 1
+        assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "IN (SELECT custom_fields['city']" not in lat_sql
         assert "countIf(is_w) * 20 AS w_total" in lat_sql
-        assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_sql
+        assert "ottfb" not in lat_sql
 
         orig_sql = dense_q["batch_origin_perf"][0]
         orig_wins = _RANGE_RE_INS.findall(orig_sql)
@@ -4225,8 +4269,10 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
             candidates={"ip": None},
         )
         fb_pre, fb_rest = fb_sql.split("event_timestamp < {window_end:DateTime64(3)}", 1)[1].split(" WHERE ", 1)
-        assert f"AND ({ip_pred})" in fb_pre
-        fb_outer_where, fb_subq = fb_rest.split("AND client_ip IN (", 1)
+        assert f"AND {ip_pred}" in fb_pre
+        rs_guard = "isNotNull(`_cf_req_header_bytes`)" if flag == "true" else "custom_fields['req_header_bytes'] != ''"
+        assert fb_pre.index(rs_guard) < fb_pre.index(ip_pred)
+        fb_outer_where, fb_subq = fb_rest.split("AND (client_ip IN (", 1)
         assert ip_pred not in fb_outer_where
         assert f"AND ({ip_pred})" in fb_subq.split(" WHERE ", 1)[0]
 
@@ -4598,17 +4644,16 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         assert not ov and set(specs) == {"combined"}
         comb_sql, _ = specs["combined"]
         assert "/* insight:batch_network_asn_baseline */" in comb_sql
-        assert (
-            "ARRAY JOIN arrayFilter(_d -> multiIf(_d = 0, is_nah, _d = 1, is_amp, is_mdd), [0, 1, 2]) AS d" in comb_sql
-        )
+        assert "GROUP BY GROUPING SETS ((nah_k), (amp_asn, amp_metro), (mdd_m))" in comb_sql
+        assert "ARRAY JOIN" not in comb_sql
         assert "ploss" in comb_sql
         if flag == "true":
             assert "`_cf_rtt_var`" not in comb_sql and "`_cf_retrans`" not in comb_sql
         else:
             assert "custom_fields['rtt_var']" not in comb_sql and "custom_fields['retrans']" not in comb_sql
         assert "quantileTDigest" not in comb_sql
-        assert "quantileIf(0.50)(tcp_rtt, d = 1)" in comb_sql
-        assert "quantileIf(0.50)(delivery_rate, d = 2)" in comb_sql
+        assert "quantileIf(0.50)(tcp_rtt, is_amp)" in comb_sql
+        assert "quantileIf(0.50)(delivery_rate, is_mdd)" in comb_sql
         assert "tcp_rtt > 0" not in comb_sql.split("quantileIf(0.50)(tcp_rtt", 1)[1].split(")", 1)[0]
         assert "delivery_rate > 0" not in comb_sql.split("quantileIf(0.50)(delivery_rate", 1)[1].split(")", 1)[0]
         assert "arrayZip(" in comb_sql
@@ -5277,7 +5322,7 @@ def test_r17_latency_dim_and_ip_outlier_chdb_parity(monkeypatch: pytest.MonkeyPa
             window_end=now,
             row_sample_stride=1,
         )
-        assert "AND client_ip IN (SELECT client_ip " in ip_both_sql
+        assert "AND (client_ip IN (SELECT client_ip " in ip_both_sql
         ip_both_pre, ip_both_where = ip_both_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
         assert "batch_id" not in ip_both_pre
         assert "batch_id" in ip_both_where or "high_scale_batch_publications" in ip_both_where

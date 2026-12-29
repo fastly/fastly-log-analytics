@@ -132,6 +132,10 @@ def test_crawler_disparity_drops_empty_grouping_set_scales_baseline_and_uses_sub
                 ]
             if "/* insight:fields */" in q:
                 return [{"fields": ALL_FIELDS}]
+            if with_bot and "/* insight:group_candidates */" in q and "crawler_disparity_candidates" in q:
+                import json
+
+                return [{"_q": "crawler_disparity_candidates", "_r": json.dumps({"bot_stem": "gpt", "w_crawls": 1200})}]
             if with_bot and "/* insight:crawler_disparity_candidates */" in q:
                 return [{"bot_stem": "gpt", "w_crawls": 1200}]
             if with_bot and "/* insight:crawler_disparity_bots */" in q:
@@ -217,6 +221,10 @@ def test_ip_outlier_supports_baseline_sampling_and_preserves_default() -> None:
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
             return [complete_insight_history()]
+        if "/* insight:group_candidates */" in q and "batch_ip_outlier_candidates" in q:
+            import json
+
+            return [{"_q": "batch_ip_outlier_candidates", "_r": json.dumps({"k": "203.0.113.1"})}]
         if "/* insight:batch_ip_outlier_candidates */" in q:
             return [{"k": "203.0.113.1"}]
         return []

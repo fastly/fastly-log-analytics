@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -207,13 +208,13 @@ def test_fingerprint_spread_hashes_ip_once_and_tightens_candidates() -> None:
     cand_sql = _build_fingerprint_spread_candidates(active, present=present, rollup_span=None, filter_clause="")
     assert "UNION ALL" not in cand_sql
     assert "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p" in cand_sql
-    assert "HAVING uniqCombined(_ip) >= 5 LIMIT 2001 BY kind" in cand_sql
+    assert "HAVING w_ips >= 5 LIMIT 2001 BY kind" in cand_sql
     assert ">= 4" not in cand_sql
     single_cand_sql = _build_fingerprint_spread_candidates(
         {"cipher_spread"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "UNION ALL" not in single_cand_sql
-    assert "HAVING uniqCombined(client_ip) >= 5 LIMIT 2001" in single_cand_sql
+    assert "HAVING w_ips >= 5 LIMIT 2001" in single_cand_sql
 
     batch = next(b for b in DETECTION_BATCHES if b.name == "fingerprint_spread")
     assert batch.parse_candidates is not None
@@ -281,6 +282,8 @@ def test_ip_outlier_samples_24h_and_48h_windows() -> None:
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
             return [complete_insight_history()]
+        if "/* insight:group_candidates */" in q and "batch_ip_outlier_candidates" in q:
+            return [{"_q": "batch_ip_outlier_candidates", "_r": json.dumps({"k": "198.51.100.1"})}]
         if "/* insight:batch_ip_outlier_candidates */" in q:
             return [{"k": "198.51.100.1"}]
         return []

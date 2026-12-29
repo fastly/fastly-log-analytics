@@ -81,6 +81,7 @@ def _parse_int(value: Any) -> int | None:
 
 _CANDIDATE_LIMIT = 500
 _URL_PERF_CANDIDATE_LIMIT = 2000
+_LATENCY_DIM_CANDIDATE_LIMIT = 2000
 _IP_OUTLIER_CANDIDATE_LIMIT = 2000
 _IP_ABUSE_CANDIDATE_LIMIT = 2000
 _FP_SPREAD_CANDIDATE_LIMIT = 2000
@@ -1624,6 +1625,320 @@ def _build_latency_dim(
     return sql, source
 
 
+def _build_latency_dim_window(
+    active: set[str],
+    *,
+    filter_clause: str,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
+    lc_guards: list[str] = []
+    if "pop_latency_regression" in active:
+        lc_guards.append(f"{COLUMNS['pop']} != ''")
+    if "region_latency" in active:
+        lc_guards.append(f"{COLUMNS['server_region']} != ''")
+    if "city_latency_regressions" in active:
+        lc_guards.append(f"{COLUMNS['city']} != ''")
+    lc_guard_sql = lc_guards[0] if len(lc_guards) == 1 else (f"({' OR '.join(lc_guards)})" if lc_guards else "")
+    prewhere_clause = f"{lc_guard_sql} AND {elapsed_non_empty}" if lc_guard_sql else elapsed_non_empty
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    proj: list[tuple[str, str]] = [("elapsed", _column_expr("elapsed", table))]
+    dims: list[str] = []
+    if "pop_latency_regression" in active:
+        proj.append(("pop", COLUMNS["pop"]))
+        dims.append("pop")
+    if "region_latency" in active:
+        proj.append(("server_region", COLUMNS["server_region"]))
+        dims.append("reg")
+    if "city_latency_regressions" in active:
+        proj.extend(
+            [
+                ("city", COLUMNS["city"]),
+                ("region_raw", COLUMNS["region"]),
+                ("country_raw", COLUMNS["country"]),
+            ]
+        )
+        dims.append("city")
+    cte, source = _base_cte(
+        "latency_dim_window",
+        proj,
+        window_only=True,
+        row_filter="elapsed IS NOT NULL",
+        prewhere_clause=prewhere_clause,
+        filter_clause=filter_clause,
+        window_sample_stride=w_stride,
+        window_start=window_start,
+        window_end=window_end,
+        table=table,
+        split_batch_fence=True,
+    )
+    has_pop = "pop" in dims
+    has_reg = "reg" in dims
+    has_city = "city" in dims
+    if len(dims) > 1:
+        sets: list[str] = []
+        if has_pop:
+            sets.append("(pop)")
+        if has_reg:
+            sets.append("(server_region)")
+        if has_city:
+            sets.append("(city, region_raw, country_raw)")
+        g_pop_sel = "grouping(pop) AS g_pop, " if has_pop else "toUInt8(1) AS g_pop, "
+        g_reg_sel = "grouping(server_region) AS g_reg, " if has_reg else "toUInt8(1) AS g_reg, "
+        g_city_sel = "grouping(city) AS g_city, " if has_city else "toUInt8(1) AS g_city, "
+        p_sel = "if(grouping(pop) = 0, pop, '') AS _pop, " if has_pop else "'' AS _pop, "
+        r_sel = "if(grouping(server_region) = 0, server_region, '') AS _reg, " if has_reg else "'' AS _reg, "
+        c_sel = (
+            "if(grouping(city) = 0, city, '') AS _city, "
+            "if(grouping(city) = 0, region_raw, '') AS region, "
+            "if(grouping(city) = 0, country_raw, '') AS country, "
+            if has_city
+            else "'' AS _city, '' AS region, '' AS country, "
+        )
+        having_branches: list[str] = []
+        if has_pop:
+            having_branches.append("grouping(pop) = 0, pop != '' AND w_total >= 20")
+        if has_reg:
+            having_branches.append("grouping(server_region) = 0, server_region != '' AND w_total >= 20")
+        if has_city:
+            having_branches.append("grouping(city) = 0, city != '' AND w_total >= 10")
+        having_sql = f"multiIf({', '.join(having_branches)}, 0)"
+        return (
+            f"{cte} SELECT g_pop, g_reg, g_city, _pop AS pop, _reg AS server_region, _city AS city, "
+            "region, country, w_p95, w_total "
+            f"FROM (SELECT {g_pop_sel}{g_reg_sel}{g_city_sel}{p_sel}{r_sel}{c_sel}"
+            "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95, "
+            f"countIf(is_w){w_scale} AS w_total "
+            f"FROM base GROUP BY GROUPING SETS ({', '.join(sets)}) "
+            f"HAVING {having_sql}) "
+            f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1} BY g_pop, g_reg, g_city",
+            source,
+        )
+    g_pop = "toUInt8(0)" if has_pop else "toUInt8(1)"
+    g_reg = "toUInt8(0)" if has_reg else "toUInt8(1)"
+    g_city = "toUInt8(0)" if has_city else "toUInt8(1)"
+    pop_col = "pop" if has_pop else "'' AS pop"
+    reg_col = "server_region" if has_reg else "'' AS server_region"
+    city_cols = (
+        "city, region_raw AS region, country_raw AS country" if has_city else "'' AS city, '' AS region, '' AS country"
+    )
+    if dims == ["pop"]:
+        from_clause = "FROM base WHERE pop != '' GROUP BY pop HAVING w_total >= 20"
+    elif dims == ["reg"]:
+        from_clause = "FROM base WHERE server_region != '' GROUP BY server_region HAVING w_total >= 20"
+    else:
+        from_clause = "FROM base WHERE city != '' GROUP BY city, region, country HAVING w_total >= 10"
+    return (
+        f"{cte} SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
+        f"{pop_col}, {reg_col}, {city_cols}, "
+        "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95, "
+        f"countIf(is_w){w_scale} AS w_total "
+        f"{from_clause} LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1}",
+        source,
+    )
+
+
+def _build_latency_dim_baseline(
+    active: set[str],
+    win_rows: list[dict[str, Any]],
+    *,
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[tuple[str, dict[str, Any]] | None, set[str]]:
+    if baseline_hours <= 0:
+        return None, set()
+    pops: list[str] = []
+    regs: list[str] = []
+    cities: list[tuple[str, str, str]] = []
+    for r in win_rows:
+        w_tot = _int(r.get("w_total"))
+        if _int(r.get("g_pop")) == 0 and "pop_latency_regression" in active:
+            pop = str(r.get("pop") or "")
+            if pop and w_tot >= 20:
+                pops.append(pop)
+        elif _int(r.get("g_reg")) == 0 and "region_latency" in active:
+            reg = str(r.get("server_region") or "")
+            if reg and w_tot >= 20:
+                regs.append(reg)
+        elif _int(r.get("g_city")) == 0 and "city_latency_regressions" in active:
+            city = str(r.get("city") or "")
+            if city and w_tot >= 10:
+                cities.append((city, str(r.get("region") or ""), str(r.get("country") or "")))
+
+    pops = list(dict.fromkeys(pops))
+    regs = list(dict.fromkeys(regs))
+    cities = list(dict.fromkeys(cities))
+    overflow: set[str] = set()
+    if len(pops) > _LATENCY_DIM_CANDIDATE_LIMIT:
+        overflow.add("pop_latency_regression")
+        pops = []
+    if len(regs) > _LATENCY_DIM_CANDIDATE_LIMIT:
+        overflow.add("region_latency")
+        regs = []
+    if len(cities) > _LATENCY_DIM_CANDIDATE_LIMIT:
+        overflow.add("city_latency_regressions")
+        cities = []
+    if not pops and not regs and not cities:
+        return None, overflow
+
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
+    elapsed_expr = _column_expr("elapsed", table)
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    _, b_scale, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
+    params: dict[str, Any] = {}
+    raw_cols = [f"{elapsed_expr} AS elapsed"]
+    match_flags: list[tuple[int, str]] = []
+    where_parts: list[str] = []
+    if batch_fence:
+        where_parts.append(batch_fence)
+    if filter_clause:
+        where_parts.append(f"({filter_clause})")
+    where_parts.append("elapsed IS NOT NULL")
+
+    if pops:
+        pop_in = _candidate_in_clause(COLUMNS["pop"], pops, "lat_b_pop", params)
+        raw_cols.append(f"{COLUMNS['pop']} AS pop")
+        raw_cols.append(f"({pop_in}) AS in_pop")
+        match_flags.append((0, "in_pop"))
+    if regs:
+        reg_in = _candidate_in_clause(COLUMNS["server_region"], regs, "lat_b_reg", params)
+        raw_cols.append(f"{COLUMNS['server_region']} AS server_region")
+        raw_cols.append(f"({reg_in}) AS in_reg")
+        match_flags.append((1, "in_reg"))
+    if cities:
+        city_zip = _chunked_json_zip_sql(cities, "lat_b_city", params, ch_types=("String", "String", "String"))
+        city_in = f"({COLUMNS['city']}, {COLUMNS['region']}, {COLUMNS['country']}) IN {city_zip}"
+        raw_cols.append(f"{COLUMNS['city']} AS city")
+        raw_cols.append(f"{COLUMNS['region']} AS region")
+        raw_cols.append(f"{COLUMNS['country']} AS country")
+        raw_cols.append(f"({city_in}) AS in_city")
+        match_flags.append((2, "in_city"))
+
+    flag_expr = " OR ".join(name for _, name in match_flags)
+    where_parts.append(f"({flag_expr})")
+    base_sql = (
+        f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
+        f"AND {elapsed_non_empty} "
+        f"WHERE {' AND '.join(where_parts)}"
+    )
+    if len(match_flags) == 1:
+        dim_code = match_flags[0][0]
+        g_pop = "toUInt8(0)" if dim_code == 0 else "toUInt8(1)"
+        g_reg = "toUInt8(0)" if dim_code == 1 else "toUInt8(1)"
+        g_city = "toUInt8(0)" if dim_code == 2 else "toUInt8(1)"
+        pop_col = "pop" if dim_code == 0 else "'' AS pop"
+        reg_col = "server_region" if dim_code == 1 else "'' AS server_region"
+        city_cols = "city, region, country" if dim_code == 2 else "'' AS city, '' AS region, '' AS country"
+        group_cols = "pop" if dim_code == 0 else ("server_region" if dim_code == 1 else "city, region, country")
+        sql = (
+            f"/* insight:batch_latency_dim_baseline */ SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
+            f"{pop_col}, {reg_col}, {city_cols}, "
+            "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS b_p95, "
+            f"count(){b_scale} AS b_total "
+            f"FROM ({base_sql}) GROUP BY {group_cols} HAVING b_total >= 50"
+        )
+        return (sql, params), overflow
+
+    dim_codes = ", ".join(f"toUInt8({code})" for code, _ in match_flags)
+    if len(match_flags) == 2:
+        (c0, f0), (_, f1) = match_flags
+        dim_filter = f"if(_d = {c0}, {f0}, {f1})"
+    else:
+        dim_filter = "multiIf(_d = 0, in_pop, _d = 1, in_reg, in_city)"
+    g_pop = "if(d = 0, toUInt8(0), toUInt8(1))" if pops else "toUInt8(1)"
+    g_reg = "if(d = 1, toUInt8(0), toUInt8(1))" if regs else "toUInt8(1)"
+    g_city = "if(d = 2, toUInt8(0), toUInt8(1))" if cities else "toUInt8(1)"
+    pop_col = "if(d = 0, pop, '') AS pop" if pops else "'' AS pop"
+    reg_col = "if(d = 1, server_region, '') AS server_region" if regs else "'' AS server_region"
+    city_cols = (
+        "if(d = 2, city, '') AS city, if(d = 2, region, '') AS region, if(d = 2, country, '') AS country"
+        if cities
+        else "'' AS city, '' AS region, '' AS country"
+    )
+    sql = (
+        f"/* insight:batch_latency_dim_baseline */ SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
+        f"{pop_col}, {reg_col}, {city_cols}, "
+        "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS b_p95, "
+        f"count(){b_scale} AS b_total "
+        f"FROM ({base_sql}) "
+        f"ARRAY JOIN arrayFilter(_d -> {dim_filter}, [{dim_codes}]) AS d "
+        "GROUP BY g_pop, g_reg, g_city, pop, server_region, city, region, country "
+        "HAVING b_total >= 50"
+    )
+    return (sql, params), overflow
+
+
+def _merge_latency_dim_phase2(
+    win_rows: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    def _key(r: dict[str, Any]) -> tuple[int, int, int, str, str, str, str, str]:
+        return (
+            _int(r.get("g_pop")),
+            _int(r.get("g_reg")),
+            _int(r.get("g_city")),
+            str(r.get("pop") or ""),
+            str(r.get("server_region") or ""),
+            str(r.get("city") or ""),
+            str(r.get("region") or ""),
+            str(r.get("country") or ""),
+        )
+
+    base_by_key = {_key(r): r for r in base_rows}
+    merged: list[dict[str, Any]] = []
+    for w in win_rows:
+        k = _key(w)
+        b = base_by_key.get(k)
+        if b is None:
+            continue
+        w_p95 = _opt_float(w.get("w_p95"))
+        b_p95 = _opt_float(b.get("b_p95"))
+        w_tot = _int(w.get("w_total"))
+        b_tot = _int(b.get("b_total"))
+        if w_p95 is None or b_p95 is None or b_tot < 50:
+            continue
+        g_pop, g_reg, g_city, pop, reg, city, region, country = k
+        if g_pop == 0 and (not pop or w_tot < 20 or w_p95 < b_p95 * 1.5 or w_p95 - b_p95 < 100):
+            continue
+        if g_reg == 0 and (not reg or w_tot < 20 or w_p95 < b_p95 * 1.5 or w_p95 - b_p95 < 100):
+            continue
+        if g_city == 0 and (not city or w_tot < 10 or w_p95 < b_p95 * 3.0 or w_p95 - b_p95 < 500):
+            continue
+        merged.append(
+            {
+                "g_pop": g_pop,
+                "g_reg": g_reg,
+                "g_city": g_city,
+                "pop": pop,
+                "server_region": reg,
+                "city": city,
+                "region": region,
+                "country": country,
+                "w_p95": w_p95,
+                "b_p95": b_p95,
+                "w_total": w_tot,
+                "b_total": b_tot,
+                "ottfb_p95": None,
+            }
+        )
+    return merged
+
+
 def _build_region_latency_ottfb(
     regions: list[str],
     *,
@@ -1838,6 +2153,7 @@ def _build_ip_outlier_candidates(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    window_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -1848,7 +2164,8 @@ def _build_ip_outlier_candidates(
     has_rs = "request_size_anomaly" in active
     has_ca = "connection_abuse" in active
     w_stride = _window_sample_stride(window_hours)
-    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_scale = "" if window_sample_plan is not None else (f" * {w_stride}" if w_stride > 1 else "")
+    w_plan_windows = list(window_sample_plan[0]) if window_sample_plan is not None else []
     non_empty_parts: list[str] = []
     inner_cols = [f"{ip_expr} AS k"]
     sel_parts = ["k"]
@@ -1881,11 +2198,15 @@ def _build_ip_outlier_candidates(
         having_parts.append("(ca_w_total >= 5 AND max_reqs >= 50)")
     non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
-    win_sample = build_pk_time_sample_clause(
-        w_stride=w_stride,
-        window_only=True,
-        window_start=window_start,
-        window_end=window_end,
+    win_sample = (
+        f" AND {_pk_range_or_expr(w_plan_windows)}"
+        if w_plan_windows
+        else build_pk_time_sample_clause(
+            w_stride=1 if window_sample_plan is not None else w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
     )
     where_parts = (
         ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else []) + [non_empty]
@@ -2289,12 +2610,13 @@ def _build_ip_outlier(
             f"AND ({ip_hash_pre or ip_not_empty}){win_where} "
             f"GROUP BY client_ip{win_having}"
         )
-        sp_row_filter = f"{sp_non_empty} AND client_ip IN ({win_ips})"
+        sp_row_filter = f"client_ip IN ({win_ips})"
+        sp_pre = f"{sp_non_empty} AND {ip_hash_pre}" if ip_hash_pre else f"{sp_non_empty} AND {ip_not_empty}"
         cte, source = _base_cte(
             "ip_outlier",
             sp_proj,
             row_filter=sp_row_filter,
-            prewhere_clause=ip_hash_pre or ip_not_empty,
+            prewhere_clause=sp_pre,
             filter_clause=filter_clause,
             baseline_sample_stride=b_stride,
             window_sample_stride=1 if window_sample_plan is not None else w_stride,
@@ -3522,8 +3844,8 @@ def _build_network_asn_phase2_specs(
     if has_nah:
         nah_info = enabled["network_asn_health"]
         combined_params.update(nah_info["params"])
-        pre_preds.append(f"({nah_info['pred']})")
-        raw_cols.append(f"toUInt8({nah_info['pred']}) AS is_nah")
+        pre_preds.append(f"(({nah_info['pred']}) AS is_nah)")
+        raw_cols.append("is_nah")
         d_entries.append((0, "is_nah"))
         need_ploss = nah_info["need_ploss"]
         need_jitter = nah_info["need_jitter"]
@@ -3549,8 +3871,7 @@ def _build_network_asn_phase2_specs(
     if has_amp:
         amp_info = enabled["asn_metro_performance"]
         combined_params.update(amp_info["params"])
-        pre_preds.append(f"({amp_info['pred']})")
-        raw_cols.append(f"toUInt8({amp_info['pred']}) AS _amp_match")
+        pre_preds.append(f"(({amp_info['pred']}) AS _amp_match)")
         raw_cols.append(
             "if(_amp_match, toFloat64(`_cf_tcp_rtt`), NULL) AS tcp_rtt"
             if is_v2
@@ -3561,8 +3882,7 @@ def _build_network_asn_phase2_specs(
     if has_mdd:
         mdd_info = enabled["metro_delivery_degradation"]
         combined_params.update(mdd_info["params"])
-        pre_preds.append(f"({mdd_info['pred']})")
-        raw_cols.append(f"toUInt8({mdd_info['pred']}) AS _mdd_match")
+        pre_preds.append(f"(({mdd_info['pred']}) AS _mdd_match)")
         raw_cols.append(
             "if(_mdd_match, toFloat64(`_cf_delivery_rate`), NULL) AS delivery_rate"
             if is_v2
@@ -3573,45 +3893,79 @@ def _build_network_asn_phase2_specs(
 
     zero_asn = "toUInt32(0)" if is_v2 else "''"
     zero_metro = "toUInt16(0)" if is_v2 else "''"
-    asn_out = (f"if(d = 2, {zero_asn}, asn_raw)" if has_mdd else "asn_raw") if (has_nah or has_amp) else zero_asn
-    metro_out = (
-        (f"if(d = 0, {zero_metro}, metro_raw)" if has_nah else "metro_raw") if (has_amp or has_mdd) else zero_metro
-    )
-    d_list = ", ".join(str(code) for code, _ in d_entries)
+    sets: list[str] = []
+    if has_nah:
+        raw_cols.append(f"if(is_nah, asn_raw, {zero_asn}) AS nah_k")
+        sets.append("(nah_k)")
+    if has_amp:
+        raw_cols.append(f"if(is_amp, asn_raw, {zero_asn}) AS amp_asn")
+        raw_cols.append(f"if(is_amp, metro_raw, {zero_metro}) AS amp_metro")
+        sets.append("(amp_asn, amp_metro)")
+    if has_mdd:
+        raw_cols.append(f"if(is_mdd, metro_raw, {zero_metro}) AS mdd_m")
+        sets.append("(mdd_m)")
+
+    grp_map = {0: "grouping(nah_k)", 1: "grouping(amp_asn)", 2: "grouping(mdd_m)"}
     if len(d_entries) == 2:
-        (c0, flag0), (_, flag1) = d_entries
-        d_filter = f"if(_d = {c0}, {flag0}, {flag1})"
+        (c0, f0), (c1, f1) = d_entries
+        d_expr = f"if({grp_map[c0]} = 0, toUInt8({c0}), toUInt8({c1}))"
+        b_total_expr = f"if({grp_map[c0]} = 0, countIf({f0}), countIf({f1})){b_scale}"
     else:
-        d_filter = "multiIf(_d = 0, is_nah, _d = 1, is_amp, is_mdd)"
+        d_expr = "multiIf(grouping(nah_k) = 0, toUInt8(0), grouping(amp_asn) = 0, toUInt8(1), toUInt8(2))"
+        b_total_expr = f"multiIf(grouping(nah_k) = 0, countIf(is_nah), grouping(amp_asn) = 0, countIf(is_amp), countIf(is_mdd)){b_scale}"
+
+    if has_nah and has_amp:
+        asn_out = f"multiIf(d = 0, nah_k, d = 1, amp_asn, {zero_asn})" if has_mdd else "if(d = 0, nah_k, amp_asn)"
+    elif has_nah:
+        asn_out = f"if(d = 0, nah_k, {zero_asn})"
+    else:
+        asn_out = f"if(d = 1, amp_asn, {zero_asn})"
+
+    if has_amp and has_mdd:
+        metro_out = (
+            f"multiIf(d = 1, amp_metro, d = 2, mdd_m, {zero_metro})" if has_nah else "if(d = 1, amp_metro, mdd_m)"
+        )
+    elif has_amp:
+        metro_out = f"if(d = 1, amp_metro, {zero_metro})"
+    else:
+        metro_out = f"if(d = 2, mdd_m, {zero_metro})"
+
+    having_parts: list[str] = []
+    if has_nah:
+        having_parts.append(f"(grouping(nah_k) = 0 AND nah_k != {zero_asn} AND b_total >= 100)")
+    if has_amp:
+        having_parts.append(
+            f"(grouping(amp_asn) = 0 AND amp_asn != {zero_asn} AND amp_metro != {zero_metro} AND b_total >= 50)"
+        )
+    if has_mdd:
+        having_parts.append(f"(grouping(mdd_m) = 0 AND mdd_m != {zero_metro} AND b_total >= 50)")
 
     sel = [
-        "d",
+        f"{d_expr} AS d",
         f"{asn_out} AS asn_str",
         f"{metro_out} AS metro",
-        "if(d = 0, avgIf(ploss, d = 0), NULL) AS b_ploss"
+        "if(d = 0, avgIf(ploss, is_nah), NULL) AS b_ploss"
         if (has_nah and need_ploss)
         else "CAST(NULL AS Nullable(Float64)) AS b_ploss",
-        "if(d = 0, quantileIf(0.95)(rtt_var, d = 0 AND rtt_var IS NOT NULL), NULL) AS b_jitter"
+        "if(d = 0, quantileIf(0.95)(rtt_var, is_nah AND rtt_var IS NOT NULL), NULL) AS b_jitter"
         if (has_nah and need_jitter)
         else "CAST(NULL AS Nullable(Float64)) AS b_jitter",
-        "if(d = 0, avgIf(retrans, d = 0), NULL) AS b_retrans"
+        "if(d = 0, avgIf(retrans, is_nah), NULL) AS b_retrans"
         if (has_nah and need_retrans)
         else "CAST(NULL AS Nullable(Float64)) AS b_retrans",
-        "if(d = 1, quantileIf(0.50)(tcp_rtt, d = 1) / 1000.0, NULL) AS amp_b_med"
+        "if(d = 1, quantileIf(0.50)(tcp_rtt, is_amp) / 1000.0, NULL) AS amp_b_med"
         if has_amp
         else "CAST(NULL AS Nullable(Float64)) AS amp_b_med",
-        "if(d = 2, quantileIf(0.50)(delivery_rate, d = 2), NULL) AS mdd_b_med"
+        "if(d = 2, quantileIf(0.50)(delivery_rate, is_mdd), NULL) AS mdd_b_med"
         if has_mdd
         else "CAST(NULL AS Nullable(Float64)) AS mdd_b_med",
-        f"count(){b_scale} AS b_total",
+        f"{b_total_expr} AS b_total",
     ]
     where_sql = f" WHERE {' AND '.join(where_base)}" if where_base else ""
-    having_sql = "multiIf(d = 0, b_total >= 100, b_total >= 50)" if has_nah else "b_total >= 50"
     sql = (
         f"/* insight:batch_network_asn_baseline */ SELECT {', '.join(sel)} "
         f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND ({' OR '.join(pre_preds)}){where_sql}) "
-        f"ARRAY JOIN arrayFilter(_d -> {d_filter}, [{d_list}]) AS d "
-        f"GROUP BY d, asn_str, metro HAVING {having_sql}"
+        f"GROUP BY GROUPING SETS ({', '.join(sets)}) HAVING {' OR '.join(having_parts)}"
     )
     specs["combined"] = (sql, combined_params)
     return specs, overflow
@@ -4556,9 +4910,13 @@ def _build_fingerprint_spread_candidates(
     ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     fp = _fp_col(present) or "ja4"
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
+    has_res = has_fp and "residential_fingerprint_dispersion" in active
     has_cipher = "cipher_spread" in active
     w_stride = _window_sample_stride(window_hours) if window_hours >= 168.0 else 1
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)
+    p_type_col = COLUMNS["p_type"]
+    asn_expr = f"if({p_type_col} != 'hosting', {_column_expr('asn', table)}, NULL)"
     branches: list[str] = []
     if has_fp:
         fp_col = COLUMNS[fp]
@@ -4572,9 +4930,17 @@ def _build_fingerprint_spread_candidates(
             window_end=window_end,
             table=table,
         )
+        res_aggs = (
+            f", uniqCombinedIf({ip_expr}, {p_type_col} != 'hosting') AS res_w_ips"
+            f", uniqCombinedIf({asn_expr}, {p_type_col} != 'hosting') AS res_w_asns"
+            f", countIf({p_type_col} != 'hosting'){w_scale} AS res_w_reqs"
+            if has_res
+            else ""
+        )
         branches.append(
-            f"SELECT 'fp' AS kind, {fp_col} AS k {fp_win_from} "
-            f"GROUP BY {fp_col} HAVING uniqCombined({ip_expr}) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
+            f"SELECT 'fp' AS kind, {fp_col} AS k, uniqCombined({ip_expr}) AS w_ips, count(){w_scale} AS w_reqs"
+            f"{res_aggs} {fp_win_from} "
+            f"GROUP BY {fp_col} HAVING w_ips >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
         )
     if has_cipher:
         cipher_col = COLUMNS["tls_ciphers_sha"]
@@ -4589,8 +4955,9 @@ def _build_fingerprint_spread_candidates(
             table=table,
         )
         branches.append(
-            f"SELECT 'cipher' AS kind, {cipher_col} AS k {cipher_win_from} "
-            f"GROUP BY {cipher_col} HAVING uniqCombined({ip_expr}) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
+            f"SELECT 'cipher' AS kind, {cipher_col} AS k, uniqCombined({ip_expr}) AS w_ips, count(){w_scale} AS w_reqs "
+            f"{cipher_win_from} "
+            f"GROUP BY {cipher_col} HAVING w_ips >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1}"
         )
     if len(branches) == 1:
         return f"/* insight:batch_fingerprint_spread_candidates */ {branches[0]}"
@@ -4608,8 +4975,14 @@ def _build_fingerprint_spread_candidates(
             window_end=window_end,
             table=table,
         )
+        res_inner = (
+            f", if({fp_match}, {p_type_col}, '') AS _p_type, if({fp_match}, {asn_expr}, NULL) AS _asn"
+            if has_res
+            else ""
+        )
         inner_sel = (
             f"if({fp_match}, {fp_col}, '') AS _fp, if({cipher_match}, {cipher_col}, '') AS _cipher, {ip_expr} AS _ip"
+            f"{res_inner}"
         )
     else:
         win_from = _window_from(
@@ -4620,12 +4993,21 @@ def _build_fingerprint_spread_candidates(
             window_end=window_end,
             table=table,
         )
-        inner_sel = f"{fp_col} AS _fp, {cipher_col} AS _cipher, {ip_expr} AS _ip"
+        res_inner = f", {p_type_col} AS _p_type, {asn_expr} AS _asn" if has_res else ""
+        inner_sel = f"{fp_col} AS _fp, {cipher_col} AS _cipher, {ip_expr} AS _ip{res_inner}"
+    res_outer = (
+        ", uniqCombinedIf(_ip, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_ips"
+        ", uniqCombinedIf(_asn, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_asns"
+        f", countIf(p.1 = 'fp' AND _p_type != 'hosting'){w_scale} AS res_w_reqs"
+        if has_res
+        else ""
+    )
     return (
         "/* insight:batch_fingerprint_spread_candidates */ "
-        f"SELECT p.1 AS kind, p.2 AS k FROM (SELECT {inner_sel} {win_from}) "
+        f"SELECT p.1 AS kind, p.2 AS k, uniqCombined(_ip) AS w_ips, count(){w_scale} AS w_reqs{res_outer} "
+        f"FROM (SELECT {inner_sel} {win_from}) "
         "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p "
-        f"GROUP BY kind, k HAVING uniqCombined(_ip) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1} BY kind"
+        f"GROUP BY kind, k HAVING w_ips >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1} BY kind"
     )
 
 
@@ -4634,15 +5016,213 @@ def _parse_fingerprint_spread_candidates(
     rows: list[dict[str, Any]],
 ) -> dict[str, list[str] | None] | None:
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
+    has_res = has_fp and "residential_fingerprint_dispersion" in active
     has_cipher = "cipher_spread" in active
     fp_keys = [str(r["k"]) for r in rows if r.get("kind") == "fp" and r.get("k")]
     cipher_keys = [str(r["k"]) for r in rows if r.get("kind") == "cipher" and r.get("k")]
     if (not has_fp or not fp_keys) and (not has_cipher or not cipher_keys):
         return None
-    return {
+    parsed: dict[str, list[str] | None] = {
         "fp": (None if len(fp_keys) > _FP_SPREAD_CANDIDATE_LIMIT else fp_keys) if has_fp else [],
         "cipher": (None if len(cipher_keys) > _FP_SPREAD_CANDIDATE_LIMIT else cipher_keys) if has_cipher else [],
     }
+    if has_res and parsed["fp"] is not None and any("res_w_ips" in r for r in rows):
+        parsed["res_fp"] = [
+            str(r["k"])
+            for r in rows
+            if r.get("kind") == "fp"
+            and r.get("k")
+            and _int(r.get("res_w_ips")) >= 30
+            and _int(r.get("res_w_asns")) >= 5
+        ]
+    return parsed
+
+
+def _build_fingerprint_spread_baseline(
+    active: set[str],
+    win_rows: list[dict[str, Any]],
+    candidates: dict[str, list[str] | None],
+    *,
+    present: set[str],
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    if baseline_hours <= 0:
+        return None
+    fp = _fp_col(present) or "ja4"
+    has_botnet = "botnet_grouping" in active
+    has_res = "residential_fingerprint_dispersion" in active
+    has_cipher = "cipher_spread" in active
+    raw_fp_cands = candidates.get("fp")
+    raw_cipher_cands = candidates.get("cipher")
+    if raw_fp_cands is None or raw_cipher_cands is None:
+        return None
+    res_fp_cands = list(dict.fromkeys(candidates.get("res_fp") or [])) if has_res else []
+    if has_botnet:
+        fp_cands = list(dict.fromkeys(raw_fp_cands))
+    elif has_res:
+        fp_cands = res_fp_cands
+    else:
+        fp_cands = []
+    cipher_cands = list(dict.fromkeys(raw_cipher_cands)) if has_cipher else []
+    if not fp_cands and not cipher_cands:
+        return None
+
+    table = request_facts_read_table()
+    ip_expr = _column_expr("ip", table)
+    fp_col = COLUMNS[fp]
+    cipher_col = COLUMNS["tls_ciphers_sha"]
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    _, _, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
+    params: dict[str, Any] = {}
+    pre_preds: list[str] = []
+    where_parts: list[str] = []
+    if batch_fence:
+        where_parts.append(batch_fence)
+    if filter_clause:
+        where_parts.append(f"({filter_clause})")
+    where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+
+    use_both = bool(fp_cands) and bool(cipher_cands)
+    if fp_cands:
+        fp_in_clause = _candidate_in_clause(fp_col, fp_cands, "cand_fp", params)
+        pre_preds.append(f"(({fp_in_clause}) AS _in_fp)" if use_both else f"({fp_in_clause})")
+    if cipher_cands:
+        cipher_in_clause = _candidate_in_clause(cipher_col, cipher_cands, "cand_cipher", params)
+        pre_preds.append(f"(({cipher_in_clause}) AS _in_cipher)" if use_both else f"({cipher_in_clause})")
+
+    cand_prewhere = " OR ".join(pre_preds)
+    base_from = (
+        f"FROM {table} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
+        f"AND ({cand_prewhere}){where_sql}"
+    )
+
+    use_res_cols = bool(res_fp_cands)
+    if use_res_cols:
+        p_type_col = COLUMNS["p_type"]
+        asn_expr = f"if({p_type_col} != 'hosting', {_column_expr('asn', table)}, NULL)"
+        if len(res_fp_cands) < len(fp_cands):
+            res_fp_cond = _candidate_in_clause(fp_col, res_fp_cands, "cand_res_fp", params)
+            res_guard = f"({res_fp_cond}) AND {p_type_col} != 'hosting'"
+        elif use_both:
+            res_guard = f"_in_fp AND {p_type_col} != 'hosting'"
+        else:
+            res_guard = f"{p_type_col} != 'hosting'"
+    else:
+        asn_expr = ""
+        res_guard = ""
+
+    if not use_both:
+        if fp_cands:
+            res_sel = (
+                f", uniqCombinedIf(ip_h, {res_guard}) AS res_b_ips, uniqCombinedIf({asn_expr}, {res_guard}) AS res_b_asns"
+                if use_res_cols
+                else ""
+            )
+            sql = (
+                f"/* insight:batch_fingerprint_spread_baseline */ SELECT {fp_col} AS fp_val, "
+                f"'' AS tls_ciphers_sha, toUInt8(0) AS g_fp, toUInt8(1) AS g_cipher, "
+                f"uniqCombined(cityHash64({ip_expr}) AS ip_h) AS b_ips{res_sel} "
+                f"{base_from} GROUP BY fp_val"
+            )
+        else:
+            sql = (
+                f"/* insight:batch_fingerprint_spread_baseline */ SELECT '' AS fp_val, "
+                f"{cipher_col} AS tls_ciphers_sha, toUInt8(1) AS g_fp, toUInt8(0) AS g_cipher, "
+                f"uniqCombined(cityHash64({ip_expr})) AS b_ips "
+                f"{base_from} GROUP BY tls_ciphers_sha"
+            )
+        return sql, params
+
+    res_inner_sel = (
+        f", uniqCombinedIfState(ip_h, {res_guard}) AS res_ip_st, uniqCombinedIfState({asn_expr}, {res_guard}) AS res_asn_st"
+        if use_res_cols
+        else ""
+    )
+    res_outer_sel = (
+        ", if(grouping(fp_k) = 0, uniqCombinedIfMerge(res_ip_st), toUInt64(0)) AS res_b_ips"
+        ", if(grouping(fp_k) = 0, uniqCombinedIfMerge(res_asn_st), toUInt64(0)) AS res_b_asns"
+        if use_res_cols
+        else ""
+    )
+    sql = (
+        "/* insight:batch_fingerprint_spread_baseline */ "
+        "SELECT grouping(fp_k) AS g_fp, grouping(c_k) AS g_cipher, "
+        "if(grouping(fp_k) = 0, fp_k, '') AS fp_val, "
+        "if(grouping(c_k) = 0, c_k, '') AS tls_ciphers_sha, "
+        f"uniqCombinedMerge(ip_st) AS b_ips{res_outer_sel} "
+        "FROM ("
+        f"SELECT if(_in_fp, {fp_col}, '') AS fp_k, if(_in_cipher, {cipher_col}, '') AS c_k, "
+        f"uniqCombinedState(cityHash64({ip_expr}) AS ip_h) AS ip_st{res_inner_sel} "
+        f"{base_from} GROUP BY fp_k, c_k"
+        ") GROUP BY GROUPING SETS ((fp_k), (c_k)) "
+        "HAVING (grouping(fp_k) = 0 AND fp_k != '') OR (grouping(c_k) = 0 AND c_k != '')"
+    )
+    return sql, params
+
+
+def _merge_fingerprint_spread_phase2(
+    active: set[str],
+    win_rows: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+    candidates: dict[str, list[str] | None],
+) -> list[dict[str, Any]]:
+    fp_base: dict[str, dict[str, Any]] = {}
+    cipher_base: dict[str, dict[str, Any]] = {}
+    for r in base_rows:
+        if _int(r.get("g_fp")) == 0 and r.get("fp_val"):
+            fp_base[str(r["fp_val"])] = r
+        elif _int(r.get("g_cipher")) == 0 and r.get("tls_ciphers_sha"):
+            cipher_base[str(r["tls_ciphers_sha"])] = r
+    res_fp_set = set(candidates.get("res_fp") or [])
+    merged: list[dict[str, Any]] = []
+    for w in win_rows:
+        kind = w.get("kind")
+        key = str(w.get("k") or "")
+        if not key:
+            continue
+        if kind == "fp" and (active & {"botnet_grouping", "residential_fingerprint_dispersion"}):
+            b = fp_base.get(key)
+            row: dict[str, Any] = {
+                "g_fp": 0,
+                "g_cipher": 1,
+                "fp_val": key,
+                "tls_ciphers_sha": "",
+                "w_ips": _int(w.get("w_ips")),
+                "w_reqs": _int(w.get("w_reqs")),
+                "b_ips": _int(b.get("b_ips")) if b else 0,
+            }
+            if "residential_fingerprint_dispersion" in active:
+                rw_ips = _int(w.get("res_w_ips"))
+                rw_asns = _int(w.get("res_w_asns"))
+                if key in res_fp_set and rw_ips >= 30 and rw_asns >= 5:
+                    row["res_w_ips"] = rw_ips
+                    row["res_w_asns"] = rw_asns
+                    row["res_w_reqs"] = _int(w.get("res_w_reqs"))
+                    row["res_b_ips"] = _int(b.get("res_b_ips")) if b else 0
+                    row["res_b_asns"] = _int(b.get("res_b_asns")) if b else 0
+            merged.append(row)
+        elif kind == "cipher" and "cipher_spread" in active:
+            b = cipher_base.get(key)
+            merged.append(
+                {
+                    "g_fp": 1,
+                    "g_cipher": 0,
+                    "fp_val": "",
+                    "tls_ciphers_sha": key,
+                    "w_ips": _int(w.get("w_ips")),
+                    "w_reqs": _int(w.get("w_reqs")),
+                    "b_ips": _int(b.get("b_ips")) if b else 0,
+                }
+            )
+    return merged
 
 
 def _build_fingerprint_spread(
@@ -4700,8 +5280,8 @@ def _build_fingerprint_spread(
         fp_cands = candidates.get("fp") if candidates is not None else None
         if isinstance(fp_cands, list) and fp_cands:
             fp_in_clause = _candidate_in_clause(fp_col, fp_cands, "cand_fp", candidate_params)
-            prewhere_preds.append(f"({fp_in_clause})")
-            in_fp_expr = f"({fp_col} != '' AND ({fp_in_clause}))"
+            prewhere_preds.append(f"(({fp_in_clause}) AS _in_fp)" if use_sets else f"({fp_in_clause})")
+            in_fp_expr = f"({fp_col} != '' AND _in_fp)" if use_sets else f"({fp_col} != '' AND ({fp_in_clause}))"
         else:
             fp_hash_pre = f"{fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0" if stride > 1 else ""
             fp_win_from = _window_from(
@@ -4722,8 +5302,10 @@ def _build_fingerprint_spread(
         cipher_cands = candidates.get("cipher") if candidates is not None else None
         if isinstance(cipher_cands, list) and cipher_cands:
             cipher_in_clause = _candidate_in_clause(cipher_col, cipher_cands, "cand_cipher", candidate_params)
-            prewhere_preds.append(f"({cipher_in_clause})")
-            in_cipher_expr = f"({cipher_col} != '' AND ({cipher_in_clause}))"
+            prewhere_preds.append(f"(({cipher_in_clause}) AS _in_cipher)" if use_sets else f"({cipher_in_clause})")
+            in_cipher_expr = (
+                f"({cipher_col} != '' AND _in_cipher)" if use_sets else f"({cipher_col} != '' AND ({cipher_in_clause}))"
+            )
         else:
             cipher_hash_pre = f"{cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0" if stride > 1 else ""
             cipher_win_from = _window_from(
@@ -4763,7 +5345,7 @@ def _build_fingerprint_spread(
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
-        prewhere_first=bool(prewhere_preds and not where_preds),
+        split_batch_fence=True,
     )
     if use_sets:
         sel = [

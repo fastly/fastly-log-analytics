@@ -162,25 +162,25 @@ def test_evaluator_24h_high_volume_uses_bounded_window_plan(monkeypatch: pytest.
         hour_counts=hour_counts,
         use_v2=True,
     )
-    assert "batch_ip_outlier_candidates" not in recorded
-    sql = recorded["batch_ip_outlier"]
+    assert "group_candidates" in recorded
+    sql = recorded["group_candidates"]
     ip_expr = batches._column_expr("ip", "request_facts_v2")
     assert f"cityHash64({ip_expr}) % 500 = 0" in sql
-    assert "countIf(is_w AND rs_val > 0) AS rs_w_total" in sql
-    assert "countIf(is_w AND ca_val > 0) AS ca_w_total" in sql
-    assert "rs_w_total" in sql and " * 500 AS rs_w_total" not in sql and " * 4 AS rs_w_total" not in sql
-    assert " * 500 AS ca_w_total" not in sql and " * 4 AS ca_w_total" not in sql
+    cand_branch = re.search(
+        r"SELECT 'batch_ip_outlier_candidates' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\) UNION ALL|SELECT 'batch_ip_outlier_candidates' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*)\)$",
+        sql,
+        re.DOTALL,
+    )
+    assert cand_branch is not None
+    cand_sql = cand_branch.group(1) or cand_branch.group(2)
+    assert "countIf(_rs_val > 0) AS rs_w_total" in cand_sql
+    assert "countIf(_ca_val > 0) AS ca_w_total" in cand_sql
+    assert " * 500 AS rs_w_total" not in cand_sql and " * 4 AS rs_w_total" not in cand_sql
+    assert " * 500 AS ca_w_total" not in cand_sql and " * 4 AS ca_w_total" not in cand_sql
 
     w_ts = int(w_start.timestamp())
     e_ts = int(now.timestamp())
-    outer_sql, subq_sql = sql.split("AND client_ip IN (", 1)
-    assert f"cityHash64({ip_expr}) % 500 = 0" in subq_sql
-    all_windows = _parse_windows(outer_sql)
-    b_windows = [(lo, hi) for lo, hi in all_windows if hi <= w_ts]
-    w_windows = [(lo, hi) for lo, hi in all_windows if lo >= w_ts]
-    subq_windows = _parse_windows(subq_sql)
-    assert len(b_windows) + len(w_windows) == len(all_windows)
-    assert 1 <= len(b_windows) <= 16
+    w_windows = _parse_windows(cand_sql)
     assert 1 <= len(w_windows) <= 16
     assert all(w_ts <= lo < hi <= e_ts for lo, hi in w_windows)
     assert all(w_windows[i][1] <= w_windows[i + 1][0] for i in range(len(w_windows) - 1))
@@ -196,7 +196,6 @@ def test_evaluator_24h_high_volume_uses_bounded_window_plan(monkeypatch: pytest.
         w_start, now, 4, hour_counts=est_eval_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
     )
     assert w_windows == list(expected_w_plan[0])
-    assert subq_windows == list(expected_w_plan[0])
     # 40M/h burst hours hit _INSIGHTS_MIN_SLICE_S=60 (667k rows/slice), keeping total est rows bounded near 8M-10M.
     from backend.high_scale.insights.sql_queries import _pk_range_windows
 
@@ -204,7 +203,6 @@ def test_evaluator_24h_high_volume_uses_bounded_window_plan(monkeypatch: pytest.
     new_w_est = _est_rows(est_eval_counts, w_windows)
     assert new_w_est <= INSIGHTS_BASELINE_MAX_ROWS * 1.25
     assert new_w_est < old_w_est * 0.25
-    assert _est_rows(est_eval_counts, b_windows) <= INSIGHTS_BASELINE_MAX_ROWS * 1.05
 
 
 def test_evaluator_low_volume_and_1h_and_empty_rollup_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -226,8 +224,8 @@ def test_evaluator_low_volume_and_1h_and_empty_rollup_unchanged(monkeypatch: pyt
         row_sample_stride=10,
         hour_counts=hc_24,
     )
-    assert "batch_ip_outlier_candidates" in low_rec
-    assert " * 4 AS rs_w_total" in low_rec["batch_ip_outlier_candidates"]
+    assert "group_candidates" in low_rec
+    assert " * 4 AS rs_w_total" in low_rec["group_candidates"]
 
     # High-volume 1h (window_hours = 1.0 < 24.0): still runs candidates path without window_sample_plan.
     w_1 = now - timedelta(hours=1)
@@ -245,12 +243,12 @@ def test_evaluator_low_volume_and_1h_and_empty_rollup_unchanged(monkeypatch: pyt
         row_sample_stride=500,
         hour_counts=hc_1,
     )
-    assert "batch_ip_outlier_candidates" in hi_1h
+    assert "group_candidates" in hi_1h
     ip_expr = batches._column_expr("ip", "request_facts_v2")
-    assert f"cityHash64({ip_expr}) % 500 = 0" in hi_1h["batch_ip_outlier_candidates"]
-    assert " * 4 AS rs_w_total" not in hi_1h["batch_ip_outlier_candidates"]
+    assert f"cityHash64({ip_expr}) % 500 = 0" in hi_1h["group_candidates"]
+    assert " * 4 AS rs_w_total" not in hi_1h["group_candidates"]
 
-    # High-volume 24h with all-zero completed rollup hours: skips window_sample_plan rather than collapsing.
+    # High-volume 24h with all-zero completed rollup hours: runs candidates path with w_stride=4 (no window_sample_plan).
     empty_hc = {h: 0 for h in hc_24}
     empty_rec = _eval_with_fake_ch(
         monkeypatch,
@@ -262,8 +260,8 @@ def test_evaluator_low_volume_and_1h_and_empty_rollup_unchanged(monkeypatch: pyt
         row_sample_stride=500,
         hour_counts=empty_hc,
     )
-    assert "batch_ip_outlier_candidates" not in empty_rec
-    assert " * 4 AS rs_w_total" in empty_rec["batch_ip_outlier"]
+    assert "group_candidates" in empty_rec
+    assert " * 4 AS rs_w_total" in empty_rec["group_candidates"]
 
 
 def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -307,7 +305,7 @@ def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.Monk
         baseline_sample_plan=b_plan,
         window_sample_plan=w_plan,
     )
-    outer_part, subq_part = s1_sql.split("AND client_ip IN (", 1)
+    outer_part, subq_part = s1_sql.split("AND (client_ip IN (", 1)
     assert _parse_windows(subq_part) == list(w_plan[0])
     assert "HAVING count() >= 3" in subq_part
     assert _parse_windows(outer_part) == list(b_plan[0]) + list(w_plan[0])
@@ -328,7 +326,7 @@ def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.Monk
         window_sample_plan=w_plan,
     )
     assert "event_timestamp < {window_start:DateTime64(3)}" in no_b_bounds_sql
-    nb_outer, nb_subq = no_b_bounds_sql.split("AND client_ip IN (", 1)
+    nb_outer, nb_subq = no_b_bounds_sql.split("AND (client_ip IN (", 1)
     assert _parse_windows(nb_outer) == list(w_plan[0])
     assert _parse_windows(nb_subq) == list(w_plan[0])
     assert " % 500 = 0" in nb_subq
