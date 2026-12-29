@@ -2219,6 +2219,9 @@ def _evaluate(
                     cons_ge3 = sorted({c for c in ordered_cons if len(c) >= 3})
                     bots_ge3 = sorted({s for s in ordered_bots if len(s) >= 3})
                     ref_params: dict[str, Any] = {}
+                    if bots_ge3:
+                        ref_params["max_bot_len"] = max(len(s.encode("utf-8")) for s in bots_ge3)
+                        ref_params["concat_bots"] = "\x00".join(bots_ge3)
                     refs_sql = rewrite_materialized_cf(
                         _apply_filter(
                             crawler_disparity_referrals_sql(
@@ -2234,6 +2237,8 @@ def _evaluate(
                                 cand_bots_ge3_arr=(
                                     _arr_sql(bots_ge3, "cand_ref_bot3", ref_params) if bots_ge3 else None
                                 ),
+                                cand_bots_ge3_max_len_sql="{max_bot_len:UInt32}" if bots_ge3 else None,
+                                cand_bots_ge3_concat_sql="{concat_bots:String}" if bots_ge3 else None,
                                 baseline_hours=baseline_hours,
                                 window_hours=window_hours,
                                 baseline_start=baseline_start,
