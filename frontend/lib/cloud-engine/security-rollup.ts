@@ -4,10 +4,22 @@ import { parquetMetadata } from "hyparquet";
 import { fetchLanes } from "./fetch-lanes";
 import type { FileSource } from "./dashboard/engine";
 import { MissingCloudFileError } from "./dashboard/file-errors";
-import { wholeFileIdentity } from "./dashboard/projected-read";
+import {
+  defaultFooterProbeBytes,
+  parquetFooterIdentity,
+  SMALL_FOOTER_PROBE_BYTES,
+} from "./dashboard/parquet-projection";
+import { evictCachedFooters, readSharedParquetFooter, wholeFileIdentity } from "./dashboard/projected-read";
 import { Hll } from "./dashboard/hll";
 import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
-import { bucketMs, planSummaryFirstRollup, type PrefetchedRollupManifest } from "./dashboard/rollup-query";
+import {
+  bucketMs,
+  planSummaryFirstRollup,
+  type PrefetchedRollupManifest,
+  type RollupBundleKind,
+  type RollupRejectedReason,
+  type RollupTelemetry,
+} from "./dashboard/rollup-query";
 import {
   SUPPORTED_SUMMARY_VERSIONS,
   countsEqual,
@@ -18,6 +30,7 @@ import {
   defineSummarySpec,
   readSummaryColumns,
   readSummaryProjection,
+  summaryLayout,
   summaryProjectionLimits,
   type SummaryProjectionSource,
   type SummarySpec,
@@ -70,7 +83,9 @@ export type SecurityRollupBody = {
   mask_ips?: unknown;
 };
 
-type Source = Pick<FileSource, "fetchJson"> & SummaryProjectionSource;
+type Source = Pick<FileSource, "fetchJson"> & SummaryProjectionSource & {
+  onRollupTelemetry?: (telemetry: RollupTelemetry) => void;
+};
 
 const FIVE_MINUTES_MS = 300_000;
 const HOUR_MS = 3_600_000;
@@ -438,8 +453,17 @@ export type SecuritySummary = {
 const num = (value: unknown) =>
   typeof value === "bigint" ? Number(value) : typeof value === "number" ? value : 0;
 
+const IP_SKETCH_BINARY_COLS = new Set(["ip_sketch"]);
+
 function parseStatusPair(raw: unknown): [string, string] | null {
   if (typeof raw !== "string") return null;
+  const len = raw.length;
+  if (len >= 7 && raw.charCodeAt(0) === 91 && raw.charCodeAt(1) === 34 && raw.charCodeAt(len - 2) === 34 && raw.charCodeAt(len - 1) === 93) {
+    const sep = raw.indexOf('","', 2);
+    if (sep !== -1 && raw.indexOf("\\", 2) === -1 && raw.indexOf('"', 2) === sep && raw.indexOf('"', sep + 3) === len - 2) {
+      return [raw.slice(2, sep), raw.slice(sep + 3, len - 2)];
+    }
+  }
   try {
     const parsed = JSON.parse(raw);
     if (
@@ -487,23 +511,48 @@ export async function decodeSecuritySummary(
 ): Promise<SecuritySummary | null> {
   const parts: readonly ArrayBuffer[] = Array.isArray(data) ? data : [data as ArrayBuffer];
   if (parts.length === 0) return null;
-  const kvMetadata = parquetMetadata(parts[0]).key_value_metadata;
+  const metadatas = parts.map((part) => parquetMetadata(part));
+  const kvMetadata = metadatas[0].key_value_metadata;
   const version = kvMetadata?.find((kv) => kv.key === "flp_summary")?.value;
   if (!SUPPORTED_SUMMARY_VERSIONS.has(version ?? "")) return null;
   const minSampleProb = parseSummaryMinSampleProb(kvMetadata);
   const reads = (column: string) => !spec || spec.columns.has(column);
-  const [{ rows, columns }, sketchResult] = await Promise.all([
-    readSummaryColumns(parts, [
-      "bundle", "bucket", "field", "value", "truncated", "count", "requests", "value_max", "resp_bytes_sum",
-      "total_bandwidth_bytes", "ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop",
-      "pivot", "pivot_value",
-    ].filter(reads)),
-    reads("ip_sketch") ? readSummaryColumns(parts, ["ip_sketch"], false) : Promise.resolve(null),
-  ]);
-  const sketches = sketchResult?.columns.get("ip_sketch") ?? [];
-  const col = (name: string) => columns.get(name) ?? [];
-  const [group, bucket, field, value, truncated, count, requests] =
-    ["bundle", "bucket", "field", "value", "truncated", "count", "requests"].map(col);
+  const readsSketch = reads("ip_sketch");
+  const wantedCols = [
+    "bundle", "bucket", "field", "value", "truncated", "count", "requests", "value_max", "resp_bytes_sum",
+    "total_bandwidth_bytes", "ip", "asn", "rtt_min", "tcp_rtt", "lat_sum", "lon_sum", "pop",
+    "pivot", "pivot_value", "ip_sketch",
+  ].filter(reads);
+  const { rows, columns } = await readSummaryColumns(
+    parts,
+    wantedCols,
+    true,
+    undefined,
+    metadatas,
+    readsSketch ? IP_SKETCH_BINARY_COLS : undefined,
+  );
+  const emptyCol: readonly unknown[] = [];
+  const col = (name: string) => columns.get(name) ?? emptyCol;
+  const group = col("bundle");
+  const bucket = col("bucket");
+  const field = col("field");
+  const value = col("value");
+  const truncated = col("truncated");
+  const count = col("count");
+  const requests = col("requests");
+  const totalBwCol = col("total_bandwidth_bytes");
+  const valueMaxCol = col("value_max");
+  const respBytesCol = col("resp_bytes_sum");
+  const ipCol = col("ip");
+  const asnCol = col("asn");
+  const rttMinCol = col("rtt_min");
+  const tcpRttCol = col("tcp_rtt");
+  const latSumCol = col("lat_sum");
+  const lonSumCol = col("lon_sum");
+  const popCol = col("pop");
+  const pivotCol = col("pivot");
+  const pivotValCol = col("pivot_value");
+  const sketches = readsSketch ? col("ip_sketch") : emptyCol;
   const out: SecuritySummary = {
     ...(minSampleProb !== undefined ? { minSampleProb } : {}),
     requests: 0, minutes: [], bins: new Map(), binsCut: new Set(), fields: new Map(), totals: new Map(),
@@ -538,17 +587,17 @@ export async function decodeSecuritySummary(
     switch (group[i]) {
       case "overview":
         out.requests += num(requests[i]);
-        out.bandwidth += num(col("total_bandwidth_bytes")[i]);
+        out.bandwidth += num(totalBwCol[i]);
         break;
       case "header_ip": {
         const key = String(value[i] ?? "");
-        out.headerIp.set(key, Math.max(out.headerIp.get(key) ?? -Infinity, num(col("value_max")[i])));
+        out.headerIp.set(key, Math.max(out.headerIp.get(key) ?? -Infinity, num(valueMaxCol[i])));
         break;
       }
       case "bot_ua": {
         const key = String(value[i] ?? "");
         const into = out.botUa.get(key) ?? { bytes: 0, requests: 0, withIp: 0 };
-        into.bytes += num(col("resp_bytes_sum")[i]);
+        into.bytes += num(respBytesCol[i]);
         into.requests += num(requests[i]);
         into.withIp += num(count[i]);
         out.botUa.set(key, into);
@@ -570,13 +619,13 @@ export async function decodeSecuritySummary(
       case "proxy":
         if (name === "sample") {
           out.proxy.set(String(value[i] ?? ""), {
-            ip: opt(col("ip"), i),
-            asn: opt(col("asn"), i),
-            rtt_min: opt(col("rtt_min"), i),
-            tcp_rtt: opt(col("tcp_rtt"), i),
-            lat: opt(col("lat_sum"), i),
-            lon: opt(col("lon_sum"), i),
-            pop: opt(col("pop"), i),
+            ip: opt(ipCol, i),
+            asn: opt(asnCol, i),
+            rtt_min: opt(rttMinCol, i),
+            tcp_rtt: opt(tcpRttCol, i),
+            lat: opt(latSumCol, i),
+            lon: opt(lonSumCol, i),
+            pop: opt(popCol, i),
           });
         }
         break;
@@ -626,19 +675,19 @@ export async function decodeSecuritySummary(
         break;
       }
       case "pivot_totals": {
-        const entry = ensurePivot(col("pivot")[i]);
+        const entry = ensurePivot(pivotCol[i]);
         if (!entry) break;
         if (truncated[i] === true) entry.truncated = true;
         break;
       }
       case "slice_overview": {
-        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        const slice = ensureSlice(pivotCol[i], pivotValCol[i]);
         if (!slice) break;
         slice.requests += num(requests[i]);
         break;
       }
       case "slice_ts": {
-        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        const slice = ensureSlice(pivotCol[i], pivotValCol[i]);
         if (!slice) break;
         const t = bucketMs(bucket[i]);
         if (t === null) return null;
@@ -647,7 +696,7 @@ export async function decodeSecuritySummary(
       }
       case "slice_totals": {
         if (!SLICE_FIELDS.has(name)) break;
-        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        const slice = ensureSlice(pivotCol[i], pivotValCol[i]);
         if (!slice) break;
         const total = slice.totals.get(name) ?? { count: 0, truncated: false };
         total.count += num(count[i]);
@@ -657,7 +706,7 @@ export async function decodeSecuritySummary(
       }
       case "slice_fields": {
         if (!SLICE_FIELDS.has(name)) break;
-        const slice = ensureSlice(col("pivot")[i], col("pivot_value")[i]);
+        const slice = ensureSlice(pivotCol[i], pivotValCol[i]);
         if (!slice) break;
         const values = slice.fields.get(name) ?? new Map<string, number>();
         slice.fields.set(name, values);
@@ -674,7 +723,7 @@ export async function decodeSecuritySummary(
           case "status:overview_bw": {
             const into = fs.overview.get(statusKey) ?? { requests: 0, bandwidth: 0 };
             into.requests += num(requests[i]);
-            into.bandwidth += num(col("total_bandwidth_bytes")[i]);
+            into.bandwidth += num(totalBwCol[i]);
             fs.overview.set(statusKey, into);
             break;
           }
@@ -690,7 +739,7 @@ export async function decodeSecuritySummary(
           }
           case "status:header_ip": {
             const ips = getOrCreateMap(fs.headerIp, statusKey, () => new Map<string, number>());
-            ips.set(dimKey, Math.max(ips.get(dimKey) ?? -Infinity, num(col("value_max")[i])));
+            ips.set(dimKey, Math.max(ips.get(dimKey) ?? -Infinity, num(valueMaxCol[i])));
             break;
           }
           case "status:bot_ua": {
@@ -700,7 +749,7 @@ export async function decodeSecuritySummary(
               () => new Map<string, { bytes: number; requests: number; withIp: number }>(),
             );
             const into = uas.get(dimKey) ?? { bytes: 0, requests: 0, withIp: 0 };
-            into.bytes += num(col("resp_bytes_sum")[i]);
+            into.bytes += num(respBytesCol[i]);
             into.requests += num(requests[i]);
             into.withIp += num(count[i]);
             uas.set(dimKey, into);
@@ -1029,28 +1078,208 @@ function fetchWholeSummaryBytes(
   });
 }
 
+const secPerfNow = () => (typeof performance !== "undefined" ? performance.now() : Date.now());
+const roundSecMs = (ms: number) => Math.max(0, Math.round(ms * 10) / 10);
+
+function securityBundleKind(key: string): RollupBundleKind {
+  if (isDayBundle(key)) return "day";
+  if (key.includes("/open_bundle=")) return "open";
+  if (isHourBundle(key)) return "hour";
+  return "summary";
+}
+
+function decodedSummaryCacheKey(source: Source, file: ManifestFile, spec: SummarySpec | null): string {
+  return `${source.cacheScope ?? "default"}|${file.key}|${file.etag ?? file.size}|${spec?.id ?? "whole"}`;
+}
+
+function summaryWholeThreshold(spec: SummarySpec | null): number {
+  return spec?.wholeBelowBytes !== undefined
+    ? Math.min(summaryProjectionLimits.wholeBelowBytes, spec.wholeBelowBytes)
+    : summaryProjectionLimits.wholeBelowBytes;
+}
+
+type SecurityTelemetryState = {
+  planMs: number;
+  cacheLookupMs: number;
+  fetchWaitMs: number;
+  decodeMs: number;
+  replanCount: number;
+  rejectedCount: number;
+  rejectedReason: RollupRejectedReason | null;
+  rejectedCounts: Partial<Record<RollupRejectedReason, number>>;
+  rejectedKinds: Partial<Record<RollupBundleKind, number>>;
+};
+
+function createSecurityTelemetryState(): SecurityTelemetryState {
+  return {
+    planMs: 0,
+    cacheLookupMs: 0,
+    fetchWaitMs: 0,
+    decodeMs: 0,
+    replanCount: 0,
+    rejectedCount: 0,
+    rejectedReason: null,
+    rejectedCounts: {},
+    rejectedKinds: {},
+  };
+}
+
+function noteSecurityRejection(
+  telemetry: SecurityTelemetryState | undefined,
+  reason: RollupRejectedReason,
+  keys: readonly string[],
+): void {
+  if (!telemetry || keys.length === 0) return;
+  telemetry.rejectedCount += keys.length;
+  telemetry.rejectedReason ??= reason;
+  telemetry.rejectedCounts[reason] = (telemetry.rejectedCounts[reason] ?? 0) + keys.length;
+  for (const key of keys) {
+    const kind = securityBundleKind(key);
+    telemetry.rejectedKinds[kind] = (telemetry.rejectedKinds[kind] ?? 0) + 1;
+  }
+}
+
+function emitSecurityTelemetry(
+  source: Source,
+  telemetry: SecurityTelemetryState,
+  mergeMs = 0,
+): void {
+  if (!source.onRollupTelemetry) return;
+  const hasCounts = Object.keys(telemetry.rejectedCounts).length > 0;
+  const hasKinds = Object.keys(telemetry.rejectedKinds).length > 0;
+  source.onRollupTelemetry({
+    planMs: roundSecMs(telemetry.planMs),
+    cacheLookupMs: roundSecMs(telemetry.cacheLookupMs),
+    fetchWaitMs: roundSecMs(telemetry.fetchWaitMs),
+    decodeMs: roundSecMs(telemetry.decodeMs),
+    mergeMs: roundSecMs(mergeMs),
+    replanCount: telemetry.replanCount,
+    rejectedCount: telemetry.rejectedCount,
+    rejectedReason: telemetry.rejectedReason,
+    ...(hasCounts ? { rejectedCounts: { ...telemetry.rejectedCounts } } : {}),
+    ...(hasKinds ? { rejectedKinds: { ...telemetry.rejectedKinds } } : {}),
+  });
+}
+
+async function preflightRequiredGroups(
+  source: Source,
+  files: readonly { file: ManifestFile }[],
+  spec: SummarySpec,
+  signal: AbortSignal,
+  callEpoch: number,
+  telemetry?: SecurityTelemetryState,
+): Promise<string[]> {
+  const required = spec.requiredGroups;
+  const { fetchRange, readDerivedFile, writeDerivedFile } = source;
+  if (!required?.size || !fetchRange || !readDerivedFile || !writeDerivedFile) return [];
+  const wholeThreshold = summaryWholeThreshold(spec);
+  const missingKeys: string[] = [];
+  await Promise.all(
+    files.map(async ({ file }) => {
+      signal.throwIfAborted();
+      if (callEpoch !== securityRollupEpoch) throw abortError();
+      const cacheKey = decodedSummaryCacheKey(source, file, spec);
+      if (decoded.has(cacheKey)) {
+        if (decoded.get(cacheKey) === null) missingKeys.push(file.key);
+        return;
+      }
+      if (!(file.size > wholeThreshold)) return;
+      const cacheT0 = telemetry ? secPerfNow() : 0;
+      const hasWhole = source.hasFile
+        ? await source.hasFile(file.key, {
+            identity: wholeFileIdentity(source.cacheScope, file),
+            expectedEtag: file.etag,
+          })
+        : false;
+      if (telemetry) telemetry.cacheLookupMs += secPerfNow() - cacheT0;
+      if (hasWhole) return;
+      signal.throwIfAborted();
+      if (callEpoch !== securityRollupEpoch) throw abortError();
+      const footerId = parquetFooterIdentity(source.cacheScope, file);
+      const isLooseSummary = file.key.includes("/summary=") || file.key.startsWith("summary=");
+      const probeBytes =
+        isLooseSummary && file.size < 1024 * 1024
+          ? SMALL_FOOTER_PROBE_BYTES
+          : defaultFooterProbeBytes(file.size);
+      const probeT0 = telemetry ? secPerfNow() : 0;
+      try {
+        const { footer, fromCache } = await readSharedParquetFooter({
+          fileKey: file.key,
+          size: file.size,
+          footerKey: footerId,
+          readDerivedFile,
+          writeDerivedFile,
+          fetchRange: (start, end, sharedSignal) =>
+            fetchLanes.run(
+              "summary",
+              async () => {
+                if (callEpoch !== securityRollupEpoch) throw abortError();
+                sharedSignal.throwIfAborted();
+                try {
+                  return await fetchRange(file, start, end, sharedSignal, "high");
+                } catch (error) {
+                  if (file.etag && !sharedSignal.aborted && callEpoch === securityRollupEpoch) {
+                    evictCachedFooters(file.key);
+                  }
+                  throw error;
+                }
+              },
+              sharedSignal,
+            ),
+          signal,
+          canPersist: () => !signal.aborted && callEpoch === securityRollupEpoch,
+          cacheInMemory: Boolean(file.etag),
+          probeBytes,
+        });
+        if (telemetry) {
+          const elapsed = secPerfNow() - probeT0;
+          if (fromCache) telemetry.cacheLookupMs += elapsed;
+          else telemetry.fetchWaitMs += elapsed;
+        }
+        const layout = summaryLayout(footer.metadata);
+        if (layout !== null) {
+          for (const group of required) {
+            if (!layout.some((rg) => rg.has(group))) {
+              setLruEntry(decoded, cacheKey, null);
+              missingKeys.push(file.key);
+              return;
+            }
+          }
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        if (callEpoch !== securityRollupEpoch) throw abortError();
+        if (error instanceof MissingCloudFileError) {
+          missingKeys.push(file.key);
+          return;
+        }
+        throw error;
+      }
+    }),
+  );
+  return missingKeys;
+}
+
 function decodeCached(
   source: Source,
   file: ManifestFile,
   spec: SummarySpec | null,
   signal: AbortSignal,
   callEpoch: number,
+  telemetry?: SecurityTelemetryState,
 ): Promise<SecuritySummary | null> {
   signal.throwIfAborted();
   if (callEpoch !== securityRollupEpoch) {
     return Promise.reject(abortError());
   }
-  const wholeThreshold =
-    spec?.wholeBelowBytes !== undefined
-      ? Math.min(summaryProjectionLimits.wholeBelowBytes, spec.wholeBelowBytes)
-      : summaryProjectionLimits.wholeBelowBytes;
+  const wholeThreshold = summaryWholeThreshold(spec);
   const canProject =
     Boolean(spec) &&
     Boolean(source.fetchRange) &&
     Boolean(source.readDerivedFile) &&
     Boolean(source.writeDerivedFile) &&
     file.size > wholeThreshold;
-  const key = `${source.cacheScope ?? "default"}|${file.key}|${file.etag ?? file.size}|${spec?.id ?? "whole"}`;
+  const key = decodedSummaryCacheKey(source, file, spec);
   if (decoded.has(key)) {
     const hit = decoded.get(key)!;
     decoded.delete(key);
@@ -1059,16 +1288,36 @@ function decodeCached(
   }
   return getOrLaunchSharedWork(inflightDecoded, key, signal, (sharedSignal) =>
     (canProject && spec
-      ? readSummaryProjection(source, file, spec, sharedSignal).then(({ parts }) => {
-          sharedSignal.throwIfAborted();
-          if (callEpoch !== securityRollupEpoch) throw abortError();
-          return decodeSecuritySummary(parts, spec);
-        })
-      : fetchWholeSummaryBytes(source, file, sharedSignal, callEpoch).then((bytes) => {
-          sharedSignal.throwIfAborted();
-          if (callEpoch !== securityRollupEpoch) throw abortError();
-          return decodeSecuritySummary(bytes, spec ?? undefined);
-        })
+      ? (() => {
+          const fetchT0 = telemetry ? secPerfNow() : 0;
+          return readSummaryProjection(source, file, spec, sharedSignal).then(({ parts, cached }) => {
+            if (telemetry) {
+              const elapsed = secPerfNow() - fetchT0;
+              if (cached) telemetry.cacheLookupMs += elapsed;
+              else telemetry.fetchWaitMs += elapsed;
+            }
+            sharedSignal.throwIfAborted();
+            if (callEpoch !== securityRollupEpoch) throw abortError();
+            const decodeT0 = telemetry ? secPerfNow() : 0;
+            return decodeSecuritySummary(parts, spec).then((summary) => {
+              if (telemetry) telemetry.decodeMs += secPerfNow() - decodeT0;
+              return summary;
+            });
+          });
+        })()
+      : (() => {
+          const fetchT0 = telemetry ? secPerfNow() : 0;
+          return fetchWholeSummaryBytes(source, file, sharedSignal, callEpoch).then((bytes) => {
+            if (telemetry) telemetry.fetchWaitMs += secPerfNow() - fetchT0;
+            sharedSignal.throwIfAborted();
+            if (callEpoch !== securityRollupEpoch) throw abortError();
+            const decodeT0 = telemetry ? secPerfNow() : 0;
+            return decodeSecuritySummary(bytes, spec ?? undefined).then((summary) => {
+              if (telemetry) telemetry.decodeMs += secPerfNow() - decodeT0;
+              return summary;
+            });
+          });
+        })()
     ).then((summary) => {
       sharedSignal.throwIfAborted();
       if (callEpoch !== securityRollupEpoch) throw abortError();
@@ -1102,9 +1351,11 @@ async function executeSecurityRollupQuery(
   manifest?: PrefetchedRollupManifest,
 ): Promise<SecurityRollup | null> {
   activeSecurityRollupControllers.add(controller);
+  const telemetry = source.onRollupTelemetry ? createSecurityTelemetryState() : undefined;
   try {
     const from = new Date(fromMs).toISOString();
     const to = new Date(toMs).toISOString();
+    const manifestT0 = telemetry ? secPerfNow() : 0;
     const { raw, summaries } = manifest
       ? { raw: manifest.raw, summaries: manifest.summaries }
       : await fetchSecurityManifestShared(
@@ -1114,6 +1365,7 @@ async function executeSecurityRollupQuery(
           controller.signal,
           callEpoch,
         );
+    if (telemetry && !manifest) telemetry.planMs += secPerfNow() - manifestT0;
     controller.signal.throwIfAborted();
     if (callEpoch !== securityRollupEpoch) throw abortError();
     if (!raw.complete || !summaries.complete) {
@@ -1127,7 +1379,9 @@ async function executeSecurityRollupQuery(
     const missing = new Set<string>();
     for (;;) {
       const usable = summaries.files.filter((file) => !missing.has(file.key));
+      const planT0 = telemetry ? secPerfNow() : 0;
       const plan = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, { residualBytes: SECURITY_RESIDUAL_MAX_BYTES });
+      if (telemetry) telemetry.planMs += secPerfNow() - planT0;
       if (!plan) {
         const unbounded = planSummaryFirstRollup([...raw.files], usable, fromMs, toMs, {
           residualBytes: Number.MAX_SAFE_INTEGER,
@@ -1151,12 +1405,30 @@ async function executeSecurityRollupQuery(
         spec && spec.wholeBelowBytes === undefined && unbundledCount > 8
           ? { ...spec, wholeBelowBytes: 512 * 1024 }
           : spec;
+      if (effectiveSpec?.requiredGroups?.size) {
+        const preflightMissing = await preflightRequiredGroups(
+          source,
+          plan.files,
+          effectiveSpec,
+          controller.signal,
+          callEpoch,
+          telemetry,
+        );
+        assertActive();
+        if (preflightMissing.length > 0) {
+          warnSecurityFallback("decode_null", `${preflightMissing.length}/${plan.files.length}`);
+          noteSecurityRejection(telemetry, "missing_parts", preflightMissing);
+          if (telemetry) telemetry.replanCount += 1;
+          for (const key of preflightMissing) missing.add(key);
+          continue;
+        }
+      }
       let parts: (SecuritySummary | null)[];
       let residualParts: { key: string; summary: SecuritySummary }[];
       try {
         [parts, residualParts] = await Promise.all([
           Promise.all(
-            plan.files.map((use) => decodeCached(source, use.file, effectiveSpec, controller.signal, callEpoch)),
+            plan.files.map((use) => decodeCached(source, use.file, effectiveSpec, controller.signal, callEpoch, telemetry)),
           ),
           readSecurityResidual(
             source,
@@ -1174,6 +1446,8 @@ async function executeSecurityRollupQuery(
         if (!(error instanceof MissingCloudFileError) || missing.has(error.key)
           || !plan.files.some((use) => use.file.key === error.key)) throw error;
         console.warn(`fla: summary ${error.key} is listed but missing; planning without it`);
+        noteSecurityRejection(telemetry, "missing_parts", [error.key]);
+        if (telemetry) telemetry.replanCount += 1;
         missing.add(error.key);
         continue;
       }
@@ -1181,6 +1455,8 @@ async function executeSecurityRollupQuery(
       const nullKeys = plan.files.filter((_, i) => parts[i] === null).map((use) => use.file.key);
       if (nullKeys.length > 0) {
         warnSecurityFallback("decode_null", `${nullKeys.length}/${parts.length}`);
+        noteSecurityRejection(telemetry, "missing_parts", nullKeys);
+        if (telemetry) telemetry.replanCount += 1;
         for (const key of nullKeys) missing.add(key);
         continue;
       }
@@ -1195,6 +1471,9 @@ async function executeSecurityRollupQuery(
       };
     }
   } finally {
+    if (telemetry && !controller.signal.aborted) {
+      emitSecurityTelemetry(source, telemetry);
+    }
     activeSecurityRollupControllers.delete(controller);
   }
 }
@@ -1271,7 +1550,24 @@ export async function querySecurityRollup(
   const key = `${callEpoch}\0${source.cacheScope ?? ""}\0${fromMs}\0${toMs}`;
   const existing = findInflightQuery(key, callEpoch, spec);
   if (existing) {
-    return joinSharedWork(existing, signal);
+    const waitStart = source.onRollupTelemetry ? secPerfNow() : 0;
+    const joined = joinSharedWork(existing, signal);
+    if (!source.onRollupTelemetry) return joined;
+    return joined.then((result) => {
+      if (!signal?.aborted) {
+        source.onRollupTelemetry?.({
+          planMs: 0,
+          cacheLookupMs: 0,
+          fetchWaitMs: roundSecMs(secPerfNow() - waitStart),
+          decodeMs: 0,
+          mergeMs: 0,
+          replanCount: 0,
+          rejectedCount: 0,
+          rejectedReason: null,
+        });
+      }
+      return result;
+    });
   }
   let batch = pendingSecurityBatches.get(key);
   if (!batch) {
@@ -1965,9 +2261,25 @@ export async function securityFromRollup(
     expanded?.has("proxies") ? loadAsnNames() : Promise.resolve(null),
   ]);
   if (!rollup) return null;
-  return threatIntel
-    ? threatIntelFromRollup(rollup)
-    : securityAggregatesFromRollup(rollup, body, (truncated) =>
-        readTlsPopulatedForIntervals(source, truncated, rollup.rawFiles ?? [], fromMs, toMs, TLS, signal),
-      );
+  const mergeT0 = source.onRollupTelemetry ? secPerfNow() : 0;
+  try {
+    return threatIntel
+      ? threatIntelFromRollup(rollup)
+      : await securityAggregatesFromRollup(rollup, body, (truncated) =>
+          readTlsPopulatedForIntervals(source, truncated, rollup.rawFiles ?? [], fromMs, toMs, TLS, signal),
+        );
+  } finally {
+    if (source.onRollupTelemetry && !signal?.aborted) {
+      source.onRollupTelemetry({
+        planMs: 0,
+        cacheLookupMs: 0,
+        fetchWaitMs: 0,
+        decodeMs: 0,
+        mergeMs: roundSecMs(secPerfNow() - mergeT0),
+        replanCount: 0,
+        rejectedCount: 0,
+        rejectedReason: null,
+      });
+    }
+  }
 }

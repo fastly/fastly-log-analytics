@@ -12,6 +12,8 @@ import { MissingCloudFileError } from "./dashboard/file-errors";
 import { resetSharedFooterCache, wholeFileIdentity } from "./dashboard/projected-read";
 import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits, type SummarySpec } from "./dashboard/summary-projection";
+import * as summaryProjectionModule from "./dashboard/summary-projection";
+import type { RollupTelemetry } from "./dashboard/rollup-query";
 import { fixtureSource, projectingSource } from "./dashboard/test-fixtures";
 import { SECURITY_ROLLUP_SECTIONS } from "./rollup-sections";
 import {
@@ -2890,5 +2892,168 @@ describe("round 9 security dual-read, minSampleProb, and p_type epsilon", () => 
     const tiShort = threatIntelFromRollup({ files: [{ key: "bad", summary: sBad }], dataFromMs: T0, dataThroughMs: T0 + HOUR });
     expect(tiShort?.sampling).toBeUndefined();
     expect(tiShort?.data[0]?.is_anonymized_proxy).toBeNull();
+  });
+});
+
+describe("r17 security preflight, single-pass decode, and rollup telemetry", () => {
+  const STATUS_200 = { status: { mode: "include" as const, values: ["200"] } };
+
+  function buildLargeLayoutBundle(groups: string[]): ArrayBuffer {
+    const pad = "x".repeat(600 * 1024);
+    const rows = groups.map((bundle, idx) => ({
+      bundle,
+      bucket: new Date(T0),
+      field: bundle === "filtered_sec" ? "status:overview_bw" : "",
+      value: bundle === "filtered_sec" ? JSON.stringify(["200", ""]) : bundle === "dim_totals" ? "filtered_sec" : "",
+      truncated: false,
+      count: BigInt(0),
+      requests: BigInt(10),
+      total_bandwidth_bytes: BigInt(100),
+      payload: idx === 0 ? pad : "y",
+    }));
+    return parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "3" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "TIMESTAMP", data: rows.map((r) => r.bucket) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "count", type: "INT64", data: rows.map((r) => r.count) },
+        { name: "requests", type: "INT64", data: rows.map((r) => r.requests) },
+        { name: "total_bandwidth_bytes", type: "INT64", data: rows.map((r) => r.total_bandwidth_bytes) },
+        { name: "payload", type: "STRING", data: rows.map((r) => r.payload) },
+      ],
+    });
+  }
+
+  it("preflights requiredGroups across all bundles before fetching data ranges on healthy filtered_sec bundles", async () => {
+    clearSecurityRollupCache();
+    resetSharedFooterCache();
+    const h0 = Date.UTC(2027, 0, 19, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const h2 = h1 + HOUR;
+    const healthyBuf = buildLargeLayoutBundle(["filtered_sec", "dim_totals"]);
+    const preR4Buf = buildLargeLayoutBundle(["overview", "dim_totals"]);
+    expect(healthyBuf.byteLength).toBeGreaterThan(512 * 1024);
+    expect(preR4Buf.byteLength).toBeGreaterThan(512 * 1024);
+
+    const healthyKey = "processed/summary_bundle/request/year=2027/month=01/day=19/hour_bundle=00-c1-n1-ok.parquet";
+    const preR4Key = "processed/summary_bundle/request/year=2027/month=01/day=19/hour_bundle=01-c1-n1-old.parquet";
+    const rawFiles: ManifestFile[] = [
+      { key: "raw/h0.parquet", start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: 100, rows: 1 },
+      { key: "raw/h1.parquet", start: new Date(h1).toISOString(), end: new Date(h2).toISOString(), size: 300 * 1024 * 1024, rows: 1 },
+    ];
+    const sumFiles: ManifestFile[] = [
+      { key: healthyKey, start: new Date(h0).toISOString(), end: new Date(h1).toISOString(), size: healthyBuf.byteLength, rows: 10, kind: "hour", sources: 1, etag: '"r17-ok"' },
+      { key: preR4Key, start: new Date(h1).toISOString(), end: new Date(h2).toISOString(), size: preR4Buf.byteLength, rows: 10, kind: "hour", sources: 1, etag: '"r17-old"' },
+    ];
+    const byKey: Record<string, ArrayBuffer> = { [healthyKey]: healthyBuf, [preR4Key]: preR4Buf };
+    const rangesByKey = new Map<string, [number, number][]>();
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const telemetrySamples: RollupTelemetry[] = [];
+    const source = {
+      cacheScope: "r17-preflight-mixed",
+      onRollupTelemetry: (sample: RollupTelemetry) => telemetrySamples.push(sample),
+      async fetchJson(url: string) {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "summary") return fixturePage(sumFiles);
+        return fixturePage(rawFiles);
+      },
+      async fetchFile(key: string) {
+        return { bytes: byKey[key].slice(0), cached: false };
+      },
+      async hasFile() {
+        return false;
+      },
+      async fetchRange(file: ManifestFile, start: number, end: number) {
+        const list = rangesByKey.get(file.key) ?? [];
+        list.push([start, end]);
+        rangesByKey.set(file.key, list);
+        return byKey[file.key].slice(start, end);
+      },
+      async readDerivedFile(key: string, identity: string) {
+        const hit = derived.get(`${key}|${identity}`);
+        return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(key: string, identity: string, data: ArrayBuffer, meta: string) {
+        derived.set(`${key}|${identity}`, { bytes: data.slice(0), meta });
+      },
+    };
+    const footerStart = healthyBuf.byteLength - parquetMetadata(healthyBuf).metadata_length - 8;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const got = await securityFromRollup(
+        PATH,
+        { start_time: new Date(h0).toISOString(), end_time: new Date(h2).toISOString(), filters: STATUS_200, sections: ["req_size_dist"] },
+        source,
+      );
+      expect(got).toBeNull();
+      const healthyDataRanges = (rangesByKey.get(healthyKey) ?? []).filter(
+        ([start, end]) => end !== healthyBuf.byteLength && start < footerStart,
+      );
+      expect(healthyDataRanges).toEqual([]);
+      expect(telemetrySamples.length).toBeGreaterThan(0);
+      expect(telemetrySamples.some((s) => s.rejectedCount === 1 && s.rejectedReason === "missing_parts" && s.replanCount === 1 && s.rejectedKinds?.hour === 1)).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("decodes ip_sketch and string columns in a single readSummaryColumns pass and handles escaped status pairs", async () => {
+    const hll = new Hll();
+    hll.add("203.0.113.5");
+    const escapedKey = JSON.stringify(["200", 'a"b\\c']);
+    const buf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["filtered_sec", "filtered_sec"] },
+        { name: "bucket", type: "TIMESTAMP", data: [new Date(T0), new Date(T0)] },
+        { name: "field", type: "STRING", data: ["status:overview_bw", "status:tls_ciphers_sha_ip"] },
+        { name: "value", type: "STRING", data: [JSON.stringify(["200", ""]), escapedKey] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false] },
+        { name: "count", type: "INT64", data: [BigInt(0), BigInt(2)] },
+        { name: "requests", type: "INT64", data: [BigInt(2), BigInt(2)] },
+        { name: "total_bandwidth_bytes", type: "INT64", data: [BigInt(200), BigInt(0)] },
+        { name: "ip_sketch", type: "BYTE_ARRAY", data: [null, hll.toBytes()] },
+      ],
+    });
+    const spy = vi.spyOn(summaryProjectionModule, "readSummaryColumns");
+    try {
+      const decoded = await decodeSecuritySummary(buf);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(decoded?.filteredSec?.overview.get("200")).toEqual({ requests: 2, bandwidth: 200 });
+      expect(decoded?.filteredSec?.ipSketches.get("tls_ciphers_sha")?.get("200")?.get('a"b\\c')?.count()).toBeCloseTo(1, 0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("emits onRollupTelemetry on successful securityFromRollup reads", async () => {
+    clearSecurityRollupCache();
+    const samples: RollupTelemetry[] = [];
+    const base = fixtureSource(
+      [fixturePage(RUST_RAW)],
+      SYNTH,
+      { json: [], files: [] },
+      [fixturePage(RUST_HOURS)],
+    );
+    const got = await securityFromRollup(
+      PATH,
+      body({ sections: ["req_size_dist"] }),
+      { ...base, cacheScope: "r17-sec-telemetry-ok", onRollupTelemetry: (sample) => samples.push(sample) },
+    );
+    expect(got).not.toBeNull();
+    expect(samples.length).toBeGreaterThanOrEqual(1);
+    const totalDecode = samples.reduce((sum, s) => sum + s.decodeMs, 0);
+    const totalMerge = samples.reduce((sum, s) => sum + s.mergeMs, 0);
+    expect(totalDecode).toBeGreaterThanOrEqual(0);
+    expect(totalMerge).toBeGreaterThanOrEqual(0);
+    expect(samples.every((s) => s.rejectedCount === 0 && s.rejectedReason === null)).toBe(true);
   });
 });
