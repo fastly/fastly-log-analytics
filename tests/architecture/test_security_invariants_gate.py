@@ -11,7 +11,7 @@ import pytest
 from scripts import check_security_invariants as gate
 
 # Keep subprocess `pytest --collect-only` calls serialized on one xdist worker so parallel workers do not starve CPU.
-pytestmark = pytest.mark.xdist_group("security_invariants_gate")
+pytestmark = [pytest.mark.xdist_group("security_invariants_gate"), pytest.mark.timeout(120)]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "scripts" / "security_invariants.json"
