@@ -13,6 +13,7 @@ import {
   fetchManifestWithSummaries,
   filesOverlapping,
   IncompleteManifestError,
+  readPersistedSummarySnapshot,
   type FetchJson,
   type ManifestFile,
 } from "./manifest";
@@ -95,9 +96,23 @@ export function subtractTimeIntervals(
   return out;
 }
 
+// Matches backend catalog discovery::MIN_HOURS_PER_FORK so <=26-hour uncovered spans stay one inline request.
+const MAX_INLINE_RAW_HOURS = 26;
+
+function touchedUtcHours(startMs: number, endMs: number): number {
+  const floorMs = Math.floor(startMs / 1000) * 1000;
+  const ceilMs = Math.ceil(endMs / 1000) * 1000;
+  if (!(ceilMs > floorMs)) return 0;
+  return Math.floor((ceilMs - 1) / HOUR_MS) - Math.floor(floorMs / HOUR_MS) + 1;
+}
+
 function splitIntervalsByDay(intervals: readonly TimeInterval[]): TimeInterval[] {
   const out: TimeInterval[] = [];
   for (const iv of mergeTimeIntervals(intervals)) {
+    if (touchedUtcHours(iv.startMs, iv.endMs) <= MAX_INLINE_RAW_HOURS) {
+      out.push(iv);
+      continue;
+    }
     let cursor = iv.startMs;
     while (cursor < iv.endMs) {
       const nextDay = (Math.floor(cursor / DAY_MS) + 1) * DAY_MS;
@@ -164,29 +179,57 @@ export async function fetchSummaryFirstManifest(
   fromMs: number,
   toMs: number,
   signal?: AbortSignal,
-  options?: { allowRawRecovery?: boolean },
+  options?: { allowRawRecovery?: boolean; reuseClosedSummaryPrefix?: boolean },
 ): Promise<PrefetchedRollupManifest | null> {
   let summaryFiles: ManifestFile[];
   let summaryGeneration: number | undefined;
-  try {
-    const sum = await fetchManifest(
-      fetchJson,
-      isoFloor(fromMs),
-      isoCeil(toMs),
-      signal,
-      undefined,
-      "summary",
-    );
-    if (!sum.complete) return null;
-    summaryFiles = sum.files;
-    summaryGeneration = sum.catalogGeneration;
-  } catch (error) {
-    if (error instanceof IncompleteManifestError) return null;
-    throw error;
+  let uncovered: TimeInterval[];
+  const fromIso = isoFloor(fromMs);
+  const toIso = isoCeil(toMs);
+  const flooredFromMs = Date.parse(fromIso);
+  const ceiledToMs = Date.parse(toIso);
+  const closedCutoffMs = Math.floor(Date.now() / HOUR_MS) * HOUR_MS;
+  const closedSummary =
+    options?.reuseClosedSummaryPrefix &&
+    Number.isFinite(flooredFromMs) &&
+    Number.isFinite(ceiledToMs) &&
+    flooredFromMs < closedCutoffMs &&
+    ceiledToMs > closedCutoffMs
+      ? await readPersistedSummarySnapshot(
+          fetchJson,
+          fromIso,
+          new Date(closedCutoffMs).toISOString(),
+          signal,
+        )
+      : null;
+  if (closedSummary) {
+    summaryFiles = closedSummary.files;
+    summaryGeneration = closedSummary.catalogGeneration;
+    uncovered = mergeTimeIntervals([
+      ...planBundleCoverage(summaryFiles, fromMs, closedCutoffMs).uncovered,
+      { startMs: closedCutoffMs, endMs: toMs },
+    ]);
+  } else {
+    try {
+      const sum = await fetchManifest(
+        fetchJson,
+        fromIso,
+        toIso,
+        signal,
+        undefined,
+        "summary",
+      );
+      if (!sum.complete) return null;
+      summaryFiles = sum.files;
+      summaryGeneration = sum.catalogGeneration;
+    } catch (error) {
+      if (error instanceof IncompleteManifestError) return null;
+      throw error;
+    }
+    uncovered = planBundleCoverage(summaryFiles, fromMs, toMs).uncovered;
   }
-  const coverage = planBundleCoverage(summaryFiles, fromMs, toMs);
-  const rawResult = coverage.uncovered.length
-    ? await fetchRawIntervals(fetchJson, coverage.uncovered, signal)
+  const rawResult = uncovered.length
+    ? await fetchRawIntervals(fetchJson, uncovered, signal)
     : { files: [] as ManifestFile[], intervals: [] as TimeInterval[] };
   if (!rawResult) return null;
   const generationChanged =

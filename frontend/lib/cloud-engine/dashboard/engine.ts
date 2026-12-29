@@ -1681,6 +1681,7 @@ async function collectAggregator(
         fromMs,
         toMs,
         signal,
+        { reuseClosedSummaryPrefix: true },
       );
     } catch (error) {
       assertActive();

@@ -374,6 +374,147 @@ function remember(
   };
 }
 
+function selectPersistedSummarySnapshot(
+  saved: PersistedManifestSnapshot,
+  from: string,
+  to: string,
+  now: number,
+): Manifest | null {
+  const fromMs = Date.parse(from);
+  const toMs = Date.parse(to);
+  const closedCutoffMs = Math.floor(now / HOUR_MS) * HOUR_MS;
+  let best: ManifestSnapshot | null = null;
+  let bestSpan = Infinity;
+  let bestIsExact = false;
+  for (const entry of [saved.snapshot, ...(saved.windows ?? [])]) {
+    const isExact = entry.from === from && entry.to === to;
+    const entryFromMs = Date.parse(entry.from);
+    const entryToMs = Date.parse(entry.to);
+    if (
+      !entry.manifest.complete ||
+      !Number.isFinite(entryFromMs) ||
+      !Number.isFinite(entryToMs) ||
+      entryToMs > closedCutoffMs ||
+      (!isExact &&
+        (entryFromMs > fromMs ||
+          toMs > entryToMs ||
+          !canSliceSummaryFiles(entry.manifest.files, fromMs, toMs)))
+    ) {
+      continue;
+    }
+    const span = entryToMs - entryFromMs;
+    if (
+      !best ||
+      entry.generation > best.generation ||
+      (entry.generation === best.generation &&
+        (span < bestSpan || (span === bestSpan && isExact && !bestIsExact)))
+    ) {
+      best = entry;
+      bestSpan = span;
+      bestIsExact = isExact;
+    }
+  }
+  if (!best) return null;
+  return bestIsExact
+    ? best.manifest
+    : {
+        files: filesOverlapping(best.manifest.files, fromMs, toMs),
+        complete: best.manifest.complete,
+        ...(best.manifest.catalogGeneration !== undefined
+          ? { catalogGeneration: best.manifest.catalogGeneration }
+          : {}),
+      };
+}
+
+async function readSummarySnapshotRecord(
+  fetchJson: FetchJson,
+  from: string,
+  to: string,
+  signal: AbortSignal | undefined,
+  dataset: string | undefined,
+  fresh = false,
+): Promise<{
+  saved: PersistedManifestSnapshot | null;
+  scopeKey: string;
+  identity: string;
+  callSummaryEpoch: number;
+  callRefreshGen: number;
+  callReset: number;
+  skipForRefresh: boolean;
+  skipForResync: boolean;
+}> {
+  const callSummaryEpoch = summaryEpoch;
+  const callRefreshGen = summaryRefreshGeneration;
+  const scopeKey = manifestCacheKey(fetchJson, dataset, "summary", false);
+  const identity = scopeIdOfKey(scopeKey);
+  const callReset = summaryResetScopes.get(identity) ?? 0;
+  const toMs = Date.parse(to);
+  while (pendingSummaryInvalidation) {
+    signal?.throwIfAborted();
+    await pendingSummaryInvalidation;
+  }
+  signal?.throwIfAborted();
+  if (
+    callSummaryEpoch !== summaryEpoch ||
+    callReset !== (summaryResetScopes.get(identity) ?? 0)
+  ) {
+    throw new Error("File manifest cache identity changed during discovery");
+  }
+  const now = Date.now();
+  const isClosedRange =
+    Number.isFinite(toMs) && toMs <= Math.floor(now / HOUR_MS) * HOUR_MS;
+  const skipForRefresh =
+    (summaryLoadedAtRefresh.get(scopeKey) ?? 0) < callRefreshGen;
+  const skipForResync =
+    (summaryLoadedAtReset.get(scopeKey) ?? 0) < callReset;
+  const saved =
+    !fresh &&
+    !skipForRefresh &&
+    !skipForResync &&
+    isClosedRange &&
+    typeof caches !== "undefined" &&
+    !blockedSummaryScopes.has(scopeKey)
+      ? await readManifestSnapshotWithAge(scopeKey, now)
+      : null;
+  signal?.throwIfAborted();
+  if (
+    callSummaryEpoch !== summaryEpoch ||
+    callReset !== (summaryResetScopes.get(identity) ?? 0)
+  ) {
+    throw new Error("File manifest cache identity changed during discovery");
+  }
+  return {
+    saved,
+    scopeKey,
+    identity,
+    callSummaryEpoch,
+    callRefreshGen,
+    callReset,
+    skipForRefresh,
+    skipForResync,
+  };
+}
+
+/** Reads a persisted closed-hour `view=summary` snapshot covering `[from, to)` without issuing a request. */
+export async function readPersistedSummarySnapshot(
+  fetchJson: FetchJson,
+  from: string,
+  to: string,
+  signal?: AbortSignal,
+): Promise<Manifest | null> {
+  const { saved, scopeKey } = await readSummarySnapshotRecord(
+    fetchJson,
+    from,
+    to,
+    signal,
+    undefined,
+  );
+  if (!saved) return null;
+  const hit = selectPersistedSummarySnapshot(saved, from, to, Date.now());
+  if (hit) summaryLoadedScopes.add(scopeKey);
+  return hit;
+}
+
 /**
  * Lists `/api/files` for `[from, to)`. A raw request listing keeps the closed
  * hours the server marks immutable; a later listing that starts inside them
@@ -423,92 +564,24 @@ async function fetchSnapshot(
           : {}),
       };
     }
-    const callSummaryEpoch = summaryEpoch;
-    const callRefreshGen = summaryRefreshGeneration;
     const baseIdentity = catalogBaseIdentity(fetchJson);
-    const scopeKey = manifestCacheKey(fetchJson, dataset, view, false);
-    const identity = scopeIdOfKey(scopeKey);
-    const callReset = summaryResetScopes.get(identity) ?? 0;
+    const {
+      saved,
+      scopeKey,
+      identity,
+      callSummaryEpoch,
+      callRefreshGen,
+      callReset,
+      skipForRefresh,
+      skipForResync,
+    } = await readSummarySnapshotRecord(fetchJson, from, to, signal, dataset, fresh);
+    const fromMs = Date.parse(from);
     const toMs = Date.parse(to);
-    while (pendingSummaryInvalidation) {
-      signal?.throwIfAborted();
-      await pendingSummaryInvalidation;
-    }
-    signal?.throwIfAborted();
-    if (
-      callSummaryEpoch !== summaryEpoch ||
-      callReset !== (summaryResetScopes.get(identity) ?? 0)
-    ) {
-      throw new Error("File manifest cache identity changed during discovery");
-    }
-    const now = Date.now();
-    const isClosedRange =
-      Number.isFinite(toMs) && toMs <= Math.floor(now / HOUR_MS) * HOUR_MS;
-    const skipForRefresh =
-      (summaryLoadedAtRefresh.get(scopeKey) ?? 0) < callRefreshGen;
-    const skipForResync =
-      (summaryLoadedAtReset.get(scopeKey) ?? 0) < callReset;
-    const saved =
-      !fresh &&
-      !skipForRefresh &&
-      !skipForResync &&
-      isClosedRange &&
-      typeof caches !== "undefined" &&
-      !blockedSummaryScopes.has(scopeKey)
-        ? await readManifestSnapshotWithAge(scopeKey, now)
-        : null;
-    signal?.throwIfAborted();
-    if (
-      callSummaryEpoch !== summaryEpoch ||
-      callReset !== (summaryResetScopes.get(identity) ?? 0)
-    ) {
-      throw new Error("File manifest cache identity changed during discovery");
-    }
     if (saved) {
-      const fromMs = Date.parse(from);
-      const closedCutoffMs = Math.floor(now / HOUR_MS) * HOUR_MS;
-      let best: ManifestSnapshot | null = null;
-      let bestSpan = Infinity;
-      let bestIsExact = false;
-      for (const entry of [saved.snapshot, ...(saved.windows ?? [])]) {
-        const isExact = entry.from === from && entry.to === to;
-        const entryFromMs = Date.parse(entry.from);
-        const entryToMs = Date.parse(entry.to);
-        if (
-          !entry.manifest.complete ||
-          !Number.isFinite(entryFromMs) ||
-          !Number.isFinite(entryToMs) ||
-          entryToMs > closedCutoffMs ||
-          (!isExact &&
-            (entryFromMs > fromMs ||
-              toMs > entryToMs ||
-              !canSliceSummaryFiles(entry.manifest.files, fromMs, toMs)))
-        ) {
-          continue;
-        }
-        const span = entryToMs - entryFromMs;
-        if (
-          !best ||
-          entry.generation > best.generation ||
-          (entry.generation === best.generation &&
-            (span < bestSpan || (span === bestSpan && isExact && !bestIsExact)))
-        ) {
-          best = entry;
-          bestSpan = span;
-          bestIsExact = isExact;
-        }
-      }
-      if (best) {
+      const hit = selectPersistedSummarySnapshot(saved, from, to, Date.now());
+      if (hit) {
         summaryLoadedScopes.add(scopeKey);
-        return bestIsExact
-          ? best.manifest
-          : {
-              files: filesOverlapping(best.manifest.files, fromMs, toMs),
-              complete: best.manifest.complete,
-              ...(best.manifest.catalogGeneration !== undefined
-                ? { catalogGeneration: best.manifest.catalogGeneration }
-                : {}),
-            };
+        return hit;
       }
     }
     const listing = await listPages(
@@ -530,36 +603,68 @@ async function fetchSnapshot(
         : {}),
     };
     const persistNow = Date.now();
+    const closedCutoffMs = Math.floor(persistNow / HOUR_MS) * HOUR_MS;
+    const closedRange = Number.isFinite(toMs) && toMs <= closedCutoffMs;
+    const persistPrefix =
+      !closedRange &&
+      Number.isFinite(fromMs) &&
+      Number.isFinite(toMs) &&
+      fromMs < closedCutoffMs &&
+      toMs > closedCutoffMs &&
+      canSliceSummaryFiles(listing.files, fromMs, closedCutoffMs);
     if (
       listing.complete &&
       listing.catalogGeneration !== undefined &&
-      Number.isFinite(toMs) &&
-      toMs <= Math.floor(persistNow / HOUR_MS) * HOUR_MS &&
+      (closedRange || persistPrefix) &&
       baseIdentity === catalogBaseIdentity(fetchJson) &&
       callSummaryEpoch === summaryEpoch &&
       callReset === (summaryResetScopes.get(identity) ?? 0)
     ) {
-      const snapshot: ManifestSnapshot = {
-        from,
-        to,
-        generation: listing.catalogGeneration,
-        manifest,
-      };
-      const priorWindows = saved
-        ? [saved.snapshot, ...(saved.windows ?? [])].filter(
-            (w) =>
-              !(w.from === from && w.to === to) &&
-              Date.parse(w.to) <= Math.floor(persistNow / HOUR_MS) * HOUR_MS,
-          )
-        : [];
-      const windows = priorWindows.slice(-(MAX_SUMMARY_WINDOWS - 1));
-      await queueSummaryStoreWork(() =>
-        persistManifestSnapshot(scopeKey, snapshot, windows),
-      );
-      if (callSummaryEpoch === summaryEpoch) {
-        summaryLoadedScopes.add(scopeKey);
-        summaryLoadedAtRefresh.set(scopeKey, callRefreshGen);
-        summaryLoadedAtReset.set(scopeKey, callReset);
+      const persistTo = closedRange ? to : new Date(closedCutoffMs).toISOString();
+      const persistManifest = closedRange
+        ? manifest
+        : {
+            files: filesOverlapping(listing.files, fromMs, closedCutoffMs),
+            complete: true,
+            catalogGeneration: listing.catalogGeneration,
+          };
+      // Open-hour listings skip reading CacheStorage up front; hydrate before writing so closed windows aren't clobbered.
+      const baseSaved =
+        saved ??
+        (!fresh &&
+        !skipForRefresh &&
+        !skipForResync &&
+        typeof caches !== "undefined" &&
+        !blockedSummaryScopes.has(scopeKey)
+          ? await readManifestSnapshotWithAge(scopeKey, persistNow)
+          : null);
+      if (
+        baseIdentity === catalogBaseIdentity(fetchJson) &&
+        callSummaryEpoch === summaryEpoch &&
+        callReset === (summaryResetScopes.get(identity) ?? 0)
+      ) {
+        const snapshot: ManifestSnapshot = {
+          from,
+          to: persistTo,
+          generation: listing.catalogGeneration,
+          manifest: persistManifest,
+        };
+        const priorWindows = baseSaved
+          ? [baseSaved.snapshot, ...(baseSaved.windows ?? [])].filter(
+              (w) =>
+                !(w.from === from && w.to === persistTo) &&
+                Date.parse(w.to) <= closedCutoffMs,
+            )
+          : [];
+        const windows = priorWindows.slice(-(MAX_SUMMARY_WINDOWS - 1));
+        await queueSummaryStoreWork(() =>
+          persistManifestSnapshot(scopeKey, snapshot, windows),
+        );
+        if (callSummaryEpoch === summaryEpoch) {
+          summaryLoadedScopes.add(scopeKey);
+          summaryLoadedAtRefresh.set(scopeKey, callRefreshGen);
+          summaryLoadedAtReset.set(scopeKey, callReset);
+        }
       }
     }
     return manifest;
@@ -698,6 +803,7 @@ import {
   persistManifestSnapshot,
   readManifestSnapshotWithAge,
   type ManifestSnapshot,
+  type PersistedManifestSnapshot,
 } from "./manifest-store";
 import { sleepWithAbort } from "../fetch-retry";
 import {
