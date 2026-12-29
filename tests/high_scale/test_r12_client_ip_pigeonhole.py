@@ -325,7 +325,15 @@ def test_pigeonhole_falls_back_on_quiet_window_many_dirty_hours_and_control_char
         assert resp_q.top_values == (("192.0.2.1", 240), ("192.0.2.2", 120))
         assert any("GROUP BY value ORDER BY aggregate_count DESC" in sql for sql, _ in client_q.calls)
 
-        # 3 unsealed hours (> 2) -> skips pigeonhole entirely without issuing ph_seed.
+        # 3 populated unsealed hours (> 2) -> skips pigeonhole entirely without issuing ph_seed.
+        _insert_minute_rows(
+            db,
+            [
+                (_BASE + timedelta(hours=24, minutes=5), "client_ip", "192.0.2.3", 1, 1.0, _BID_VIS, "visible"),
+                (_BASE + timedelta(hours=25, minutes=5), "client_ip", "192.0.2.3", 1, 1.0, _BID_VIS, "visible"),
+                (_BASE + timedelta(hours=26, minutes=5), "client_ip", "192.0.2.3", 1, 1.0, _BID_VIS, "visible"),
+            ],
+        )
         client_dirty = _ChdbClient(db)
         resp_dirty = aq.query_clickhouse_aggregate(
             client_dirty,
@@ -518,3 +526,316 @@ def test_source_extents_coalesces_concurrent_cold_stale_scans() -> None:
         {"request": (7, "2026-12-20T00:00:00+00:00", "2026-12-20T02:00:00+00:00")},
         {"request": (7, "2026-12-20T00:00:00+00:00", "2026-12-20T02:00:00+00:00")},
     ]
+
+
+def _build_30d_18_dirty_span_layout() -> tuple[list[int], list[tuple[int, int]]]:
+    """Return 216 clean hours and 18 disjoint dirty spans totaling 504 calendar hours across 30 days."""
+    clean_hours: list[int] = []
+    dirty_spans: list[tuple[int, int]] = []
+    cursor = 0
+    for _ in range(18):
+        clean_hours.extend(range(cursor, cursor + 12))
+        cursor += 12
+        dirty_spans.append((cursor, cursor + 28))
+        cursor += 28
+    assert len(clean_hours) == 216
+    assert len(dirty_spans) == 18
+    assert sum(hi - lo for lo, hi in dirty_spans) == 504
+    assert cursor == 720
+    return clean_hours, dirty_spans
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_pigeonhole_probes_empty_and_sparse_dirty_spans(monkeypatch: pytest.MonkeyPatch, enable_analyzer: int) -> None:
+    from chdb.session import Session
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    clean_hours, dirty_spans = _build_30d_18_dirty_span_layout()
+    clean_rows: list[tuple[int, str, str, int, float, int]] = []
+    markers = {h: 200 for h in clean_hours}
+    for h in clean_hours:
+        clean_rows.append((h, "client_ip", "198.51.100.250", 9999, 9999.0, 100))
+        clean_rows.append((h, "client_ip", "203.0.113.1", 150, 150.0, 200))
+        clean_rows.append((h, "client_ip", "203.0.113.2", 130, 130.0, 200))
+        clean_rows.append((h, "client_ip", "203.0.113.3", 115, 115.0, 200))
+        clean_rows.append((h, "client_ip", "10.0.0.99", 99, 99.0, 200))
+        clean_rows.append((h, "client_ip", "10.0.0.10", 12, 12.0, 200))
+
+    start = _BASE
+    end = _BASE + timedelta(hours=720)
+    with Session() as db:
+        _init_db(db, enable_analyzer=enable_analyzer)
+        _insert_clean_hours(db, clean_rows, markers)
+        # Pending rows inside empty dirty spans must be ignored by the probe and excluded from counts.
+        _insert_minute_rows(
+            db,
+            [
+                (
+                    _BASE + timedelta(hours=dirty_spans[0][0] + 1, minutes=5),
+                    "client_ip",
+                    "10.0.0.250",
+                    50000,
+                    50000.0,
+                    _BID_PEND,
+                    "pending",
+                ),
+                (
+                    _BASE + timedelta(hours=dirty_spans[5][0] + 2, minutes=5),
+                    "client_ip",
+                    "10.0.0.251",
+                    50000,
+                    50000.0,
+                    _BID_PEND,
+                    "pending",
+                ),
+            ],
+        )
+
+        # (a) 18 empty dirty spans (504 calendar hours) recover exact pigeonhole without scanning dirty pass 1.
+        exp_tot, exp_top = _exact_full_rollup_reference(db, start, end, 3)
+        client_empty = _ChdbClient(db)
+        resp_empty = aq.query_clickhouse_aggregate(
+            client_empty,
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end, dimension="client_ip"),
+            watermark=_wm(),
+            limit=3,
+        )
+        assert resp_empty.request_count == exp_tot
+        assert resp_empty.top_values == exp_top
+        assert any("ph_seed" in p for _, p in client_empty.calls)
+        assert not any("ph_dirty_seed" in p for _, p in client_empty.calls)
+        assert not any("GROUP BY value ORDER BY aggregate_count DESC" in sql for sql, _ in client_empty.calls)
+
+        # (a2) Partial edge clause still runs ph_dirty_seed on the edge only while keeping 18 empty spans pruned.
+        _insert_minute_rows(
+            db,
+            [
+                (
+                    _BASE + timedelta(hours=720, minutes=10),
+                    "client_ip",
+                    "203.0.113.3",
+                    10000,
+                    10000.0,
+                    _BID_VIS,
+                    "visible",
+                )
+            ],
+        )
+        end_edge = _BASE + timedelta(hours=720, minutes=30)
+        exp_tot_e, exp_top_e = _exact_full_rollup_reference(db, start, end_edge, 3)
+        client_edge = _ChdbClient(db)
+        resp_edge = aq.query_clickhouse_aggregate(
+            client_edge,
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end_edge, dimension="client_ip"),
+            watermark=_wm(),
+            limit=3,
+        )
+        assert resp_edge.request_count == exp_tot_e
+        assert resp_edge.top_values == exp_top_e
+        assert resp_edge.top_values[0] == ("203.0.113.3", 216 * 115 + 10000)
+        dirty_calls_e = [sql for sql, p in client_edge.calls if "ph_dirty_seed" in p]
+        assert len(dirty_calls_e) == 1
+        assert dirty_calls_e[0].count("bucket_start >=") == 1
+
+        # (b1) 1 populated dirty hour among 18 dirty spans accounts for sub-seed and boosted rows exactly.
+        h_pop_1 = dirty_spans[2][0] + 3
+        _insert_minute_rows(
+            db,
+            [
+                (
+                    _BASE + timedelta(hours=h_pop_1, minutes=5),
+                    "client_ip",
+                    "10.0.0.99",
+                    15000,
+                    15000.0,
+                    _BID_VIS,
+                    "visible",
+                ),
+                (
+                    _BASE + timedelta(hours=h_pop_1, minutes=15),
+                    "client_ip",
+                    "203.0.113.2",
+                    40,
+                    40.0,
+                    _BID_VIS,
+                    "visible",
+                ),
+            ],
+        )
+        exp_tot_1, exp_top_1 = _exact_full_rollup_reference(db, start, end, 3)
+        client_1 = _ChdbClient(db)
+        resp_1 = aq.query_clickhouse_aggregate(
+            client_1,
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end, dimension="client_ip"),
+            watermark=_wm(),
+            limit=3,
+        )
+        assert resp_1.request_count == exp_tot_1
+        assert resp_1.top_values == exp_top_1
+        assert resp_1.top_values[0] == ("10.0.0.99", 216 * 99 + 15000)
+        assert ("203.0.113.2", 216 * 130 + 40) in resp_1.top_values
+        dirty_calls_1 = [sql for sql, p in client_1.calls if "ph_dirty_seed" in p]
+        assert len(dirty_calls_1) == 1
+        assert dirty_calls_1[0].count("bucket_start >=") == 1
+        assert not any("GROUP BY value ORDER BY aggregate_count DESC" in sql for sql, _ in client_1.calls)
+
+        # (b2) 2 populated dirty hours among 18 dirty spans still run exact pigeonhole scoped to those 2 hours.
+        h_pop_2 = dirty_spans[11][0] + 7
+        _insert_minute_rows(
+            db,
+            [
+                (
+                    _BASE + timedelta(hours=h_pop_2, minutes=5),
+                    "client_ip",
+                    "10.0.0.10",
+                    30000,
+                    30000.0,
+                    _BID_VIS,
+                    "visible",
+                ),
+                (
+                    _BASE + timedelta(hours=h_pop_2, minutes=10),
+                    "client_ip",
+                    "203.0.113.1",
+                    25,
+                    25.0,
+                    _BID_VIS,
+                    "visible",
+                ),
+            ],
+        )
+        exp_tot_2, exp_top_2 = _exact_full_rollup_reference(db, start, end, 3)
+        client_2 = _ChdbClient(db)
+        resp_2 = aq.query_clickhouse_aggregate(
+            client_2,
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end, dimension="client_ip"),
+            watermark=_wm(),
+            limit=3,
+        )
+        assert resp_2.request_count == exp_tot_2
+        assert resp_2.top_values == exp_top_2
+        assert resp_2.top_values == (
+            ("10.0.0.99", 216 * 99 + 15000),
+            ("10.0.0.10", 216 * 12 + 30000),
+            ("203.0.113.1", 216 * 150 + 25),
+        )
+        dirty_calls_2 = [sql for sql, p in client_2.calls if "ph_dirty_seed" in p]
+        assert len(dirty_calls_2) == 1
+        assert dirty_calls_2[0].count("bucket_start >=") == 2
+        assert not any("GROUP BY value ORDER BY aggregate_count DESC" in sql for sql, _ in client_2.calls)
+
+        # (c) 3 populated dirty hours among 18 dirty spans bail out cleanly without issuing ph_seed.
+        h_pop_3 = dirty_spans[17][0] + 2
+        _insert_minute_rows(
+            db,
+            [(_BASE + timedelta(hours=h_pop_3, minutes=5), "client_ip", "203.0.113.99", 5, 5.0, _BID_VIS, "visible")],
+        )
+        exp_tot_3, exp_top_3 = _exact_full_rollup_reference(db, start, end, 3)
+        client_3 = _ChdbClient(db)
+        resp_3 = aq.query_clickhouse_aggregate(
+            client_3,
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end, dimension="client_ip"),
+            watermark=_wm(),
+            limit=3,
+        )
+        assert resp_3.request_count == exp_tot_3
+        assert resp_3.top_values == exp_top_3
+        assert not any("ph_seed" in p for _, p in client_3.calls)
+        assert not any("ph_dirty_seed" in p for _, p in client_3.calls)
+        assert any("GROUP BY value ORDER BY aggregate_count DESC" in sql for sql, _ in client_3.calls)
+
+
+def test_pigeonhole_probe_race_and_error_fail_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from chdb.session import Session
+
+    from backend.core.clickhouse import ClickHouseError
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    clean_hours, dirty_spans = _build_30d_18_dirty_span_layout()
+    clean_rows = [(h, "client_ip", "203.0.113.1", 150, 150.0, 200) for h in clean_hours]
+    clean_rows += [(h, "client_ip", "203.0.113.2", 130, 130.0, 200) for h in clean_hours]
+    markers = {h: 200 for h in clean_hours}
+    start = _BASE
+    end = _BASE + timedelta(hours=720)
+
+    class _RaceClient(_ChdbClient):
+        def __init__(self, db: Any) -> None:
+            super().__init__(db)
+            self._injected = False
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            res = super().execute(sql, params)
+            if not self._injected and "SELECT DISTINCT toStartOfHour(bucket_start)" in sql:
+                self._injected = True
+                _insert_minute_rows(
+                    self._db,
+                    [
+                        (
+                            _BASE + timedelta(hours=dirty_spans[9][0] + 4, minutes=5),
+                            "client_ip",
+                            "198.51.100.77",
+                            90000,
+                            90000.0,
+                            _BID_VIS,
+                            "visible",
+                        )
+                    ],
+                )
+            return res
+
+    class _ProbeErrorClient(_ChdbClient):
+        def __init__(self, db: Any, exc: ClickHouseError) -> None:
+            super().__init__(db)
+            self._exc = exc
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if "SELECT DISTINCT toStartOfHour(bucket_start)" in sql:
+                raise self._exc
+            return super().execute(sql, params)
+
+    with Session() as db:
+        _init_db(db, enable_analyzer=1)
+        _insert_clean_hours(db, clean_rows, markers)
+
+        # Batch becomes visible in an excluded dirty span right after the probe returns empty.
+        race_client = _RaceClient(db)
+        resp_race = aq.query_clickhouse_aggregate(
+            race_client,
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end, dimension="client_ip"),
+            watermark=_wm(),
+            limit=2,
+        )
+        assert race_client._injected
+        assert any("SELECT 1 AS has_row" in sql for sql, _ in race_client.calls)
+        exp_tot, exp_top = _exact_full_rollup_reference(db, start, end, 2)
+        assert resp_race.request_count == exp_tot
+        assert resp_race.top_values == exp_top
+        assert resp_race.top_values[0] == ("198.51.100.77", 90000)
+        assert any("GROUP BY value ORDER BY aggregate_count DESC" in sql for sql, _ in race_client.calls)
+
+    with Session() as db2:
+        _init_db(db2, enable_analyzer=1)
+        _insert_clean_hours(db2, clean_rows, markers)
+
+        # Non-timeout probe error fails closed to exact full fallback.
+        err_client = _ProbeErrorClient(db2, ClickHouseError("probe boom", query_id="q-probe-err"))
+        resp_err = aq.query_clickhouse_aggregate(
+            err_client,
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end, dimension="client_ip"),
+            watermark=_wm(),
+            limit=2,
+        )
+        assert resp_err.request_count == 216 * 280
+        assert resp_err.top_values == (("203.0.113.1", 216 * 150), ("203.0.113.2", 216 * 130))
+        assert not any("ph_seed" in p for _, p in err_client.calls)
+        assert any("GROUP BY value ORDER BY aggregate_count DESC" in sql for sql, _ in err_client.calls)
+
+        # Timeout probe error propagates cleanly (wrapped by query_clickhouse_aggregate as ValueError).
+        timeout_client = _ProbeErrorClient(db2, ClickHouseError("timed out", query_id="q-probe-to", ch_code=159))
+        with pytest.raises(ValueError, match="timed out"):
+            aq.query_clickhouse_aggregate(
+                timeout_client,
+                aq.AggregateRequest(service_id=_SVC, domain="request", start=start, end=end, dimension="client_ip"),
+                watermark=_wm(),
+                limit=2,
+            )

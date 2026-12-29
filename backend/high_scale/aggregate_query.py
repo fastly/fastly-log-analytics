@@ -608,6 +608,51 @@ def _query_fact_aggregates(
     return totals, rows
 
 
+def _intersect_spans_with_hours(
+    spans: tuple[tuple[int, int], ...],
+    hours: set[int],
+) -> tuple[tuple[int, int], ...]:
+    if not spans or not hours:
+        return ()
+    sorted_spans = sorted(spans)
+    out: list[tuple[int, int]] = []
+    for h_ts in sorted(hours):
+        h_end = h_ts + 3600
+        for s_lo, s_hi in sorted_spans:
+            lo = max(s_lo, h_ts)
+            hi = min(s_hi, h_end)
+            if lo < hi:
+                if out and out[-1][1] >= lo:
+                    out[-1] = (out[-1][0], max(out[-1][1], hi))
+                else:
+                    out.append((lo, hi))
+    return tuple(out)
+
+
+def _subtract_spans(
+    spans: tuple[tuple[int, int], ...],
+    subtract: tuple[tuple[int, int], ...],
+) -> tuple[tuple[int, int], ...]:
+    if not subtract:
+        return spans
+    out: list[tuple[int, int]] = []
+    for s_lo, s_hi in sorted(spans):
+        cur = s_lo
+        for k_lo, k_hi in subtract:
+            if k_hi <= cur:
+                continue
+            if k_lo >= s_hi:
+                break
+            if cur < k_lo:
+                out.append((cur, k_lo))
+            cur = max(cur, k_hi)
+            if cur >= s_hi:
+                break
+        if cur < s_hi:
+            out.append((cur, s_hi))
+    return tuple(out)
+
+
 def _query_client_ip_pigeonhole(
     client: AggregateQueryClient,
     *,
@@ -628,15 +673,61 @@ def _query_client_ip_pigeonhole(
     if not plan.clean_pairs:
         return None
     dirty_hours = sum((end_ts - start_ts + 3599) // 3600 for start_ts, end_ts in plan.dirty_spans)
+    effective_dirty_spans = plan.dirty_spans
+    excluded_dirty_spans: tuple[tuple[int, int], ...] = ()
+    effective_tot_union = tot_union
     if dirty_hours > _CLIENT_IP_PIGEONHOLE_MAX_DIRTY_HOURS:
-        return None
+        plan_dirty_sql = pk_range_or_expr(plan.dirty_spans, column="bucket_start")
+        probe_sql = (
+            "SELECT toUInt64(toUnixTimestamp(h)) AS hour_ts FROM ("
+            f"SELECT DISTINCT toStartOfHour(bucket_start) AS h FROM {table} "
+            f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} "
+            f"AND {plan_dirty_sql} AND {fence} "
+            f"LIMIT {_CLIENT_IP_PIGEONHOLE_MAX_DIRTY_HOURS + 1}"
+            ")"
+        )
+        try:
+            probe_rows = list(client.execute(probe_sql, h_params))
+        except ClickHouseError as exc:
+            if _is_clickhouse_timeout(exc):
+                raise
+            return None
+        if len(probe_rows) > _CLIENT_IP_PIGEONHOLE_MAX_DIRTY_HOURS:
+            return None
+        populated_hours: set[int] = set()
+        for row in probe_rows:
+            raw_h = row.get("hour_ts") if isinstance(row, Mapping) else None
+            if raw_h is None or isinstance(raw_h, bool):
+                return None
+            try:
+                h_ts = int(raw_h)
+            except (TypeError, ValueError):
+                return None
+            if h_ts < 0 or h_ts % 3600 != 0 or not _intersect_spans_with_hours(plan.dirty_spans, {h_ts}):
+                return None
+            populated_hours.add(h_ts)
+        effective_dirty_spans = _intersect_spans_with_hours(plan.dirty_spans, populated_hours)
+        excluded_dirty_spans = _subtract_spans(plan.dirty_spans, effective_dirty_spans)
+        effective_plan = _HourlyRollupPlan(clean_pairs=plan.clean_pairs, dirty_spans=effective_dirty_spans)
+        effective_tot_union = _hourly_rollup_v2_sql(
+            select=f"sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+            where="dimension={dimension:String}",
+            plan=effective_plan,
+            clean_pairs_sql=_CLEAN_PAIRS_REF if effective_plan.clean_pairs else None,
+        )
+        if edge_clause is not None:
+            effective_tot_union += (
+                f" UNION ALL SELECT sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt FROM {table} "
+                f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} "
+                f"AND {edge_clause} AND {fence}"
+            )
 
     n_clean = len(plan.clean_pairs)
     seed = float(_CLIENT_IP_PIGEONHOLE_SEED)
     dirty_seed = float(_CLIENT_IP_PIGEONHOLE_DIRTY_SEED)
     dirty_time_parts: list[str] = []
-    if plan.dirty_spans:
-        dirty_time_parts.append(pk_range_or_expr(plan.dirty_spans, column="bucket_start"))
+    if effective_dirty_spans:
+        dirty_time_parts.append(pk_range_or_expr(effective_dirty_spans, column="bucket_start"))
     if edge_clause is not None:
         dirty_time_parts.append(edge_clause)
     has_dirty = bool(dirty_time_parts)
@@ -645,10 +736,12 @@ def _query_client_ip_pigeonhole(
         if len(dirty_time_parts) > 1
         else (dirty_time_parts[0] if dirty_time_parts else "")
     )
+    has_excluded = bool(excluded_dirty_spans)
+    excluded_dirty_sql = pk_range_or_expr(excluded_dirty_spans, column="bucket_start") if has_excluded else ""
 
     direct_pred = _pinned_clean_pairs_predicate_sql(plan.clean_pairs)
     pairs_pred = direct_pred if direct_pred is not None else f"(bucket_start, generation) IN ({_CLEAN_PAIRS_REF})"
-    tot_sql = f"{cte_prefix}SELECT sum(agg_cnt) AS total_count FROM ({tot_union})"
+    tot_sql = f"{cte_prefix}SELECT sum(agg_cnt) AS total_count FROM ({effective_tot_union})"
     pass1_clean_sql = (
         f"{cte_prefix}SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS observed_w, count() AS seen_clean_rows "
         "FROM request_aggregates_1h_v2 "
@@ -665,9 +758,16 @@ def _query_client_ip_pigeonhole(
         "GROUP BY value HAVING dirty_w >= {ph_dirty_seed:Float64}"
     )
     pass1_dirty_params = {**h_params, "ph_dirty_seed": dirty_seed}
+    # Re-check excluded dirty spans in parallel with Pass 1 so a late batch published after the probe fails closed.
+    excluded_sql = (
+        f"SELECT 1 AS has_row FROM {table} "
+        f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} "
+        f"AND {excluded_dirty_sql} AND {fence} "
+        "LIMIT 1"
+    )
 
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3 if has_dirty else 2) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2 + int(has_dirty) + int(has_excluded)) as pool:
             tot_fut = pool.submit(contextvars.copy_context().run, client.execute, tot_sql, h_params)
             clean_fut = pool.submit(contextvars.copy_context().run, client.execute, pass1_clean_sql, pass1_clean_params)
             dirty_fut = (
@@ -675,12 +775,20 @@ def _query_client_ip_pigeonhole(
                 if has_dirty
                 else None
             )
+            excluded_fut = (
+                pool.submit(contextvars.copy_context().run, client.execute, excluded_sql, h_params)
+                if has_excluded
+                else None
+            )
             totals = list(tot_fut.result())
             pass1_clean_rows = list(clean_fut.result())
             pass1_dirty_rows = list(dirty_fut.result()) if dirty_fut is not None else []
+            excluded_rows = list(excluded_fut.result()) if excluded_fut is not None else []
     except ClickHouseError as exc:
         if _is_clickhouse_timeout(exc):
             raise
+        return None
+    if excluded_rows:
         return None
 
     pass1_by_val: dict[str, tuple[float, int]] = {}
