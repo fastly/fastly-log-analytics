@@ -1824,8 +1824,8 @@ describe("adapter.ts domain route dispatching", () => {
         ["2026-11-05T23:15:00.000Z", "2026-11-06T00:00:00Z"],
         ["2026-11-05T22:20:00.000Z", "2026-11-06T00:00:00.001Z"],
       ]);
-      expect(loads[0].columns).toEqual(SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url"));
-      expect(loads[1].columns).toEqual(expect.arrayContaining(["ip", "ja4", "ua", "url"]));
+      expect(loads[0].columns).toEqual(SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url" && column !== "tcp_rtt"));
+      expect(loads[1].columns).toEqual(expect.arrayContaining(["ip", "ja4", "ua", "url", "tcp_rtt"]));
       expect(loads[1].columns).not.toContain("resp_bytes");
       expect(loads.map((load) => load.release.mock.calls.length)).toEqual([1, 1]);
     });
@@ -4276,7 +4276,7 @@ describe("adapter.ts domain route dispatching", () => {
     expect(await options("/api/performance", {})).toEqual({ columns: [...PERFORMANCE_SCAN_COLUMNS] });
     expect(await options("/api/performance/aggregates", { filters: [filters] })).toBeUndefined();
     const range = { start_time: "2026-11-05T00:00:00Z", end_time: "2026-11-06T00:00:00Z" };
-    const listed = SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url");
+    const listed = SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url" && column !== "tcp_rtt");
     expect(await options("/api/sessions", range))
       .toEqual({ columns: listed });
     expect(await options("/api/sessions", { ...range, filters: { host: ["example.com"] } }))
@@ -4285,7 +4285,9 @@ describe("adapter.ts domain route dispatching", () => {
         filters: [{ field: "host", mode: "include", values: ["example.com"] }],
       });
     expect(await options("/api/sessions", { ...range, sort_by: "unique_urls" }))
-      .toEqual({ columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua") });
+      .toEqual({ columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "tcp_rtt") });
+    expect(await options("/api/sessions", { ...range, sort_by: "median_rtt_ms" }))
+      .toEqual({ columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url") });
     expect(await options("/api/sessions", { ...range, filters: [filters] })).toBeUndefined();
   });
 
