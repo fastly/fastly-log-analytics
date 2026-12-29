@@ -766,7 +766,9 @@ def test_origin_perf_split_and_stale_browser_window_prefilter_chdb_parity(
         table=table,
         use_cf=use_v2,
     )
-    assert "_chrome_ver IN (SELECT extract(" in stale_sql
+    assert "by_ua AS (" not in stale_sql
+    assert "_chrome_ver IN (SELECT extract(" not in stale_sql
+    assert "GROUP BY cv HAVING" in stale_sql
     assert ">= 500)" in stale_sql
 
     with chdb_session.Session(path=str(tmp_path / f"r25_orig_stale_{int(use_v2)}_{analyzer}")) as db:

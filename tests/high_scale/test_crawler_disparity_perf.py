@@ -393,7 +393,8 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "LEFT JOIN" not in sql_full
     assert sql_full.count("FROM request_facts_v2 ") == 1
     assert "GROUP BY ref_stem, is_w" in sql_full
-    assert "uniqCombinedState(replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in sql_full
+    assert "uniqCombinedState(assumeNotNull(client_ip)) AS ip_state" in sql_full
+    assert "replaceRegexpOne" not in sql_full
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_full
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_full
     assert "multiSearchAny(ref_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full

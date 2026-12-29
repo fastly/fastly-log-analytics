@@ -948,39 +948,121 @@ def test_crawler_stale_and_shield_sql_optimizations() -> None:
         window_end=end,
     )
     assert "edge_logs AS (" not in shield_sql
-    assert "FROM base e LEFT JOIN shield_logs s ON s.prid = e.rid" in shield_sql
-    assert "shield_logs AS (SELECT" in shield_sql
-    assert "FROM request_facts PREWHERE " in shield_sql.split("shield_logs AS (", 1)[1]
+    assert "shield_logs AS (" not in shield_sql
+    assert "LEFT JOIN shield_logs" not in shield_sql
+    assert "GROUP BY req_id HAVING notEmpty(edges)" in shield_sql
     assert "quantileIf(0.50)" in shield_sql
     assert "quantileTDigestIf" not in shield_sql
-    assert "e._sample_weight AS _sample_weight" in shield_sql
+    assert shield_sql.count("FROM request_facts") == 2
 
 
-def test_shield_path_degradation_chdb_parity() -> None:
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+def test_shield_path_degradation_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    use_v2: bool,
+    analyzer: int,
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
     from backend.high_scale.insights import sql_queries
-    from tests.high_scale.test_schema import _CH_SKIP, NOW, SERVICE, _Fixture, _make_client
 
-    if _CH_SKIP.args[0]:
-        pytest.skip(_CH_SKIP.kwargs.get("reason", "chdb not installed"))
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    svc = "svc-spd"
+    bid = "11111111-1111-1111-1111-111111111111"
+    w_end = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    w_start = w_end - timedelta(hours=1)
+    b_start = w_end - timedelta(hours=12)
 
-    fx = _Fixture()
-    w_end = NOW
-    w_start = NOW - timedelta(hours=1)
-    b_start = NOW - timedelta(hours=12)
-    rows: list[dict[str, Any]] = []
+    def _row(
+        ts: datetime,
+        pop: str,
+        edge: str,
+        rid: str,
+        prid: str,
+        ottfb: int,
+    ) -> str:
+        ts_s = ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        if use_v2:
+            edge_v = "1" if edge == "1" else "0"
+            return f"('{svc}', '{ts_s}', '{bid}', 'visible', '{pop}', {edge_v}, '{rid}', '{prid}', {ottfb}, 1.0, map())"
+        return (
+            f"('{svc}', '{ts_s}', '{bid}', 'visible', "
+            f"map('pop', '{pop}', 'edge', '{edge}', 'rid', '{rid}', 'prid', '{prid}', 'ottfb', '{ottfb}'))"
+        )
+
+    vals: list[str] = []
+    # Matched 1:1 edge+shield (b_p50=10ms, w_p50=250ms)
     for i in range(10):
-        rid = f"b-rid-{i}"
         ts = b_start + timedelta(minutes=20 + i)
-        rows.append(fx.request(ts, "/item", pop="LAX", edge="1", rid=rid, prid="", ottfb=30000))
-        rows.append(fx.request(ts, "/item", pop="SJC", edge="0", rid=f"s-b-{i}", prid=rid, ottfb=20000))
+        vals.append(_row(ts, "LAX", "1", f"b-rid-{i}", "", 30000))
+        vals.append(_row(ts, "SJC", "0", f"s-b-{i}", f"b-rid-{i}", 20000))
     for i in range(8):
-        rid = f"w-rid-{i}"
         ts = w_start + timedelta(minutes=5 + i)
-        rows.append(fx.request(ts, "/item", pop="LAX", edge="1", rid=rid, prid="", ottfb=270000))
-        rows.append(fx.request(ts, "/item", pop="SJC", edge="0", rid=f"s-w-{i}", prid=rid, ottfb=20000))
-    fx.insert("request_facts", "request", rows)
-    client = _make_client(fx.seed)
-    try:
+        vals.append(_row(ts, "LAX", "1", f"w-rid-{i}", "", 270000))
+        vals.append(_row(ts, "SJC", "0", f"s-w-{i}", f"w-rid-{i}", 20000))
+    # Unmatched edge -> 'Direct to Origin' (b_p50=10ms, w_p50=100ms)
+    for i in range(6):
+        vals.append(_row(b_start + timedelta(minutes=5 + i), "EWR", "1", f"ub-{i}", "", 10000))
+        vals.append(_row(w_start + timedelta(minutes=5 + i), "EWR", "1", f"uw-{i}", "", 100000))
+    # Duplicate prid (1 edge x 2 shields) + duplicate rid (2 edges x 2 shields = 4 pairs)
+    for i in range(3):
+        vals.append(_row(b_start + timedelta(minutes=40 + i), "SEA", "1", f"db-{i}", "", 50000))
+        vals.append(_row(b_start + timedelta(minutes=40 + i), "SEA", "1", f"db-{i}", "", 50000))
+        vals.append(_row(b_start + timedelta(minutes=40 + i), "DFW", "0", f"dsb1-{i}", f"db-{i}", 40000))
+        vals.append(_row(b_start + timedelta(minutes=40 + i), "DFW", "0", f"dsb2-{i}", f"db-{i}", 40000))
+    for i in range(2):
+        vals.append(_row(w_start + timedelta(minutes=20 + i), "SEA", "1", f"dw-{i}", "", 200000))
+        vals.append(_row(w_start + timedelta(minutes=20 + i), "SEA", "1", f"dw-{i}", "", 200000))
+        vals.append(_row(w_start + timedelta(minutes=20 + i), "DFW", "0", f"dsw1-{i}", f"dw-{i}", 50000))
+        vals.append(_row(w_start + timedelta(minutes=20 + i), "DFW", "0", f"dsw2-{i}", f"dw-{i}", 50000))
+    # Shield row with empty pop MUST stay '' (not 'Direct to Origin')
+    for i in range(5):
+        vals.append(_row(b_start + timedelta(minutes=50 + i), "AMS", "1", f"eb-{i}", "", 30000))
+        vals.append(_row(b_start + timedelta(minutes=50 + i), "", "0", f"esb-{i}", f"eb-{i}", 20000))
+        vals.append(_row(w_start + timedelta(minutes=30 + i), "AMS", "1", f"ew-{i}", "", 120000))
+        vals.append(_row(w_start + timedelta(minutes=30 + i), "", "0", f"esw-{i}", f"ew-{i}", 20000))
+    # Unmatched shield row + edge with empty rid (non-empty prid) + shield with empty prid (non-empty rid) MUST drop
+    for i in range(6):
+        vals.append(_row(w_start + timedelta(minutes=40 + i), "ORD", "0", f"us-{i}", f"no-edge-{i}", 1000))
+        vals.append(_row(w_start + timedelta(minutes=40 + i), "BOS", "1", "", f"bad-prid-{i}", 900000))
+        vals.append(_row(w_start + timedelta(minutes=40 + i), "BOS", "0", f"bad-rid-{i}", "", 1000))
+
+    with chdb_session.Session(path=str(tmp_path / f"spd_{int(use_v2)}_{analyzer}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES ('{svc}', 'request', 1, '{bid}', 'visible', 1, '2026-12-29 10:00:00.000')"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), `_cf_pop` LowCardinality(String), "
+                "`_cf_edge` Nullable(UInt8), `_cf_rid` String, `_cf_prid` String, "
+                "`_cf_ottfb` Nullable(UInt64), `_cf_sample_prob` Nullable(Float64), custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+        params = {
+            "service_id": svc,
+            "baseline_start": b_start.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "window_start": w_start.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "window_end": w_end.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+        }
         sql = sql_queries._base_sql(
             DETECTIONS["shield_path_degradation"],
             "shield_path_degradation",
@@ -989,24 +1071,41 @@ def test_shield_path_degradation_chdb_parity() -> None:
             baseline_start=b_start,
             window_start=w_start,
             window_end=w_end,
+            table=table,
+            use_cf=use_v2,
+            params=params,
         )
-        res = client.execute(
-            sql,
-            {
-                "service_id": SERVICE,
-                "baseline_start": b_start.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                "window_start": w_start.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-                "window_end": w_end.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
-            },
-        )
-        assert len(res) == 1
-        assert res[0]["edge_pop"] == "LAX"
-        assert res[0]["shield_pop"] == "SJC"
-        assert float(res[0]["b_p50"]) == pytest.approx(10.0)
-        assert float(res[0]["w_p50"]) == pytest.approx(250.0)
-        assert float(res[0]["w_cnt"]) == 8.0
-    finally:
-        client.close()
+        import json as _json
+
+        bound = sql
+        for k, v in params.items():
+            bound = bound.replace(f"{{{k}:DateTime64(3)}}", f"toDateTime64('{v}', 3, 'UTC')")
+            bound = bound.replace(f"{{{k}:String}}", f"'{v}'")
+        db.query(f"SET enable_analyzer = {analyzer}")
+        raw = db.query(f"SELECT * FROM ({bound}) FORMAT JSONEachRow")
+        by_pair = {
+            (r["edge_pop"], r["shield_pop"]): r
+            for r in (_json.loads(line) for line in raw.data().splitlines() if line.strip())
+        }
+        assert set(by_pair) == {
+            ("LAX", "SJC"),
+            ("EWR", "Direct to Origin"),
+            ("SEA", "DFW"),
+            ("AMS", ""),
+        }
+        assert float(by_pair[("LAX", "SJC")]["b_p50"]) == pytest.approx(10.0)
+        assert float(by_pair[("LAX", "SJC")]["w_p50"]) == pytest.approx(250.0)
+        assert float(by_pair[("LAX", "SJC")]["w_cnt"]) == 8.0
+        assert float(by_pair[("EWR", "Direct to Origin")]["b_p50"]) == pytest.approx(10.0)
+        assert float(by_pair[("EWR", "Direct to Origin")]["w_p50"]) == pytest.approx(100.0)
+        assert float(by_pair[("EWR", "Direct to Origin")]["w_cnt"]) == 6.0
+        # 2 edges x 2 shields x 2 requests = 8 window pairs
+        assert float(by_pair[("SEA", "DFW")]["b_p50"]) == pytest.approx(10.0)
+        assert float(by_pair[("SEA", "DFW")]["w_p50"]) == pytest.approx(150.0)
+        assert float(by_pair[("SEA", "DFW")]["w_cnt"]) == 8.0
+        assert float(by_pair[("AMS", "")]["b_p50"]) == pytest.approx(10.0)
+        assert float(by_pair[("AMS", "")]["w_p50"]) == pytest.approx(100.0)
+        assert float(by_pair[("AMS", "")]["w_cnt"]) == 5.0
 
 
 def test_sec_combined_overview_avoids_outer_custom_fields_references(monkeypatch: pytest.MonkeyPatch) -> None:

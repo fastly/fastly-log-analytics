@@ -183,15 +183,16 @@ def test_shield_path_splits_batch_fence_and_uses_limit_1_probe(
     assert "__SHIELD_PREWHERE__" not in sql
     assert "__SHIELD_FENCE__" not in sql
 
-    base_part, rest = sql.split("shield_logs AS (", 1)
-    shield_part, _ = rest.split("joined AS (", 1)
+    base_part, rest = sql.split("grp AS (", 1)
+    grp_part, joined_part = rest.split("joined AS (", 1)
     base_pre, base_where = base_part.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    shield_pre, shield_where = shield_part.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
 
+    assert "shield_logs" not in sql
+    assert sql.count("FROM request_facts") == 2
     assert "batch_id" not in base_pre
     assert "batch_id" in base_where
-    assert "batch_id" not in shield_pre
-    assert "batch_id" in shield_where
+    assert "GROUP BY req_id HAVING notEmpty(edges)" in grp_part
+    assert "Direct to Origin" in joined_part
 
     probe_sql = base_where.split("(SELECT count() FROM (", 1)[1].split(")) > 0", 1)[0]
     probe_pre, probe_where = probe_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
@@ -217,9 +218,12 @@ def test_crawler_disparity_referrals_short_circuits_and_guards_domain(monkeypatc
         )
         assert sql.count(f"FROM {table} ") == 1
         assert "ref_vals" not in sql and "ua_vals" not in sql
-        assert f"multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher'])" not in sql
-        assert f"positionCaseInsensitive({ua_col}, '-user') > 0" in sql
-        assert f"positionCaseInsensitive({ua_col}, '-externalfetcher') > 0" in sql
+        assert f"multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher'])" in sql
+        assert f"positionCaseInsensitive({ua_col}, '-user')" not in sql
+        assert f"positionCaseInsensitive({ua_col}, '-externalfetcher')" not in sql
+        if use_v2:
+            assert "uniqCombinedState(assumeNotNull(client_ip))" in sql
+            assert "replaceRegexpOne" not in sql
         assert f"NOT multiSearchAnyCaseInsensitive({ua_col}," in sql
         assert f"{ref_col} AS _ref" in sql
         assert "(_ref != '' AND _ref != '-')" in sql

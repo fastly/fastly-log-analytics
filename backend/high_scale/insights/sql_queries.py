@@ -214,7 +214,7 @@ def _prewhere_for_table(insight_id: str, prewhere: str, table: str) -> str:
     if insight_id == "network_asn_health":
         return "isNotNull(`_cf_asn`)"
     if insight_id == "shield_path_degradation":
-        return "isNotNull(`_cf_ottfb`) AND `_cf_edge` = 1 AND custom_fields['rid'] != ''"
+        return "isNotNull(`_cf_ottfb`) AND `_cf_edge` IN (0, 1)"
     if insight_id == "repeated_patterns":
         return "isNotNull(client_ip)"
     if insight_id == "impossible_distance":
@@ -248,18 +248,7 @@ def _detection_sql_for_table(insight_id: str, body_sql: str, table: str) -> str:
         return body_sql
     if insight_id == "ddos_detection_events":
         return body_sql.replace("ddos_detected IN ('1', 'true', 'True', 'TRUE')", "ddos_detected = 1")
-    if insight_id != "shield_path_degradation":
-        return body_sql
-    return body_sql.replace(
-        "SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
-        "toFloat64OrNull(custom_fields['ottfb']) AS ottfb FROM request_facts PREWHERE __SHIELD_PREWHERE__ "
-        "AND custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE') AND custom_fields['prid'] != '' "
-        "AND custom_fields['ottfb'] != '' WHERE __SHIELD_FENCE__toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL",
-        "SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
-        "toFloat64(`_cf_ottfb`) AS ottfb FROM request_facts_v2 PREWHERE __SHIELD_PREWHERE__ "
-        "AND `_cf_edge` = 0 AND custom_fields['prid'] != '' "
-        "AND isNotNull(`_cf_ottfb`) WHERE __SHIELD_FENCE__isNotNull(`_cf_ottfb`)",
-    )
+    return body_sql
 
 
 _HIT, _CACHEABLE = ch_ratio_predicates("hit_ratio", "cache")
@@ -1501,7 +1490,10 @@ DETECTIONS: dict[str, Detection] = {
     SELECT edge_pop, shield_pop, quantileIf(0.50)(transit_ms, is_w) AS w_p50, quantileIf(0.50)(transit_ms, is_b) AS b_p50, countIf(is_w)__W_SCALE__ AS w_cnt
     FROM joined GROUP BY edge_pop, shield_pop HAVING w_cnt >= 5 AND w_p50 > b_p50 * 1.5 ORDER BY (w_p50 / nullIf(b_p50, 0)) DESC LIMIT 20 """,
         row_filter=f"custom_fields['ottfb'] != '' AND ottfb IS NOT NULL AND (rid != '' OR prid != '') AND {_SHIELD_IN_WINDOW}",
-        prewhere="custom_fields['ottfb'] != '' AND custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') AND custom_fields['rid'] != ''",
+        prewhere=(
+            "custom_fields['ottfb'] != '' AND "
+            "custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE', '0', 'false', 'False', 'FALSE')"
+        ),
         baseline_sampled=True,
         window_sampled=True,
     ),
@@ -2014,7 +2006,6 @@ def _base_sql(
             in (
                 "crawler_disparity",
                 "stale_browser_version",
-                "shield_path_degradation",
                 "orphaned_deep_crawl",
                 "request_size_anomaly",
                 "connection_abuse",
@@ -2029,15 +2020,8 @@ def _base_sql(
                 if insight_id in ("request_size_anomaly", "orphaned_deep_crawl")
                 else f"{cand_prewhere} AND ({prewhere_sql})"
             )
-            base_scope = scope
-            if insight_id == "shield_path_degradation":
-                base_scope, base_fence = split_visible_fact_clauses("request", table=target)
-                if base_fence:
-                    where_filter = (
-                        f" WHERE {base_fence} AND ({row_filter_sql})" if row_filter_sql else f" WHERE {base_fence}"
-                    )
             from_clause = (
-                f"FROM {target} PREWHERE {base_scope} AND event_timestamp >= {lower} "
+                f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
                 f"{pre_order}{where_filter}"
             )
@@ -2084,14 +2068,6 @@ def _base_sql(
         )
     body_sql = weight_clickhouse_counts(det_sql) if weight_counts else det_sql
     body_sql = body_sql.replace("__CAND_FILTER__", cand_filter_fallback)
-    if "__SHIELD_PREWHERE__" in body_sql:
-        shield_pk_scope, shield_batch_fence = split_visible_fact_clauses("request", table=target)
-        shield_prewhere = (
-            f"{shield_pk_scope} AND event_timestamp >= {lower} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
-        )
-        shield_fence = f"{shield_batch_fence} AND " if shield_batch_fence else ""
-        body_sql = body_sql.replace("__SHIELD_PREWHERE__", shield_prewhere).replace("__SHIELD_FENCE__", shield_fence)
     sample_weight_sql = "1.0" if constant_sample_weight else sample_weight_inline
     extra_base_cols = (
         (f", {sample_weight_sql} AS _sample_weight" if weight_counts else "")
@@ -2102,9 +2078,66 @@ def _base_sql(
             "event_timestamp >= {window_start:DateTime64(3)} AS is_w"
         )
     )
+    if insight_id == "shield_path_degradation":
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+        weighted = weight_counts and not constant_sample_weight
+        if is_v2:
+            edge_pre = "isNotNull(`_cf_ottfb`) AND `_cf_edge` IN (0, 1)"
+            ottfb_expr = "toFloat64(`_cf_ottfb`)"
+            is_edge_expr = "ifNull(`_cf_edge` = 1, 0)"
+            is_shield_expr = "ifNull(`_cf_edge` = 0, 0)"
+            ottfb_ok = ""
+        else:
+            edge_pre = (
+                "custom_fields['ottfb'] != '' AND "
+                "custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE', '0', 'false', 'False', 'FALSE')"
+            )
+            ottfb_expr = "toFloat64OrNull(custom_fields['ottfb'])"
+            is_edge_expr = "custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')"
+            is_shield_expr = "custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE')"
+            ottfb_ok = "ottfb IS NOT NULL"
+        probe_sql = _shield_in_window_sql(target)
+        where_parts = [
+            p
+            for p in (batch_fence, ottfb_ok, "((is_edge AND rid != '') OR (is_shield AND prid != ''))", probe_sql)
+            if p
+        ]
+        if weighted:
+            edge_tuple = "(toLowCardinality(pop), assumeNotNull(ottfb), is_w, _sample_weight)"
+            sw_select = f", {sample_weight_inline} AS _sample_weight"
+            e_sw_proj = ", e.4 AS _sample_weight"
+            w_cnt_expr = f"sumIf(_sample_weight, is_w){w_scale}"
+        else:
+            edge_tuple = "(toLowCardinality(pop), assumeNotNull(ottfb), is_w)"
+            sw_select = ""
+            e_sw_proj = ""
+            w_cnt_expr = f"countIf(is_w){w_scale}"
+        sql = (
+            "/* insight:shield_path_degradation */ WITH base AS ("
+            f"SELECT custom_fields['rid'] AS rid, custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
+            f"{ottfb_expr} AS ottfb, {is_edge_expr} AS is_edge, {is_shield_expr} AS is_shield"
+            f"{sw_select}, event_timestamp >= {{window_start:DateTime64(3)}} AS is_w "
+            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND ({edge_pre}) "
+            f"WHERE {' AND '.join(where_parts)}), "
+            "grp AS ("
+            "SELECT if(is_edge, rid, prid) AS req_id, "
+            f"groupArrayIf({edge_tuple}, is_edge) AS edges, "
+            "groupArrayIf((toLowCardinality(pop), assumeNotNull(ottfb), toUInt8(1)), is_shield) AS shields "
+            "FROM base GROUP BY req_id HAVING notEmpty(edges)), "
+            "joined AS ("
+            "SELECT e.1 AS edge_pop, if(s.3 = 0, 'Direct to Origin', s.1) AS shield_pop, "
+            f"(e.2 - if(s.3 = 0, 0.0, s.2)) / 1000.0 AS transit_ms{e_sw_proj}, e.3 AS is_w "
+            "FROM grp ARRAY JOIN edges AS e "
+            "ARRAY JOIN if(empty(shields), [(CAST('', 'LowCardinality(String)'), CAST(0.0, 'Float64'), toUInt8(0))], shields) AS s) "
+            "SELECT edge_pop, shield_pop, quantileIf(0.50)(transit_ms, is_w) AS w_p50, "
+            f"quantileIf(0.50)(transit_ms, NOT is_w) AS b_p50, {w_cnt_expr} AS w_cnt "
+            "FROM joined GROUP BY edge_pop, shield_pop "
+            "HAVING w_cnt >= 5 AND w_p50 > b_p50 * 1.5 ORDER BY (w_p50 / nullIf(b_p50, 0)) DESC LIMIT 20"
+        )
+        return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
     if insight_id == "stale_browser_version":
         pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
-        ua_col = _column_expr("ua", target)
         ip_col = _column_expr("ip", target)
         weighted = weight_counts and not constant_sample_weight
         sw_expr = sample_weight_inline
@@ -2119,39 +2152,21 @@ def _base_sql(
             if separate_guard
             else ""
         )
-        guard_sum = "sum(w_guard_reqs)" if separate_guard else "w_reqs"
+        guard_having = "w_guard_reqs" if separate_guard else "w_reqs"
         b_reqs_expr = (
             f"sumIf({sw_expr}, event_timestamp < {{window_start:DateTime64(3)}}){b_scale}"
             if weighted
             else f"countIf(event_timestamp < {{window_start:DateTime64(3)}}){b_scale}"
         )
         fence_where = f" WHERE {batch_fence}" if batch_fence else ""
-        win_cv_guard = f"count(){w_scale}" if constant_sample_weight else f"sum({sw_expr}){w_scale}"
-        win_cv_in = (
-            f"SELECT extract({ua_col}, 'Chrome/([0-9]+)\\.') FROM {target} "
-            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} AND ({prewhere_sql})"
-            f"{fence_where} GROUP BY 1 HAVING {win_cv_guard} >= 500"
-        )
-        by_ua_where = (
-            f" WHERE {batch_fence} AND _chrome_ver IN ({win_cv_in})"
-            if batch_fence
-            else f" WHERE _chrome_ver IN ({win_cv_in})"
-        )
         sql = (
-            "/* insight:stale_browser_version */ WITH by_ua AS ("
-            f"SELECT {ua_col} AS ua, {w_reqs_expr} AS w_reqs, {guard_select}"
-            f"uniqCombinedStateIf({ip_col}, event_timestamp >= {{window_start:DateTime64(3)}}) AS w_ip_state, "
+            "/* insight:stale_browser_version */ WITH by_cv AS ("
+            f"SELECT _chrome_ver AS cv, {w_reqs_expr} AS w_reqs, {guard_select}"
+            f"uniqCombinedIf({ip_col}, event_timestamp >= {{window_start:DateTime64(3)}}) AS w_ips, "
             f"{b_reqs_expr} AS b_reqs "
             f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND ({prewhere_sql})"
-            f"{by_ua_where} GROUP BY ua), "
-            "by_cv AS ("
-            r"SELECT extract(ua, 'Chrome/([0-9]+)\.') AS cv, "
-            "sum(w_reqs) AS w_reqs, uniqCombinedMerge(w_ip_state) AS w_ips, sum(b_reqs) AS b_reqs "
-            "FROM by_ua WHERE positionCaseInsensitive(ua, 'chrome') > 0 "
-            "AND NOT multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider']) "
-            f"GROUP BY cv HAVING cv != '' AND toInt32OrZero(cv) < 131 AND {guard_sum} >= 500) "
+            f"{fence_where} GROUP BY cv HAVING {guard_having} >= 500) "
             "SELECT concat('Chrome ', cv) AS label, w_reqs, w_ips, "
             "w_reqs * 1.0 / greatest(b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64}, 1.0) AS surge_ratio "
             "FROM by_cv WHERE w_reqs > b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2.5 "
@@ -2499,7 +2514,7 @@ def crawler_disparity_referrals_sql(
     target = request_facts_read_table() if table is None else table
     ua_col = _column_expr("ua", target)
     ref_col = _column_expr("referer", target)
-    ip_col = _column_expr("ip", target)
+    ip_col = "assumeNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else _column_expr("ip", target)
     ip_non_empty = "isNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else "client_ip != ''"
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     _, _, w_only_sample, time_sample = _crawler_sample_params(
@@ -2604,7 +2619,7 @@ def crawler_disparity_referrals_sql(
         "if(_ref != '' AND _ref != '-', substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1), '')) AS ref_stem "
         "FROM ("
         f"SELECT {ref_col} AS _ref, client_ip, {inner_is_w_b}"
-        f"if(positionCaseInsensitive({ua_col}, '-user') > 0 OR positionCaseInsensitive({ua_col}, '-externalfetcher') > 0, "
+        f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
         f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS _ua_stem "
         f"FROM {target} PREWHERE {pk_scope} "
         f"{time_bounds}AND {ua_col} != '' "

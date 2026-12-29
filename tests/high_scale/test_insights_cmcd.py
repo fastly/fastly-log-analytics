@@ -264,7 +264,7 @@ def test_direct_fact_count_guards_weight_sample_probability_near_threshold(
     if insight_id == "stale_browser_version":
         assert f"countIf(event_timestamp >= {{window_start:DateTime64(3)}}) * {stride} AS w_reqs" in sql
         assert f"sumIf({weight}, event_timestamp >= {{window_start:DateTime64(3)}}) * {stride} AS w_guard_reqs" in sql
-        assert f"sum(w_guard_reqs) >= {threshold}" in sql
+        assert f"HAVING w_guard_reqs >= {threshold}" in sql
         assert "sumIf(_sample_weight," not in sql
     else:
         assert "GROUP BY custom_fields['pop']" not in sql
