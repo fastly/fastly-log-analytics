@@ -351,6 +351,7 @@ def _fetch_session_rollup_coverage(
     int_end: datetime,
     *,
     include_settled: bool,
+    return_weight_mode: bool = False,
 ) -> Any:
     vis_key = (
         service.service_id,
@@ -369,13 +370,13 @@ def _fetch_session_rollup_coverage(
         if cached_cov is _COV_MISS:
             return None
         if cached_cov is not None:
-            return cached_cov
+            return cached_cov if return_weight_mode else cached_cov[0]
     elif cached_vis is True:
         cached_cov = _session_rollup_coverage_cache.get(cov_key)
         if cached_cov is _COV_MISS:
             return None
         if cached_cov is not None:
-            return cached_cov
+            return cached_cov if return_weight_mode else cached_cov[0]
 
     def _fetch() -> Any:
         inner_vis = _session_rollup_visibility_cache.get(vis_key)
@@ -416,8 +417,12 @@ def _fetch_session_rollup_coverage(
             f"countIf({gap_cond}) AS gap_count",
             f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
             f"toUInt32(toUnixTimestamp(gap_bucket)), {gap_cond})) AS gap_buckets",
+            "sum(m_w_rows) AS s_w_rows",
+            "sum(m_u_rows) AS s_u_rows",
         ]
         sess_branches: list[str] = []
+        mid_weight = ",\n                sum(w_rows) AS m_w_rows,\n                sum(u_rows) AS m_u_rows"
+        zero_weight = ",\n                    toUInt64(0) AS w_rows,\n                    toUInt64(0) AS u_rows"
         if include_visibility:
             select_cols.append("sum(m_unfenced) AS s_unfenced")
             mid_unfenced = ",\n                sum(unfenced_rows) AS m_unfenced"
@@ -433,7 +438,7 @@ def _fetch_session_rollup_coverage(
                 "                    toUInt8(1) AS has_sess,\n"
                 "                    toUInt8(0) AS has_agg,\n"
                 "                    t.2 AS sess_reqs,\n"
-                f"                    toUInt64(0) AS agg_reqs{zero_unfenced}\n"
+                f"                    toUInt64(0) AS agg_reqs{zero_weight}{zero_unfenced}\n"
                 f"                FROM (SELECT arrayJoin([{pairs_lit}]) AS t)"
             )
         if has_live:
@@ -442,6 +447,8 @@ def _fetch_session_rollup_coverage(
                 if settled_pairs
                 else "AND gap_bucket >= {sgb_start:DateTime64(3)}\n                  AND gap_bucket < {sgb_end:DateTime64(3)}"
             )
+            w_cond = "(w_b_reqs > 0 OR w_b_reqs < 0 OR NOT isFinite(w_b_reqs))"
+            u_cond = "((w_b_reqs = 0 AND b_reqs > 0) OR w_b_reqs < 0 OR NOT isFinite(w_b_reqs))"
             if include_visibility:
                 sess_vis_pred = f"publication_state='visible' AND {sess_fence}"
                 sess_branches.append(f"""SELECT
@@ -450,6 +457,8 @@ def _fetch_session_rollup_coverage(
                     toUInt8(0) AS has_agg,
                     toUInt64(sumIf(b_reqs, {sess_vis_pred})) AS sess_reqs,
                     toUInt64(0) AS agg_reqs,
+                    toUInt64(countIf({w_cond} AND {sess_vis_pred})) AS w_rows,
+                    toUInt64(countIf({u_cond} AND {sess_vis_pred})) AS u_rows,
                     toUInt64(countIf(NOT ({sess_vis_pred}))) AS unfenced_rows
                 FROM {SESSION_GAP_BUCKETS_TABLE}
                 WHERE service_id={{service_id:String}}
@@ -461,7 +470,9 @@ def _fetch_session_rollup_coverage(
                     toUInt8(1) AS has_sess,
                     toUInt8(0) AS has_agg,
                     toUInt64(sum(b_reqs)) AS sess_reqs,
-                    toUInt64(0) AS agg_reqs
+                    toUInt64(0) AS agg_reqs,
+                    toUInt64(countIf({w_cond})) AS w_rows,
+                    toUInt64(countIf({u_cond})) AS u_rows
                 FROM {SESSION_GAP_BUCKETS_TABLE}
                 WHERE service_id={{service_id:String}}
                   AND publication_state='visible'
@@ -473,7 +484,7 @@ def _fetch_session_rollup_coverage(
                     toUInt8(0) AS has_sess,
                     toUInt8(1) AS has_agg,
                     toUInt64(0) AS sess_reqs,
-                    toUInt64(sum(request_count)) AS agg_reqs{zero_unfenced}
+                    toUInt64(sum(request_count)) AS agg_reqs{zero_weight}{zero_unfenced}
                 FROM {agg_table}
                 WHERE service_id={{service_id:String}}
                   AND {agg_fence}
@@ -491,7 +502,7 @@ def _fetch_session_rollup_coverage(
                 max(has_sess) AS has_sess,
                 max(has_agg) AS has_agg,
                 sum(sess_reqs) AS m_sess_reqs,
-                sum(agg_reqs) AS m_agg_reqs{mid_unfenced}
+                sum(agg_reqs) AS m_agg_reqs{mid_weight}{mid_unfenced}
             FROM (
                 {union_sql}
             )
@@ -573,17 +584,31 @@ def _fetch_session_rollup_coverage(
                 uncovered_buckets=uncovered_buckets,
                 short_buckets=short_buckets,
             )
+        if "s_w_rows" in cov and "s_u_rows" in cov:
+            has_w = int(cov.get("s_w_rows") or 0) > 0
+            has_u = int(cov.get("s_u_rows") or 0) > 0
+            if has_w and not has_u:
+                weight_mode = "weighted"
+            elif has_u and not has_w:
+                weight_mode = "unweighted"
+            else:
+                weight_mode = "mixed"
+        else:
+            weight_mode = "mixed"
         if include_settled:
             active_settled = tuple((b, m.generation) for b, m in nonzero_settled)
             value: Any = (gap_buckets, gap_spans, active_settled, unsettled_spans)
         else:
             value = (gap_buckets, gap_spans)
+        packed = (value, weight_mode)
         if s_unfenced == 0:
-            _session_rollup_coverage_cache[cov_key] = value
-        return value
+            _session_rollup_coverage_cache[cov_key] = packed
+        return packed
 
     result, _ = coalesce(f"hs_sess_cov:{cov_key}", _fetch)
-    return result
+    if result is None:
+        return None
+    return result if return_weight_mode else result[0]
 
 
 def _session_rollup_coverage(
@@ -639,6 +664,7 @@ class _SessionPageSources:
     arms: tuple[_RawSessionArm, ...]
     rollup_filter_sql: str | None = None
     settled_rollup_filter_sql: str | None = None
+    live_weight_mode: str = "mixed"
 
     @property
     def has_rollup(self) -> bool:
@@ -658,8 +684,14 @@ def _session_rollup_sources(
     gap_spans: tuple[tuple[datetime, datetime], ...] = (),
     settled_pairs: tuple[tuple[int, int], ...] = (),
     unsettled_spans: tuple[tuple[int, int], ...] | None = None,
+    live_weight_mode: str = "mixed",
 ) -> tuple[_SessionPageSources, dict[str, Any]]:
     sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
+    eff_sess_fence = (
+        service.client.rewrite_publication_fence(sess_fence, {"service_id": service.service_id})
+        if is_real_ch and hasattr(service.client, "rewrite_publication_fence")
+        else sess_fence
+    )
     extra_params: dict[str, Any] = {"sgb_start": int_start, "sgb_end": int_end}
     gap_exclude_sql = _session_gap_exclude_sql(gap_buckets)
     excluded_ts = {int(dt.timestamp()) for dt in gap_buckets}
@@ -675,7 +707,7 @@ def _session_rollup_sources(
           AND gap_bucket >= {{sgb_start:DateTime64(3)}}
           AND gap_bucket < {{sgb_end:DateTime64(3)}}{gap_exclude_sql}
           AND publication_state='visible'
-        WHERE {sess_fence}"""
+        WHERE {eff_sess_fence}"""
     else:
         active_live_spans = _subtract_30m_buckets(unsettled_spans, gap_buckets)
         if not active_live_spans:
@@ -685,13 +717,13 @@ def _session_rollup_sources(
           AND gap_bucket >= {{sgb_start:DateTime64(3)}}
           AND gap_bucket < {{sgb_end:DateTime64(3)}}{gap_exclude_sql}
           AND publication_state='visible'
-        WHERE {sess_fence}"""
+        WHERE {eff_sess_fence}"""
         else:
             live_range_sql = pk_range_or_expr(list(active_live_spans), column="gap_bucket")
             rollup_filter_sql = f"""PREWHERE service_id={{service_id:String}}
           AND {live_range_sql}
           AND publication_state='visible'
-        WHERE {sess_fence}"""
+        WHERE {eff_sess_fence}"""
     arms: list[_RawSessionArm] = []
     raw_spans: list[tuple[datetime, datetime]] = []
     for span_start, span_end in sorted([*edges, *gap_spans]):
@@ -751,7 +783,12 @@ def _session_rollup_sources(
                     end_param=f"{prefix}_end",
                 )
             )
-    return _SessionPageSources(table, tuple(arms), rollup_filter_sql, settled_rollup_filter_sql), extra_params
+    return (
+        _SessionPageSources(
+            table, tuple(arms), rollup_filter_sql, settled_rollup_filter_sql, live_weight_mode=live_weight_mode
+        ),
+        extra_params,
+    )
 
 
 def _build_session_rollup_cte(sources: _SessionPageSources) -> str:
@@ -1243,8 +1280,60 @@ def _packed_sessions_ctes_sql(
     pair_key_cols: str,
     pair_partition_by: str,  # noqa: ARG001
     needs_fallback_expr: str,
+    two_bucket_split_ms: int | None = None,
 ) -> str:
     """Split per-bucket integer-keyed groups into sessions with a single GROUP BY per pair."""
+    if two_bucket_split_ms is not None:
+        return f"""
+    pair_2b AS (
+        SELECT
+            {pair_key_cols},
+            countIf(b_min_ms < {two_bucket_split_ms}) > 0 AS has_b0,
+            countIf(b_min_ms >= {two_bucket_split_ms}) > 0 AS has_b1,
+            minIf(b_min_ms, b_min_ms < {two_bucket_split_ms}) AS b0_min_ms,
+            maxIf(b_max_ms, b_min_ms < {two_bucket_split_ms}) AS b0_max_ms,
+            sumIf(b_reqs, b_min_ms < {two_bucket_split_ms}) AS b0_reqs,
+            minIf(b_min_ms, b_min_ms >= {two_bucket_split_ms}) AS b1_min_ms,
+            maxIf(b_max_ms, b_min_ms >= {two_bucket_split_ms}) AS b1_max_ms,
+            sumIf(b_reqs, b_min_ms >= {two_bucket_split_ms}) AS b1_reqs
+        FROM (
+            SELECT
+                {pair_key_select},
+                b_min_ms,
+                b_max_ms,
+                b_reqs
+            FROM gap_buckets
+        )
+        GROUP BY {pair_key_group}
+    ),
+    pair_2b_flags AS (
+        SELECT
+            *,
+            (has_b0 AND has_b1 AND toInt64(intDiv(b1_min_ms, 1000)) - toInt64(intDiv(b0_max_ms, 1000)) > 1800) AS is_split,
+            {needs_fallback_expr} AS needs_fallback_row
+        FROM pair_2b
+    ),
+    sessions_raw AS (
+        SELECT
+            {pair_key_cols},
+            if(has_b0, toInt64(b0_min_ms), toInt64(b1_min_ms)) AS ss_ms,
+            if(is_split, toInt64(b0_max_ms), if(has_b1, toInt64(b1_max_ms), toInt64(b0_max_ms))) AS se_ms,
+            toUInt64(round(if(is_split, b0_reqs, b0_reqs + b1_reqs))) AS req_count,
+            toUInt32(1) AS sid,
+            needs_fallback_row
+        FROM pair_2b_flags
+        UNION ALL
+        SELECT
+            {pair_key_cols},
+            toInt64(b1_min_ms) AS ss_ms,
+            toInt64(b1_max_ms) AS se_ms,
+            toUInt64(round(b1_reqs)) AS req_count,
+            toUInt32(2) AS sid,
+            needs_fallback_row
+        FROM pair_2b_flags
+        WHERE is_split
+    )
+"""
     return f"""
     pair_grouped AS (
         SELECT
@@ -1440,6 +1529,7 @@ def _build_keyed_sessions_page_sql(
     extra_params: dict[str, Any] | None = None,
     include_total_window: bool = True,
     offset_is_zero: bool = False,
+    end_ceil_s: int | None = None,
 ) -> str | None:
     """Sessions page grouped on fixed-width integer keys, with the JA4 ids assigned inside the query.
 
@@ -1526,8 +1616,24 @@ def _build_keyed_sessions_page_sql(
                 AND gap_bucket >= {{sgb_start:DateTime64(3)}} AND gap_bucket < {{sgb_end:DateTime64(3)}})
             GROUP BY ja4"""
             )
-            rollup_cte_arms.append(
-                f"""SELECT has_ip, client_ip, ja4,
+            if sources.live_weight_mode in ("weighted", "unweighted"):
+                reqs_expr = (
+                    "sum(w_b_reqs) AS b_reqs"
+                    if sources.live_weight_mode == "weighted"
+                    else "toFloat64(sum(b_reqs)) AS b_reqs"
+                )
+                rollup_cte_arms.append(
+                    f"""SELECT has_ip, client_ip, ja4,
+            toInt64(min(b_min_ms)) AS b_min_ms,
+            toInt64(max(b_max_ms)) AS b_max_ms,
+            {reqs_expr}
+        FROM {SESSION_GAP_BUCKETS_TABLE}
+        {sources.rollup_filter_sql}
+        GROUP BY gap_bucket, has_ip, client_ip, ja4"""
+                )
+            else:
+                rollup_cte_arms.append(
+                    f"""SELECT has_ip, client_ip, ja4,
             toInt64(min(b_min_ms)) AS b_min_ms,
             toInt64(max(b_max_ms)) AS b_max_ms,
             sum(batch_w_reqs) AS b_reqs
@@ -1541,7 +1647,7 @@ def _build_keyed_sessions_page_sql(
             GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id
         )
         GROUP BY gap_bucket, has_ip, client_ip, ja4"""
-            )
+                )
         # Aggregate on each table's ORDER BY prefix so optimize_aggregation_in_order streams in bounded RAM.
         rollup_cte_sql = f"""rollup_gap_buckets AS (
         {" UNION ALL ".join(rollup_cte_arms)}
@@ -1645,12 +1751,20 @@ def _build_keyed_sessions_page_sql(
         f"{jid_expr} = 0, {_FALLBACK_UNKNOWN_JA4}, 0))"
     )
     order_by = f"{_PACKED_SORT_COLS.get(sort_by, sort_by)} {sort_dir}, {_PACKED_MS_TIE_ORDER_SQL}"
+    eff_end_s = end_s if end_ceil_s is None else end_ceil_s
+    num_buckets = ((eff_end_s - 1) - start_bucket_s) // _GAP_BUCKET_SECONDS + 1 if eff_end_s > start_bucket_s else 1
+    two_bucket_split_ms = (
+        (start_bucket_s + _GAP_BUCKET_SECONDS) * 1000
+        if num_buckets == 2 and all(arm.timestamp == "event_timestamp" for arm in sources.arms)
+        else None
+    )
     sessions_ctes = _packed_sessions_ctes_sql(
         pair_key_select=pair_select,
         pair_key_group=pair_group,
         pair_key_cols=pair_cols,
         pair_partition_by=pair_part,
         needs_fallback_expr=needs_fallback,
+        two_bucket_split_ms=two_bucket_split_ms,
     )
     page_select = _packed_sessions_select_sql(
         ip_expr=ip_expr,
@@ -1741,6 +1855,7 @@ def _keyed_sessions_page(
     ja4_end_dt: datetime | None = None,
     use_rollup_ja4: bool = False,
     include_total_window: bool = True,
+    end_ceil_s: int | None = None,
 ) -> list[Any] | None:
     """Return one sessions page from the integer-key query, or None when only the general query is exact."""
     form_key = (
@@ -1785,6 +1900,7 @@ def _keyed_sessions_page(
             extra_params=extra_params,
             include_total_window=include_total_window,
             offset_is_zero=int(params.get("offset") or 0) == 0,
+            end_ceil_s=end_ceil_s,
         )
         if sql is None:
             return None
@@ -3098,6 +3214,7 @@ def _try_suffix_sessions_page(
                     tail_params,
                     base_s=cut_s,
                     end_s=int(end_dt.timestamp()) + 1,
+                    end_ceil_s=int(end_dt.timestamp()) + (1 if end_dt.microsecond else 0),
                     sort_by=sort_by,
                     sort_dir=sort_dir,
                     flag_ja4=False,
@@ -3341,6 +3458,7 @@ def sessions_endpoint(
         keyed_page_args: dict[str, Any] = {
             "base_s": int(start_dt.timestamp()),
             "end_s": int(end_dt.timestamp()) + 1,
+            "end_ceil_s": int(end_dt.timestamp()) + (1 if end_dt.microsecond else 0),
             "sort_by": sort_by,
             "sort_dir": sort_dir,
             "flag_ja4": svc_cfg is None,
@@ -3406,9 +3524,12 @@ def sessions_endpoint(
 
                 def _try_rollup_page() -> list[Any] | None:
                     nonlocal used_session_rollup, boundary_total, count_cte, count_params
-                    coverage = _session_rollup_coverage_with_settled(service, int_start, int_end)
-                    if coverage is None:
+                    cov_result = _fetch_session_rollup_coverage(
+                        service, int_start, int_end, include_settled=True, return_weight_mode=True
+                    )
+                    if cov_result is None:
                         return None
+                    coverage, live_weight_mode = cov_result
                     gap_buckets, gap_spans, settled_pairs, unsettled_spans = coverage
                     slots = _build_session_slots(
                         start_dt, end_dt, int_start, int_end, gap_buckets, settled_pairs, unsettled_spans
@@ -3465,6 +3586,7 @@ def sessions_endpoint(
                         gap_spans=gap_spans,
                         settled_pairs=settled_pairs,
                         unsettled_spans=unsettled_spans,
+                        live_weight_mode=live_weight_mode,
                     )
                     rollup_cte = _build_session_rollup_cte(sources)
                     rollup_params = {**params, **rollup_extra}

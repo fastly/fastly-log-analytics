@@ -799,8 +799,8 @@ def compact_settled_session_bucket(
 ) -> CompactSessionBucketResult:
     """Compact one closed settled 30-minute bucket into ``session_gap_buckets_settled_v1``."""
     _validate_service_id(service_id)
-    if skip_recent_buckets < 2:
-        raise ValueError("skip_recent_buckets must leave the current and previous buckets untouched")
+    if skip_recent_buckets < 1:
+        raise ValueError("skip_recent_buckets must leave the current bucket untouched")
     current = _now_utc(now)
     b_start = _bucket_utc(bucket_start)
     if not _within_source_ttl(b_start, current):
@@ -1124,8 +1124,8 @@ def backfill_settled_sessions(
     _validate_service_id(service_id)
     if not 1 <= days <= MAX_BACKFILL_DAYS:
         raise ValueError(f"days must be between 1 and {MAX_BACKFILL_DAYS}")
-    if skip_recent_buckets < 2:
-        raise ValueError("skip_recent_buckets must leave the current and previous buckets untouched")
+    if skip_recent_buckets < 1:
+        raise ValueError("skip_recent_buckets must leave the current bucket untouched")
     current = _now_utc(now)
     from backend.high_scale.hourly_rollup import _load_retired_batch_uuids
 

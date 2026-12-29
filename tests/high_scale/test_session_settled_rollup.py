@@ -350,8 +350,16 @@ def test_compaction_guards_backfill_and_cli() -> None:
         _, client = _make_service(db)
         with pytest.raises(ValueError, match="skip_recent_buckets"):
             session_settled_rollup.compact_settled_session_bucket(
-                client, _SERVICE_ID, b_ok, now=now, skip_recent_buckets=1
+                client, _SERVICE_ID, b_ok, now=now, skip_recent_buckets=0
             )
+        with pytest.raises(ValueError, match="skip_recent_buckets"):
+            session_settled_rollup.backfill_settled_sessions(client, _SERVICE_ID, now=now, skip_recent_buckets=0)
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(
+                client, _SERVICE_ID, b_open + timedelta(hours=1), now=now, skip_recent_buckets=1
+            ).status
+            == "open"
+        )
         assert (
             session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b_open, now=now).status == "open"
         )
@@ -415,6 +423,36 @@ def test_compaction_guards_backfill_and_cli() -> None:
         assert session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_unpub) is None
         assert session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_short) is None
         assert session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_orphan) is None
+
+        # skip_recent_buckets=1 still protects the current open bucket and settle_grace_seconds,
+        # while allowing the previous closed bucket to compact once settled.
+        b_prev = datetime(2026, 12, 27, 3, 30, tzinfo=UTC)
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "prev",
+            [{"ts": b_prev + timedelta(minutes=5), "client_ip": "198.51.100.9", "ja4": "jp"}],
+        )
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(
+                client,
+                _SERVICE_ID,
+                b_prev,
+                now=datetime(2026, 12, 27, 4, 2, tzinfo=UTC),
+                skip_recent_buckets=1,
+            ).status
+            == "open"
+        )
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(
+                client,
+                _SERVICE_ID,
+                b_prev,
+                now=datetime(2026, 12, 27, 4, 6, tzinfo=UTC),
+                skip_recent_buckets=1,
+            ).status
+            == "compacted"
+        )
 
 
 def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_errors(

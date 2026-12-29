@@ -1408,12 +1408,13 @@ def test_history_sql_omits_exists_and_skips_lazy_has_prior_outside_baseline_gap(
     assert "CAST(" not in history_sql
     assert history_sql.count("if(_sp = 1.0, 1.0, 1.0 / _sp)") == 1
     assert "if(_sp = 1.0, 1.0, 1.0 / _sp) AS _w" in history_sql
-    assert "sum(_w) AS b_total" in history_sql
-    assert "sumIf(_w, _in_w) AS b_win_total" in history_sql
-    assert "GROUP BY hour_bucket, batch_id) GROUP BY hour_bucket)" in history_sql
-    assert "sum(cityHash64(batch_id) * b_rows) AS h_checksum" in history_sql
-    assert "groupBitAndIf(b_win_captured, b_win_rows > 0) AS h_win_captured" in history_sql
-    assert "groupBitAndIf(b_win_mask, b_win_rows > 0) AS h_win_mask" in history_sql
+    assert "sum(_w) AS h_total" in history_sql
+    assert "sumIf(_w, _in_w) AS h_win_total" in history_sql
+    assert ") GROUP BY hour_bucket)" in history_sql
+    assert "GROUP BY hour_bucket, batch_id" not in history_sql
+    assert "sum(cityHash64(batch_id)) AS h_checksum" in history_sql
+    assert "groupBitAndIf(capture_v1, _in_w) AS h_win_captured" in history_sql
+    assert "groupBitAndIf(_imask, _in_w) AS h_win_mask" in history_sql
     assert not any("/* insight:history_prior */" in sql for sql, _, _ in client.calls)
     cards = {card["id"]: card for card in payload["insights"]}
     insufficient = "Requires 2h of historical data" in cards["new_country_traffic"]["summary"]
@@ -1619,12 +1620,13 @@ def test_lazy_has_prior_and_single_status_bind_chdb_parity(monkeypatch: pytest.M
     assert "CAST(" not in history_sql
     assert history_sql.count("if(_sp = 1.0, 1.0, 1.0 / _sp)") == 1
     assert "if(_sp = 1.0, 1.0, 1.0 / _sp) AS _w" in history_sql
-    assert "sum(_w) AS b_total" in history_sql
-    assert "sumIf(_w, _in_w) AS b_win_total" in history_sql
-    assert "GROUP BY hour_bucket, batch_id) GROUP BY hour_bucket)" in history_sql
-    assert "sum(cityHash64(batch_id) * b_rows) AS h_checksum" in history_sql
-    assert "groupBitAndIf(b_win_captured, b_win_rows > 0) AS h_win_captured" in history_sql
-    assert "groupBitAndIf(b_win_mask, b_win_rows > 0) AS h_win_mask" in history_sql
+    assert "sum(_w) AS h_total" in history_sql
+    assert "sumIf(_w, _in_w) AS h_win_total" in history_sql
+    assert ") GROUP BY hour_bucket)" in history_sql
+    assert "GROUP BY hour_bucket, batch_id" not in history_sql
+    assert "sum(cityHash64(batch_id)) AS h_checksum" in history_sql
+    assert "groupBitAndIf(capture_v1, _in_w) AS h_win_captured" in history_sql
+    assert "groupBitAndIf(_imask, _in_w) AS h_win_mask" in history_sql
     prior_hit = [sql for sql in calls_hit if "/* insight:history_prior */" in sql]
     assert len(prior_hit) == 1 and "FROM request_facts" not in prior_hit[0]
 

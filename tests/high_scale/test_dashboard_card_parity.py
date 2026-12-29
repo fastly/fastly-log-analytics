@@ -2124,3 +2124,63 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
         for tbl in ("high_scale_batch_publications", "request_aggregates_v2"):
             session.query(f"DROP TABLE IF EXISTS {tbl}")
         session.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_every_row_extent_uses_order_by_limit_without_system_parts(analyzer: int) -> None:
+    import json
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import dashboard as hs_dashboard
+
+    sql = hs_dashboard._every_row_extent(hs_dashboard._ExtentSource("request", "request_facts", "request"))
+    assert "system.parts" not in sql
+    assert "minOrNull" not in sql
+    assert "maxOrNull" not in sql
+    assert "ORDER BY toStartOfHour(event_timestamp) ASC, event_timestamp ASC LIMIT 1" in sql
+    assert "ORDER BY toStartOfHour(event_timestamp) DESC, event_timestamp DESC LIMIT 1" in sql
+
+    agg_sql = hs_dashboard._every_row_extent(
+        hs_dashboard._ExtentSource(
+            "rum_errors_aggregate", "rum_error_aggregates", "rum_errors_aggregate", "count()", "bucket_start"
+        )
+    )
+    assert "ORDER BY bucket_start ASC LIMIT 1" in agg_sql
+    assert "ORDER BY bucket_start DESC LIMIT 1" in agg_sql
+
+    session = chdb.Session()
+    try:
+        session.query(f"SET session_timezone='UTC', enable_analyzer={analyzer}")
+        session.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), "
+            "publication_state Enum8('pending' = 1, 'visible' = 2)"
+            ") ENGINE = MergeTree ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        session.query(
+            "INSERT INTO request_facts VALUES "
+            "('svc-a', '2026-12-01 03:10:00.250', 'visible'), "
+            "('svc-a', '2026-12-05 11:45:00.750', 'visible')"
+        )
+        query = (
+            f"SELECT 'request' AS domain, 'all' AS part, {sql} "
+            "UNION ALL "
+            "SELECT 'request' AS domain, 'pending' AS part, count() AS total_rows, "
+            "min(event_timestamp) AS earliest_log_at, max(event_timestamp) AS latest_log_at "
+            "FROM request_facts WHERE service_id = {service_id:String} AND publication_state != 'visible'"
+        )
+        rows_a = json.loads(str(session.query(query, "JSON", params={"service_id": "svc-a"})))["data"]
+        by_part_a = {r["part"]: r for r in rows_a}
+        assert hs_dashboard._parse_extent_row(by_part_a["all"]) == (
+            2,
+            "2026-12-01T03:10:00.250000+00:00",
+            "2026-12-05T11:45:00.750000+00:00",
+        )
+        rows_empty = json.loads(str(session.query(query, "JSON", params={"service_id": "svc-empty"})))["data"]
+        by_part_e = {r["part"]: r for r in rows_empty}
+        assert by_part_e["all"]["earliest_log_at"] is None
+        assert by_part_e["all"]["latest_log_at"] is None
+        assert hs_dashboard._parse_extent_row(by_part_e["all"]) == (0, None, None)
+    finally:
+        session.close()
