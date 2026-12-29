@@ -368,6 +368,266 @@ def test_performance_projection_rebuild_backfills_asn_rows_but_never_republishes
     ]
 
 
+@pytest.mark.no_postgres
+def test_replay_performance_projections_defaults_stay_unweighted_and_asn_only() -> None:
+    events = tuple(
+        {**event, "asn": 7922, "url": "/slow", "ttl": 120, "custom_fields": {"sample_prob": 0.25}}
+        for event in _performance_events()
+    )
+    rec = _manifest("default-perf", NOW - timedelta(hours=1), NOW - timedelta(minutes=59), events)
+    _, archive, publication, client = _pub_env(rec, client=_RecordingReplayClient())
+    result = replay_performance_projections(rec[0], archive, publication, rebuild_id="r-def")
+    assert result.rows_read == 1 and result.rows_published == 3
+    assert client.insert_calls == [
+        "rebuild-performance:r-def:default-perf:summary",
+        "rebuild-performance:r-def:default-perf:scatter",
+        "rebuild-performance:r-def:default-perf:asn",
+    ]
+    summary_batch, _scatter_batch, dim_batch = client.batches
+    assert summary_batch.rows[0]["semantic_version"] == 3
+    assert summary_batch.rows[0]["ttl_semantic_version"] == 1
+    assert "w_component_count" not in summary_batch.rows[0]
+    assert [(r["dimension"], r["value"], r["semantic_version"]) for r in dim_batch.rows] == [("asn", "7922", 2)]
+    assert "w_requests" not in dim_batch.rows[0]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("v1_write", "v2_write", "v2_read", "expected_tables"),
+    [
+        ("true", "false", "false", ["performance_minute_dimensions"]),
+        ("true", "true", "true", ["performance_minute_dimensions", "performance_minute_dimensions_v2"]),
+        ("false", "true", "true", ["performance_minute_dimensions_v2"]),
+    ],
+)
+def test_replay_performance_projections_all_dims_weighted_routes_v1_v2(
+    monkeypatch: pytest.MonkeyPatch,
+    v1_write: str,
+    v2_write: str,
+    v2_read: str,
+    expected_tables: list[str],
+) -> None:
+    from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
+
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V1_WRITE", v1_write)
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", v2_write)
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", v2_read)
+    monkeypatch.setattr(
+        "backend.high_scale.ingest_controller.ngwaf_enrichment._lookup_high_scale_ngwaf_bots_by_ids",
+        lambda ids: {"waf-1": ("googlebot", "search", "Googlebot")} if "waf-1" in set(ids) else {},
+    )
+    events = tuple(
+        {
+            **event,
+            "asn": 7922,
+            "url": "/slow",
+            "ttl": 120,
+            "waf_req_id": "waf-1",
+            "custom_fields": {"sample_prob": 0.25},
+        }
+        for event in _performance_events()
+    )
+    rec = _manifest("weighted-perf", NOW - timedelta(hours=1), NOW - timedelta(minutes=59), events)
+    archive = ArchivePublication(InMemoryObjectStore())
+    archive.publish(rec[0], rec[1])
+
+    class _TableRecordingClient:
+        def __init__(self) -> None:
+            self.inserts: list[tuple[str, list[str], list[tuple[Any, ...]]]] = []
+            self.rows_by_table: dict[str, list[dict[str, Any]]] = {}
+
+        def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+            if "SELECT count()" in sql:
+                for tbl in self.rows_by_table:
+                    if f"FROM `{tbl}`" in sql or f"FROM {tbl}" in sql:
+                        return [{"row_count": len(self.rows_by_table[tbl])}]
+                return [{"row_count": 0}]
+            return []
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> None:
+            self.inserts.append((table, columns, rows))
+            self.rows_by_table[table] = [dict(zip(columns, row, strict=True)) for row in rows]
+
+        def delete_batch_rows(self, table: str, batch_id: str) -> None:
+            self.rows_by_table.pop(table, None)
+
+    ch = _TableRecordingClient()
+    publication = ClickHousePublication(InMemoryBatchManifestStore(), AggregateBatchAdapter(ch))
+    result = replay_performance_projections(
+        rec[0],
+        archive,
+        publication,
+        rebuild_id="r-w",
+        include_all_dimensions=True,
+        emit_weighted=True,
+    )
+    assert result.rows_read == 1 and result.rows_published == 5
+    inserted_tables = [table for table, _, _ in ch.inserts if table != "high_scale_batch_publications"]
+    assert inserted_tables == ["performance_minute_summary", "performance_scatter_samples", *expected_tables]
+
+    (summary_row,) = ch.rows_by_table["performance_minute_summary"]
+    assert summary_row["semantic_version"] == 4
+    assert summary_row["ttl_semantic_version"] == 2
+    assert summary_row["w_component_count"] == 4.0
+    assert summary_row["w_ttl_1m_1h"] == 4.0
+
+    for dim_table in expected_tables:
+        dim_rows = ch.rows_by_table[dim_table]
+        assert {(r["dimension"], r["value"]) for r in dim_rows} == {
+            ("asn", "7922"),
+            ("bot", "googlebot"),
+            ("url", "/slow"),
+        }
+        assert all(r["semantic_version"] == 3 and r["w_requests"] == 4.0 for r in dim_rows)
+        assert all(r["w_latency_count"] == 4.0 and r["latency_sk_wf"] == [4.0] for r in dim_rows)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("v1_write", "v2_write", "v2_read", "expected_dim_tables"),
+    [
+        ("true", "false", "false", ["performance_minute_dimensions"]),
+        ("true", "false", "true", ["performance_minute_dimensions"]),
+        ("true", "true", "false", ["performance_minute_dimensions", "performance_minute_dimensions_v2"]),
+        ("true", "true", "true", ["performance_minute_dimensions", "performance_minute_dimensions_v2"]),
+        ("false", "true", "false", ["performance_minute_dimensions", "performance_minute_dimensions_v2"]),
+        ("false", "true", "true", ["performance_minute_dimensions_v2"]),
+    ],
+)
+def test_purge_performance_projections_respects_v1_v2_write_flags(
+    monkeypatch: pytest.MonkeyPatch,
+    v1_write: str,
+    v2_write: str,
+    v2_read: str,
+    expected_dim_tables: list[str],
+) -> None:
+    from backend.high_scale.recovery import purge_performance_projections
+
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V1_WRITE", v1_write)
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", v2_write)
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_READ", v2_read)
+    since = NOW - timedelta(days=30)
+    client = _Recorder()
+    purge_performance_projections(client, service_id="svc", since=since)
+    assert [sql.split()[2].strip("`") for sql, _ in client.calls] == [
+        "performance_minute_summary",
+        "performance_scatter_samples",
+        *expected_dim_tables,
+    ]
+    for sql, params in client.calls:
+        assert sql.startswith("ALTER TABLE") and "mutations_sync=2" in sql
+        assert "DELETE WHERE service_id={service_id:String} AND bucket_start >= {since:DateTime64(3)}" in sql
+        assert "bucket_start <" not in sql
+        assert params == {"service_id": "svc", "since": since}
+
+
+@pytest.mark.no_postgres
+def test_purge_performance_projections_bounds_window_with_until(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale.recovery import purge_performance_projections
+
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V1_WRITE", "true")
+    monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "true")
+    since = NOW - timedelta(days=7)
+    client = _Recorder()
+    purge_performance_projections(client, service_id="svc", since=since, until=NOW)
+    assert [sql.split()[2].strip("`") for sql, _ in client.calls] == [
+        "performance_minute_summary",
+        "performance_scatter_samples",
+        "performance_minute_dimensions",
+        "performance_minute_dimensions_v2",
+    ]
+    for sql, params in client.calls:
+        assert "bucket_start >= {since:DateTime64(3)} AND bucket_start < {until:DateTime64(3)}" in sql
+        assert "mutations_sync=2" in sql
+        assert params == {"service_id": "svc", "since": since, "until": NOW}
+    with pytest.raises(ValueError, match="until must be after since"):
+        purge_performance_projections(client, service_id="svc", since=NOW, until=NOW)
+
+
+@pytest.mark.no_postgres
+def test_cli_performance_replace_existing_and_validation(cli, monkeypatch: pytest.MonkeyPatch) -> None:
+    until = datetime(2026, 10, 20, 12, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "backfill",
+            "--projection",
+            "performance",
+            "--service-id",
+            "svc",
+            "--until",
+            "2026-10-20T12:00:00Z",
+            "--replace-existing",
+            "--rebuild-id",
+            "rb-1",
+        ],
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 2
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(cli, "purge_performance_projections", lambda _c, **kw: events.append(("purge", kw)))
+    monkeypatch.setattr(
+        cli,
+        "rebuild_performance_projections_from_fos",
+        lambda *_a, **kw: (
+            events.append(("rebuild", kw)) or RecoveryReport(True, True, True, True, True, 1, 1, (), "rb-1")
+        ),
+    )
+
+    monkeypatch.setenv("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE", "true")
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "backfill",
+            "--projection",
+            "performance",
+            "--service-id",
+            "svc",
+            "--until",
+            "2026-10-20T12:00:00Z",
+            "--days",
+            "7",
+            "--replace-existing",
+        ],
+    )
+    assert cli.main() == 0
+    assert [name for name, _ in events] == ["purge", "rebuild"]
+    assert events[0][1] == {"service_id": "svc", "since": until - timedelta(days=7), "until": until}
+    assert events[1][1]["include_all_dimensions"] is True
+    assert events[1][1]["emit_weighted"] is True
+    assert events[1][1]["now"] == until
+    assert events[1][1]["window"] == timedelta(days=7)
+
+    events.clear()
+    monkeypatch.setenv("HIGH_SCALE_WEIGHTED_ROLLUPS_WRITE", "false")
+    assert cli.main() == 0
+    assert [name for name, _ in events] == ["purge", "rebuild"]
+    assert events[1][1]["include_all_dimensions"] is True
+    assert events[1][1]["emit_weighted"] is False
+
+    events.clear()
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "backfill",
+            "--projection",
+            "performance",
+            "--service-id",
+            "svc",
+            "--until",
+            "2026-10-20T12:00:00Z",
+            "--days",
+            "7",
+        ],
+    )
+    assert cli.main() == 0
+    assert [name for name, _ in events] == ["rebuild"]
+    assert "include_all_dimensions" not in events[0][1]
+    assert "emit_weighted" not in events[0][1]
+
+
 def _make_archive_manifest(mid: str, domain: str, key: str, rows: tuple[dict, ...]):
     artifact_bytes = _parquet(rows)
     source = ArchiveSourceObject("svc", domain, key, "sha256:source", 4, "v1")

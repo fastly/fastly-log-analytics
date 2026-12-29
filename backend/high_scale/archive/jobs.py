@@ -134,13 +134,32 @@ def replay_origin_projections(
 
 
 def replay_performance_projections(
-    manifest: ArchiveManifest, archive: ArchivePublication, publication: ClickHousePublication, *, rebuild_id: str
+    manifest: ArchiveManifest,
+    archive: ArchivePublication,
+    publication: ClickHousePublication,
+    *,
+    rebuild_id: str,
+    include_all_dimensions: bool = False,
+    emit_weighted: bool = False,
 ) -> ProjectionReplayResult:
-    """Rebuild the Performance waterfall, scatter and ASN-dimension projections."""
+    """Rebuild the Performance waterfall, scatter and ASN-dimension (or all-dimension) projections."""
     serving_rows = _load_manifest_request_events(manifest, archive, projection_label="Performance")
-    projection = build_performance_projection_rows(serving_rows)
+    if include_all_dimensions:
+        from backend.high_scale.ingest_controller import _enrich_high_scale_ngwaf_bots
+
+        _enrich_high_scale_ngwaf_bots(serving_rows)
+    if emit_weighted:
+        from backend.high_scale.request_projections import build_request_projections
+
+        projection = build_request_projections(serving_rows, emit_weighted=True).performance
+    else:
+        projection = build_performance_projection_rows(serving_rows)
     prefix = f"rebuild-performance:{rebuild_id}:{manifest.manifest_id}"
-    asn_rows = tuple(row for row in projection.dimension_rows if row["dimension"] == "asn")
+    if include_all_dimensions:
+        dim_batch = (f"{prefix}:dimensions", "performance_dimensions", projection.dimension_rows)
+    else:
+        asn_rows = tuple(row for row in projection.dimension_rows if row["dimension"] == "asn")
+        dim_batch = (f"{prefix}:asn", "performance_dimensions", asn_rows)
     return _publish_projection_batches(
         manifest,
         serving_rows,
@@ -148,7 +167,7 @@ def replay_performance_projections(
         (
             (f"{prefix}:summary", "performance_summary", projection.summary_rows),
             (f"{prefix}:scatter", "performance_scatter", projection.scatter_rows),
-            (f"{prefix}:asn", "performance_dimensions", asn_rows),
+            dim_batch,
         ),
     )
 

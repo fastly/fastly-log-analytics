@@ -31,6 +31,7 @@ from backend.high_scale.recovery import (
     RecoveryCapacityMeasurement,
     purge_cmcd_projections,
     purge_origin_projections,
+    purge_performance_projections,
     purge_rum_facts,
     rebuild_cmcd_projections_from_fos,
     rebuild_origin_projections_from_fos,
@@ -218,13 +219,44 @@ def main_performance(argv: list[str] | None = None) -> int:
             required=True,
             help="worker deploy time (ISO-8601 with offset)",
         )
+        parser_obj.add_argument(
+            "--replace-existing",
+            action="store_true",
+            help="delete this service's existing Performance projection rows in the window first "
+            "and replay all dimensions with weighted rollups when enabled "
+            "(required when rows already exist, otherwise every request is counted twice)",
+        )
 
-    def _validate(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    def _validate(parser_obj: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+        if args.replace_existing and args.rebuild_id:
+            parser_obj.error(
+                "--replace-existing cannot resume a rebuild: the purge would delete rows the resumed id skips"
+            )
         rebuild_id = args.rebuild_id or uuid.uuid4().hex
         pinned_rebuild_id["id"] = rebuild_id
         print(f"rebuild_id={rebuild_id}", file=sys.stderr, flush=True)
 
     def _run(*, args, service, publication, **_kw):
+        if args.replace_existing:
+            from backend.high_scale.sampling import _weighted_rollups_write_enabled
+
+            purge_performance_projections(
+                service.client,
+                service_id=args.service_id,
+                since=args.until - timedelta(days=args.days),
+                until=args.until,
+            )
+            return rebuild_performance_projections_from_fos(
+                service.manifest_catalog,
+                service.archive,
+                publication,
+                service_id=args.service_id,
+                now=args.until,
+                window=timedelta(days=args.days),
+                rebuild_id=pinned_rebuild_id["id"],
+                include_all_dimensions=True,
+                emit_weighted=_weighted_rollups_write_enabled(),
+            )
         return rebuild_performance_projections_from_fos(
             service.manifest_catalog,
             service.archive,
@@ -305,6 +337,7 @@ __all__ = [
     "parse_capacity_json",
     "purge_cmcd_projections",
     "purge_origin_projections",
+    "purge_performance_projections",
     "purge_rum_facts",
     "rebuild_cmcd_projections_from_fos",
     "rebuild_origin_projections_from_fos",
