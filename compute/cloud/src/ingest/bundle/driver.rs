@@ -1705,7 +1705,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 return Ok(Step::Pending);
             }
             let started_raw = self.store.runtime.vcpu_ms();
-            let decode_started = self.vcpu();
+            let decode_started = self.vcpu_with_reserve(started_raw);
             match self.read_partial::<A>(key, job.unit, prior_work)? {
                 Some(Ok((state, parts))) => {
                     acc = state;
@@ -1795,7 +1795,15 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let mut fold_ms = if may_seed_from_decode { decode_ms } else { 0 };
         let mut fold_from = None;
         while done < limit {
-            if done - resumed >= max_sources || self.stop() {
+            if done - resumed >= max_sources {
+                break;
+            }
+            let stopped = self.stop();
+            if let Some(from) = fold_from.take() {
+                fold_ms = self.vcpu_seen.saturating_sub(from);
+                self.report.fold_ms += fold_ms;
+            }
+            if stopped {
                 break;
             }
             if (done > resumed || ((resumed > 0 || prior_work) && pre_fold_defer_on_memory))
@@ -1803,9 +1811,6 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             {
                 self.report.stopped = Some("heap");
                 break;
-            }
-            if let Some(from) = fold_from {
-                fold_ms = self.vcpu_seen.saturating_sub(from);
             }
             // Decoding a day partial can consume the headroom for even the first hour fold.
             let fold_stop = if job.unit == Unit::Day {
@@ -1828,6 +1833,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
             fold_from = Some(self.vcpu_seen);
             if !self.room(tail + seam(done + 1)) {
+                fold_from = None;
                 break;
             }
             let source = file_name(&sources[done]);
@@ -1836,6 +1842,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 .get(self.cdn_key, &sources[done], CDN_READ_LIMIT)
                 .map_err(|e| format!("{e}:{source}"))?
             else {
+                fold_from = None;
                 // Removed since the LIST (an abandoned plan): relist next execution.
                 self.report
                     .errors
@@ -1847,7 +1854,6 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 let pressure = self.memory_approaching();
                 acc.set_hist_repack_mode(!pressure, pressure);
             }
-            let fold_started_raw = self.store.runtime.vcpu_ms();
             acc.fold_source(bytes)
                 .map_err(|e| format!("{e}:{source}"))?;
             if job.unit == Unit::Day {
@@ -1855,21 +1861,25 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 acc.set_hist_repack_mode(!pressure, pressure);
             }
             acc.prune_state();
-            self.report.fold_ms += self
-                .store
-                .runtime
-                .vcpu_ms()
-                .saturating_sub(fold_started_raw);
             done += 1;
             self.report.sources += 1;
         }
         let rows: u64 = sources[..done].iter().map(|k| name_rows(k)).sum();
         let heap_defer = (done > resumed || prior_work) && self.final_memory_stop();
         let wall_stop = self.store.runtime.admin_elapsed(self.store.started) >= WALL_STOP;
-        let day_write_stop = job.unit == Unit::Day && self.vcpu() >= DAY_WRITE_VCPU_STOP_MS;
-        let defer_final = job.final_key.is_some()
-            && done == sources.len()
-            && (self.write_stop() || day_write_stop || heap_defer);
+        let check_final_write = job.final_key.is_some() && done == sources.len();
+        let post_loop_vcpu = if fold_from.is_some() || check_final_write {
+            Some(self.vcpu())
+        } else {
+            None
+        };
+        if let (Some(from), Some(now_vcpu)) = (fold_from.take(), post_loop_vcpu) {
+            self.report.fold_ms += now_vcpu.saturating_sub(from);
+        }
+        let day_write_stop =
+            job.unit == Unit::Day && post_loop_vcpu.is_some_and(|v| v >= DAY_WRITE_VCPU_STOP_MS);
+        let write_stop = wall_stop || post_loop_vcpu.is_some_and(|v| v >= FINAL_WRITE_VCPU_STOP_MS);
+        let defer_final = check_final_write && (write_stop || day_write_stop || heap_defer);
         if defer_final && self.report.stopped.is_none() {
             self.report.stopped = Some(if heap_defer {
                 "heap"
