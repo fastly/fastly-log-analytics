@@ -8819,7 +8819,7 @@ fn linear_final_write_defers_after_heavy_fold_below_final_fold_stop() {
     let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 2));
     // Two folds of 150 ms end at 300 ms: below FINAL_FOLD_VCPU_STOP_MS (450) so the final
     // source folds, yet >= FINAL_WRITE_VCPU_STOP_MS (250) so acc.finish() defers to next pass.
-    assert!(FINAL_WRITE_VCPU_STOP_MS <= 300 && 300 < FINAL_FOLD_VCPU_STOP_MS);
+    const { assert!(FINAL_WRITE_VCPU_STOP_MS <= 300 && 300 < FINAL_FOLD_VCPU_STOP_MS) };
     hour.rt.read_ms.set(150);
     let (step, report) = hour.pass(32, &BTreeMap::new());
     assert!(matches!(step, Step::Pending));
