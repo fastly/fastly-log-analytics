@@ -626,6 +626,23 @@ def _evaluate(
         if raw_b_stride > 1
         else None
     )
+    ip_outlier_window_sample_plan: BaselineSamplePlan | None = None
+    if window_hours >= 24.0 and row_sample_stride >= 50 and baseline_hour_counts is not None:
+        first_w_h = (w_ts // 3600) * 3600
+        comp_vals = [baseline_hour_counts.get(h, 0) for h in range(first_w_h, last_full_h_end, 3600)]
+        if sum(comp_vals) > 0:
+            w_hour_counts = dict(baseline_hour_counts)
+            if last_full_h_end < e_ts:
+                mean_h = int(sum(comp_vals) / len(comp_vals))
+                prev_h = w_hour_counts.get(last_full_h_end - 3600, 0)
+                w_hour_counts[last_full_h_end] = max(prev_h, mean_h)
+            ip_outlier_window_sample_plan = build_baseline_sample_plan(
+                window_start,
+                now,
+                window_sample_stride(window_hours),
+                hour_counts=w_hour_counts,
+                max_rows=INSIGHTS_BASELINE_MAX_ROWS,
+            )
     span_sample_plans: dict[tuple[tuple[datetime, datetime], ...], BaselineSamplePlan] = {}
 
     def _baseline_plan_for_spans(spans: Sequence[tuple[datetime, datetime]] | None) -> BaselineSamplePlan | None:
@@ -2374,6 +2391,7 @@ def _evaluate(
             ("window_settled_hours", w_settled),
             ("window_unsettled_spans", w_unsettled),
             ("baseline_sample_plan", batch_b_plan),
+            ("window_sample_plan", ip_outlier_window_sample_plan if batch.name == "ip_outlier" else None),
             ("uncovered_window_rows", _estimate_uncovered_window_rows(w_spans)),
             ("est_window_rows", est_window_rows),
         ):
