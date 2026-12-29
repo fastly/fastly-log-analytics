@@ -944,6 +944,66 @@ def test_aggregate_batch_adapter_insert_many_partial_failure_commits_succeeded_o
 
 
 @pytest.mark.no_postgres
+def test_insert_many_required_batch_failure_cleans_up_succeeded_siblings() -> None:
+    from backend.high_scale.archive import ClickHousePublication, InMemoryBatchManifestStore, PublicationStatus
+    from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+
+    bucket = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
+    b_req = HighScaleBatch(
+        batch_id="req-fail",
+        service_id="svc-1",
+        domain="request_aggregate",
+        generation="1",
+        rows=({"bucket_start": bucket, "dimension": "status", "value": "200", "count": 2},),
+    )
+    b_sib = HighScaleBatch(
+        batch_id="sib-ok",
+        service_id="svc-1",
+        domain="security_dimensions",
+        generation="1",
+        rows=(
+            {
+                "bucket_start": bucket,
+                "dimension": "bot",
+                "value": "b",
+                "requests": 1,
+                "wellknown_bot_name": "",
+                "bot_category": "",
+                "verified_count": 0,
+                "impersonator_count": 0,
+                "unverified_count": 1,
+            },
+        ),
+    )
+
+    class _RequiredFailClient(_SummaryAwareAdapterClient):
+        def insert_rows(self, table: str, columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> int | None:
+            if table == "request_aggregates":
+                raise RuntimeError("boom on required")
+            return super().insert_rows(table, columns, rows)
+
+    client = _RequiredFailClient(written_by_table={"security_minute_dimensions": 1})
+    store = InMemoryBatchManifestStore()
+    pub = ClickHousePublication(store, AggregateBatchAdapter(client))
+    errors: dict[str, BaseException] = {}
+
+    with pytest.raises(RuntimeError, match="boom on required"):
+        pub.publish_many(
+            [b_req, b_sib],
+            max_workers=2,
+            required_batch_ids=frozenset({b_req.batch_id}),
+            errors_by_batch_id=errors,
+        )
+
+    assert "req-fail" in errors
+    assert client.pub_batches == [2]
+    assert store.get("req-fail").status is PublicationStatus.PENDING
+    assert store.get("sib-ok").status is PublicationStatus.PENDING
+    expected_sib_uuid = publication_batch_uuid(b_sib.service_id, b_sib.domain, b_sib.generation, b_sib.batch_id)
+    assert client.deleted == [("security_minute_dimensions", expected_sib_uuid)]
+
+
+@pytest.mark.no_postgres
 def test_controller_publish_aggregates_batch_uses_publish_many(monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.high_scale.archive import (
         ArchivePublication,

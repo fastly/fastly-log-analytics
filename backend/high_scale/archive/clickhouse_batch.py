@@ -2044,6 +2044,8 @@ class BaseClickHouseBatchAdapter:
 
             required_error = next((errors_by_id[bid] for bid in required_batch_ids if bid in errors_by_id), None)
             if required_error is not None:
+                for _, owner, p, _, _, _, _, _ in succeeded:
+                    owner._cleanup_uncommitted_tables(p)
                 if errors_by_batch_id is not None:
                     errors_by_batch_id.update(errors_by_id)
                 raise required_error

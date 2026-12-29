@@ -135,7 +135,7 @@ def test_filter_empty_stale_batches_prunes_rum_and_security_domains(
     assert len(probes) == 1
     sql, data = probes[0]
     assert f"FROM `{expected_table}` " in sql
-    assert "PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
+    assert "PREWHERE service_id = {service_id:String} AND batch_id IN {batch_ids:Array(UUID)}" in sql
     assert empty_bid in data["param_batch_ids"]
     assert non_empty_bid in data["param_batch_ids"]
     assert pruned == {empty_bid}

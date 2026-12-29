@@ -2249,7 +2249,10 @@ def test_filter_empty_stale_batches_uses_array_uuid_prewhere_for_large_uuid_sets
             assert "param_domain" not in data
             assert data["param_service_id"] == "svc_alpha"
             assert len(data["param_batch_ids"]) <= 131_072
-            assert "FROM `request_facts` PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
+            assert (
+                "FROM `request_facts` PREWHERE service_id = {service_id:String} AND batch_id IN {batch_ids:Array(UUID)}"
+                in sql
+            )
             assert "not-a-uuid" not in data["param_batch_ids"]
             seen_ids.extend(json.loads(data["param_batch_ids"].replace("'", '"')))
         assert len(seen_ids) == 5001
@@ -2285,7 +2288,7 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
         empty = c._filter_empty_stale_batches("svc_alpha", "rum_vitals", dict.fromkeys(direct_bids, 1))
         assert len(direct_calls) == 1
         sql, data = direct_calls[0]
-        assert "PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
+        assert "PREWHERE service_id = {service_id:String} AND batch_id IN {batch_ids:Array(UUID)}" in sql
         assert "param_domain" not in data
         assert len(json.loads(data["param_batch_ids"].replace("'", '"'))) == 25
         assert empty == set(direct_bids) - direct_non_empty
@@ -2314,8 +2317,8 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
             ("request_aggregates", "request_aggregates_v2"), boundary_calls, strict=True
         ):
             assert (
-                f"FROM `{tbl}` PREWHERE dimension = 'status' AND batch_id IN {{batch_ids:Array(UUID)}} "
-                "WHERE service_id = {service_id:String}"
+                f"FROM `{tbl}` PREWHERE service_id = {{service_id:String}} AND dimension = 'status' "
+                "AND batch_id IN {batch_ids:Array(UUID)}"
             ) in agg_sql
             assert "stale_bid" not in agg_sql
             assert "param_domain" not in agg_data
@@ -2390,7 +2393,11 @@ def test_request_aggregates_v2_uses_dimension_prewhere_and_dirty_marks(settings,
         c.close()
 
     assert len(probe_sqls) == 2
-    assert all("PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}" in sql for sql in probe_sqls)
+    assert all(
+        "PREWHERE service_id = {service_id:String} AND dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
+        in sql
+        for sql in probe_sqls
+    )
     assert any("FROM `request_aggregates` " in sql for sql in probe_sqls)
     assert any("FROM `request_aggregates_v2` " in sql for sql in probe_sqls)
 
@@ -2471,6 +2478,56 @@ def test_filter_empty_stale_batches_subquery_timeout_and_backoff(settings, monke
 
 
 @pytest.mark.no_postgres
+def test_filter_empty_stale_batches_caches_completed_chunk_when_later_chunk_fails(settings, monkeypatch) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(2500)]
+    versions = dict.fromkeys(stale_bids, 1)
+    chunk_calls: list[tuple[str, int]] = []
+    fail_second_chunk = True
+    now = 100.0
+    monkeypatch.setattr(ch.time, "monotonic", lambda: now)
+
+    def _fail_chunk_two(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        nonlocal fail_second_chunk
+        sql = data["query"]
+        tbl = sql.split("`")[1]
+        chunk_ids = json.loads(data["param_batch_ids"].replace("'", '"'))
+        chunk_calls.append((tbl, len(chunk_ids)))
+        if fail_second_chunk and len(chunk_ids) == 500:
+            fail_second_chunk = False
+            raise ClickHouseError("timeout", query_id="qid-c2", status_code=500, ch_code=159)
+        return []
+
+    monkeypatch.setattr(
+        ch,
+        "_DOMAIN_TABLES",
+        {**ch._DOMAIN_TABLES, "request": ("request_facts", "request_facts_v2")},
+    )
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fail_chunk_two)
+        first = c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert first == set(stale_bids[:2000])
+        assert chunk_calls == [
+            ("request_facts", 2000),
+            ("request_facts_v2", 2000),
+            ("request_facts", 500),
+        ]
+
+        # Backoff blocks retry of the failed second chunk while preserving cached chunk 1 results.
+        now = 150.0
+        assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == set(stale_bids[:2000])
+        assert len(chunk_calls) == 3
+
+        # After backoff expires, only the uncached 500 UUIDs are probed.
+        now = 221.0
+        second = c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert second == set(stale_bids)
+        assert chunk_calls[3:] == [("request_facts", 500), ("request_facts_v2", 500)]
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
 @pytest.mark.parametrize(
     ("dual_write", "read_v2", "expected_tables"),
     [
@@ -2513,7 +2570,10 @@ def test_stale_batch_probe_includes_agg_v2_when_flag_enabled(
     assert len(probe_sqls) == len(expected_tables)
     for table, sql in zip(expected_tables, probe_sqls, strict=True):
         assert f"FROM `{table}` " in sql
-        assert "PREWHERE dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}" in sql
+        assert (
+            "PREWHERE service_id = {service_id:String} AND dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
+            in sql
+        )
 
 
 @pytest.mark.no_postgres
@@ -2609,7 +2669,7 @@ def test_domain_tables_and_stale_batch_probe_include_perf_dims_v2_when_flag_enab
     assert len(probe_sqls) == len(expected_tables)
     for table, sql in zip(expected_tables, probe_sqls, strict=True):
         assert f"FROM `{table}` " in sql
-        assert "PREWHERE batch_id IN {batch_ids:Array(UUID)}" in sql
+        assert "PREWHERE service_id = {service_id:String} AND batch_id IN {batch_ids:Array(UUID)}" in sql
         assert "dimension = 'status'" not in sql
 
 
