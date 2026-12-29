@@ -21,11 +21,23 @@ pytestmark = pytest.mark.no_postgres
 
 
 def test_batch_decoded_max_bytes_env_override_and_clamp(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert MAX_DECOMPRESSED_OBJECT_BYTES == 128 * 1024 * 1024
+    assert deferred_archive.HIGH_SCALE_BATCH_DECODED_HARD_MAX_BYTES == 1024 * 1024 * 1024
+
     monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", "1024")
     assert deferred_archive._resolve_batch_decoded_max_bytes() == 1024
 
-    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", str(MAX_DECOMPRESSED_OBJECT_BYTES + 1024))
-    assert deferred_archive._resolve_batch_decoded_max_bytes() == MAX_DECOMPRESSED_OBJECT_BYTES
+    above_single_object = MAX_DECOMPRESSED_OBJECT_BYTES + 1024
+    monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", str(above_single_object))
+    assert deferred_archive._resolve_batch_decoded_max_bytes() == above_single_object
+
+    monkeypatch.setenv(
+        "HIGH_SCALE_BATCH_DECODED_MAX_BYTES",
+        str(deferred_archive.HIGH_SCALE_BATCH_DECODED_HARD_MAX_BYTES + 1024),
+    )
+    assert (
+        deferred_archive._resolve_batch_decoded_max_bytes() == deferred_archive.HIGH_SCALE_BATCH_DECODED_HARD_MAX_BYTES
+    )
 
     monkeypatch.setenv("HIGH_SCALE_BATCH_DECODED_MAX_BYTES", "invalid")
     assert deferred_archive._resolve_batch_decoded_max_bytes() == 64 * 1024 * 1024
