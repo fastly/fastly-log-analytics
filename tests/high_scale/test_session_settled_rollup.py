@@ -489,7 +489,12 @@ def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_e
 
     session_settled_rollup.compute_session_bucket_digest(_SettingsClient(), _SERVICE_ID, b_good)
     assert seen_settings == [
-        {"max_execution_time": "120", "max_threads": "2", "max_bytes_before_external_group_by": "1073741824"}
+        {
+            "max_execution_time": "120",
+            "max_threads": "2",
+            "max_bytes_before_external_group_by": "1073741824",
+            "optimize_aggregation_in_order": "1",
+        }
     ]
 
     with _isolated_chdb() as (db, _):
