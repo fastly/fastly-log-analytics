@@ -21,7 +21,7 @@ def test_fingerprint_spread_samples_long_baseline_and_168h_window() -> None:
     assert "toDateTime(" not in default_sql
     assert "intDiv(toUnixTimestamp(event_timestamp)" not in default_sql
     assert "countIf(is_w) AS w_reqs" in default_sql
-    assert "countIf(is_w AND p_type != 'hosting') AS res_w_reqs" in default_sql
+    assert "countIf(d = 0 AND is_w AND p_type != 'hosting') AS res_w_reqs" in default_sql
 
     w_start_24 = now - timedelta(hours=24)
     b_start_24 = w_start_24 - timedelta(hours=168)
@@ -54,7 +54,7 @@ def test_fingerprint_spread_samples_long_baseline_and_168h_window() -> None:
     )
     assert "toDateTime(" in sql_168_720
     assert "countIf(is_w) * 12 AS w_reqs" in sql_168_720
-    assert "countIf(is_w AND p_type != 'hosting') * 12 AS res_w_reqs" in sql_168_720
+    assert "countIf(d = 0 AND is_w AND p_type != 'hosting') * 12 AS res_w_reqs" in sql_168_720
 
 
 def test_low_and_slow_is_window_only_with_pk_prewhere_before_probe_filter() -> None:

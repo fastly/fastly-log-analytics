@@ -228,8 +228,8 @@ def test_fingerprint_spread_hashes_ip_once_and_tightens_candidates() -> None:
     assert "client_ip AS ip" not in fp_sql
     assert "uniqCombinedIf(ip_h, is_w) AS w_ips" in fp_sql
     assert "uniqCombinedIf(ip_h, is_b) AS b_ips" in fp_sql
-    assert "uniqCombinedIf(ip_h, is_w AND p_type != 'hosting') AS res_w_ips" in fp_sql
-    assert "uniqCombinedIf(ip_h, is_b AND p_type != 'hosting') AS res_b_ips" in fp_sql
+    assert "uniqCombinedIf(ip_h, d = 0 AND is_w AND p_type != 'hosting') AS res_w_ips" in fp_sql
+    assert "uniqCombinedIf(ip_h, d = 0 AND is_b AND p_type != 'hosting') AS res_b_ips" in fp_sql
     assert "uniqCombinedIf(ip," not in fp_sql
 
 
