@@ -3878,32 +3878,52 @@ def _build_network_asn_phase2_specs(
                         amp_thresh_by_pair[pair_s] = thresh_us
             if amp_thresh_by_pair:
                 amp_zip_rows = [(a, m, t) for (a, m), t in amp_thresh_by_pair.items()]
+                asn_ch_type, metro_ch_type = ("UInt32", "UInt16") if is_v2 else ("String", "String")
                 if is_v2:
-                    pair_zip_sql = _chunked_json_zip_sql(
-                        [(a, m) for a, m, _ in amp_zip_rows], "amp_b_p", amp_params, ch_types=("UInt32", "UInt16")
+                    amp_non_null = f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`)"
+                    asn_pre_col = "assumeNotNull(`_cf_asn`)"
+                    metro_pre_col = "assumeNotNull(`_cf_metro`)"
+                else:
+                    amp_non_null = (
+                        f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND custom_fields['metro'] != ''"
                     )
-                    thresh_zip_sql = _chunked_json_zip_sql(
-                        amp_zip_rows, "amp_b_t", amp_params, ch_types=("UInt32", "UInt16", "Float64")
-                    )
+                    asn_pre_col = "custom_fields['asn']"
+                    metro_pre_col = "custom_fields['metro']"
+                if len(amp_zip_rows) == 1:
+                    a0, m0, t0 = amp_zip_rows[0]
+                    amp_params["amp_b_p_a_0"] = a0
+                    amp_params["amp_b_p_m_0"] = m0
+                    amp_params["amp_b_t_0"] = t0
                     amp_pred = (
-                        f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
-                        f"AND (assumeNotNull(`_cf_asn`), assumeNotNull(`_cf_metro`)) IN {pair_zip_sql}"
+                        f"{amp_non_null} AND {asn_pre_col} = {{amp_b_p_a_0:{asn_ch_type}}} "
+                        f"AND {metro_pre_col} = {{amp_b_p_m_0:{metro_ch_type}}}"
                     )
+                    amp_thresh_info: tuple[str, ...] = ("scalar", "{amp_b_t_0:Float64}")
                 else:
                     pair_zip_sql = _chunked_json_zip_sql(
-                        [(a, m) for a, m, _ in amp_zip_rows], "amp_b_p", amp_params, ch_types=("String", "String")
+                        [(a, m) for a, m, _ in amp_zip_rows],
+                        "amp_b_p",
+                        amp_params,
+                        ch_types=(asn_ch_type, metro_ch_type),
                     )
-                    thresh_zip_sql = _chunked_json_zip_sql(
-                        amp_zip_rows, "amp_b_t", amp_params, ch_types=("String", "String", "Float64")
+                    thresh_keys_sql = _chunked_json_zip_sql(
+                        [(a, m) for a, m, _ in amp_zip_rows],
+                        "amp_b_tk",
+                        amp_params,
+                        ch_types=(asn_ch_type, metro_ch_type),
                     )
-                    amp_pred = (
-                        f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND custom_fields['metro'] != '' "
-                        f"AND (custom_fields['asn'], custom_fields['metro']) IN {pair_zip_sql}"
+                    thresh_vals_sql = _chunked_json_array_sql(
+                        [t for _, _, t in amp_zip_rows],
+                        "amp_b_tv",
+                        amp_params,
+                        ch_type="Float64",
                     )
+                    amp_pred = f"{amp_non_null} AND ({asn_pre_col}, {metro_pre_col}) IN {pair_zip_sql}"
+                    amp_thresh_info = ("transform", thresh_keys_sql, thresh_vals_sql)
                 enabled["asn_metro_performance"] = {
                     "pred": amp_pred,
                     "params": amp_params,
-                    "thresh_zip_sql": thresh_zip_sql,
+                    "thresh_info": amp_thresh_info,
                 }
 
     if "metro_delivery_degradation" in active and mdd_rows:
@@ -3928,6 +3948,7 @@ def _build_network_asn_phase2_specs(
                         mdd_thresh_by_metro[ms] = thresh
             if mdd_thresh_by_metro:
                 mdd_zip_rows = [(m, t) for m, t in mdd_thresh_by_metro.items()]
+                mdd_ch_type = "UInt16" if is_v2 else "String"
                 if is_v2:
                     metro_key = "assumeNotNull(`_cf_metro`)"
                     metro_in = _uint_candidate_in_clause(
@@ -3938,28 +3959,39 @@ def _build_network_asn_phase2_specs(
                         ch_type="UInt16",
                         max_val=65535,
                     )
-                    thresh_zip_sql = _chunked_json_zip_sql(
-                        mdd_zip_rows, "mdd_b_t", mdd_params, ch_types=("UInt16", "Float64")
-                    )
                     mdd_pred = f"isNotNull(`_cf_metro`) AND ({metro_in})"
                 else:
                     metro_key = "custom_fields['metro']"
                     metro_in = _candidate_in_clause(
                         metro_key, [str(m) for m, _ in mdd_zip_rows], "mdd_b_metro", mdd_params
                     )
-                    thresh_zip_sql = _chunked_json_zip_sql(
-                        mdd_zip_rows, "mdd_b_t", mdd_params, ch_types=("String", "Float64")
-                    )
                     mdd_pred = f"({metro_in})"
                 if metro_in != "0 = 1":
+                    if len(mdd_zip_rows) == 1:
+                        mdd_params["mdd_b_t_0"] = mdd_zip_rows[0][1]
+                        mdd_thresh_info: tuple[str, ...] = ("scalar", "{mdd_b_t_0:Float64}")
+                    else:
+                        mdd_keys_sql = _chunked_json_array_sql(
+                            [m for m, _ in mdd_zip_rows], "mdd_b_tk", mdd_params, ch_type=mdd_ch_type
+                        )
+                        mdd_vals_sql = _chunked_json_array_sql(
+                            [t for _, t in mdd_zip_rows], "mdd_b_tv", mdd_params, ch_type="Float64"
+                        )
+                        mdd_thresh_info = ("transform", mdd_keys_sql, mdd_vals_sql)
                     enabled["metro_delivery_degradation"] = {
                         "pred": mdd_pred,
                         "params": mdd_params,
-                        "thresh_zip_sql": thresh_zip_sql,
+                        "thresh_info": mdd_thresh_info,
                     }
 
     if not enabled:
         return specs, overflow
+
+    def _thresh_expr(thresh_info: tuple[str, ...], key_expr: str) -> str:
+        if thresh_info[0] == "scalar":
+            return thresh_info[1]
+        _, keys_sql, vals_sql = thresh_info
+        return f"transform({key_expr}, {keys_sql}, {vals_sql}, CAST(NULL AS Nullable(Float64)))"
 
     if len(enabled) == 1:
         det_id, info = next(iter(enabled.items()))
@@ -4039,17 +4071,15 @@ def _build_network_asn_phase2_specs(
                     "custom_fields['metro'] AS metro",
                     f"{COLUMNS['tcp_rtt']} AS tcp_rtt",
                 ]
+            amp_t_expr = _thresh_expr(info["thresh_info"], "(asn_str, metro)")
             sql = (
                 "/* insight:batch_network_asn_amp_baseline */ "
-                "SELECT b.asn_str AS asn_str, b.metro AS metro, "
-                "countIf(b.tcp_rtt <= t.amp_t) AS amp_b_le, "
+                "SELECT asn_str, metro, "
+                f"countIf(ifNull(tcp_rtt <= {amp_t_expr}, 0)) AS amp_b_le, "
                 f"count(){b_scale} AS amp_b_total "
                 f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND {info['pred']} "
-                f"WHERE {' AND '.join(amp_where)}) AS b "
-                f"INNER JOIN (SELECT p.1 AS asn_str, p.2 AS metro, p.3 AS amp_t "
-                f"FROM (SELECT arrayJoin({info['thresh_zip_sql']}) AS p)) AS t "
-                "ON b.asn_str = t.asn_str AND b.metro = t.metro "
-                "GROUP BY b.asn_str, b.metro HAVING amp_b_total >= 50"
+                f"WHERE {' AND '.join(amp_where)}) "
+                "GROUP BY asn_str, metro HAVING amp_b_total >= 50"
             )
             specs[det_id] = (sql, info["params"])
         else:
@@ -4059,17 +4089,15 @@ def _build_network_asn_phase2_specs(
             else:
                 mdd_where = [*where_base, "custom_fields['delivery_rate'] != ''", f"{COLUMNS['delivery_rate']} > 0"]
                 raw_cols = ["custom_fields['metro'] AS metro", f"{COLUMNS['delivery_rate']} AS delivery_rate"]
+            mdd_t_expr = _thresh_expr(info["thresh_info"], "metro")
             sql = (
                 "/* insight:batch_network_asn_mdd_baseline */ "
-                "SELECT b.metro AS metro, "
-                "countIf(b.delivery_rate >= t.mdd_t) AS mdd_b_ge, "
+                "SELECT metro, "
+                f"countIf(ifNull(delivery_rate >= {mdd_t_expr}, 0)) AS mdd_b_ge, "
                 f"count(){b_scale} AS mdd_b_total "
                 f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND {info['pred']} "
-                f"WHERE {' AND '.join(mdd_where)}) AS b "
-                f"INNER JOIN (SELECT p.1 AS metro, p.2 AS mdd_t "
-                f"FROM (SELECT arrayJoin({info['thresh_zip_sql']}) AS p)) AS t "
-                "ON b.metro = t.metro "
-                "GROUP BY b.metro HAVING mdd_b_total >= 50"
+                f"WHERE {' AND '.join(mdd_where)}) "
+                "GROUP BY metro HAVING mdd_b_total >= 50"
             )
             specs[det_id] = (sql, info["params"])
         return specs, overflow
@@ -4196,20 +4224,6 @@ def _build_network_asn_phase2_specs(
     if has_mdd:
         having_parts.append(f"(grouping(mdd_m) = 0 AND mdd_m != {zero_metro} AND b_total >= 50)")
 
-    joins: list[str] = []
-    if has_amp:
-        joins.append(
-            "LEFT JOIN (SELECT p.1 AS _ja, p.2 AS _jm, p.3 AS _amp_t "
-            f"FROM (SELECT arrayJoin({enabled['asn_metro_performance']['thresh_zip_sql']}) AS p)) AS _at "
-            "ON b.asn_raw = _at._ja AND b.metro_raw = _at._jm"
-        )
-    if has_mdd:
-        joins.append(
-            "LEFT JOIN (SELECT p.1 AS _mm, p.2 AS _mdd_t "
-            f"FROM (SELECT arrayJoin({enabled['metro_delivery_degradation']['thresh_zip_sql']}) AS p)) AS _mt "
-            "ON b.metro_raw = _mt._mm"
-        )
-
     sel = [
         f"{d_expr} AS d",
         f"{asn_out} AS asn_str",
@@ -4223,20 +4237,18 @@ def _build_network_asn_phase2_specs(
         "if(d = 0, avgIf(retrans, is_nah), NULL) AS b_retrans"
         if (has_nah and need_retrans)
         else "CAST(NULL AS Nullable(Float64)) AS b_retrans",
-        "if(d = 1, countIf(is_amp AND ifNull(tcp_rtt <= _at._amp_t, 0)), toUInt64(0)) AS amp_b_le"
+        f"if(d = 1, countIf(is_amp AND ifNull(tcp_rtt <= {_thresh_expr(enabled['asn_metro_performance']['thresh_info'], '(asn_raw, metro_raw)')}, 0)), toUInt64(0)) AS amp_b_le"
         if has_amp
         else "toUInt64(0) AS amp_b_le",
-        "if(d = 2, countIf(is_mdd AND ifNull(delivery_rate >= _mt._mdd_t, 0)), toUInt64(0)) AS mdd_b_ge"
+        f"if(d = 2, countIf(is_mdd AND ifNull(delivery_rate >= {_thresh_expr(enabled['metro_delivery_degradation']['thresh_info'], 'metro_raw')}, 0)), toUInt64(0)) AS mdd_b_ge"
         if has_mdd
         else "toUInt64(0) AS mdd_b_ge",
         f"{b_total_expr} AS b_total",
     ]
     where_sql = f" WHERE {' AND '.join(where_base)}" if where_base else ""
-    join_sql = f" {' '.join(joins)}" if joins else ""
     sql = (
         f"/* insight:batch_network_asn_baseline */ SELECT {', '.join(sel)} "
-        f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND ({' OR '.join(pre_preds)}){where_sql}) AS b"
-        f"{join_sql} "
+        f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND ({' OR '.join(pre_preds)}){where_sql}) AS b "
         f"GROUP BY GROUPING SETS ({', '.join(sets)}) HAVING {' OR '.join(having_parts)}"
     )
     specs["combined"] = (sql, combined_params)
