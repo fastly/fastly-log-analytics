@@ -1268,3 +1268,135 @@ def test_network_health_seeds_window_rows_and_scales_by_effective_stride(
     assert len([s for s, _, _ in client_hr.calls if "/* hs_network:bucket_rows */" in s]) == 1
     assert resp_hr.heatmap[0].total_reqs == 600
     assert resp_hr.map_buckets[0].cities[0].reqs == 240
+
+
+def test_shielding_analysis_cold_24h_uses_window_rows_fn_and_falls_back_safely(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as hs_network
+    from backend.high_scale.network import _shielding_analysis
+
+    end = datetime(2026, 12, 29, 13, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+
+    def _hour_rows(specs: list[tuple[int, int, int, int]]) -> list[dict]:
+        return [
+            {
+                "bucket_ts": int((start_24h + timedelta(hours=i)).timestamp()),
+                "bucket_s": 3600,
+                "cache_rows": c,
+                "edge_true_rows": t,
+                "edge_false_rows": f,
+                "total_edge_rows": tot,
+            }
+            for i, (c, t, f, tot) in enumerate(specs)
+        ]
+
+    # Cold 24h (cached_win_rows=None) with window_rows_fn invokes shield_edge_rollup and skips raw probe.
+    hs_network._invalidate_network_caches("all")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    win_calls = 0
+
+    def _win_rows_24k() -> float:
+        nonlocal win_calls
+        win_calls += 1
+        return 24_000.0
+
+    c_edge = _RecordingCHClient(
+        lambda sql, _p: (
+            _hour_rows([(1000, 1000, 0, 1000)] * 24)
+            if "/* hs_network:shield_edge_rollup */" in sql
+            else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+        )
+    )
+    s_edge = HighScaleService(service_id="svc-sh-cold-24h", client=c_edge, cursor_secret=b"s", request_watermark=None)
+    assert hs_network._cached_window_rows(c_edge, s_edge.service_id, start_24h, end) is None
+    res_edge = _shielding_analysis(s_edge, start_24h, end, None, window_rows_fn=_win_rows_24k)
+    assert win_calls == 1
+    assert res_edge.has_data is False
+    assert any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_edge.calls)
+    assert not any("FROM request_facts" in s for s, _, _ in c_edge.calls)
+
+    # Incomplete, unexpected-value, and shield-bearing rollups still fall back to raw probe on cold 24h.
+    for case_name, edge_rows in (
+        ("incomplete", _hour_rows([(1000, 999, 0, 999)] * 24)),
+        ("unknown_edge_val", _hour_rows([(1000, 990, 0, 1000)] * 24)),
+        ("has_shields", _hour_rows([(1000, 995, 5, 1000)] * 24)),
+    ):
+        hs_network._invalidate_network_caches("all")
+        c_fb = _RecordingCHClient(
+            lambda sql, _p, rows=edge_rows: (
+                rows
+                if "/* hs_network:shield_edge_rollup */" in sql
+                else (
+                    [{"n": 1, "prids": ["p1"]}]
+                    if "SELECT count() AS n" in sql
+                    else [
+                        {
+                            "edge_pop": "SJC",
+                            "shield_pop": "IAD",
+                            "requests": 1,
+                            "p50_ms": 5.0,
+                            "p95_ms": 6.0,
+                            "p99_ms": 7.0,
+                        }
+                    ]
+                )
+            )
+        )
+        s_fb = HighScaleService(
+            service_id=f"svc-sh-cold-24h-{case_name}", client=c_fb, cursor_secret=b"s", request_watermark=None
+        )
+        res_fb = _shielding_analysis(s_fb, start_24h, end, None, window_rows_fn=lambda: 24_000.0)
+        assert res_fb.has_data is True, case_name
+        assert any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_fb.calls), case_name
+        assert any("SELECT count() AS n" in s for s, _, _ in c_fb.calls), case_name
+
+    # window_rows_fn returning None skips the rollup SQL query and falls straight through to raw probe.
+    hs_network._invalidate_network_caches("all")
+    c_none = _RecordingCHClient(lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [])
+    s_none = HighScaleService(
+        service_id="svc-sh-cold-24h-none", client=c_none, cursor_secret=b"s", request_watermark=None
+    )
+    res_none = _shielding_analysis(s_none, start_24h, end, None, window_rows_fn=lambda: None)
+    assert res_none.has_data is False
+    assert not any("/* hs_network:shield_edge_rollup */" in s for s, _, _ in c_none.calls)
+    assert any("SELECT count() AS n" in s for s, _, _ in c_none.calls)
+
+
+def test_shielding_analysis_fallback_probe_splits_batch_fence_to_where(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import backend.high_scale.network as hs_network
+    from backend.core.clickhouse.client import PendingBatchSnapshot
+    from backend.high_scale.network import _shielding_analysis
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient
+
+    end = datetime(2026, 12, 29, 13, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    pending_id = "11111111-1111-1111-1111-111111111111"
+    snapshot = PendingBatchSnapshot(taken_at=end, by_domain={"request": (pending_id,)})
+
+    for table, expected_edge in (
+        ("request_facts", "`_cf_edge` IN ('false', '0', 'False', 'FALSE')"),
+        ("request_facts_v2", "`_cf_edge` = 0"),
+    ):
+        hs_network._invalidate_network_caches("all")
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+        monkeypatch.setattr(hs_network, "request_facts_read_table", lambda t=table: t)
+        client = FakeRealCHClient(
+            lambda sql, _p: [{"n": 0}] if "SELECT count() AS n" in sql else [],
+            materialized_cf=True,
+            pending=snapshot,
+        )
+        svc = HighScaleService(
+            service_id=f"svc-sh-probe-{table}", client=client, cursor_secret=b"s", request_watermark=None
+        )
+        assert _shielding_analysis(svc, start_24h, end, None).has_data is False
+        probe_sql = next(s for s, _, _ in client.calls if "SELECT count() AS n" in s)
+        prewhere_part, where_part = probe_sql.split("PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert expected_edge in prewhere_part
+        assert "batch_id" not in prewhere_part
+        assert "high_scale_batch_publications" not in prewhere_part
+        assert f"batch_id NOT IN (toUUID('{pending_id}'))" in where_part
+        assert "`_cf_prid` != ''" in where_part

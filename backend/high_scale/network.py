@@ -560,17 +560,21 @@ def _net_sk_wf(col: str, *, alias: str | None = None, v3_only: bool = False) -> 
     return _gated_sk_wf_expr(col, _NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION, alias=alias)
 
 
-def _raw_quantized_f64_keys_expr(val_expr: str, cond_expr: str) -> str:
+def _raw_quantized_f64_keys_expr(val_expr: str, cond_expr: str, *, raw_float: bool = False) -> str:
     """Quantize a raw Float64 expression onto the log-grid centroid and bind via arrayMap to avoid AST blow-up."""
     slot_body = _sk_slot_expr("_rv")
     mid_body = _sk_slot_to_mid_expr("_rs")
-    key_body = _f64_order_key_expr("_rm")
     src = f"if({cond_expr}, [{val_expr}], CAST([], 'Array(Float64)'))"
+    if raw_float:
+        return f"arrayMap(_rs -> {mid_body}, arrayMap(_rv -> {slot_body}, {src}))"
+    key_body = _f64_order_key_expr("_rm")
     return f"arrayMap(_rm -> {key_body}, arrayMap(_rs -> {mid_body}, arrayMap(_rv -> {slot_body}, {src})))"
 
 
-def _weighted_sketch_map_sql(col: str, *, cond: str | None = None, v3_only: bool = False) -> str:
-    keys = f"arrayMap(_v -> {_f64_order_key_expr('_v')}, {col}_sk_v)"
+def _weighted_sketch_map_sql(
+    col: str, *, cond: str | None = None, v3_only: bool = False, raw_float: bool = False
+) -> str:
+    keys = f"{col}_sk_v" if raw_float else f"arrayMap(_v -> {_f64_order_key_expr('_v')}, {col}_sk_v)"
     weights = _net_sk_wf(col, v3_only=v3_only)
     if cond:
         return f"sumMapIf({keys}, {weights}, {cond})"
@@ -593,8 +597,8 @@ def _hourly_sketch_state_sql(col: str, *, cond: str | None = None) -> str:
     return f"sumMapState({keys}, {weights})"
 
 
-def _hourly_sketch_map_sql(col: str, *, cond: str | None = None) -> str:
-    keys = f"arrayMap(_v -> {_f64_order_key_expr('_v')}, {col}_sk_v)"
+def _hourly_sketch_map_sql(col: str, *, cond: str | None = None, raw_float: bool = False) -> str:
+    keys = f"{col}_sk_v" if raw_float else f"arrayMap(_v -> {_f64_order_key_expr('_v')}, {col}_sk_v)"
     weights = f"{col}_sk_wf"
     if cond:
         return f"sumMapIf({keys}, {weights}, {cond})"
@@ -616,10 +620,12 @@ def _weighted_sketch_merge_q_sql(
     )
 
 
-def _weighted_sketch_merge_single_sql(map_alias: str, quantile: float, *, scale: str = "") -> str:
+def _weighted_sketch_merge_single_sql(
+    map_alias: str, quantile: float, *, scale: str = "", raw_float: bool = False
+) -> str:
     return (
         f"arrayElement(arrayMap(_qs -> if(empty(_qs), CAST(NULL, 'Nullable(Float64)'), _qs[1]{scale}), "
-        f"[{_weighted_sketch_merge_q_sql(map_alias, (quantile,))}]), 1)"
+        f"[{_weighted_sketch_merge_q_sql(map_alias, (quantile,), raw_float=raw_float)}]), 1)"
     )
 
 
@@ -2582,14 +2588,22 @@ def _shielding_analysis(
             rollup_windows: tuple[tuple[int, int], ...] | None = None
             if not filter_sql and (
                 sh_span_s > 604800
-                or (shield_active is not True and cached_win_rows is not None and cached_win_rows > 0)
+                or (
+                    shield_active is not True
+                    and (window_rows_fn is not None or (cached_win_rows is not None and cached_win_rows > 0))
+                )
             ):
+                resolved_win_rows = (
+                    window_rows_fn()
+                    if window_rows_fn is not None
+                    else (cached_win_rows if cached_win_rows is not None else _NET_UNSET)
+                )
                 no_shields, rollup_windows = _shield_edge_rollup_windows(
                     service.client,
                     service.service_id,
                     start,
                     end,
-                    window_rows=window_rows_fn() if window_rows_fn is not None else _NET_UNSET,
+                    window_rows=resolved_win_rows,
                 )
                 if no_shields:
                     if use_shield_cache and shield_win_key is not None:
@@ -2620,18 +2634,23 @@ def _shielding_analysis(
                     probe_stride = candidate_stride
 
             def _run_shield_probe(stride: int, sample: str) -> tuple[int, int, Any, tuple[tuple[int, int], ...] | None]:
+                from backend.high_scale.insights.sql_queries import split_visible_fact_clauses
+
                 limit = max(1, _SHIELD_EXACT_MAX_ROWS // stride) + 1
+                pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
                 prewhere = (
-                    f"{base_where}{sample} AND {_edge_cond(False, table, mixed_case=True)} "
-                    "AND custom_fields['prid'] != ''"
+                    f"{pk_scope} AND event_timestamp >= {{start:DateTime64(3)}} AND event_timestamp < {{end:DateTime64(3)}}"
+                    f"{sample} AND {_edge_cond(False, table, mixed_case=True)}"
                 )
+                where_parts = [p for p in (batch_fence, "custom_fields['prid'] != ''") if p]
+                where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
                 rows = service.client.execute(
                     "SELECT count() AS n, groupUniqArray(501)(prid) AS prids, "
                     "toUnixTimestamp(min(ts)) AS min_ts, toUnixTimestamp(max(ts)) AS max_ts, "
                     "minMap([toUnixTimestamp(toStartOfHour(ts))], [toUnixTimestamp(ts)]) AS hr_lo_map, "
                     "maxMap([toUnixTimestamp(toStartOfHour(ts))], [toUnixTimestamp(ts)]) AS hr_hi_map FROM "
                     "(SELECT custom_fields['prid'] AS prid, event_timestamp AS ts "
-                    f"FROM {table} PREWHERE {prewhere} LIMIT {limit})",
+                    f"FROM {table} PREWHERE {prewhere}{where_sql} LIMIT {limit})",
                     {"service_id": service.service_id, "start": start, "end": end},
                 )
                 row0 = rows[0] if rows else None
@@ -3036,21 +3055,22 @@ def network_health(
                 f"sum({_net_col('errors')}) AS i_errs, "
                 f"sum({_net_col('requests')}) AS i_reqs"
             )
-            asn_hourly_sel = (
+            asn_hourly_raw_sel = (
                 "toInt32OrNull(value) AS asn, "
                 f"{bucket_expr_dim} AS bucket_ts, "
-                "sum(tcp_rtt_count) AS i_reqs, "
-                "sum(tcp_rtt_sum) AS rtt_sum, "
-                "sum(ploss_sum) AS p_sum, "
-                "sum(ploss_count) AS p_cnt, "
-                "sum(errors) AS i_errs, "
-                "sum(requests) AS i_total_reqs, "
-                f"{_hourly_sketch_state_sql('throughput')} AS tp_st, "
-                f"{_hourly_sketch_state_sql('tcp_rtt')} AS rtt_st, "
-                f"{_hourly_sketch_state_sql('rtt_min')} AS min_st, "
-                f"{_hourly_sketch_state_sql('rtt_cong')} AS cong_st, "
-                f"{_hourly_sketch_state_sql('rtt_var')} AS var_st, "
-                "sumMapIf([c_speed], [tcp_rtt_count], c_speed != '') AS i_speed_map"
+                "tcp_rtt_count AS i_reqs, "
+                "tcp_rtt_sum AS rtt_sum, "
+                "ploss_sum AS p_sum, "
+                "ploss_count AS p_cnt, "
+                "errors AS i_errs, "
+                "requests AS i_total_reqs, "
+                "throughput_sk_v AS tp_v, throughput_sk_wf AS tp_w, "
+                "tcp_rtt_sk_v AS rtt_v, tcp_rtt_sk_wf AS rtt_w, "
+                "rtt_min_sk_v AS min_v, rtt_min_sk_wf AS min_w, "
+                f"arrayMap(_v -> {_f64_order_key_expr('_v')}, rtt_cong_sk_v) AS cong_v, rtt_cong_sk_wf AS cong_w, "
+                "rtt_var_sk_v AS var_v, rtt_var_sk_wf AS var_w, "
+                "if(c_speed != '', [toString(c_speed)], CAST([], 'Array(String)')) AS sp_k, "
+                "if(c_speed != '', [tcp_rtt_count], CAST([], 'Array(Float64)')) AS sp_v"
             )
             asn_minute_sel = (
                 "toInt32OrNull(value) AS asn, "
@@ -3061,12 +3081,21 @@ def network_health(
                 f"sum({_net_col('ploss_count')}) AS p_cnt, "
                 f"sum({_net_col('errors')}) AS i_errs, "
                 f"sum({_net_col('requests')}) AS i_total_reqs, "
-                f"{_weighted_sketch_state_sql('throughput', v3_only=v3_only)} AS tp_st, "
-                f"{_weighted_sketch_state_sql('tcp_rtt', v3_only=v3_only)} AS rtt_st, "
-                f"{_weighted_sketch_state_sql('rtt_min', v3_only=v3_only)} AS min_st, "
-                f"{_weighted_sketch_state_sql('rtt_cong', v3_only=v3_only)} AS cong_st, "
-                f"{_weighted_sketch_state_sql('rtt_var', v3_only=v3_only)} AS var_st, "
-                f"sumMapIf([c_speed], [{_net_col('tcp_rtt_count')}], c_speed != '') AS i_speed_map"
+                f"{_weighted_sketch_map_sql('throughput', v3_only=v3_only, raw_float=True)} AS tp_m, "
+                f"{_weighted_sketch_map_sql('tcp_rtt', v3_only=v3_only, raw_float=True)} AS rtt_m, "
+                f"{_weighted_sketch_map_sql('rtt_min', v3_only=v3_only, raw_float=True)} AS min_m, "
+                f"{_weighted_sketch_map_sql('rtt_cong', v3_only=v3_only)} AS cong_m, "
+                f"{_weighted_sketch_map_sql('rtt_var', v3_only=v3_only, raw_float=True)} AS var_m, "
+                f"sumMapIf([toString(c_speed)], [{_net_col('tcp_rtt_count')}], c_speed != '') AS sp_m"
+            )
+            asn_map_unpack_cols = (
+                "asn, bucket_ts, i_reqs, rtt_sum, p_sum, p_cnt, i_errs, i_total_reqs, "
+                "tp_m.1 AS tp_v, tp_m.2 AS tp_w, "
+                "rtt_m.1 AS rtt_v, rtt_m.2 AS rtt_w, "
+                "min_m.1 AS min_v, min_m.2 AS min_w, "
+                "cong_m.1 AS cong_v, cong_m.2 AS cong_w, "
+                "var_m.1 AS var_v, var_m.2 AS var_w, "
+                "sp_m.1 AS sp_k, sp_m.2 AS sp_v"
             )
             if raw_spans or hourly_for_buckets:
                 geo_dim_src = (
@@ -3112,31 +3141,32 @@ def network_health(
                         "GROUP BY value, bucket_ts"
                     )
                     asn_raw_src = (
+                        f"SELECT {asn_map_unpack_cols} FROM ("
                         f"SELECT _a AS asn, {raw_bucket_expr} AS bucket_ts, "
                         "sumIf(_sample_weight, rtt_ok) AS i_reqs, sumIf(rtt_val * _sample_weight, rtt_ok) AS rtt_sum, "
                         "sum(ploss_v) AS p_sum, sum(ploss_c) AS p_cnt, "
                         "sum(err_v) AS i_errs, sum(_sample_weight) AS i_total_reqs, "
-                        "sumMapState(tp_sk_k, tp_sk_wf) AS tp_st, "
-                        "sumMapState(rtt_sk_k, rtt_sk_wf) AS rtt_st, "
-                        "sumMapState(min_sk_k, min_sk_wf) AS min_st, "
-                        "sumMapState(cong_sk_k, cong_sk_wf) AS cong_st, "
-                        "sumMapState(var_sk_k, var_sk_wf) AS var_st, "
-                        "sumMapIf([c_speed_v], [_sample_weight], rtt_ok AND c_speed_v != '') AS i_speed_map "
+                        "sumMap(tp_sk_k, tp_sk_wf) AS tp_m, "
+                        "sumMap(rtt_sk_k, rtt_sk_wf) AS rtt_m, "
+                        "sumMap(min_sk_k, min_sk_wf) AS min_m, "
+                        "sumMap(cong_sk_k, cong_sk_wf) AS cong_m, "
+                        "sumMap(var_sk_k, var_sk_wf) AS var_m, "
+                        "sumMapIf([c_speed_v], [_sample_weight], rtt_ok AND c_speed_v != '') AS sp_m "
                         "FROM ("
                         f"WITH ifNull({rtt_expr} > 0 AND isFinite({rtt_expr}), 0) AS rtt_ok, "
                         f"if(rtt_ok, ifNull({rtt_expr}, 0.0), 0.0) AS rtt_val, "
                         f"if({_NET_HIT} AND {elapsed_expr} > 0, {resp_bytes_expr} * 1000000.0 / {elapsed_expr}, NULL) AS tp_val "
                         f"SELECT {asn_expr} AS _a, event_timestamp, _sample_weight, rtt_ok, rtt_val, "
                         "trimBoth(custom_fields['c_speed']) AS c_speed_v, "
-                        f"{_raw_quantized_f64_keys_expr('rtt_val', 'rtt_ok')} AS rtt_sk_k, "
+                        f"{_raw_quantized_f64_keys_expr('rtt_val', 'rtt_ok', raw_float=True)} AS rtt_sk_k, "
                         "if(rtt_ok, [_sample_weight], CAST([], 'Array(Float64)')) AS rtt_sk_wf, "
-                        f"{_raw_quantized_f64_keys_expr(f'ifNull({rtt_min_expr}, 0.0)', f'rtt_ok AND isNotNull({rtt_min_expr}) AND isFinite({rtt_min_expr})')} AS min_sk_k, "
+                        f"{_raw_quantized_f64_keys_expr(f'ifNull({rtt_min_expr}, 0.0)', f'rtt_ok AND isNotNull({rtt_min_expr}) AND isFinite({rtt_min_expr})', raw_float=True)} AS min_sk_k, "
                         f"if(rtt_ok AND isNotNull({rtt_min_expr}) AND isFinite({rtt_min_expr}), [_sample_weight], CAST([], 'Array(Float64)')) AS min_sk_wf, "
                         f"{_raw_quantized_f64_keys_expr(f'rtt_val - ifNull({rtt_min_expr}, 0.0)', f'rtt_ok AND isNotNull({rtt_min_expr}) AND isFinite({rtt_min_expr})')} AS cong_sk_k, "
                         f"if(rtt_ok AND isNotNull({rtt_min_expr}) AND isFinite({rtt_min_expr}), [_sample_weight], CAST([], 'Array(Float64)')) AS cong_sk_wf, "
-                        f"{_raw_quantized_f64_keys_expr(f'ifNull({rtt_var_expr}, 0.0)', f'rtt_ok AND isNotNull({rtt_var_expr}) AND isFinite({rtt_var_expr})')} AS var_sk_k, "
+                        f"{_raw_quantized_f64_keys_expr(f'ifNull({rtt_var_expr}, 0.0)', f'rtt_ok AND isNotNull({rtt_var_expr}) AND isFinite({rtt_var_expr})', raw_float=True)} AS var_sk_k, "
                         f"if(rtt_ok AND isNotNull({rtt_var_expr}) AND isFinite({rtt_var_expr}), [_sample_weight], CAST([], 'Array(Float64)')) AS var_sk_wf, "
-                        f"{_raw_quantized_f64_keys_expr('ifNull(tp_val, 0.0)', 'isNotNull(tp_val) AND isFinite(tp_val)')} AS tp_sk_k, "
+                        f"{_raw_quantized_f64_keys_expr('ifNull(tp_val, 0.0)', 'isNotNull(tp_val) AND isFinite(tp_val)', raw_float=True)} AS tp_sk_k, "
                         "if(isNotNull(tp_val) AND isFinite(tp_val), [_sample_weight], CAST([], 'Array(Float64)')) AS tp_sk_wf, "
                         f"ifNull({ploss_expr}, 0.0) * _sample_weight AS ploss_v, "
                         f"if({ploss_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS ploss_c, "
@@ -3144,7 +3174,7 @@ def network_health(
                         f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
                         f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence} "
                         f"AND {asn_expr} IN ({{__asn_num_in__}}){{__raw_extra__}})) "
-                        "GROUP BY asn, bucket_ts"
+                        "GROUP BY asn, bucket_ts)"
                     )
                     geo_src_sql = f"({geo_dim_src} UNION ALL {geo_raw_src})"
                 else:
@@ -3896,24 +3926,24 @@ def network_health(
                         return (
                             "/* hs_network:heatmap_v2 */ "
                             "SELECT 0 AS is_whole, asn, bucket_ts, reqs, "
-                            f"{_weighted_sketch_merge_single_sql('tp_m', 0.5)} AS throughput_bps, "
+                            f"{_weighted_sketch_merge_single_sql('tp_m', 0.5, raw_float=True)} AS throughput_bps, "
                             "rtt_avg_us, "
-                            f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5, 0.95, 0.99))} AS rtt_quants, "
-                            f"{_weighted_sketch_merge_single_sql('min_m', 0.5)} AS rtt_baseline_us, "
+                            f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5, 0.95, 0.99), raw_float=True)} AS rtt_quants, "
+                            f"{_weighted_sketch_merge_single_sql('min_m', 0.5, raw_float=True)} AS rtt_baseline_us, "
                             f"{_weighted_sketch_merge_single_sql('cong_m', 0.5)} AS rtt_congestion_us, "
                             "avg_ploss, "
-                            f"{_weighted_sketch_merge_single_sql('var_m', 0.5)} AS rtt_jitter_us, "
+                            f"{_weighted_sketch_merge_single_sql('var_m', 0.5, raw_float=True)} AS rtt_jitter_us, "
                             "error_pct, speed_map "
                             "FROM ("
                             f"SELECT toInt32OrNull(value) AS asn, {bucket_expr_dim} AS bucket_ts, "
                             "sum(tcp_rtt_count) AS reqs, "
-                            f"{_hourly_sketch_map_sql('throughput')} AS tp_m, "
+                            f"{_hourly_sketch_map_sql('throughput', raw_float=True)} AS tp_m, "
                             "sum(tcp_rtt_sum) / nullIf(sum(tcp_rtt_count), 0) AS rtt_avg_us, "
-                            f"{_hourly_sketch_map_sql('tcp_rtt')} AS rtt_m, "
-                            f"{_hourly_sketch_map_sql('rtt_min')} AS min_m, "
+                            f"{_hourly_sketch_map_sql('tcp_rtt', raw_float=True)} AS rtt_m, "
+                            f"{_hourly_sketch_map_sql('rtt_min', raw_float=True)} AS min_m, "
                             f"{_hourly_sketch_map_sql('rtt_cong')} AS cong_m, "
                             "sum(ploss_sum) / nullIf(sum(ploss_count), 0) AS avg_ploss, "
-                            f"{_hourly_sketch_map_sql('rtt_var')} AS var_m, "
+                            f"{_hourly_sketch_map_sql('rtt_var', raw_float=True)} AS var_m, "
                             "sum(errors) * 100.0 / nullIf(sum(requests), 0) AS error_pct, "
                             "sumMapIf([c_speed], [tcp_rtt_count], c_speed != '') AS speed_map "
                             f"FROM {NETWORK_HOURLY_V1_TABLE} "
@@ -3927,27 +3957,40 @@ def network_health(
                             "ORDER BY bucket_ts DESC, reqs DESC"
                         )
                     if raw_spans or hourly_for_buckets:
-                        b_asn_dim_src = (
-                            _network_v2_dim_union_sql(
-                                health_hourly_plan,
-                                hourly_select=asn_hourly_sel,
-                                minute_select=asn_minute_sel,
-                                dim_prewhere=f"dimension = 'asn' AND value IN ({bucket_asn_str_in})",
-                                minute_fence=net_fence,
-                                extra_where=dim_extra_where,
-                                minute_gap_excl=v2_gap_excl,
-                                group_by="asn, bucket_ts",
+                        if hourly_for_buckets and health_hourly_plan is not None:
+                            dim_prewhere = f"dimension = 'asn' AND value IN ({bucket_asn_str_in})"
+                            hourly_branch = (
+                                f"SELECT {asn_hourly_raw_sel} FROM {NETWORK_HOURLY_V1_TABLE} "
+                                f"PREWHERE service_id={{service_id:String}} AND {_network_hourly_bounds_sql(health_hourly_plan.clean_pairs)} "
+                                f"AND {dim_prewhere} "
+                                f"WHERE {_network_hourly_pairs_cond_sql(health_hourly_plan.clean_pairs)}{dim_extra_sql}"
                             )
-                            if hourly_for_buckets and health_hourly_plan is not None
-                            else (
+                            if health_hourly_plan.minute_spans:
+                                minute_bounds = (
+                                    f"{pk_range_or_expr(health_hourly_plan.minute_spans, column='bucket_start')}"
+                                    f"{v2_gap_excl}"
+                                )
+                                minute_branch = (
+                                    f"SELECT {asn_map_unpack_cols} FROM ("
+                                    f"SELECT {asn_minute_sel} FROM network_minute_dimensions "
+                                    f"PREWHERE service_id={{service_id:String}} AND {minute_bounds} "
+                                    f"AND {dim_prewhere} "
+                                    f"WHERE {net_fence}{dim_extra_sql} "
+                                    "GROUP BY asn, bucket_ts)"
+                                )
+                                b_asn_dim_src = f"{hourly_branch} UNION ALL {minute_branch}"
+                            else:
+                                b_asn_dim_src = hourly_branch
+                        else:
+                            b_asn_dim_src = (
+                                f"SELECT {asn_map_unpack_cols} FROM ("
                                 f"SELECT {asn_minute_sel} "
                                 "FROM network_minute_dimensions "
                                 f"PREWHERE service_id={{service_id:String}} AND {v2_dim_bounds} "
                                 f"AND dimension = 'asn' AND value IN ({bucket_asn_str_in}) "
                                 f"WHERE {net_fence}{dim_extra_sql} "
-                                "GROUP BY asn, bucket_ts"
+                                "GROUP BY asn, bucket_ts)"
                             )
-                        )
                         if raw_spans:
                             raw_extra_sql = f" WHERE {raw_extra_where}" if raw_extra_where else ""
                             b_asn_raw_src = asn_raw_src.replace("({__asn_num_in__})", f"({bucket_asn_num_in})").replace(
@@ -3959,26 +4002,26 @@ def network_health(
                         return (
                             f"/* hs_network:heatmap_v2 */ {raw_bounds_cte}"
                             "SELECT 0 AS is_whole, asn, bucket_ts, reqs, "
-                            f"{_weighted_sketch_merge_single_sql('tp_m', 0.5)} AS throughput_bps, "
+                            f"{_weighted_sketch_merge_single_sql('tp_m', 0.5, raw_float=True)} AS throughput_bps, "
                             "rtt_avg_us, "
-                            f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5, 0.95, 0.99))} AS rtt_quants, "
-                            f"{_weighted_sketch_merge_single_sql('min_m', 0.5)} AS rtt_baseline_us, "
+                            f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5, 0.95, 0.99), raw_float=True)} AS rtt_quants, "
+                            f"{_weighted_sketch_merge_single_sql('min_m', 0.5, raw_float=True)} AS rtt_baseline_us, "
                             f"{_weighted_sketch_merge_single_sql('cong_m', 0.5)} AS rtt_congestion_us, "
                             "avg_ploss, "
-                            f"{_weighted_sketch_merge_single_sql('var_m', 0.5)} AS rtt_jitter_us, "
+                            f"{_weighted_sketch_merge_single_sql('var_m', 0.5, raw_float=True)} AS rtt_jitter_us, "
                             "error_pct, speed_map "
                             "FROM ("
                             "SELECT asn, bucket_ts, "
                             "sum(i_reqs) AS reqs, "
-                            "sumMapMerge(tp_st) AS tp_m, "
+                            "sumMap(tp_v, tp_w) AS tp_m, "
                             "sum(rtt_sum) / nullIf(sum(i_reqs), 0) AS rtt_avg_us, "
-                            "sumMapMerge(rtt_st) AS rtt_m, "
-                            "sumMapMerge(min_st) AS min_m, "
-                            "sumMapMerge(cong_st) AS cong_m, "
+                            "sumMap(rtt_v, rtt_w) AS rtt_m, "
+                            "sumMap(min_v, min_w) AS min_m, "
+                            "sumMap(cong_v, cong_w) AS cong_m, "
                             "sum(p_sum) / nullIf(sum(p_cnt), 0) AS avg_ploss, "
-                            "sumMapMerge(var_st) AS var_m, "
+                            "sumMap(var_v, var_w) AS var_m, "
                             "sum(i_errs) * 100.0 / nullIf(sum(i_total_reqs), 0) AS error_pct, "
-                            "sumMap(i_speed_map) AS speed_map "
+                            "sumMap(sp_k, sp_v) AS speed_map "
                             f"FROM {b_asn_src} "
                             "GROUP BY asn, bucket_ts "
                             "HAVING reqs > 0 "
@@ -3989,24 +4032,24 @@ def network_health(
                     return (
                         "/* hs_network:heatmap_v2 */ "
                         "SELECT 0 AS is_whole, asn, bucket_ts, reqs, "
-                        f"{_weighted_sketch_merge_single_sql('tp_m', 0.5)} AS throughput_bps, "
+                        f"{_weighted_sketch_merge_single_sql('tp_m', 0.5, raw_float=True)} AS throughput_bps, "
                         "rtt_avg_us, "
-                        f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5, 0.95, 0.99))} AS rtt_quants, "
-                        f"{_weighted_sketch_merge_single_sql('min_m', 0.5)} AS rtt_baseline_us, "
+                        f"{_weighted_sketch_merge_q_sql('rtt_m', (0.1, 0.5, 0.95, 0.99), raw_float=True)} AS rtt_quants, "
+                        f"{_weighted_sketch_merge_single_sql('min_m', 0.5, raw_float=True)} AS rtt_baseline_us, "
                         f"{_weighted_sketch_merge_single_sql('cong_m', 0.5)} AS rtt_congestion_us, "
                         "avg_ploss, "
-                        f"{_weighted_sketch_merge_single_sql('var_m', 0.5)} AS rtt_jitter_us, "
+                        f"{_weighted_sketch_merge_single_sql('var_m', 0.5, raw_float=True)} AS rtt_jitter_us, "
                         "error_pct, speed_map "
                         "FROM ("
                         f"SELECT toInt32OrNull(value) AS asn, {bucket_expr_dim} AS bucket_ts, "
                         f"sum({_net_col('tcp_rtt_count')}) AS reqs, "
-                        f"{_weighted_sketch_map_sql('throughput', v3_only=v3_only)} AS tp_m, "
+                        f"{_weighted_sketch_map_sql('throughput', v3_only=v3_only, raw_float=True)} AS tp_m, "
                         f"sum({_net_col('tcp_rtt_sum', is_float=True)}) / nullIf(sum({_net_col('tcp_rtt_count')}), 0) AS rtt_avg_us, "
-                        f"{_weighted_sketch_map_sql('tcp_rtt', v3_only=v3_only)} AS rtt_m, "
-                        f"{_weighted_sketch_map_sql('rtt_min', v3_only=v3_only)} AS min_m, "
+                        f"{_weighted_sketch_map_sql('tcp_rtt', v3_only=v3_only, raw_float=True)} AS rtt_m, "
+                        f"{_weighted_sketch_map_sql('rtt_min', v3_only=v3_only, raw_float=True)} AS min_m, "
                         f"{_weighted_sketch_map_sql('rtt_cong', v3_only=v3_only)} AS cong_m, "
                         f"sum({_net_col('ploss_sum', is_float=True)}) / nullIf(sum({_net_col('ploss_count')}), 0) AS avg_ploss, "
-                        f"{_weighted_sketch_map_sql('rtt_var', v3_only=v3_only)} AS var_m, "
+                        f"{_weighted_sketch_map_sql('rtt_var', v3_only=v3_only, raw_float=True)} AS var_m, "
                         f"sum({_net_col('errors')}) * 100.0 / nullIf(sum({_net_col('requests')}), 0) AS error_pct, "
                         f"sumMapIf([c_speed], [{_net_col('tcp_rtt_count')}], c_speed != '') AS speed_map "
                         "FROM network_minute_dimensions "
