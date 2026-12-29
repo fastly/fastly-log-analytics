@@ -2914,4 +2914,250 @@ describe("forked catalog listing", () => {
       vi.useRealTimers();
     }
   });
+
+  it("coalesces concurrent sub-range delta requests onto one covering snapshot delta and reuses it until commit", async () => {
+    fakeManifestCacheStorage();
+    const scope = '["covering-delta-coalesce","svc"]';
+    const baseFrom = iso(T0);
+    const baseTo = iso(T0 + 24 * H);
+    const f1 = file(T0 + 1 * H);
+    const f2 = file(T0 + 7 * H);
+    const f3 = file(T0 + 14 * H);
+    const f4 = file(T0 + 21 * H);
+    const fReplaced = file(T0 + 7 * H + 60_000);
+    const fCommit = file(T0 + 21 * H + 60_000);
+    const calls: URLSearchParams[] = [];
+    let phase: "seed" | "delta1" | "delta2" = "seed";
+    const fetchJson = Object.assign(
+      vi.fn(async (input: string) => {
+        const params = new URL(input, "http://x").searchParams;
+        calls.push(params);
+        if (phase === "seed") {
+          return {
+            files: [f1, f2, f3, f4],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 10,
+          };
+        }
+        if (phase === "delta1") {
+          return {
+            files: [],
+            changes: [{ generation: 11, files: [fReplaced], replaces: [f2.key] }],
+            summary_partitions: [],
+            base_generation: 10,
+            catalog_generation: 11,
+            next_cursor: null,
+            complete: true,
+          };
+        }
+        return {
+          files: [],
+          changes: [{ generation: 12, files: [fCommit], replaces: [] }],
+          summary_partitions: [],
+          base_generation: 11,
+          catalog_generation: 12,
+          next_cursor: null,
+          complete: true,
+        };
+      }),
+      { manifestCacheScope: () => scope },
+    );
+
+    await fetchManifest(fetchJson, baseFrom, baseTo);
+    vi.resetModules();
+    const {
+      fetchManifest: fetchAfterReload,
+      observeManifestCommit: observeAfterReload,
+    } = await import("./manifest");
+    phase = "delta1";
+    calls.length = 0;
+
+    const [r1, r2, r3, r4] = await Promise.all([
+      fetchAfterReload(fetchJson, iso(T0 + 1 * H), iso(T0 + 2 * H)),
+      fetchAfterReload(fetchJson, iso(T0 + 7 * H), iso(T0 + 8 * H)),
+      fetchAfterReload(fetchJson, iso(T0 + 14 * H), iso(T0 + 15 * H)),
+      fetchAfterReload(fetchJson, iso(T0 + 21 * H), iso(T0 + 22 * H)),
+    ]);
+
+    expect(calls).toHaveLength(1);
+    expect(calls[0].get("from")).toBe(baseFrom);
+    expect(calls[0].get("to")).toBe(baseTo);
+    expect(calls[0].get("since_generation")).toBe("10");
+    expect(calls[0].get("previous_from")).toBe(baseFrom);
+    expect(calls[0].get("previous_to")).toBe(baseTo);
+    expect(keys(r1.files)).toEqual([f1.key]);
+    expect(keys(r2.files)).toEqual([fReplaced.key]);
+    expect(keys(r3.files)).toEqual([f3.key]);
+    expect(keys(r4.files)).toEqual([f4.key]);
+
+    calls.length = 0;
+    const seq = await fetchAfterReload(fetchJson, iso(T0 + 14 * H), iso(T0 + 15 * H));
+    expect(calls).toHaveLength(0);
+    expect(keys(seq.files)).toEqual([f3.key]);
+
+    phase = "delta2";
+    observeAfterReload(fetchJson, { type: "commit", generation: 12 });
+    const [nextA, nextB] = await Promise.all([
+      fetchAfterReload(fetchJson, iso(T0 + 1 * H), iso(T0 + 2 * H)),
+      fetchAfterReload(fetchJson, iso(T0 + 21 * H), iso(T0 + 22 * H)),
+    ]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].get("since_generation")).toBe("11");
+    expect(keys(nextA.files)).toEqual([f1.key]);
+    expect(keys(nextB.files)).toEqual([f4.key, fCommit.key].sort());
+  });
+
+  it("keeps shared covering delta alive when one sub-range waiter aborts", async () => {
+    fakeManifestCacheStorage();
+    const scope = '["covering-delta-abort","svc"]';
+    const baseFrom = iso(T0);
+    const baseTo = iso(T0 + 24 * H);
+    const f1 = file(T0 + 1 * H);
+    const f2 = file(T0 + 12 * H);
+    const calls: URLSearchParams[] = [];
+    let release!: () => void;
+    let deltaSignal: AbortSignal | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchJson = Object.assign(
+      vi.fn(async (input: string, signal?: AbortSignal) => {
+        const params = new URL(input, "http://x").searchParams;
+        calls.push(params);
+        if (!params.has("since_generation")) {
+          return {
+            files: [f1, f2],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 20,
+          };
+        }
+        deltaSignal = signal;
+        await gate;
+        signal?.throwIfAborted();
+        return {
+          files: [],
+          changes: [],
+          summary_partitions: [],
+          base_generation: 20,
+          catalog_generation: 20,
+          next_cursor: null,
+          complete: true,
+        };
+      }),
+      { manifestCacheScope: () => scope },
+    );
+
+    await fetchManifest(fetchJson, baseFrom, baseTo);
+    vi.resetModules();
+    const { fetchManifest: fetchAfterReload } = await import("./manifest");
+    calls.length = 0;
+
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const p1 = fetchAfterReload(fetchJson, iso(T0 + 1 * H), iso(T0 + 2 * H), ac1.signal);
+    const p2 = fetchAfterReload(fetchJson, iso(T0 + 12 * H), iso(T0 + 13 * H), ac2.signal);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    ac1.abort(new DOMException("cancelled", "AbortError"));
+    await expect(p1).rejects.toThrow("cancelled");
+    expect(deltaSignal?.aborted).toBe(false);
+    release();
+    const r2 = await p2;
+    expect(keys(r2.files)).toEqual([f2.key]);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("falls back to per-sub-range snapshots on covering delta error or stale generation", async () => {
+    fakeManifestCacheStorage();
+    const scope = '["covering-delta-fallback","svc"]';
+    const baseFrom = iso(T0);
+    const baseTo = iso(T0 + 24 * H);
+    const f1 = file(T0 + 1 * H);
+    const f2 = file(T0 + 12 * H);
+    const calls: URLSearchParams[] = [];
+    let deltaMode: "seed" | "fail409" | "stale" = "seed";
+    const fetchJson = Object.assign(
+      vi.fn(async (input: string) => {
+        const params = new URL(input, "http://x").searchParams;
+        calls.push(params);
+        if (deltaMode === "seed") {
+          return {
+            files: [f1, f2],
+            next_cursor: null,
+            complete: true,
+            catalog_generation: 30,
+          };
+        }
+        if (params.has("since_generation")) {
+          if (deltaMode === "fail409") {
+            throw new ManifestRequestError(409, "catalog_resync_required");
+          }
+          return {
+            files: [],
+            changes: [],
+            summary_partitions: [],
+            base_generation: 30,
+            catalog_generation: 30,
+            next_cursor: null,
+            complete: true,
+          };
+        }
+        const from = Date.parse(params.get("from")!);
+        return {
+          files: from < T0 + 6 * H ? [f1] : [f2],
+          next_cursor: null,
+          complete: true,
+          catalog_generation: deltaMode === "stale" ? 31 : 30,
+        };
+      }),
+      { manifestCacheScope: () => scope },
+    );
+
+    await fetchManifest(fetchJson, baseFrom, baseTo);
+    vi.resetModules();
+    const {
+      fetchManifest: fetchAfterReload,
+      observeManifestCommit: observeAfterReload,
+    } = await import("./manifest");
+    calls.length = 0;
+    deltaMode = "fail409";
+
+    const [a, b] = await Promise.all([
+      fetchAfterReload(fetchJson, iso(T0 + 1 * H), iso(T0 + 2 * H)),
+      fetchAfterReload(fetchJson, iso(T0 + 12 * H), iso(T0 + 13 * H)),
+    ]);
+    expect(keys(a.files)).toEqual([f1.key]);
+    expect(keys(b.files)).toEqual([f2.key]);
+    expect(calls.filter((c) => c.has("since_generation"))).toHaveLength(1);
+    const snapshots409 = calls.filter((c) => !c.has("since_generation"));
+    expect(snapshots409).toHaveLength(2);
+    expect(snapshots409.map((c) => c.get("from")).sort()).toEqual([iso(T0 + 1 * H), iso(T0 + 12 * H)]);
+
+    vi.useFakeTimers();
+    try {
+      const flush = async () => {
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+      };
+      await fetchAfterReload(fetchJson, baseFrom, baseTo);
+      calls.length = 0;
+      deltaMode = "stale";
+      observeAfterReload(fetchJson, { type: "commit", generation: 31 });
+      const pending = fetchAfterReload(fetchJson, iso(T0 + 1 * H), iso(T0 + 2 * H));
+      await flush();
+      expect(calls).toHaveLength(1);
+      expect(calls[0].get("from")).toBe(baseFrom);
+      expect(calls[0].get("since_generation")).toBe("30");
+      await vi.advanceTimersByTimeAsync(250);
+      await flush();
+      expect(calls).toHaveLength(2);
+      expect(calls[1].get("fresh")).toBe("1");
+      expect(calls[1].get("from")).toBe(iso(T0 + 1 * H));
+      const res = await pending;
+      expect(keys(res.files)).toEqual([f1.key]);
+      expect(res.catalogGeneration).toBe(31);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

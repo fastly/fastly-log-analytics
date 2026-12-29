@@ -1765,7 +1765,21 @@ pub fn events<R: Runtime>(runtime: &R, service: &Service, query: &str) -> Result
     if let Some(usage) = runtime.usage_agg() {
         usage.set_caller("api:ingest_events");
     }
-    let record = runtime.admin_get(WATERMARK_KEY)?;
+    let (record, rum_record) = if service.rum.enabled {
+        let rum_key = super::watermark_key(super::rum::STREAM);
+        let mut results = runtime
+            .admin_get_many(&[WATERMARK_KEY, &rum_key])
+            .into_iter();
+        let record = results
+            .next()
+            .unwrap_or_else(|| Err("admin_state_lookup_failed".into()))?;
+        let rum_record = results
+            .next()
+            .unwrap_or_else(|| Err("admin_state_lookup_failed".into()))?;
+        (record, Some(rum_record))
+    } else {
+        (runtime.admin_get(WATERMARK_KEY)?, None)
+    };
     let watermark = record.as_ref().map(|r| &r.value).unwrap_or(&Value::Null);
     let head = head(watermark)?;
     let current = head.recent.last().cloned().unwrap_or(Event {
@@ -1774,14 +1788,10 @@ pub fn events<R: Runtime>(runtime: &R, service: &Service, query: &str) -> Result
         committed_at: None,
         manifest: None,
     });
-    let rum_at = if service.rum.enabled {
-        runtime
-            .admin_get(&super::watermark_key(super::rum::STREAM))?
-            .and_then(|r| r.value[super::RUM_STATS_FIELD]["at"].as_u64())
-            .filter(|&at| at > 0)
-    } else {
-        None
-    };
+    let rum_at = rum_record
+        .flatten()
+        .and_then(|r| r.value[super::RUM_STATS_FIELD]["at"].as_u64())
+        .filter(|&at| at > 0);
     let period_s = if service.rum.enabled {
         service.log_period.min(service.rum.log_period)
     } else {
@@ -4582,5 +4592,139 @@ mod tests {
             (first_live_hour + 60) * 1000,
         )];
         assert!(!d.is_fully_compacted());
+    }
+
+    struct EventsRt {
+        kv: RefCell<BTreeMap<String, Result<Option<Record>, String>>>,
+        get_calls: RefCell<Vec<String>>,
+        get_many_calls: RefCell<Vec<Vec<String>>>,
+    }
+
+    impl SetupStores for EventsRt {
+        fn config_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn secret_present(&self, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    impl Runtime for EventsRt {
+        fn config(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            Ok(Some("tok".into()))
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            Ok([0; 32])
+        }
+        fn now(&self) -> u64 {
+            1_800_003_600
+        }
+        fn checks(&self, _: bool) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn versions(&self) -> Result<Value, String> {
+            Ok(json!({}))
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+            self.get_calls.borrow_mut().push(key.to_owned());
+            self.kv.borrow().get(key).cloned().unwrap_or(Ok(None))
+        }
+        fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<Record>, String>> {
+            self.get_many_calls
+                .borrow_mut()
+                .push(keys.iter().map(|k| (*k).to_owned()).collect());
+            keys.iter()
+                .map(|key| self.kv.borrow().get(*key).cloned().unwrap_or(Ok(None)))
+                .collect()
+        }
+        fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+            Ok(true)
+        }
+    }
+
+    #[test]
+    fn events_fetches_request_and_rum_watermarks_via_admin_get_many() {
+        let mut service = test_service();
+        service.rum.enabled = true;
+        service.rum.log_period = 60;
+        let rum_key = super::super::watermark_key(super::super::rum::STREAM);
+        let rt = EventsRt {
+            kv: RefCell::new(BTreeMap::from([
+                (
+                    WATERMARK_KEY.into(),
+                    Ok(Some(Record {
+                        generation: "1".into(),
+                        value: json!({
+                            "catalog": {
+                                "version": VERSION,
+                                "generation": 4,
+                                "recent": [{"cursor": "svc:4", "generation": 4, "committed_at": "2027-01-01T00:00:00Z"}]
+                            }
+                        }),
+                    })),
+                ),
+                (
+                    rum_key.clone(),
+                    Ok(Some(Record {
+                        generation: "2".into(),
+                        value: json!({ super::super::RUM_STATS_FIELD: { "at": 1_800_003_555 } }),
+                    })),
+                ),
+            ])),
+            get_calls: Default::default(),
+            get_many_calls: Default::default(),
+        };
+        let body = events(&rt, &service, "cursor=svc:4").unwrap();
+        assert!(body.contains("retry: 30000\n"), "{body}");
+        assert!(body.contains("id: svc:4:r1800003555\n"), "{body}");
+        assert!(body.contains("event: rum\n"), "{body}");
+        assert!(rt.get_calls.borrow().is_empty());
+        assert_eq!(
+            *rt.get_many_calls.borrow(),
+            vec![vec![WATERMARK_KEY.to_owned(), rum_key.clone()]]
+        );
+
+        rt.kv
+            .borrow_mut()
+            .insert(rum_key.clone(), Err("rum_kv_down".into()));
+        assert_eq!(events(&rt, &service, "").unwrap_err(), "rum_kv_down");
+
+        rt.kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), Err("req_kv_down".into()));
+        assert_eq!(events(&rt, &service, "").unwrap_err(), "req_kv_down");
+    }
+
+    #[test]
+    fn events_reads_only_request_watermark_when_rum_disabled() {
+        let mut service = test_service();
+        service.rum.enabled = false;
+        let rt = EventsRt {
+            kv: RefCell::new(BTreeMap::from([(
+                WATERMARK_KEY.into(),
+                Ok(Some(Record {
+                    generation: "1".into(),
+                    value: json!({}),
+                })),
+            )])),
+            get_calls: Default::default(),
+            get_many_calls: Default::default(),
+        };
+        let body = events(&rt, &service, "").unwrap();
+        assert!(body.contains("id: svc:0\n"), "{body}");
+        assert_eq!(*rt.get_calls.borrow(), vec![WATERMARK_KEY.to_owned()]);
+        assert!(rt.get_many_calls.borrow().is_empty());
     }
 }

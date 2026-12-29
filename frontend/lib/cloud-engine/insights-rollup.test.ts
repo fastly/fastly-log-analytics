@@ -3335,8 +3335,8 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(summaryCalls).toHaveLength(1);
     expect(deltaCalls).toHaveLength(1);
     const dp = new URL(deltaCalls[0], "http://x").searchParams;
-    expect(dp.get("from")).toBe(new Date(day8 + 1 * HOUR).toISOString());
-    expect(dp.get("to")).toBe(new Date(day8 + 21 * HOUR).toISOString());
+    expect(dp.get("from")).toBe(new Date(day8).toISOString());
+    expect(dp.get("to")).toBe(new Date(END).toISOString());
     expect(dp.get("since_generation")).toBe("100");
     // Decoy raw file inside the covered hour must be filtered out (only 20 bundled hours + 4 uncovered hours * 2 rows).
     const hourReq = (await decodeRollup(sampleHourBuf, 300_000))!.dims.get("proto")!;
@@ -3424,8 +3424,8 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     expect(new URL(rawCalls[0], "http://x").searchParams.get("from")).toBe(new Date(day2 + 2 * HOUR).toISOString());
     expect(new URL(rawCalls[0], "http://x").searchParams.get("to")).toBe(new Date(day2 + 3 * HOUR).toISOString());
     expect(deltaCalls).toHaveLength(1);
-    expect(new URL(deltaCalls[0], "http://x").searchParams.get("from")).toBe(new Date(day8 + 1 * HOUR).toISOString());
-    expect(new URL(deltaCalls[0], "http://x").searchParams.get("to")).toBe(new Date(day8 + 13 * HOUR).toISOString());
+    expect(new URL(deltaCalls[0], "http://x").searchParams.get("from")).toBe(new Date(day8).toISOString());
+    expect(new URL(deltaCalls[0], "http://x").searchParams.get("to")).toBe(new Date(END).toISOString());
   });
 
   it("falls back to individual gap listings if a delta-coalesced span resyncs and truncates", async () => {
