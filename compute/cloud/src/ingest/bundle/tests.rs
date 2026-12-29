@@ -8949,3 +8949,121 @@ fn tree_single_final_node_defers_instead_of_stacking_on_prior_work() {
         &hour.one_fold()
     );
 }
+
+#[test]
+fn partial_drop_keeps_its_own_threshold_above_final_write_stops() {
+    let service: crate::admin::Service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+
+    let run_closed = |unit: Unit, count: usize, covered: usize, read_ms: u64| {
+        let hour = TreeHour::new(std::iter::repeat_n(window(0, false), count));
+        let folder = if unit == Unit::Day {
+            "processed/summary_bundles/day=1800000000/"
+        } else {
+            TREE_FOLDER
+        };
+        let fp = partial_fp(&Acc::layout(), names(&hour.sources[..covered]));
+        let linear = format!("{folder}partial=c{covered}-n{covered}-h{fp:016x}.parquet");
+        let mut acc = Acc::fresh(unit);
+        for _ in 0..covered {
+            acc.fold(window(0, false), 1).unwrap();
+        }
+        let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT).unwrap();
+        hour.rt
+            .objects
+            .borrow_mut()
+            .insert(linear.clone(), objects.pop().unwrap());
+        hour.rt.remaining.set(32);
+        hour.rt.vcpu.set(0);
+        hour.rt.read_ms.set(read_ms);
+        let store = Store {
+            runtime: &hour.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: WORKER_CALL_RESERVE,
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        };
+        let step = ctx
+            .build_with_sizes::<Acc>(
+                Job {
+                    sources: hour.sources.clone(),
+                    partials: hour.rt.partials(),
+                    final_key: Some(&hour.final_key),
+                    folder: folder.into(),
+                    start: TreeHour::START,
+                    unit,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        let kept = hour.rt.objects.borrow().contains_key(&linear);
+        (step, ctx.report, kept)
+    };
+
+    let (step, rep, kept) = run_closed(Unit::Hour, SUB_BUNDLE_MIN, 20, FINAL_WRITE_VCPU_STOP_MS);
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(rep.stopped, Some("vcpu"));
+    assert_eq!(rep.discarded, 0);
+    assert!(
+        kept,
+        "closed-hour partial must not drop at FINAL_WRITE_VCPU_STOP_MS"
+    );
+
+    let (step, rep, kept) = run_closed(Unit::Hour, SUB_BUNDLE_MIN, 20, PARTIAL_CAP_DROP_VCPU_MS);
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(rep.stopped, Some("vcpu"));
+    assert_eq!(rep.discarded, 1);
+    assert!(
+        !kept,
+        "closed-hour partial must drop at PARTIAL_CAP_DROP_VCPU_MS"
+    );
+
+    let (step, rep, kept) = run_closed(Unit::Day, DAY_SUB_BUNDLE_MIN, 5, DAY_WRITE_VCPU_STOP_MS);
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(rep.stopped, Some("vcpu"));
+    assert_eq!(rep.discarded, 0);
+    assert!(
+        kept,
+        "closed-day partial must not drop at DAY_WRITE_VCPU_STOP_MS"
+    );
+
+    let (step, rep, kept) = run_closed(Unit::Day, DAY_SUB_BUNDLE_MIN, 5, DAY_PARTIAL_DROP_VCPU_MS);
+    assert!(matches!(step, Step::Pending));
+    assert_eq!(rep.stopped, Some("vcpu"));
+    assert_eq!(rep.discarded, 1);
+    assert!(
+        !kept,
+        "closed-day partial must drop at DAY_PARTIAL_DROP_VCPU_MS"
+    );
+}

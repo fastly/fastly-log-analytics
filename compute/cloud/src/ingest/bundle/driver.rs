@@ -3,15 +3,17 @@ use super::{
         bundle_list_surrogate, bundle_prefix, day_bundle_key, day_dir, file_name, hour_bundle_key,
         hour_end_key, name_rows, open_bundle_key, parse_name, parse_sub_name, partial_fp,
         quarter_bundle_key, sub_bundle_key, NameKind, SubName, Unit, CLOSE_SLACK_S,
-        CMCD_OPEN_BUNDLE_MIN, CMCD_STATE_KEY, CMCD_TABLE, DAY_S, DAY_VCPU_STOP_MS,
-        DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS, FINAL_LINEAR_MEMORY_STOP_BYTES,
-        FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB, HOUR_S, LINEAR_MEMORY_STOP_BYTES,
-        LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS, NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES,
-        OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN, QUARTER_S, RETIRE_GRACE_S, REVISIT_INTERVAL_S,
-        REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, SMALL_MAX_SOURCES,
-        SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY,
-        SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES,
-        VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
+        CMCD_OPEN_BUNDLE_MIN, CMCD_STATE_KEY, CMCD_TABLE, DAY_PARTIAL_DROP_VCPU_MS, DAY_S,
+        DAY_VCPU_STOP_MS, DAY_WRITE_VCPU_STOP_MS, FINAL_FOLD_VCPU_STOP_MS,
+        FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB,
+        HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS,
+        NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN,
+        OPEN_WRITE_VCPU_STOP_MS, PARTIAL_CAP_DROP_VCPU_MS, QUARTER_S, RETIRE_GRACE_S,
+        REVISIT_INTERVAL_S, REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE,
+        SMALL_MAX_SOURCES, SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS,
+        STATE_KEY, SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS,
+        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
+        WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{
@@ -778,9 +780,9 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     /// itself to prove a resumed linear partial cannot make progress.
     fn may_cap_or_drop_partial(&self, unit: Unit) -> bool {
         let min_spent = if unit == Unit::Day {
-            DAY_WRITE_VCPU_STOP_MS
+            DAY_PARTIAL_DROP_VCPU_MS
         } else {
-            FINAL_WRITE_VCPU_STOP_MS
+            PARTIAL_CAP_DROP_VCPU_MS
         };
         self.reserve < STAGE_CALL_RESERVE
             && self.vcpu().saturating_sub(self.entry_vcpu_ms) >= min_spent
@@ -834,7 +836,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     fn write_stop(&self) -> bool {
         let runtime = self.store.runtime;
         runtime.admin_elapsed(self.store.started) >= WALL_STOP
-            || self.vcpu() >= FINAL_WRITE_VCPU_STOP_MS
+            || self.vcpu() >= OPEN_WRITE_VCPU_STOP_MS
     }
 
     fn memory_stop(&self) -> bool {
@@ -1871,7 +1873,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             // A partial costs about two folds. Publish a deferred snapshot before folding
             // newer arrivals, otherwise a sustained backlog can indefinitely delay it.
             if snapshot_due(done)
-                && (done == resumed || self.vcpu_seen + 3 * fold_ms >= FINAL_WRITE_VCPU_STOP_MS)
+                && (done == resumed || self.vcpu_seen + 3 * fold_ms >= OPEN_WRITE_VCPU_STOP_MS)
             {
                 break;
             }
