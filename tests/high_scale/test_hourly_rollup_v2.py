@@ -1596,7 +1596,9 @@ def test_hourly_rollup_plan_inline_predicate_and_fallback_chdb_parity(enable_ana
         )
         assert "WITH _clean_pairs AS (" not in sql_contig
         assert "arrayJoin" not in sql_contig
-        assert "bucket_start IN (" in sql_contig and "generation = toUInt64(10)" in sql_contig
+        assert "bucket_start >= toDateTime(" in sql_contig
+        assert "toStartOfHour(bucket_start) = bucket_start" in sql_contig
+        assert "generation = toUInt64(10)" in sql_contig
         assert got_contig == {"h0": 10, "h1": 20, "h2": 30}
 
         # Single generation, non-contiguous hours (0, 2, 5) — gap hours 1/3/4 and :30:00 excluded.
@@ -1629,20 +1631,28 @@ def test_hourly_rollup_plan_inline_predicate_and_fallback_chdb_parity(enable_ana
         assert "arrayJoin" in sql_33g
         assert got_33g == {f"h{h}_g": 1000 + h for h in range(33)}
 
-        # 48 pairs sharing 1 generation (boundary) -> inline IN predicate, no CTE.
+        # 48 pairs sharing 1 generation -> single coalesced range predicate, no CTE.
         pairs_48 = tuple((hours[h], 10) for h in range(48))
         sql_48, got_48 = _run_plan(pairs_48, base, base + timedelta(hours=48))
         assert "WITH _clean_pairs AS (" not in sql_48
         assert "arrayJoin" not in sql_48
-        assert "bucket_start IN (" in sql_48
+        assert "bucket_start >= toDateTime(" in sql_48
         assert got_48 == {f"h{h}": (h + 1) * 10 for h in range(48)}
 
-        # 49 pairs sharing 1 generation (> 48) -> falls back to _clean_pairs CTE cleanly.
+        # 49 contiguous pairs sharing 1 generation -> still coalesces to 1 range, no CTE.
         pairs_49 = tuple((hours[h], 10) for h in range(49))
         sql_49, got_49 = _run_plan(pairs_49, base, base + timedelta(hours=49))
-        assert sql_49.startswith("WITH _clean_pairs AS (")
-        assert "arrayJoin" in sql_49
+        assert "WITH _clean_pairs AS (" not in sql_49
+        assert "arrayJoin" not in sql_49
+        assert "bucket_start >= toDateTime(" in sql_49
         assert got_49 == {f"h{h}": (h + 1) * 10 for h in range(49)}
+
+        # 49 fragmented non-contiguous ranges (> 48) -> falls back to _clean_pairs CTE cleanly.
+        pairs_49_frag = tuple((hours[0] + h * 2 * 3600, 10) for h in range(49))
+        sql_49_frag, got_49_frag = _run_plan(pairs_49_frag, base, base + timedelta(hours=98))
+        assert sql_49_frag.startswith("WITH _clean_pairs AS (")
+        assert "arrayJoin" in sql_49_frag
+        assert got_49_frag == {f"h{h}": (h + 1) * 10 for h in range(0, 49, 2)}
 
         assert aq._hourly_rollup_plan_cte(aq._HourlyRollupPlan(clean_pairs=(), dirty_spans=())) == ""
     finally:

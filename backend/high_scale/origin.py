@@ -39,6 +39,7 @@ from backend.high_scale._common import (
     RELATIVE_ERROR,
     build_clickhouse_filters,
     build_published_facts_where,
+    clickhouse_string_literal,
     f64_key_to_val_expr,
     f64_order_key_expr,
     is_real_clickhouse_client,
@@ -1863,6 +1864,24 @@ def _facts_summary_and_timeseries(
     return summary, timeseries
 
 
+_MAX_INLINE_ELIGIBLE_VALUES = 5000
+_MAX_INLINE_ELIGIBLE_BYTES = 65_536
+
+
+def _facts_dim_rank_key(row: Mapping[str, Any]) -> tuple[str, float, int, str]:
+    dim = str(row.get("dimension") or "")
+    q = row.get("latency_q") or []
+    if dim == "status":
+        rank = float(row.get("requests") or 0)
+    elif dim == "url":
+        raw = float(q[0]) if len(q) > 0 and q[0] is not None else -1.0
+        rank = raw if raw == raw and abs(raw) != float("inf") else -1.0
+    else:
+        raw = float(q[1]) if len(q) > 1 and q[1] is not None else -1.0
+        rank = raw if raw == raw and abs(raw) != float("inf") else -1.0
+    return (dim, -rank, -int(row.get("requests") or 0), str(row.get("value") or ""))
+
+
 def _facts_dimensions_batch(
     service: HighScaleService,
     facts: FactsScope,
@@ -1880,7 +1899,15 @@ def _facts_dimensions_batch(
     stage1_dims = [d for d in dimensions if d in ("status", "url", "oip")]
     edge_pop_dims = [d for d in dimensions if d in ("edge", "pop")]
     capture_in_stage1 = capture_dim in stage1_dims
-    ctes: list[str] = []
+    params: dict[str, Any] = {**facts.params, "min_requests": int(min_requests)}
+
+    stage1_cte_sql = ""
+    s1_status_rows: list[dict[str, Any]] = []
+    eligible_urls: list[str] = []
+    eligible_oips: list[str] = []
+    stage1_captured = 0
+    use_inline_eligible = False
+
     if stage1_dims:
         s1_proj = [f"{_FACTS_DIM_SPECS[d][1]} AS {_FACTS_DIM_SPECS[d][0]}" for d in stage1_dims]
         if capture_in_stage1:
@@ -1899,15 +1926,87 @@ def _facts_dimensions_batch(
             else f"(grouping({_FACTS_DIM_SPECS[d][0]}) = 0 AND {_FACTS_DIM_SPECS[d][2]})"
             for d in stage1_dims
         ]
-        ctes.append(
-            "stage1 AS ("
+        stage1_cte_sql = (
             f"SELECT multiIf({s1_dim_arms}, '') AS out_dim, multiIf({s1_val_arms}, '') AS out_val, "
             f"count() AS cnt, {s1_cap_expr} "
             f"FROM (SELECT {', '.join(s1_proj)} FROM {facts.base}) "
             f"GROUP BY GROUPING SETS ({', '.join(s1_gsets)}) "
             f"HAVING {' OR '.join(s1_having)}"
-            ")"
         )
+        keep_parts: list[str] = []
+        if "status" in stage1_dims:
+            keep_parts.append("(out_dim = 'status')")
+        if "url" in stage1_dims:
+            keep_parts.append("(out_dim = 'url' AND out_val != '' AND cnt >= {min_requests:UInt64})")
+        if "oip" in stage1_dims:
+            keep_parts.append("(out_dim = 'oip' AND out_val != '' AND cnt >= 10)")
+        keep_where = " OR ".join(keep_parts)
+        if capture_in_stage1:
+            stage1_query = (
+                "/* origin:facts_dimensions_stage1 */ "
+                "SELECT out_dim, out_val, cnt, captured FROM ("
+                "SELECT out_dim, out_val, cnt, "
+                f"groupBitAndIf(grp_captured, out_dim = '{capture_dim}') OVER () AS captured, "
+                "row_number() OVER (PARTITION BY out_dim ORDER BY cnt DESC, out_val ASC) AS _cap_rn "
+                f"FROM ({stage1_cte_sql})"
+                f") WHERE ({keep_where}) OR (out_dim = '{capture_dim}' AND _cap_rn = 1)"
+            )
+        else:
+            stage1_query = (
+                "/* origin:facts_dimensions_stage1 */ "
+                f"SELECT out_dim, out_val, cnt, toUInt32(0) AS captured FROM ({stage1_cte_sql}) "
+                f"WHERE {keep_where}"
+            )
+        # Execute stage1 once so ClickHouse does not re-scan facts.base per eligible CTE reference.
+        s1_rows = service.client.execute(stage1_query, params)
+        if capture_in_stage1:
+            stage1_captured = int(s1_rows[0].get("captured") or 0) if s1_rows else 0
+        seen_urls: set[str] = set()
+        seen_oips: set[str] = set()
+        total_encoded_bytes = 0
+        has_unsafe_char = False
+        for row in s1_rows or ():
+            dim = str(row.get("out_dim") or "")
+            val = str(row.get("out_val") if row.get("out_val") is not None else "")
+            cnt = int(row.get("cnt") or 0)
+            if dim == "status" and "status" in dimensions and val != "-2":
+                s1_status_rows.append(
+                    {
+                        "dimension": "status",
+                        "value": val,
+                        "requests": cnt,
+                        "origin_5xx": 0,
+                        "latency_n": 0,
+                        "latency_q": [],
+                        "captured": stage1_captured,
+                    }
+                )
+            elif dim == "url" and "url" in dimensions and val != "" and cnt >= int(min_requests):
+                if val not in seen_urls:
+                    seen_urls.add(val)
+                    if "\x00" in val or "\n" in val or "\r" in val:
+                        has_unsafe_char = True
+                    total_encoded_bytes += len(clickhouse_string_literal(val)) + 2
+                    eligible_urls.append(val)
+            elif dim == "oip" and "oip" in dimensions and val != "" and cnt >= 10:
+                if val not in seen_oips:
+                    seen_oips.add(val)
+                    if "\x00" in val or "\n" in val or "\r" in val:
+                        has_unsafe_char = True
+                    total_encoded_bytes += len(clickhouse_string_literal(val)) + 2
+                    eligible_oips.append(val)
+        use_inline_eligible = (
+            not has_unsafe_char
+            and (len(eligible_urls) + len(eligible_oips)) <= _MAX_INLINE_ELIGIBLE_VALUES
+            and total_encoded_bytes <= _MAX_INLINE_ELIGIBLE_BYTES
+        )
+
+    # ClickHouse forbids grouping() inside aggregate functions (code 184), so split status,
+    # edge/pop, eligible url, and eligible oip into separate GROUPING SETS branches.
+    ctes: list[str] = []
+    branches: list[str] = []
+    if stage1_dims and not use_inline_eligible:
+        ctes.append(f"stage1 AS ({stage1_cte_sql})")
         if "url" in stage1_dims:
             ctes.append(
                 "eligible_url AS ("
@@ -1923,17 +2022,13 @@ def _facts_dimensions_batch(
             ctes.append(
                 f"cap AS (SELECT groupBitAnd(grp_captured) AS captured FROM stage1 WHERE out_dim = '{capture_dim}')"
             )
-
-    # ClickHouse forbids grouping() inside aggregate functions (code 184), so split status,
-    # edge/pop, eligible url, and eligible oip into separate GROUPING SETS branches.
-    branches: list[str] = []
-    if "status" in dimensions:
-        status_filter = " AND out_val != '-2'" if capture_dim == "status" else ""
-        branches.append(
-            "SELECT out_dim, out_val, cnt AS requests, toUInt64(0) AS origin_5xx, "
-            "toUInt64(0) AS latency_n, CAST([], 'Array(Float64)') AS latency_q, toUInt32(0) AS grp_captured "
-            f"FROM stage1 WHERE out_dim = 'status'{status_filter}"
-        )
+        if "status" in dimensions:
+            status_filter = " AND out_val != '-2'" if capture_dim == "status" else ""
+            branches.append(
+                "SELECT out_dim, out_val, cnt AS requests, toUInt64(0) AS origin_5xx, "
+                "toUInt64(0) AS latency_n, CAST([], 'Array(Float64)') AS latency_q, toUInt32(0) AS grp_captured "
+                f"FROM stage1 WHERE out_dim = 'status'{status_filter}"
+            )
     if edge_pop_dims:
         ep_proj = [f"{_FACTS_DIM_SPECS[d][1]} AS {_FACTS_DIM_SPECS[d][0]}" for d in edge_pop_dims]
         ep_gsets = [f"({_FACTS_DIM_SPECS[d][0]})" for d in edge_pop_dims]
@@ -1958,79 +2053,123 @@ def _facts_dimensions_batch(
             f"HAVING {' OR '.join(ep_having)}"
         )
     if "url" in dimensions:
-        branches.append(
-            "SELECT 'url' AS out_dim, url AS out_val, count() AS requests, toUInt64(0) AS origin_5xx, "
-            "countIf(latency_us IS NOT NULL) AS latency_n, "
-            "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
-            "toUInt32(0) AS grp_captured "
-            f"FROM {facts.base} "
-            "WHERE latency_us IS NOT NULL AND url IN (SELECT out_val FROM eligible_url) "
-            "GROUP BY GROUPING SETS ((url))"
-        )
-    if "oip" in dimensions:
-        branches.append(
-            "SELECT 'oip' AS out_dim, oip AS out_val, count() AS requests, "
-            "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
-            "countIf(latency_us IS NOT NULL) AS latency_n, "
-            "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
-            "toUInt32(0) AS grp_captured "
-            f"FROM {facts.base} "
-            "WHERE status IS NOT NULL AND oip IN (SELECT out_val FROM eligible_oip) "
-            "GROUP BY GROUPING SETS ((oip))"
-        )
-
-    rn_prefix = "(out_dim = 'pop' AND out_val = '') ASC, " if capture_dim == "pop" else ""
-    limit_clauses: list[str] = []
-    params: dict[str, Any] = {**facts.params, "min_requests": int(min_requests)}
-    for dim in dimensions:
-        if dim == "url":
-            params["slow_limit"] = int(slow_limit)
-            limit_clauses.append("(out_dim = 'url' AND rn <= {slow_limit:UInt32})")
-        elif dim == "pop":
-            params["pop_limit"] = int(pop_limit)
-            extra = " AND out_val != ''" if dim == capture_dim else ""
-            limit_clauses.append(f"(out_dim = 'pop'{extra} AND rn <= {{pop_limit:UInt32}})")
-        elif dim == "oip":
-            params["ip_limit"] = int(ip_limit)
-            limit_clauses.append("(out_dim = 'oip' AND rn <= {ip_limit:UInt32})")
-        elif dim == "status":
-            limit_clauses.append("(out_dim = 'status')")
+        if use_inline_eligible:
+            if eligible_urls:
+                url_lits = ", ".join(clickhouse_string_literal(v) for v in eligible_urls)
+                branches.append(
+                    "SELECT 'url' AS out_dim, url AS out_val, count() AS requests, toUInt64(0) AS origin_5xx, "
+                    "countIf(latency_us IS NOT NULL) AS latency_n, "
+                    "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+                    "toUInt32(0) AS grp_captured "
+                    f"FROM {facts.base} "
+                    f"WHERE latency_us IS NOT NULL AND url IN ({url_lits}) "
+                    "GROUP BY GROUPING SETS ((url))"
+                )
         else:
-            extra = " AND out_val != ''" if dim == capture_dim else ""
-            limit_clauses.append(f"(out_dim = '{dim}'{extra})")
-    rank_expr = (
-        "multiIf("
-        "out_dim = 'status', toFloat64(requests), "
-        "out_dim = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
-        "toFloat64(ifNotFinite(latency_q[2], -1.0)))"
-    )
-    outer_rank_expr = (
-        "multiIf("
-        "dimension = 'status', toFloat64(requests), "
-        "dimension = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
-        "toFloat64(ifNotFinite(latency_q[2], -1.0)))"
-    )
-    captured_expr = (
-        "(SELECT captured FROM cap) AS captured"
-        if capture_in_stage1
-        else f"groupBitAndIf(grp_captured, out_dim = '{capture_dim}') OVER () AS captured"
-    )
-    with_sql = f"WITH {', '.join(ctes)} " if ctes else ""
-    rows = service.client.execute(
-        "/* origin:facts_dimensions_batch */ "
-        f"{with_sql}"
-        "SELECT out_dim AS dimension, out_val AS value, requests, origin_5xx, latency_n, latency_q, captured "
-        "FROM ("
-        "SELECT out_dim, out_val, requests, origin_5xx, latency_n, latency_q, "
-        f"{captured_expr}, "
-        f"row_number() OVER (PARTITION BY out_dim ORDER BY {rn_prefix}{rank_expr} DESC, requests DESC, out_val ASC) AS rn "
-        f"FROM ({' UNION ALL '.join(branches)})"
-        ") "
-        f"WHERE {' OR '.join(limit_clauses)} "
-        f"ORDER BY dimension ASC, {outer_rank_expr} DESC, requests DESC, value ASC",
-        params,
-    )
-    global_captured = int(rows[0].get("captured") or 0) if rows else 0
+            branches.append(
+                "SELECT 'url' AS out_dim, url AS out_val, count() AS requests, toUInt64(0) AS origin_5xx, "
+                "countIf(latency_us IS NOT NULL) AS latency_n, "
+                "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+                "toUInt32(0) AS grp_captured "
+                f"FROM {facts.base} "
+                "WHERE latency_us IS NOT NULL AND url IN (SELECT out_val FROM eligible_url) "
+                "GROUP BY GROUPING SETS ((url))"
+            )
+    if "oip" in dimensions:
+        if use_inline_eligible:
+            if eligible_oips:
+                oip_lits = ", ".join(clickhouse_string_literal(v) for v in eligible_oips)
+                branches.append(
+                    "SELECT 'oip' AS out_dim, oip AS out_val, count() AS requests, "
+                    "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
+                    "countIf(latency_us IS NOT NULL) AS latency_n, "
+                    "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+                    "toUInt32(0) AS grp_captured "
+                    f"FROM {facts.base} "
+                    f"WHERE status IS NOT NULL AND oip IN ({oip_lits}) "
+                    "GROUP BY GROUPING SETS ((oip))"
+                )
+        else:
+            branches.append(
+                "SELECT 'oip' AS out_dim, oip AS out_val, count() AS requests, "
+                "countIf(status BETWEEN 500 AND 599) AS origin_5xx, "
+                "countIf(latency_us IS NOT NULL) AS latency_n, "
+                "quantilesExact(0.5, 0.95, 0.99)(latency_us) AS latency_q, "
+                "toUInt32(0) AS grp_captured "
+                f"FROM {facts.base} "
+                "WHERE status IS NOT NULL AND oip IN (SELECT out_val FROM eligible_oip) "
+                "GROUP BY GROUPING SETS ((oip))"
+            )
+
+    rows: list[dict[str, Any]] = []
+    if branches:
+        rn_prefix = "(out_dim = 'pop' AND out_val = '') ASC, " if capture_dim == "pop" else ""
+        limit_clauses: list[str] = []
+        for dim in dimensions:
+            if dim == "url":
+                if not use_inline_eligible or eligible_urls:
+                    params["slow_limit"] = int(slow_limit)
+                    limit_clauses.append("(out_dim = 'url' AND rn <= {slow_limit:UInt32})")
+            elif dim == "pop":
+                params["pop_limit"] = int(pop_limit)
+                extra = " AND out_val != ''" if dim == capture_dim else ""
+                limit_clauses.append(f"(out_dim = 'pop'{extra} AND rn <= {{pop_limit:UInt32}})")
+            elif dim == "oip":
+                if not use_inline_eligible or eligible_oips:
+                    params["ip_limit"] = int(ip_limit)
+                    limit_clauses.append("(out_dim = 'oip' AND rn <= {ip_limit:UInt32})")
+            elif dim == "status":
+                if not use_inline_eligible:
+                    limit_clauses.append("(out_dim = 'status')")
+            else:
+                extra = " AND out_val != ''" if dim == capture_dim else ""
+                limit_clauses.append(f"(out_dim = '{dim}'{extra})")
+        rank_expr = (
+            "multiIf("
+            "out_dim = 'status', toFloat64(requests), "
+            "out_dim = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
+            "toFloat64(ifNotFinite(latency_q[2], -1.0)))"
+        )
+        outer_rank_expr = (
+            "multiIf("
+            "dimension = 'status', toFloat64(requests), "
+            "dimension = 'url', toFloat64(ifNotFinite(latency_q[1], -1.0)), "
+            "toFloat64(ifNotFinite(latency_q[2], -1.0)))"
+        )
+        if capture_in_stage1:
+            captured_expr = (
+                f"toUInt32({stage1_captured}) AS captured"
+                if use_inline_eligible
+                else "(SELECT captured FROM cap) AS captured"
+            )
+        else:
+            captured_expr = f"groupBitAndIf(grp_captured, out_dim = '{capture_dim}') OVER () AS captured"
+        with_sql = f"WITH {', '.join(ctes)} " if ctes else ""
+        rows = list(
+            service.client.execute(
+                "/* origin:facts_dimensions_batch */ "
+                f"{with_sql}"
+                "SELECT out_dim AS dimension, out_val AS value, requests, origin_5xx, latency_n, latency_q, captured "
+                "FROM ("
+                "SELECT out_dim, out_val, requests, origin_5xx, latency_n, latency_q, "
+                f"{captured_expr}, "
+                f"row_number() OVER (PARTITION BY out_dim ORDER BY {rn_prefix}{rank_expr} DESC, requests DESC, out_val ASC) AS rn "
+                f"FROM ({' UNION ALL '.join(branches)})"
+                ") "
+                f"WHERE {' OR '.join(limit_clauses)} "
+                f"ORDER BY dimension ASC, {outer_rank_expr} DESC, requests DESC, value ASC",
+                params,
+            )
+        )
+    if use_inline_eligible:
+        global_captured = stage1_captured if capture_in_stage1 else (int(rows[0].get("captured") or 0) if rows else 0)
+        if s1_status_rows:
+            rows = sorted(
+                [*rows, *({**r, "captured": global_captured} for r in s1_status_rows)],
+                key=_facts_dim_rank_key,
+            )
+    else:
+        global_captured = int(rows[0].get("captured") or 0) if rows else 0
     grouped: dict[str, list[dict[str, Any]]] = {dim: [] for dim in dimensions}
     for row in rows:
         dim = str(row.get("dimension") or "")

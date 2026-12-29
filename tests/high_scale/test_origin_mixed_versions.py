@@ -1633,13 +1633,18 @@ def test_origin_facts_dimensions_batch_split_eligible_parity_chdb(tmp_path: Path
     finally:
         _close_db(db)
 
+    stage1_sqls = [s for s in client.calls if "origin:facts_dimensions_stage1" in s]
     batch_sqls = [s for s in client.calls if "origin:facts_dimensions_batch" in s]
+    assert stage1_sqls
     assert batch_sqls
     full_sql = batch_sqls[0]
-    assert "eligible_url AS (" in full_sql
-    assert "eligible_oip AS (" in full_sql
+    assert "stage1 AS (" not in full_sql
+    assert "eligible_url AS (" not in full_sql
+    assert "eligible_oip AS (" not in full_sql
+    assert "url IN ('/url-ok')" in full_sql
+    assert "oip IN ('203.0.113.10')" in full_sql
     assert full_sql.count("countIf(status BETWEEN 500 AND 599)") == 1
-    no_oip_sql = next(s for s in batch_sqls if "eligible_oip" not in s and "eligible_url" in s)
+    no_oip_sql = next(s for s in batch_sqls if "oip IN (" not in s and "url IN (" in s)
     assert "countIf(status BETWEEN 500 AND 599)" not in no_oip_sql
 
 

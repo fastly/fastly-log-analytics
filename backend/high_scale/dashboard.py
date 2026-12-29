@@ -57,12 +57,14 @@ from backend.high_scale.aggregate_query import (
     _CLIENT_IP_PIGEONHOLE_CHUNK_SIZE,
     _CLIENT_IP_PIGEONHOLE_MAX_CANDIDATES,
     _CLIENT_IP_PIGEONHOLE_SEED,
+    _PLAN_UNSET,
     AggregateRequest,
     AggregateResponse,
     _aggregate_response,
     _hourly_edge_time_clause,
     _hourly_rollup_plan_cte,
     _hourly_rollup_v2_sql,
+    _HourlyRollupPlan,
     _is_clickhouse_timeout,
     _resolve_hourly_rollup_plan,
     can_use_hourly_rollup,
@@ -814,6 +816,7 @@ def _agg_chart_metric_time_series(
     *,
     edge_slices: Sequence[tuple[datetime, datetime]] = (),
     table: str | None = None,
+    hourly_plan: _HourlyRollupPlan | None = _PLAN_UNSET,
 ) -> list[TimeSeriesPoint]:
     start = _range_value(start_time)
     end = _range_value(end_time)
@@ -864,7 +867,11 @@ def _agg_chart_metric_time_series(
         end_utc = end.astimezone(UTC)
         h_params = {**params, **hourly_rollup_params(h_start, h_end)}
         edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
-        plan = _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+        plan = (
+            _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+            if hourly_plan is _PLAN_UNSET
+            else hourly_plan
+        )
         cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
         union_sql = (
             _hourly_rollup_v2_sql(
@@ -979,7 +986,12 @@ def _agg_chart_metric_time_series(
 
 
 def _time_series(
-    service: HighScaleService, start_time: str | None, end_time: str | None, chart_interval: str
+    service: HighScaleService,
+    start_time: str | None,
+    end_time: str | None,
+    chart_interval: str,
+    *,
+    hourly_plan: _HourlyRollupPlan | None = _PLAN_UNSET,
 ) -> list[TimeSeriesPoint]:
     start = _range_value(start_time)
     end = _range_value(end_time)
@@ -1014,7 +1026,11 @@ def _time_series(
         end_utc = end.astimezone(UTC)
         h_params = {**params, **hourly_rollup_params(h_start, h_end)}
         edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
-        plan = _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+        plan = (
+            _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+            if hourly_plan is _PLAN_UNSET
+            else hourly_plan
+        )
         cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
         union_sql = (
             _hourly_rollup_v2_sql(
@@ -2233,6 +2249,7 @@ def _aggregates_batch(
     fields: list[str],
     watermark,
     limits: Mapping[str, int] | None = None,
+    hourly_plan: _HourlyRollupPlan | None = _PLAN_UNSET,
 ):
     start = _range_value(start_time)
     end = _range_value(end_time)
@@ -2267,6 +2284,7 @@ def _aggregates_batch(
                     ),
                     watermark=watermark,
                     limit=ip_limit,
+                    hourly_plan=hourly_plan,
                 )
             return _query_client_ip_aggregate(
                 service.client,
@@ -2293,6 +2311,7 @@ def _aggregates_batch(
                 end=end,
                 watermark=watermark,
                 limits=dim_limits or None,
+                hourly_plan=hourly_plan,
             )
             by_dim = {**rest_fut.result(), "client_ip": ip_fut.result()}
         return {f: by_dim[_FIELD_DIMENSIONS[f]] for f in fields}
@@ -2305,6 +2324,7 @@ def _aggregates_batch(
         end=end,
         watermark=watermark,
         limits=dim_limits or None,
+        hourly_plan=hourly_plan,
     )
     return {f: by_dim[_FIELD_DIMENSIONS[f]] for f in fields}
 
@@ -2472,6 +2492,27 @@ def _dashboard_aggregates(
             else:
                 _finish_ua_sink(None)
 
+            shared_hourly_plan: _HourlyRollupPlan | None = _PLAN_UNSET
+            if is_real_ch and not hasattr(service.client, "responses"):
+                agg_hourly_bounds = can_use_hourly_rollup(
+                    service.client,
+                    "request",
+                    _range_value(agg_start_time),
+                    _range_value(agg_end_time),
+                )
+                if agg_hourly_bounds is not None:
+                    shared_hourly_plan = trace.run(
+                        "hourly_plan",
+                        lambda: _resolve_hourly_rollup_plan(
+                            service.client,
+                            service.service_id,
+                            agg_hourly_bounds[0],
+                            agg_hourly_bounds[1],
+                        ),
+                        source="projection",
+                        activity="overhead",
+                    )
+
             def _run_agg_batch() -> dict[str, Any]:
                 try:
                     batch_res = _aggregates_batch(
@@ -2481,6 +2522,7 @@ def _dashboard_aggregates(
                         fields=dim_fields_to_query,
                         watermark=request_watermark,
                         limits=agg_limits or None,
+                        hourly_plan=shared_hourly_plan,
                     )
                 except Exception:
                     _finish_ua_sink(None)
@@ -2635,7 +2677,14 @@ def _dashboard_aggregates(
                         trace.submit(
                             pool,
                             "time_series",
-                            partial(_time_series, service, agg_start_time, agg_end_time, norm_interval),
+                            partial(
+                                _time_series,
+                                service,
+                                agg_start_time,
+                                agg_end_time,
+                                norm_interval,
+                                hourly_plan=shared_hourly_plan,
+                            ),
                             source="projection",
                         )
                         if parallel_projection_ts
@@ -2689,7 +2738,14 @@ def _dashboard_aggregates(
                     ts_fut = trace.submit(
                         pool,
                         "time_series",
-                        partial(_time_series, service, agg_start_time, agg_end_time, norm_interval),
+                        partial(
+                            _time_series,
+                            service,
+                            agg_start_time,
+                            agg_end_time,
+                            norm_interval,
+                            hourly_plan=shared_hourly_plan,
+                        ),
                         source="projection",
                     )
                     responses = batch_fut.result()
@@ -2922,6 +2978,7 @@ def _dashboard_aggregates(
                         req.chart_metric,
                         edge_slices=edge_slices if split_partial else (),
                         table=table,
+                        hourly_plan=shared_hourly_plan,
                     ),
                     source="mixed" if split_partial else "projection",
                 )
