@@ -3,7 +3,18 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { DuckDBAnalyticalEngine as ParquetEngine } from "./dashboard/duckdb";
 import type { ManifestFile } from "./dashboard/manifest";
-import { CACHE_V2_COLUMN, decodeRollup, markCacheClassified, mergeRollups, rollupGroup, type Rollup, type RollupResult } from "./dashboard/rollup-query";
+import {
+  CACHE_V2_COLUMN,
+  DEFAULT_RESIDUAL_MAX_BYTES,
+  decodeRollup,
+  markCacheClassified,
+  mergeRollups,
+  planSummaryFirstRollup,
+  rollupGroup,
+  type Rollup,
+  type RollupResult,
+  type RollupTelemetry,
+} from "./dashboard/rollup-query";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { editSummaryRows } from "./dashboard/summary-layout-fixture";
 import { fixtureSource } from "./dashboard/test-fixtures";
@@ -1107,5 +1118,94 @@ describe("round 9 performance sampling propagation", () => {
     })!;
     expect(filtered._approx).toBe(true);
     expect(filtered.sampling).toEqual({ weighted: true, min_sample_prob: 0.5 });
+  });
+});
+
+describe("r18 filtered_perf telemetry, residual budget, and unfiltered rejection reason", () => {
+  const status200 = { status: { mode: "include", values: ["200"] } };
+
+  it("populates rejectedReason missing_parts on filtered and unfiltered rejections", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const filteredTelemetry: RollupTelemetry[] = [];
+      const missingAllSource = {
+        ...fixtureSource([fixturePage(RAW)], BUFFERS, { json: [], files: [] }, [fixturePage(WINDOWS)]),
+        cacheScope: "r18-filtered-perf-reject-all",
+        onRollupTelemetry: (sample: RollupTelemetry) => filteredTelemetry.push(sample),
+      };
+      expect(await performanceFromRollup(
+        "/api/performance/aggregates",
+        body({ sections: ["top_urls", "waterfall"], filters: status200 }),
+        missingAllSource,
+      )).toBeNull();
+      expect(filteredTelemetry.some((s) => (
+        s.rejectedCount > 0 &&
+        s.rejectedReason === "missing_parts" &&
+        (s.rejectedCounts?.missing_parts ?? 0) === s.rejectedCount
+      ))).toBe(true);
+
+      const unfilteredBuffers = { ...BUFFERS };
+      const legacyWin = WINDOWS[0];
+      unfilteredBuffers[legacyWin.key] = await editSummaryRows(BUFFERS[legacyWin.key], (rows) => rows, LEGACY_DROPPED);
+      const mixedWindows = WINDOWS.map((file, idx) =>
+        idx === 0 ? { ...file, size: unfilteredBuffers[file.key].byteLength } : file,
+      );
+      const unfilteredTelemetry: RollupTelemetry[] = [];
+      const unfilteredSource = {
+        ...fixtureSource([fixturePage(RAW)], unfilteredBuffers, { json: [], files: [] }, [fixturePage(mixedWindows)]),
+        cacheScope: "r18-unfiltered-perf-reject",
+        onRollupTelemetry: (sample: RollupTelemetry) => unfilteredTelemetry.push(sample),
+      };
+      expect(await performanceFromRollup(
+        "/api/performance/aggregates",
+        body({ sections: ["ttl_dist", "waterfall"] }),
+        unfilteredSource,
+      )).not.toBeNull();
+      expect(unfilteredTelemetry.some((s) => (
+        s.rejectedCount >= 1 &&
+        s.rejectedReason === "missing_parts" &&
+        (s.rejectedCounts?.missing_parts ?? 0) === s.rejectedCount
+      ))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("uses DEFAULT_RESIDUAL_MAX_BYTES (256 MiB) for filtered residual plans between 64 MiB and 256 MiB", async () => {
+    const residual = createPerformanceFilteredResidual("200");
+    expect(residual.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(residual.maxBytes).toBe(256 * 1024 * 1024);
+
+    const startMs = Date.UTC(2027, 0, 20, 0, 0, 0);
+    const healthyCount = 2;
+    const gapCount = 6;
+    const endMs = startMs + (healthyCount + gapCount) * HOUR;
+    const sumFiles: ManifestFile[] = Array.from({ length: healthyCount }, (_, idx) => {
+      const hStart = startMs + idx * HOUR;
+      return {
+        key: `processed/summary_bundle/request/year=2027/month=01/day=20/hour_bundle=${String(idx).padStart(2, "0")}-c1-n1-ok.parquet`,
+        start: new Date(hStart).toISOString(),
+        end: new Date(hStart + HOUR).toISOString(),
+        size: 1024,
+        rows: 1,
+        kind: "hour" as const,
+      };
+    });
+    const gapRawFiles: ManifestFile[] = Array.from({ length: gapCount }, (_, idx) => {
+      const hStart = startMs + (healthyCount + idx) * HOUR;
+      return {
+        key: `processed/request/year=2027/month=01/day=20/compact_${idx}.parquet`,
+        start: new Date(hStart).toISOString(),
+        end: new Date(hStart + HOUR).toISOString(),
+        size: 20 * 1024 * 1024,
+        rows: 100,
+      };
+    });
+    const plan = planSummaryFirstRollup(gapRawFiles, sumFiles, startMs, endMs, {
+      residualBytes: residual.maxBytes,
+    });
+    expect(plan).not.toBeNull();
+    expect(plan!.files).toHaveLength(healthyCount);
+    expect(plan!.residual).toHaveLength(gapCount);
   });
 });

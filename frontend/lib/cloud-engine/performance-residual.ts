@@ -242,7 +242,7 @@ export function createPerformanceFilteredResidual(statusFilter: string): RollupR
   return {
     id: `performance-filtered-status-${statusFilter}-v1`,
     columns: FILTERED_PERF_COLUMNS,
-    maxBytes: 64 * 1024 * 1024,
+    maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
     keys: FILTERED_PERF_KEYS,
     accumulate(fromMs, toMs) {
       const filteredPerf = new Map<string, Map<string, RollupAgg>>();
