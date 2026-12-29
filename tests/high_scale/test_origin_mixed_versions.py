@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import pytest
@@ -1639,3 +1639,215 @@ def test_origin_facts_dimensions_batch_split_eligible_parity_chdb(tmp_path: Path
     assert full_sql.count("countIf(status BETWEEN 500 AND 599)") == 1
     no_oip_sql = next(s for s in batch_sqls if "eligible_oip" not in s and "eligible_url" in s)
     assert "countIf(status BETWEEN 500 AND 599)" not in no_oip_sql
+
+
+@pytest.mark.parametrize(
+    ("metric", "percentile"),
+    [("ttfb", "p50"), ("ttfb", "p95"), ("ttlb", "p95"), ("ttlb", "p99")],
+)
+def test_origin_summary_ts_reuses_sketch_without_fifth_sum_map(
+    tmp_path: Path, metric: Literal["ttfb", "ttlb"], percentile: Literal["p50", "p95", "p99"]
+) -> None:
+    from backend.high_scale.origin import _origin_summary, _summary_and_timeseries, _timeseries
+
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=2)
+    rows = [
+        _event(
+            base + timedelta(hours=i * 6, minutes=j),
+            "/a",
+            ottfb=10_000.0 + i * 3_000.0 + j * 1_000.0,
+            ottlb=30_000.0 + i * 4_000.0 + j * 2_000.0,
+            elapsed=60_000.0 + i * 5_000.0,
+            obytes=512 + j * 64,
+            ost=503 if j == 0 else 200,
+        )
+        for i in range(4)
+        for j in range(3)
+    ]
+    db = _init_db(tmp_path / f"sum-ts-reuse-{metric}-{percentile}", "svc-pure")
+    try:
+        _seed_dataset(db, "svc-pure", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        req = OriginAggregatesRequest(
+            bucket_minutes=720,
+            timeseries_metric=metric,
+            timeseries_percentile=percentile,
+        )
+        client = _RecordingClient(db, real_ch=True)
+        svc = make_ch_test_service(client, "svc-pure", b"")
+        got_sum, got_ts, got_spans = _summary_and_timeseries(svc, req, base.isoformat(), end.isoformat())
+        ref_sum = _origin_summary(svc, base.isoformat(), end.isoformat())
+        ref_ts = _timeseries(svc, req, base.isoformat(), end.isoformat())
+    finally:
+        _close_db(db)
+
+    assert got_sum == ref_sum
+    assert got_ts == ref_ts
+    assert got_spans is None
+    sqls = [s for s in client.calls if "origin:summary_ts" in s]
+    assert len(sqls) == 1
+    assert sqls[0].count("sumMap(") == 4
+    assert "AS value_m" not in sqls[0]
+    assert "AS value_q" not in sqls[0]
+    assert "AS value_n" not in sqls[0]
+
+
+def test_origin_summary_ts_non_matching_metric_keeps_value_sketch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from backend.high_scale import origin as hs_origin
+
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=1)
+    rows = [
+        _event(
+            base + timedelta(hours=i),
+            "/ovh",
+            ottfb=10_000.0,
+            ottlb=20_000.0,
+            elapsed=45_000.0 + i * 5_000.0,
+        )
+        for i in range(3)
+    ]
+    db = _init_db(tmp_path / "sum-ts-fallback", "svc-ovh")
+    try:
+        _seed_dataset(db, "svc-ovh", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        monkeypatch.setattr(hs_origin, "_resolve_timeseries_metric", lambda _req: ("overhead_us", "overhead", 0.5))
+        client = _RecordingClient(db, real_ch=True)
+        svc = make_ch_test_service(client, "svc-ovh", b"")
+        req = OriginAggregatesRequest(bucket_minutes=1440)
+        got_sum, got_ts, _ = hs_origin._summary_and_timeseries(svc, req, base.isoformat(), end.isoformat())
+        ref_ts = hs_origin._timeseries(svc, req, base.isoformat(), end.isoformat())
+    finally:
+        _close_db(db)
+
+    assert got_sum["has_data"] is True
+    assert got_ts == ref_ts
+    sql = next(s for s in client.calls if "origin:summary_ts" in s)
+    assert sql.count("sumMap(") == 5
+    assert "AS value_m" in sql
+    assert "AS value_q" in sql
+    assert "AS value_n" in sql
+
+
+def test_origin_dimensions_batch_skips_legacy_maps_when_precheck_empty(tmp_path: Path) -> None:
+    import threading
+
+    from backend.high_scale.origin import _dimensions_batch_rows
+
+    _origin_memo.cache.clear()
+    base = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
+    end = base + timedelta(days=2)
+    leg_min = base + timedelta(hours=10)
+    rows = [
+        *[
+            _event(base + timedelta(hours=1, minutes=i), "/hot", ottfb=20_000.0 + i * 1_000.0, oip="203.0.113.10")
+            for i in range(12)
+        ],
+        _event(base + timedelta(hours=2), "/cold", ottfb=90_000.0, oip="203.0.113.20", ost=503, edge=False, pop="SJC"),
+    ]
+    dim_sections = {"slow_urls", "status_codes", "path_breakdown", "pop_latency", "ip_health"}
+    all_dims = ["url", "status", "edge", "pop", "oip"]
+    db = _init_db(tmp_path / "dims-skip-leg", "svc-clean")
+    try:
+        _seed_dataset(db, "svc-clean", rows, legacy_summary_minutes=set(), legacy_dim_minutes=set())
+        _seed_dataset(db, "svc-leg", rows, legacy_summary_minutes=set(), legacy_dim_minutes={base + timedelta(hours=2)})
+        req = OriginAggregatesRequest(bucket_minutes=1440, slow_urls_min_requests=10)
+
+        c_agg_real = _RecordingClient(db, real_ch=True)
+        r_agg_real = origin_aggregates(
+            make_ch_test_service(c_agg_real, "svc-clean", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=dim_sections,
+        )
+        c_agg_fake = _RecordingClient(db, real_ch=False)
+        r_agg_fake = origin_aggregates(
+            make_ch_test_service(c_agg_fake, "svc-clean", b""),
+            req,
+            base.isoformat(),
+            end.isoformat(),
+            sections=dim_sections,
+        )
+
+        c_empty = _RecordingClient(db, real_ch=True)
+        svc_clean_empty = make_ch_test_service(c_empty, "svc-clean", b"")
+        g_empty, sp_empty = _dimensions_batch_rows(
+            svc_clean_empty,
+            dimensions=all_dims,
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            min_requests=10,
+            per_dim_limit=100,
+            pre_dims_windows=[],
+        )
+        c_none = _RecordingClient(db, real_ch=True)
+        svc_clean_none = make_ch_test_service(c_none, "svc-clean", b"")
+        g_none, sp_none = _dimensions_batch_rows(
+            svc_clean_none,
+            dimensions=all_dims,
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            min_requests=10,
+            per_dim_limit=100,
+            pre_dims_windows=None,
+        )
+        c_nonempty = _RecordingClient(db, real_ch=True)
+        svc_clean_nonempty = make_ch_test_service(c_nonempty, "svc-clean", b"")
+        g_nonempty, sp_nonempty = _dimensions_batch_rows(
+            svc_clean_nonempty,
+            dimensions=all_dims,
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            min_requests=10,
+            per_dim_limit=100,
+            pre_dims_windows=[(leg_min, leg_min + timedelta(minutes=1))],
+        )
+
+        c_leg = _RecordingClient(db, real_ch=True)
+        ev = threading.Event()
+        _, sp_leg = _dimensions_batch_rows(
+            make_ch_test_service(c_leg, "svc-leg", b""),
+            dimensions=all_dims,
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            min_requests=10,
+            per_dim_limit=100,
+            legacy_event=ev,
+            pre_dims_windows=None,
+        )
+    finally:
+        _close_db(db)
+
+    assert _strip_timing(r_agg_real) == _strip_timing(r_agg_fake)
+    assert g_empty == g_none == g_nonempty
+    assert sp_empty is None and sp_none is None and sp_nonempty is None
+    assert [r["value"] for r in g_empty["url"]] == ["/hot"]
+    assert [r["value"] for r in g_empty["oip"]] == ["203.0.113.10"]
+
+    for skipped_sql in (
+        next(s for s in c_agg_real.calls if "origin:dimensions_batch" in s),
+        c_empty.calls[0],
+    ):
+        assert "countIf(" not in skipped_sql
+        assert "minMapIf(" not in skipped_sql
+        assert "maxMapIf(" not in skipped_sql
+        assert "minMap(" not in skipped_sql
+        assert "maxMap(" not in skipped_sql
+        assert "grp_legacy_rows" not in skipped_sql
+        assert "toUInt64(0) AS legacy_rows" in skipped_sql
+        assert "AS legacy_lo_map" in skipped_sql
+        assert "AS legacy_hi_map" in skipped_sql
+
+    for fallback_sql in (c_none.calls[0], c_nonempty.calls[0], c_leg.calls[0]):
+        assert "countIf(" in fallback_sql
+        assert "minMapIf(" in fallback_sql
+        assert "maxMapIf(" in fallback_sql
+        assert "minMap(grp_legacy_lo_map) OVER ()" in fallback_sql
+        assert "maxMap(grp_legacy_hi_map) OVER ()" in fallback_sql
+
+    assert ev.is_set()
+    assert sp_leg == [(base + timedelta(hours=2), base + timedelta(hours=2, minutes=1))]
