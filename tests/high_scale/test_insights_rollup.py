@@ -2045,6 +2045,8 @@ def test_real_clickhouse_publication_lookup_returns_the_newest_unmerged_version(
 
 
 @_CH_GATE
+# Full module run executes ~660 ClickHouse queries + 4 synchronous DELETE mutations (~15s idle call), exceeding 60s under CI contention.
+@pytest.mark.timeout(120)
 def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server) -> None:
     client = server.client()
     stale = _plan_changes(client)
