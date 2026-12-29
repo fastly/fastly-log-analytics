@@ -1,0 +1,710 @@
+"""Unit and real chDB parity tests for R14 session suffix scan, joins, query shape, and candidate lookups."""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+
+from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+from backend.core.clickhouse.constants import (
+    SESSION_GAP_BUCKETS_TABLE,
+    ClickHouseError,
+)
+from backend.high_scale import session_settled_rollup, sessions
+from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql, publication_batch_uuid
+from backend.high_scale.archive.manifests import ServingWatermark, build_batch_id_from_manifest_id
+from backend.high_scale.ingest_controller.service import HighScaleService
+from backend.models.analytics import SessionsRequest
+from tests.high_scale.test_session_rollup import _insert_receipt, _seed_batch
+
+pytestmark = pytest.mark.no_postgres
+
+SQL_ROOT = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+_SCHEMA_FILE = SQL_ROOT / "session_rollup_schema.sql"
+_SERVICE_ID = "svc-r14-sess"
+_JOINS_TABLE = session_settled_rollup.SESSION_GAP_BUCKET_JOINS_TABLE
+
+
+def _statements(filename: str) -> list[str]:
+    ddl = prepare_schema_sql((SQL_ROOT / filename).read_text("utf-8"), replicated=False)
+    cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
+    return [stmt.strip() for stmt in cleaned.split(";") if stmt.strip()]
+
+
+@contextmanager
+def _isolated_chdb(*, include_joins: bool = True) -> Iterator[tuple[Any, str]]:
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"r14_sess_{uuid4().hex[:12]}"
+    with chdb_session.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        for filename in (
+            "publication_schema.sql",
+            "request_schema.sql",
+            "request_facts_v2_schema.sql",
+            "session_rollup_schema.sql",
+        ):
+            for stmt in _statements(filename):
+                if "CREATE MATERIALIZED VIEW" in stmt or "request_insight_hourly" in stmt:
+                    continue
+                if not include_joins and _JOINS_TABLE in stmt:
+                    continue
+                db.query(stmt)
+        try:
+            yield db, db_name
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def _sql_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, datetime):
+        dt = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        return f"toDateTime64('{dt.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+    if isinstance(value, date):
+        return f"'{value.isoformat()}'"
+    escaped = str(value).replace("\\", "\\\\").replace("'", "\\'")
+    return f"'{escaped}'"
+
+
+def _bind_params(sql: str, params: dict[str, Any] | None) -> str:
+    if not params:
+        return sql
+
+    def _replace(match: re.Match[str]) -> str:
+        name = match.group(1)
+        ch_type = match.group(2)
+        if name not in params:
+            return match.group(0)
+        lit = _sql_literal(params[name])
+        if ch_type.startswith("DateTime64"):
+            return lit
+        if ch_type == "UInt64":
+            return f"toUInt64({lit})"
+        if ch_type == "UUID":
+            return f"toUUID({lit})"
+        if ch_type == "Float64":
+            return f"toFloat64({lit})"
+        return lit
+
+    return re.sub(r"\{([a-zA-Z0-9_]+):([^}]+)\}", _replace, sql)
+
+
+class _ChdbClient:
+    def __init__(self, db: Any) -> None:
+        self._db = db
+        self.calls: list[str] = []
+        self.params_log: list[dict[str, Any] | None] = []
+
+    def execute(
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        *,
+        settings: dict[str, str] | None = None,  # noqa: ARG002
+    ) -> list[dict[str, Any]]:
+        self.calls.append(sql)
+        self.params_log.append(dict(params) if params is not None else None)
+        rewritten = rewrite_materialized_cf_sql(sql, params)
+        bound = _bind_params(rewritten, params)
+        raw = self._db.query(bound, "JSONEachRow")
+        text = raw.bytes().decode("utf-8").strip() if raw is not None else ""
+        if not text:
+            return []
+        return [json.loads(line) for line in text.splitlines() if line]
+
+    def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> int:
+        if not rows:
+            return 0
+        col_sql = ", ".join(columns)
+        vals_sql = ", ".join("(" + ", ".join(_sql_literal(v) for v in row) + ")" for row in rows)
+        self._db.query(f"INSERT INTO {table} ({col_sql}) VALUES {vals_sql}")
+        return len(rows)
+
+
+def _make_service(db: Any, service_id: str = _SERVICE_ID) -> tuple[HighScaleService, _ChdbClient]:
+    client = _ChdbClient(db)
+    svc = HighScaleService(
+        service_id=service_id,
+        client=client,  # type: ignore[arg-type]
+        cursor_secret=b"test-secret",
+        request_watermark=ServingWatermark(
+            service_id=service_id,
+            domain="request",
+            owner_epoch="1",
+            coverage_start=datetime(2026, 12, 1, tzinfo=UTC),
+            coverage_end=datetime(2026, 12, 31, tzinfo=UTC),
+            last_accepted_cursor="c1",
+            last_archived_event_id="e1",
+            last_visible_event_id="e1",
+            exact=True,
+        ),
+    )
+    return svc, client
+
+
+def _clear_caches() -> None:
+    sessions._sessions_memo.cache.clear()
+    sessions._ja4_dict_cache.clear()
+    sessions._session_rollup_visibility_cache.clear()
+    sessions._session_rollup_coverage_cache.clear()
+    sessions._session_ip_form_cache.clear()
+
+
+def test_r14_schema_ddl_and_zero_backend_asserts() -> None:
+    text = _SCHEMA_FILE.read_text("utf-8")
+    assert "ALTER TABLE" not in text
+    assert f"CREATE TABLE IF NOT EXISTS {_JOINS_TABLE}" in text
+    standalone = prepare_schema_sql(text, replicated=False)
+    assert f"/clickhouse/tables/{{shard}}/{_JOINS_TABLE}" not in standalone
+    assert "ENGINE = ReplacingMergeTree(built_at)" in standalone
+
+    root = Path(__file__).resolve().parents[2]
+    for rel in ("backend/high_scale/sessions.py", "backend/high_scale/session_settled_rollup.py"):
+        tree = ast.parse((root / rel).read_text("utf-8"))
+        assert not any(isinstance(node, ast.Assert) for node in ast.walk(tree)), rel
+
+    with _isolated_chdb() as (db, db_name):
+        meta = json.loads(
+            str(
+                db.query(
+                    f"SELECT sorting_key FROM system.tables WHERE database = '{db_name}' AND name = '{_JOINS_TABLE}'",
+                    "JSON",
+                )
+            )
+        )["data"][0]
+        assert meta["sorting_key"] == "service_id, gap_bucket, cur_gen, prev_gen"
+
+
+def test_r14_suffix_scan_and_joins_full_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)  # settled
+    b1 = datetime(2026, 12, 26, 20, 30, tzinfo=UTC)  # settled: exact 1800s (ms diff 1800998) vs 1801s
+    b2 = datetime(2026, 12, 26, 21, 0, tzinfo=UTC)  # empty settled
+    b3 = datetime(2026, 12, 26, 21, 30, tzinfo=UTC)  # settled: long session starts here
+    b4 = datetime(2026, 12, 26, 22, 0, tzinfo=UTC)  # settled: long session continues
+    b5 = datetime(2026, 12, 26, 22, 30, tzinfo=UTC)  # settled: recent tail sessions
+    b6 = datetime(2026, 12, 26, 23, 0, tzinfo=UTC)  # settled: recent tail sessions
+    b7 = datetime(2026, 12, 26, 23, 30, tzinfo=UTC)  # live unsettled
+    win_start = b0 - timedelta(minutes=10, milliseconds=250)  # subsecond edge0
+    win_end = b7 + timedelta(minutes=40, milliseconds=750)  # subsecond edge1
+
+    with _isolated_chdb() as (db, _):
+        # edge0 -> b0 continuation + b0-only
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "edge0",
+            [
+                {"ts": b0 - timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "e0"},
+                {"ts": b0 - timedelta(minutes=8), "client_ip": "198.51.100.10", "ja4": "onlye0"},
+            ],
+        )
+        # b0 -> b1:
+        # - 198.51.100.2: 20:29:59.001 -> 20:59:59.999 => raw ms diff 1,800,998 ms, intDiv diff 1800 => SAME session!
+        # - 198.51.100.3: 20:29:59.999 -> 21:00:00.000 => intDiv diff 1801 => SPLIT into 2 sessions!
+        # Wait: 21:00:00.000 belongs to b2, so test 1801s inside b0/b1: 20:29:58.999 -> 20:59:59.000 (1801s) vs 20:29:59.001 -> 20:59:59.999 (1800s).
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "b0-main",
+            [
+                {"ts": b0 + timedelta(minutes=1), "client_ip": "198.51.100.1", "ja4": "e0"},
+                {
+                    "ts": b0 + timedelta(minutes=29, seconds=59, milliseconds=1),
+                    "client_ip": "198.51.100.2",
+                    "ja4": "j1800",
+                },
+                {
+                    "ts": b0 + timedelta(minutes=29, seconds=58, milliseconds=999),
+                    "client_ip": "198.51.100.3",
+                    "ja4": "j1801",
+                },
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "b1-main",
+            [
+                {
+                    "ts": b1 + timedelta(minutes=29, seconds=59, milliseconds=999),
+                    "client_ip": "198.51.100.2",
+                    "ja4": "j1800",
+                },
+                {
+                    "ts": b1 + timedelta(minutes=29, seconds=59),
+                    "client_ip": "198.51.100.3",
+                    "ja4": "j1801",
+                },
+            ],
+        )
+        # b2 intentionally empty!
+        # b3..edge1: long session spanning b3 -> b4 -> b5 -> b6 -> b7 -> edge1, plus newer sessions in b6..edge1.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "b3-b6",
+            [
+                {"ts": b3 + timedelta(minutes=15), "client_ip": "2001:db8::99", "ja4": "long"},
+                {"ts": b4 + timedelta(minutes=10), "client_ip": "2001:db8::99", "ja4": "long"},
+                {"ts": b4 + timedelta(minutes=28), "client_ip": "2001:db8::99", "ja4": "long"},
+                {"ts": b5 + timedelta(minutes=15), "client_ip": "2001:db8::99", "ja4": "long"},
+                {"ts": b5 + timedelta(minutes=20), "client_ip": "", "ja4": "blank"},
+                {"ts": b6 + timedelta(minutes=5), "client_ip": "2001:db8::99", "ja4": "long"},
+                {"ts": b6 + timedelta(minutes=10), "client_ip": "198.51.100.20", "ja4": "t1"},
+                {"ts": b6 + timedelta(minutes=15), "client_ip": "::", "ja4": "unspec"},
+                {"ts": b6 + timedelta(minutes=25), "client_ip": "198.51.100.21", "ja4": "t2"},
+            ],
+        )
+        # Live b7 + edge1
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "b7-live",
+            [
+                {"ts": b7 + timedelta(minutes=5), "client_ip": "2001:db8::99", "ja4": "long"},
+                {"ts": b7 + timedelta(minutes=12), "client_ip": "198.51.100.22", "ja4": "t3"},
+                {"ts": b7 + timedelta(minutes=22), "client_ip": "198.51.100.23", "ja4": "t4"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "edge1",
+            [
+                {"ts": b7 + timedelta(minutes=32), "client_ip": "2001:db8::99", "ja4": "long"},
+                {"ts": b7 + timedelta(minutes=35), "client_ip": "198.51.100.24", "ja4": "t5"},
+            ],
+        )
+
+        svc, client = _make_service(db)
+        # Compact b0..b6 newest-first to verify next_b join backfill matches oldest-first.
+        for slot in range(6, -1, -1):
+            res = session_settled_rollup.compact_settled_session_bucket(
+                client, _SERVICE_ID, b0 + timedelta(minutes=30 * slot), now=now
+            )
+            assert res.status == "compacted"
+
+        # Verify exact continuation count between b0 and b1: only 198.51.100.2 (1800s) continues; 198.51.100.3 (1801s) splits.
+        m0 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b0)
+        m1 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b1)
+        assert m0 is not None and m1 is not None
+        joins = session_settled_rollup.read_settled_session_bucket_joins(
+            client, _SERVICE_ID, b0, b7 + timedelta(hours=1)
+        )
+        assert joins is not None
+        b1_join = joins[(int(b1.timestamp()), m1.generation, m0.generation)]
+        assert b1_join.prev_continued_sessions == 1
+        # Empty bucket b2 has 0 rows and 0 continuation.
+        m2 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b2)
+        m3 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b3)
+        assert m2 is not None and m3 is not None
+        assert joins[(int(b2.timestamp()), m2.generation, m1.generation)].bucket_rows == 0
+        assert joins[(int(b2.timestamp()), m2.generation, m1.generation)].prev_continued_sessions == 0
+        assert joins[(int(b3.timestamp()), m3.generation, m2.generation)].prev_continued_sessions == 0
+
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+
+        # Aligned 100% settled window [b0, b7): zero data rows read for total_sessions.
+        aligned_start, aligned_end = b0.isoformat(), b7.isoformat()
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        _clear_caches()
+        raw_aligned = sessions.sessions_endpoint(
+            svc, SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50), aligned_start, aligned_end
+        )
+
+        for analyzer in (0, 1):
+            for nulls in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                db.query(f"SET join_use_nulls = {nulls}")
+                monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+
+                # Test aligned window: no boundary_totals data query at all!
+                monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+                _clear_caches()
+                client.calls.clear()
+                got_aligned = sessions.sessions_endpoint(
+                    svc,
+                    SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50),
+                    aligned_start,
+                    aligned_end,
+                )
+                assert got_aligned == raw_aligned, (analyzer, nulls)
+                assert not any("/* sessions:boundary_totals */" in q for q in client.calls)
+                page_sql = next(q for q in client.calls if "/* sessions:page */" in q)
+                assert "count() OVER ()" not in page_sql
+                assert "bucket_breaks" not in page_sql
+                assert "bucket_sids" not in page_sql
+                assert "GROUP BY gap_bucket, generation, has_ip, client_ip, ja4" not in page_sql
+
+                # Test mixed window with edge0, b0..b6 settled, empty b2, live b7, edge1 across sorts and offsets.
+                for sort_by, page, limit in (
+                    ("session_start", 1, 2),
+                    ("session_start", 2, 2),
+                    ("session_end", 1, 3),
+                    ("session_end", 2, 2),
+                    ("req_count", 1, 5),
+                    ("ip", 1, 5),
+                    ("ja4", 1, 5),
+                ):
+                    req = SessionsRequest(sort_by=sort_by, sort_dir="desc", page=page, limit=limit)
+                    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+                    _clear_caches()
+                    expected = sessions.sessions_endpoint(svc, req, win_start.isoformat(), win_end.isoformat())
+
+                    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+                    _clear_caches()
+                    client.calls.clear()
+                    actual = sessions.sessions_endpoint(svc, req, win_start.isoformat(), win_end.isoformat())
+                    assert actual == expected, (analyzer, nulls, sort_by, page, limit)
+                    page_q = next(q for q in client.calls if "/* sessions:page */" in q)
+                    assert "count() OVER ()" not in page_q
+                    assert "bucket_breaks" not in page_q
+                    assert "bucket_sids" not in page_q
+                    if sort_by in ("session_start", "session_end") and page == 1:
+                        # Suffix scan skips b0, b1, b2 on the page query!
+                        assert b0.strftime("%Y-%m-%d %H:%M:%S") not in page_q
+                        assert str(int(b0.timestamp())) not in page_q
+                        assert str(int(b1.timestamp())) not in page_q
+
+        # Verify session_end DESC suspect extension updated 2001:db8::99's start back to b3 and exact req_count=7.
+        _clear_caches()
+        end_page = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_end", sort_dir="desc", page=1, limit=3),
+            win_start.isoformat(),
+            win_end.isoformat(),
+        )
+        long_row = next(r for r in end_page["sessions"] if r["ip"] == "2001:db8::99")
+        assert long_row["session_start"].startswith("2026-12-26T21:45:00")
+        assert long_row["req_count"] == 7
+
+        # Dirty + re-compact b0 updates b1 join row for new prev_gen; stale prev_gen is ignored.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "b0-late",
+            [
+                {
+                    "ts": b0 + timedelta(minutes=29, seconds=59),
+                    "client_ip": "198.51.100.3",
+                    "ja4": "j1801",
+                }
+            ],
+        )
+        session_settled_rollup.mark_session_buckets_dirty(client, _SERVICE_ID, [b0], now=now + timedelta(seconds=10))
+        _clear_caches()
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        expected_after = sessions.sessions_endpoint(
+            svc, SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50), aligned_start, aligned_end
+        )
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        _clear_caches()
+        dirty_after = sessions.sessions_endpoint(
+            svc, SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50), aligned_start, aligned_end
+        )
+        assert dirty_after == expected_after
+
+        recomp_b0 = session_settled_rollup.compact_settled_session_bucket(
+            client, _SERVICE_ID, b0, now=now + timedelta(minutes=1)
+        )
+        assert recomp_b0.status == "compacted" and recomp_b0.generation is not None
+        assert recomp_b0.generation > m0.generation
+        joins_after = session_settled_rollup.read_settled_session_bucket_joins(
+            client, _SERVICE_ID, b0, b7 + timedelta(hours=1)
+        )
+        assert joins_after is not None
+        assert joins_after[(int(b1.timestamp()), m1.generation, recomp_b0.generation)].prev_continued_sessions == 2
+        _clear_caches()
+        client.calls.clear()
+        recomp_res = sessions.sessions_endpoint(
+            svc, SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50), aligned_start, aligned_end
+        )
+        assert recomp_res == expected_after
+        assert not any("/* sessions:boundary_totals */" in q for q in client.calls)
+
+        # Deep offset falls back to full-window page query (still exact and still uses join totals).
+        with patch.object(sessions, "_SUFFIX_MAX_NEEDED", 2):
+            _clear_caches()
+            client.calls.clear()
+            deep = sessions.sessions_endpoint(
+                svc,
+                SessionsRequest(sort_by="session_start", sort_dir="desc", page=2, limit=2),
+                win_start.isoformat(),
+                win_end.isoformat(),
+            )
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+            _clear_caches()
+            expected_deep = sessions.sessions_endpoint(
+                svc,
+                SessionsRequest(sort_by="session_start", sort_dir="desc", page=2, limit=2),
+                win_start.isoformat(),
+                win_end.isoformat(),
+            )
+            assert deep == expected_deep
+
+
+def test_r14_session_end_weighted_extension_and_v1_raw_with_bindings(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    b1 = datetime(2026, 12, 26, 20, 30, tzinfo=UTC)
+    b2 = datetime(2026, 12, 26, 21, 0, tzinfo=UTC)
+    b3 = datetime(2026, 12, 26, 21, 30, tzinfo=UTC)
+    with _isolated_chdb() as (db, _):
+        # Fractional sample weights across 3 adjacent buckets where naive per-bucket rounding would drift (1.4 -> 1 + 1 + 1 = 3 vs round(4.2) = 4).
+        sample_prob = repr(1.0 / 1.4)
+        for bkt, name in ((b0, "w0"), (b1, "w1"), (b2, "w2")):
+            ts = bkt + timedelta(minutes=15)
+            ts_str = ts.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+            ts_ms = int(ts.timestamp() * 1000)
+            req_bid = publication_batch_uuid(
+                _SERVICE_ID, "request", "1", build_batch_id_from_manifest_id(f"{name}:request")
+            )
+            agg_bid = publication_batch_uuid(
+                _SERVICE_ID, "request_aggregate", "1", build_batch_id_from_manifest_id(f"{name}:request_aggregate")
+            )
+            sess_bid = publication_batch_uuid(
+                _SERVICE_ID, "session_gap_buckets", "1", build_batch_id_from_manifest_id(f"{name}:session_gap_buckets")
+            )
+            _insert_receipt(db, _SERVICE_ID, "request", req_bid, "visible")
+            _insert_receipt(db, _SERVICE_ID, "request_aggregate", agg_bid, "visible")
+            _insert_receipt(db, _SERVICE_ID, "session_gap_buckets", sess_bid, "visible")
+            db.query(
+                "INSERT INTO request_facts "
+                "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, "
+                "line_ordinal, transform_version, country, client_ip, url, custom_fields, cmcd, batch_id, "
+                "publication_state, _cf_ja4, _cf_status, _cf_sample_prob) "
+                "VALUES "
+                f"('{_SERVICE_ID}', '{uuid4()}', toDateTime64('{ts_str}', 3, 'UTC'), "
+                f"toDateTime64('{ts_str}', 3, 'UTC'), '{name}', 'v1', 0, 'v1', 'US', '198.51.100.7', '/w', "
+                f"map('ja4', 'wt', 'status', '200', 'sample_prob', '{sample_prob}'), map(), '{req_bid}', "
+                f"'visible', 'wt', '200', '{sample_prob}')"
+            )
+            db.query(
+                "INSERT INTO request_aggregates "
+                "(service_id, bucket_start, dimension, value, request_count, w_request_count, batch_id, publication_state) "
+                "VALUES "
+                f"('{_SERVICE_ID}', '{ts.replace(second=0, microsecond=0).strftime('%Y-%m-%d %H:%M:%S')}', "
+                f"'status', '200', 1, 1.4, '{agg_bid}', 'visible')"
+            )
+            db.query(
+                "INSERT INTO session_gap_buckets "
+                "(service_id, gap_bucket, has_ip, client_ip, ja4, batch_id, publication_state, b_min_ms, b_max_ms, b_reqs, w_b_reqs) "
+                "VALUES "
+                f"('{_SERVICE_ID}', '{bkt.strftime('%Y-%m-%d %H:%M:%S')}', 1, toIPv6('::ffff:198.51.100.7'), "
+                f"'wt', '{sess_bid}', 'visible', {ts_ms}, {ts_ms}, 1, 1.4)"
+            )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "w3",
+            [
+                {"ts": b3 + timedelta(minutes=10), "client_ip": "198.51.100.8", "ja4": "other"},
+                {"ts": b3 + timedelta(minutes=20), "client_ip": "198.51.100.9", "ja4": "other2"},
+            ],
+        )
+        svc, client = _make_service(db)
+        for slot in range(4):
+            assert (
+                session_settled_rollup.compact_settled_session_bucket(
+                    client, _SERVICE_ID, b0 + timedelta(minutes=30 * slot), now=now
+                ).status
+                == "compacted"
+            )
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "0")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        _clear_caches()
+        # Request with edge0 on request_facts v1 exercises WITH _sp and _ip_parsed bindings.
+        win_s = (b0 - timedelta(minutes=5)).isoformat()
+        win_e = (b3 + timedelta(minutes=35)).isoformat()
+        req = SessionsRequest(sort_by="session_end", sort_dir="desc", page=1, limit=3)
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        expected = sessions.sessions_endpoint(svc, req, win_s, win_e)
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        _clear_caches()
+        client.calls.clear()
+        actual = sessions.sessions_endpoint(svc, req, win_s, win_e)
+        assert actual == expected
+        wt_row = next(r for r in actual["sessions"] if r["ip"] == "198.51.100.7")
+        assert wt_row["req_count"] == 4
+        assert any("AS _sp" in q for q in client.calls)
+        assert any("AS _ip_parsed" in q for q in client.calls)
+
+
+def test_r14_needs_fallback_offset_zero_and_nonzero() -> None:
+    b0 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    with _isolated_chdb() as (db, _):
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "fb",
+            [
+                {"ts": b0 + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "known"},
+                {"ts": b0 + timedelta(minutes=10), "client_ip": "198.51.100.2", "ja4": "known"},
+                {"ts": b0 + timedelta(minutes=15), "client_ip": "198.51.100.3", "ja4": "unseen"},
+            ],
+        )
+        _, client = _make_service(db)
+        arm = sessions._RawSessionArm(
+            "event_timestamp",
+            f"WHERE service_id = '{_SERVICE_ID}' AND event_timestamp >= toDateTime('{b0:%Y-%m-%d %H:%M:%S}', 'UTC') "
+            f"AND event_timestamp < toDateTime('{(b0 + timedelta(hours=1)):%Y-%m-%d %H:%M:%S}', 'UTC')",
+            "scan_start",
+            "end_time",
+        )
+        sources = sessions._SessionPageSources("request_facts_v2", (arm,))
+        base_params = {
+            "service_id": _SERVICE_ID,
+            "min_reqs_flag": 100,
+            "min_4xx_pct_flag": 10.0,
+            "limit": 1,
+        }
+        for analyzer in (0, 1):
+            db.query(f"SET enable_analyzer = {analyzer}")
+            extra0: dict[str, Any] = {}
+            sql_off0 = sessions._build_keyed_sessions_page_sql(
+                sources,
+                base_s=int(b0.timestamp()),
+                end_s=int((b0 + timedelta(hours=1)).timestamp()) + 1,
+                sort_by="session_start",
+                sort_dir="asc",
+                ip_form=sessions._IP_FORM_V4,
+                flag_ja4=False,
+                ja4_values=["known"],
+                extra_params=extra0,
+                include_total_window=False,
+                offset_is_zero=True,
+            )
+            assert sql_off0 is not None
+            assert "count() OVER ()" not in sql_off0
+            assert "max(needs_fallback_row) OVER ()" not in sql_off0
+            rows0 = client.execute(sql_off0, {**base_params, **extra0, "offset": 0})
+            assert len(rows0) == 1 and int(rows0[0]["needs_fallback"]) == 1
+
+            extra1: dict[str, Any] = {}
+            sql_off1 = sessions._build_keyed_sessions_page_sql(
+                sources,
+                base_s=int(b0.timestamp()),
+                end_s=int((b0 + timedelta(hours=1)).timestamp()) + 1,
+                sort_by="session_start",
+                sort_dir="asc",
+                ip_form=sessions._IP_FORM_V4,
+                flag_ja4=False,
+                ja4_values=["known"],
+                extra_params=extra1,
+                include_total_window=False,
+                offset_is_zero=False,
+            )
+            assert sql_off1 is not None
+            assert "max(needs_fallback_row) OVER ()" in sql_off1
+            rows1 = client.execute(sql_off1, {**base_params, **extra1, "offset": 1})
+            assert len(rows1) == 1 and int(rows1[0]["needs_fallback"]) == 1
+
+
+def test_r14_rolling_deploy_missing_joins_table_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 6, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    b1 = datetime(2026, 12, 26, 20, 30, tzinfo=UTC)
+    with _isolated_chdb(include_joins=False) as (db, _):
+        _seed_batch(db, _SERVICE_ID, "r0", [{"ts": b0 + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "a"}])
+        _seed_batch(db, _SERVICE_ID, "r1", [{"ts": b1 + timedelta(minutes=5), "client_ip": "198.51.100.2", "ja4": "b"}])
+        svc, client = _make_service(db)
+        # Compaction succeeds even when joins table does not exist yet.
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b0, now=now).status
+            == "compacted"
+        )
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b1, now=now).status
+            == "compacted"
+        )
+        assert (
+            session_settled_rollup.read_settled_session_bucket_joins(client, _SERVICE_ID, b0, b1 + timedelta(hours=1))
+            is None
+        )
+
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        _clear_caches()
+        client.calls.clear()
+        res = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50),
+            b0.isoformat(),
+            (b1 + timedelta(minutes=30)).isoformat(),
+        )
+        assert res["total"] == 2
+        page_q = next(q for q in client.calls if "/* sessions:page */" in q)
+        assert "count() OVER ()" in page_q
+
+        # Non-missing-table errors must still propagate during join write.
+        class _BrokenJoinClient:
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:  # noqa: ARG002
+                return []
+
+            def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> int:  # noqa: ARG002
+                raise ClickHouseError("ACCESS_DENIED", query_id="q", status_code=403, ch_code=497)
+
+        with pytest.raises(ClickHouseError, match="ACCESS_DENIED"):
+            session_settled_rollup._publish_bucket_joins_after_compact(
+                _BrokenJoinClient(), _SERVICE_ID, b0, 1, 1, 1, built_at=1
+            )
+
+
+def test_r14_list_candidate_buckets_uses_chunked_point_lookups() -> None:
+    now = datetime(2026, 12, 27, 4, 0, tzinfo=UTC)
+    b_sess = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    b_agg_only = datetime(2026, 12, 25, 22, 30, tzinfo=UTC)
+    with _isolated_chdb() as (db, _):
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "cand-s",
+            [{"ts": b_sess + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j1"}],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "cand-a",
+            [{"ts": b_agg_only + timedelta(minutes=5), "client_ip": "198.51.100.2", "ja4": "j2"}],
+            emit_session_rollup=False,
+        )
+        _, client = _make_service(db)
+        for analyzer in (0, 1):
+            db.query(f"SET enable_analyzer = {analyzer}")
+            client.calls.clear()
+            got = session_settled_rollup.list_candidate_buckets(client, _SERVICE_ID, days=2, now=now)
+            assert got == [b_sess, b_agg_only], analyzer
+            assert all("SELECT DISTINCT gap_bucket" not in q for q in client.calls)
+            assert all("LIMIT 1" in q for q in client.calls)
+            # 2 days - 4 recent = 92 slots -> 2 chunks of <= 48 on session_gap_buckets.
+            sess_queries = [q for q in client.calls if f"FROM {SESSION_GAP_BUCKETS_TABLE} " in q]
+            assert len(sess_queries) == 2
