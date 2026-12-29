@@ -3,11 +3,12 @@ import { parquetMetadata } from "hyparquet";
 import { refStem } from "./bots/ref-stem";
 import { joinSharedWork } from "./shared-work";
 import { fetchLanes, rawLaneForBytes } from "./fetch-lanes";
+import type { FileSource } from "./dashboard/engine";
 import { Hll } from "./dashboard/hll";
-import { filesOverlapping, type ManifestFile } from "./dashboard/manifest";
+import { fetchManifest, filesOverlapping, IncompleteManifestError, type ManifestFile } from "./dashboard/manifest";
 import { readColumns } from "./dashboard/parquet";
 import { projectedReader, wholeFileIdentity } from "./dashboard/projected-read";
-import { DEFAULT_RESIDUAL_MAX_BYTES, type TimeInterval } from "./dashboard/rollup-query";
+import { DEFAULT_RESIDUAL_MAX_BYTES, mergeTimeIntervals, type TimeInterval } from "./dashboard/rollup-query";
 import type { SummaryProjectionSource, SummarySpec } from "./dashboard/summary-projection";
 import type { CloudDimensionBreakdownSpec } from "./breakdowns";
 import {
@@ -21,6 +22,7 @@ import {
 import type { SecurityFilteredSec, SecuritySummary } from "./security-rollup";
 
 const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
 const FIVE_MINUTES_MS = 300_000;
 const MINUTE_MS = 60_000;
 const PROXY_ROW_LIMIT = 5000;
@@ -800,13 +802,187 @@ async function executeReadSecurityResidual(
     });
 }
 
+type RawSource = SummaryProjectionSource & Partial<Pick<FileSource, "fetchJson">>;
+
+const isoFloor = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
+const isoCeil = (ms: number) => new Date(Math.ceil(ms / 1000) * 1000).toISOString();
+
+function subtractTimeIntervals(
+  intervals: readonly TimeInterval[],
+  covered: readonly TimeInterval[],
+): TimeInterval[] {
+  const mergedNeeded = mergeTimeIntervals(intervals);
+  const mergedCovered = mergeTimeIntervals(covered);
+  if (!mergedNeeded.length || !mergedCovered.length) return mergedNeeded;
+  const out: TimeInterval[] = [];
+  let ci = 0;
+  for (const iv of mergedNeeded) {
+    let cursor = iv.startMs;
+    while (ci < mergedCovered.length && mergedCovered[ci].endMs <= cursor) ci++;
+    for (let j = ci; j < mergedCovered.length && mergedCovered[j].startMs < iv.endMs; j++) {
+      if (mergedCovered[j].startMs > cursor) {
+        out.push({ startMs: cursor, endMs: mergedCovered[j].startMs });
+      }
+      cursor = Math.max(cursor, mergedCovered[j].endMs);
+      if (cursor >= iv.endMs) break;
+    }
+    if (cursor < iv.endMs) out.push({ startMs: cursor, endMs: iv.endMs });
+  }
+  return out;
+}
+
+function splitIntervalsByDay(intervals: readonly TimeInterval[]): TimeInterval[] {
+  const out: TimeInterval[] = [];
+  for (const iv of mergeTimeIntervals(intervals)) {
+    let cursor = iv.startMs;
+    while (cursor < iv.endMs) {
+      const nextDay = (Math.floor(cursor / DAY_MS) + 1) * DAY_MS;
+      const endMs = Math.min(iv.endMs, nextDay);
+      out.push({ startMs: cursor, endMs });
+      cursor = endMs;
+    }
+  }
+  return out;
+}
+
+async function fetchRawFilesForIntervals(
+  fetchJson: FileSource["fetchJson"],
+  intervals: readonly TimeInterval[],
+  signal?: AbortSignal,
+): Promise<ManifestFile[] | null> {
+  const chunks = splitIntervalsByDay(intervals);
+  if (!chunks.length) return [];
+  const results = await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const raw = await fetchManifest(
+          fetchJson,
+          isoFloor(chunk.startMs),
+          isoCeil(chunk.endMs),
+          signal,
+        );
+        return raw.complete ? raw.files : null;
+      } catch (error) {
+        if (error instanceof IncompleteManifestError) return null;
+        throw error;
+      }
+    }),
+  );
+  if (results.some((files) => files === null)) return null;
+  const rawByKey = new Map<string, ManifestFile>();
+  for (const files of results) {
+    for (const file of files!) rawByKey.set(file.key, file);
+  }
+  return [...rawByKey.values()];
+}
+
+function coveredSpansOfFile(file: ManifestFile): TimeInterval[] {
+  if (Array.isArray(file.row_group_spans) && file.row_group_spans.length > 0) {
+    return file.row_group_spans
+      .filter(([lo, hi]) => Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo)
+      .map(([lo, hi]) => ({ startMs: lo, endMs: hi + 1 }));
+  }
+  const s = Date.parse(file.start);
+  const e = Date.parse(file.end);
+  return Number.isFinite(s) && Number.isFinite(e) && e > s ? [{ startMs: s, endMs: e }] : [];
+}
+
+async function resolveRawWorkForCovers(
+  source: RawSource,
+  entries: readonly { covers?: readonly ManifestFile[] }[],
+  rawFiles: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  signal: AbortSignal,
+): Promise<Map<number, Array<{ file: ManifestFile; intervals: TimeInterval[] }>> | null> {
+  const rawByKey = new Map(rawFiles.map((f) => [f.key, f]));
+  const allRawFiles = [...rawFiles];
+  const byEntry = new Map<number, Map<string, TimeInterval[]>>();
+  const addInterval = (entryIdx: number, key: string, startMs: number, endMs: number) => {
+    const s = Math.max(fromMs, startMs);
+    const e = Math.min(toMs, endMs);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return;
+    let fileMap = byEntry.get(entryIdx);
+    if (!fileMap) {
+      fileMap = new Map();
+      byEntry.set(entryIdx, fileMap);
+    }
+    let list = fileMap.get(key);
+    if (!list) {
+      list = [];
+      fileMap.set(key, list);
+    }
+    list.push({ startMs: s, endMs: e });
+  };
+
+  const pending: Array<{ entryIdx: number; startMs: number; endMs: number }> = [];
+  const neededRaw: TimeInterval[] = [];
+  for (let entryIdx = 0; entryIdx < entries.length; entryIdx++) {
+    const entry = entries[entryIdx];
+    if (!entry.covers?.length) return null;
+    for (const cover of entry.covers) {
+      const s = Date.parse(cover.start);
+      const e = Date.parse(cover.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
+      const cs = Math.max(fromMs, s);
+      const ce = Math.min(toMs, e);
+      if (ce <= cs) continue;
+      if (rawByKey.has(cover.key)) {
+        addInterval(entryIdx, cover.key, cs, ce);
+      } else {
+        const overlapping = filesOverlapping(allRawFiles, cs, ce);
+        const uncovered = subtractTimeIntervals(
+          [{ startMs: cs, endMs: ce }],
+          overlapping.flatMap(coveredSpansOfFile),
+        );
+        if (uncovered.length === 0) {
+          for (const rawFile of overlapping) addInterval(entryIdx, rawFile.key, cs, ce);
+        } else {
+          neededRaw.push(...uncovered);
+          pending.push({ entryIdx, startMs: cs, endMs: ce });
+        }
+      }
+    }
+  }
+
+  if (pending.length > 0) {
+    if (!source.fetchJson) return null;
+    const fetched = await fetchRawFilesForIntervals(source.fetchJson, neededRaw, signal);
+    if (!fetched) return null;
+    for (const file of fetched) {
+      if (!rawByKey.has(file.key)) {
+        rawByKey.set(file.key, file);
+        allRawFiles.push(file);
+      }
+    }
+    for (const item of pending) {
+      const matched = filesOverlapping(allRawFiles, item.startMs, item.endMs);
+      if (matched.length === 0) return null;
+      for (const rawFile of matched) addInterval(item.entryIdx, rawFile.key, item.startMs, item.endMs);
+    }
+  }
+
+  const out = new Map<number, Array<{ file: ManifestFile; intervals: TimeInterval[] }>>();
+  for (const [entryIdx, fileMap] of byEntry) {
+    out.set(
+      entryIdx,
+      [...fileMap.entries()].map(([key, ivs]) => ({
+        file: rawByKey.get(key)!,
+        intervals: mergeTimeIntervals(ivs),
+      })),
+    );
+  }
+  return out;
+}
+
 /**
  * Counts populated (non-null, non-empty) `tlsField` rows in raw Parquet files
  * covering only the given truncated summary entries, clipped to `[fromMs, toMs)`.
- * Returns `null` if any entry lacks raw file coverage mapping.
+ * Fetches `view=raw` for any covered interval missing from `rawFiles` (such as
+ * `summaryFirst` bundles), and returns `null` if raw coverage cannot be resolved.
  */
 export async function readTlsPopulatedForIntervals(
-  source: SummaryProjectionSource,
+  source: RawSource,
   truncatedEntries: readonly { covers?: readonly ManifestFile[] }[],
   rawFiles: readonly ManifestFile[],
   fromMs: number,
@@ -814,46 +990,27 @@ export async function readTlsPopulatedForIntervals(
   tlsField: string,
   signal?: AbortSignal,
 ): Promise<number | null> {
-  if (!rawFiles.length) return null;
-  const rawByKey = new Map(rawFiles.map((f) => [f.key, f]));
-  const intervalsByKey = new Map<string, TimeInterval[]>();
-  const addInterval = (key: string, startMs: number, endMs: number) => {
-    const s = Math.max(fromMs, startMs);
-    const e = Math.min(toMs, endMs);
-    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return;
-    let list = intervalsByKey.get(key);
-    if (!list) {
-      list = [];
-      intervalsByKey.set(key, list);
-    }
-    list.push({ startMs: s, endMs: e });
-  };
+  if (!truncatedEntries.length) return 0;
+  const abortController = signal ? null : new AbortController();
+  const effectiveSignal = signal ?? abortController!.signal;
+  const resolved = await resolveRawWorkForCovers(source, truncatedEntries, rawFiles, fromMs, toMs, effectiveSignal);
+  if (!resolved) return null;
 
-  for (const entry of truncatedEntries) {
-    if (!entry.covers?.length) return null;
-    for (const cover of entry.covers) {
-      const s = Date.parse(cover.start);
-      const e = Date.parse(cover.end);
-      if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) return null;
-      if (rawByKey.has(cover.key)) {
-        addInterval(cover.key, s, e);
-      } else {
-        for (const rawFile of filesOverlapping([...rawFiles], Math.max(fromMs, s), Math.min(toMs, e))) {
-          addInterval(rawFile.key, s, e);
-        }
-      }
+  const mergedByKey = new Map<string, { file: ManifestFile; intervals: TimeInterval[] }>();
+  for (const list of resolved.values()) {
+    for (const item of list) {
+      const prev = mergedByKey.get(item.file.key);
+      if (prev) prev.intervals.push(...item.intervals);
+      else mergedByKey.set(item.file.key, { file: item.file, intervals: [...item.intervals] });
     }
   }
-
-  const work = [...intervalsByKey.entries()].map(([key, ivs]) => ({
-    file: rawByKey.get(key)!,
-    intervals: ivs.sort((a, b) => a.startMs - b.startMs),
+  const work = [...mergedByKey.values()].map((item) => ({
+    file: item.file,
+    intervals: mergeTimeIntervals(item.intervals),
   }));
   if (!work.length) return 0;
 
   const wanted = ["timestamp", "ts_ms", tlsField];
-  const abortController = signal ? null : new AbortController();
-  const effectiveSignal = signal ?? abortController!.signal;
   let populated = 0;
   let next = 0;
 
@@ -901,4 +1058,162 @@ export async function readTlsPopulatedForIntervals(
     Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, work.length) }, worker),
   );
   return populated;
+}
+
+export type RawBreakdownRecovery = {
+  fields: Map<string, Map<string, number>>;
+  totals: Map<string, { count: number; truncated: boolean }>;
+  ipSketches: Map<string, Map<string, Hll>>;
+  ipCoverage: Map<string, boolean>;
+};
+
+/**
+ * Rebuilds exact per-value counts and HLL IP sketches for specific failing
+ * breakdown fields on only the given summary entries, projecting only
+ * `["timestamp", "ts_ms", "ip", "client_ip", ...fields]` from raw Parquet.
+ * Returns `null` if raw coverage is missing or if raw files contain `client_ip`
+ * or lack `ip` while holding a requested breakdown field.
+ */
+export async function readBreakdownFieldsForEntries(
+  source: RawSource,
+  requests: readonly { entry: { covers?: readonly ManifestFile[] }; fields: readonly string[] }[],
+  rawFiles: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  signal?: AbortSignal,
+): Promise<Map<number, RawBreakdownRecovery> | null> {
+  if (!requests.length) return new Map();
+  const abortController = signal ? null : new AbortController();
+  const effectiveSignal = signal ?? abortController!.signal;
+  const resolved = await resolveRawWorkForCovers(
+    source,
+    requests.map((r) => r.entry),
+    rawFiles,
+    fromMs,
+    toMs,
+    effectiveSignal,
+  );
+  if (!resolved) return null;
+
+  const out = new Map<number, RawBreakdownRecovery>();
+  const fileTasks = new Map<
+    string,
+    {
+      file: ManifestFile;
+      wantedFields: Set<string>;
+      consumers: Array<{ idx: number; fields: Set<string>; intervals: TimeInterval[] }>;
+    }
+  >();
+
+  for (let idx = 0; idx < requests.length; idx++) {
+    const reqFields = new Set(requests[idx].fields);
+    const recovery: RawBreakdownRecovery = {
+      fields: new Map(),
+      totals: new Map(),
+      ipSketches: new Map(),
+      ipCoverage: new Map(),
+    };
+    for (const field of reqFields) {
+      recovery.fields.set(field, new Map());
+      recovery.totals.set(field, { count: 0, truncated: false });
+      recovery.ipSketches.set(field, new Map());
+      recovery.ipCoverage.set(field, true);
+    }
+    out.set(idx, recovery);
+
+    for (const { file, intervals } of resolved.get(idx) ?? []) {
+      let task = fileTasks.get(file.key);
+      if (!task) {
+        task = { file, wantedFields: new Set(), consumers: [] };
+        fileTasks.set(file.key, task);
+      }
+      for (const field of reqFields) task.wantedFields.add(field);
+      task.consumers.push({ idx, fields: reqFields, intervals });
+    }
+  }
+
+  const work = [...fileTasks.values()];
+  if (!work.length) return out;
+
+  let unsupported = false;
+  let next = 0;
+  const worker = async () => {
+    while (next < work.length && !unsupported) {
+      const task = work[next++];
+      effectiveSignal.throwIfAborted();
+      const allIntervals = mergeTimeIntervals(task.consumers.flatMap((c) => c.intervals));
+      if (!allIntervals.length) continue;
+      const wanted = ["timestamp", "ts_ms", "ip", "client_ip", ...task.wantedFields];
+      let bytes: ArrayBuffer;
+      if (source.fetchRange && task.file.size > 0) {
+        const project = projectedReader(source, wanted, effectiveSignal, {
+          fromMs: allIntervals[0].startMs,
+          toMs: allIntervals[allIntervals.length - 1].endMs,
+          intervals: allIntervals,
+        });
+        const projected = await project(task.file);
+        if (projected.empty) continue;
+        bytes = (await projected.read()).bytes;
+      } else {
+        bytes = await fetchResidualFile(
+          source,
+          task.file,
+          effectiveSignal,
+          () => effectiveSignal.throwIfAborted(),
+        );
+      }
+      effectiveSignal.throwIfAborted();
+      const schemaNames = new Set(parquetMetadata(bytes).schema.map((s) => s.name));
+      if (schemaNames.has("client_ip")) {
+        unsupported = true;
+        return;
+      }
+      const presentFields = [...task.wantedFields].filter((f) => schemaNames.has(f));
+      if (!presentFields.length) continue;
+      if (!schemaNames.has("ip")) {
+        unsupported = true;
+        return;
+      }
+      const colsToRead = ["timestamp", "ts_ms", "ip", ...presentFields].filter((c) => schemaNames.has(c));
+      const { rows, columns } = await readColumns(bytes, colsToRead);
+      const tsCol = columns.get("timestamp");
+      const tsMsCol = columns.get("ts_ms");
+      const ipCol = columns.get("ip");
+      const fieldCols = new Map(presentFields.map((f) => [f, columns.get(f)]));
+      for (let i = 0; i < rows; i++) {
+        const ts = toNum(tsCol?.[i]) ?? toNum(tsMsCol?.[i]);
+        if (ts === null) continue;
+        const ip = toStr(ipCol?.[i]) ?? "";
+        for (const consumer of task.consumers) {
+          if (!consumer.intervals.some((iv) => ts >= iv.startMs && ts < iv.endMs)) continue;
+          const recovery = out.get(consumer.idx)!;
+          for (const field of presentFields) {
+            if (!consumer.fields.has(field)) continue;
+            const col = fieldCols.get(field);
+            if (!col) continue;
+            const val = toStr(col[i]);
+            if (val === null) continue;
+            const total = recovery.totals.get(field)!;
+            total.count += 1;
+            const counts = recovery.fields.get(field)!;
+            counts.set(val, (counts.get(val) ?? 0) + 1);
+            if (val !== "" && ip !== "") {
+              const sketches = recovery.ipSketches.get(field)!;
+              let hll = sketches.get(val);
+              if (!hll) {
+                hll = new Hll();
+                sketches.set(val, hll);
+              }
+              hll.add(ip);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, work.length) }, worker),
+  );
+  return unsupported ? null : out;
 }

@@ -4,10 +4,12 @@ import { MissingCloudFileError } from "./dashboard/file-errors";
 import type { PrefetchedRollupManifest, Rollup, RollupAgg, RollupResult, TimeInterval } from "./dashboard/rollup-query";
 import {
   allCacheOutcomesKnown, CACHE_V2_COLUMN, createRollupTelemetryCollector, decodeCached, hasCachedSummaryRollup,
-  mergeRollups, mergeTimeIntervals, perfNow, planRollupParts, queryRollup, rebucketSeries, recordInterval,
+  mergeRollups, mergeTimeIntervals, perfNow, planBundleCoverage, planRollupParts, queryRollup, rebucketSeries, recordInterval,
   rollupCacheEpoch, rollupGroup, SHIELD_ROUTE_PROOF, snapshotTelemetry, sumAggs,
 } from "./dashboard/rollup-query";
-import { fetchManifestWithSummaries, type ManifestFile } from "./dashboard/manifest";
+import {
+  fetchManifest, fetchManifestWithSummaries, filesOverlapping, IncompleteManifestError, type FetchJson, type ManifestFile,
+} from "./dashboard/manifest";
 import { certifiedShieldRoutes, shieldingFromRollup, unavailableShielding } from "./origin-rollup";
 import { cacheRatio, cacheRatioCounts } from "./cache-state";
 import {
@@ -1186,6 +1188,130 @@ const SHIELDING_PREFLIGHT_QUERY_RESIDUAL = {
   ]),
 };
 
+const SHIELDING_DAY_MS = 86_400_000;
+const isoFloorSec = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
+const isoCeilSec = (ms: number) => new Date(Math.ceil(ms / 1000) * 1000).toISOString();
+
+function subtractShieldIntervals(
+  intervals: readonly TimeInterval[],
+  covered: readonly TimeInterval[],
+): TimeInterval[] {
+  const mergedNeeded = mergeTimeIntervals(intervals);
+  const mergedCovered = mergeTimeIntervals(covered);
+  if (!mergedNeeded.length || !mergedCovered.length) return mergedNeeded;
+  const out: TimeInterval[] = [];
+  let ci = 0;
+  for (const iv of mergedNeeded) {
+    let cursor = iv.startMs;
+    while (ci < mergedCovered.length && mergedCovered[ci].endMs <= cursor) ci++;
+    for (let j = ci; j < mergedCovered.length && mergedCovered[j].startMs < iv.endMs; j++) {
+      if (mergedCovered[j].startMs > cursor) {
+        out.push({ startMs: cursor, endMs: mergedCovered[j].startMs });
+      }
+      cursor = Math.max(cursor, mergedCovered[j].endMs);
+      if (cursor >= iv.endMs) break;
+    }
+    if (cursor < iv.endMs) out.push({ startMs: cursor, endMs: iv.endMs });
+  }
+  return out;
+}
+
+function rawCoveredIntervals(files: readonly ManifestFile[]): TimeInterval[] {
+  const out: TimeInterval[] = [];
+  for (const file of files) {
+    if (Array.isArray(file.row_group_spans) && file.row_group_spans.length > 0) {
+      for (const [lo, hi] of file.row_group_spans) {
+        if (Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo) {
+          out.push({ startMs: lo, endMs: hi + 1 });
+        }
+      }
+    } else {
+      const s = Date.parse(file.start);
+      const e = Date.parse(file.end);
+      if (Number.isFinite(s) && Number.isFinite(e) && e > s) out.push({ startMs: s, endMs: e });
+    }
+  }
+  return out;
+}
+
+function mergeManifestFiles(existing: readonly ManifestFile[], added: readonly ManifestFile[]): ManifestFile[] {
+  const byKey = new Map(existing.map((file) => [file.key, file]));
+  for (const file of added) byKey.set(file.key, file);
+  return [...byKey.values()];
+}
+
+async function fetchShieldRawIntervals(
+  fetchJson: FetchJson,
+  intervals: readonly TimeInterval[],
+  signal?: AbortSignal,
+): Promise<ManifestFile[] | null> {
+  const chunks: TimeInterval[] = [];
+  for (const iv of mergeTimeIntervals(intervals)) {
+    let cursor = iv.startMs;
+    while (cursor < iv.endMs) {
+      const nextDay = (Math.floor(cursor / SHIELDING_DAY_MS) + 1) * SHIELDING_DAY_MS;
+      const endMs = Math.min(iv.endMs, nextDay);
+      chunks.push({ startMs: cursor, endMs });
+      cursor = endMs;
+    }
+  }
+  if (!chunks.length) return [];
+  const results = await Promise.all(
+    chunks.map(async (chunk) => {
+      try {
+        const raw = await fetchManifest(fetchJson, isoFloorSec(chunk.startMs), isoCeilSec(chunk.endMs), signal);
+        return raw.complete ? raw.files : null;
+      } catch (error) {
+        if (error instanceof IncompleteManifestError) return null;
+        throw error;
+      }
+    }),
+  );
+  if (results.some((files) => files === null)) return null;
+  const rawByKey = new Map<string, ManifestFile>();
+  for (const files of results) {
+    for (const file of files!) rawByKey.set(file.key, file);
+  }
+  return [...rawByKey.values()];
+}
+
+function isShieldingBundleKey(key: string): boolean {
+  return key.includes("/day_bundle=") || (key.includes("/hour_bundle=") && !key.includes("/open_bundle="));
+}
+
+function planShieldingParts(
+  rawFiles: ManifestFile[],
+  summaries: ManifestFile[],
+  startMs: number,
+  endMs: number,
+  summaryFirst: boolean,
+) {
+  if (!summaryFirst) {
+    return planRollupParts(rawFiles, summaries, startMs, endMs, { capWindowFanout: true });
+  }
+  const { bundles, uncovered } = planBundleCoverage(summaries, startMs, endMs);
+  if (!bundles.length) {
+    return planRollupParts(rawFiles, summaries, startMs, endMs, { capWindowFanout: true });
+  }
+  const plannedSummaries = bundles.map((file) => ({ file, covers: [file] }));
+  const plannedRaw: ManifestFile[] = [];
+  const seenRaw = new Set<string>();
+  for (const iv of uncovered) {
+    const ivRaw = filesOverlapping(rawFiles, iv.startMs, iv.endMs);
+    if (!ivRaw.length) continue;
+    const ivSummaries = filesOverlapping(summaries, iv.startMs, iv.endMs);
+    const sub = planRollupParts(ivRaw, ivSummaries, iv.startMs, iv.endMs, { capWindowFanout: true });
+    plannedSummaries.push(...sub.summaries);
+    for (const rf of sub.raw) {
+      if (!seenRaw.has(rf.key)) {
+        seenRaw.add(rf.key);
+        plannedRaw.push(rf);
+      }
+    }
+  }
+  return { summaries: plannedSummaries, raw: plannedRaw };
+}
+
 async function standaloneShielding(
   params: NetworkQueryParams,
   source: Parameters<typeof queryRollup>[0],
@@ -1203,16 +1329,16 @@ async function standaloneShielding(
   try {
     const epoch = rollupCacheEpoch();
     const fetchManifestStart = telemetry ? perfNow() : 0;
-    const manifest = prefetched && !prefetched.summaryFirst
+    const manifest = prefetched
       ? prefetched
       : await fetchManifestWithSummaries(
-          source.fetchJson, new Date(Math.floor(fromMs / 1000) * 1000).toISOString(),
-          new Date(Math.ceil(toMs / 1000) * 1000).toISOString(), signal,
+          source.fetchJson, isoFloorSec(fromMs), isoCeilSec(toMs), signal,
         );
-    if (telemetry && (!prefetched || prefetched.summaryFirst)) {
+    if (telemetry && !prefetched) {
       recordInterval(telemetry.fetchIntervals, fetchManifestStart, perfNow());
     }
     if (!manifest.raw.complete || !manifest.summaries.complete) return null;
+    const isSummaryFirst = Boolean(prefetched?.summaryFirst);
     // Reuse a warm NETWORK_SUMMARY_SPEC entry from bundleQuery; fetch uncached files with the lean preflight spec.
     const partSpec = (file: ManifestFile): SummarySpec | undefined =>
       spec && !filtered && spec === NETWORK_SUMMARY_SPEC && !hasCachedSummaryRollup(source, file, spec)
@@ -1244,47 +1370,78 @@ async function standaloneShielding(
       if (epoch !== rollupCacheEpoch()) throw abortError();
       return parts;
     };
-    let checkFromMs = fromMs;
-    let checkToMs = toMs;
-    if (filtered) {
+    const resolveCheckBounds = (files: readonly ManifestFile[]) => {
+      let start = fromMs;
+      let end = toMs;
+      if (!filtered) return { start, end };
       let minStart = Infinity;
       let maxEnd = -Infinity;
-      for (const file of manifest.raw.files) {
-        const start = Date.parse(file.start);
-        const end = Date.parse(file.end);
-        if (!Number.isFinite(start) || !Number.isFinite(end)) {
+      for (const file of files) {
+        const s = Date.parse(file.start);
+        const e = Date.parse(file.end);
+        if (!Number.isFinite(s) || !Number.isFinite(e)) {
           minStart = Infinity;
           break;
         }
-        if (end > fromMs && start < toMs) {
-          if (start < minStart) minStart = start;
-          if (end > maxEnd) maxEnd = end;
+        if (e > fromMs && s < toMs) {
+          if (s < minStart) minStart = s;
+          if (e > maxEnd) maxEnd = e;
         }
       }
       if (minStart < maxEnd && Number.isFinite(minStart) && Number.isFinite(maxEnd)) {
-        checkFromMs = minStart;
-        checkToMs = maxEnd;
+        start = minStart;
+        end = maxEnd;
+      }
+      return { start, end };
+    };
+    let rawFiles = manifest.raw.files;
+    let summaries = manifest.summaries.files;
+    let { start: checkFromMs, end: checkToMs } = resolveCheckBounds(rawFiles);
+    if (isSummaryFirst) {
+      const coverage = planBundleCoverage(summaries, checkFromMs, checkToMs);
+      const missingRaw = subtractShieldIntervals(coverage.uncovered, rawCoveredIntervals(rawFiles));
+      if (missingRaw.length) {
+        const fetchRawStart = telemetry ? perfNow() : 0;
+        const fetched = await fetchShieldRawIntervals(source.fetchJson, missingRaw, signal);
+        if (telemetry) recordInterval(telemetry.fetchIntervals, fetchRawStart, perfNow());
+        if (!fetched) return null;
+        rawFiles = mergeManifestFiles(rawFiles, fetched);
+        ({ start: checkFromMs, end: checkToMs } = resolveCheckBounds(rawFiles));
       }
     }
-    let summaries = manifest.summaries.files;
     const planStart = telemetry ? perfNow() : 0;
-    let plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs, { capWindowFanout: true });
+    let plan = planShieldingParts(rawFiles, summaries, checkFromMs, checkToMs, isSummaryFirst);
     if (telemetry) telemetry.planMs += perfNow() - planStart;
     let parts = await read(plan);
     if (filtered && parts.includes("nonempty")) return null;
-    const rejectedDays = new Set(plan.summaries.flatMap(({ file }, i) =>
-      !parts[i] && file.key.includes("/day_bundle=") ? [file.key] : []));
-    if (rejectedDays.size) {
+    const rejectedBundles = new Set(plan.summaries.flatMap(({ file }, i) =>
+      !parts[i] && isShieldingBundleKey(file.key) ? [file.key] : []));
+    if (rejectedBundles.size) {
       if (telemetry) {
         telemetry.replanCount += 1;
-        telemetry.rejectedCount += rejectedDays.size;
+        telemetry.rejectedCount += rejectedBundles.size;
         telemetry.rejectedReason ??= "missing_parts";
-        telemetry.rejectedCounts.missing_parts = (telemetry.rejectedCounts.missing_parts ?? 0) + rejectedDays.size;
-        telemetry.rejectedKinds.day = (telemetry.rejectedKinds.day ?? 0) + rejectedDays.size;
+        telemetry.rejectedCounts.missing_parts = (telemetry.rejectedCounts.missing_parts ?? 0) + rejectedBundles.size;
+        for (const key of rejectedBundles) {
+          const kind = key.includes("/day_bundle=") ? "day" : "hour";
+          telemetry.rejectedKinds[kind] = (telemetry.rejectedKinds[kind] ?? 0) + 1;
+        }
       }
-      summaries = summaries.filter(file => !rejectedDays.has(file.key));
+      summaries = summaries.filter(file => !rejectedBundles.has(file.key));
+      if (isSummaryFirst) {
+        const afterCoverage = planBundleCoverage(summaries, checkFromMs, checkToMs);
+        const missingRaw = subtractShieldIntervals(afterCoverage.uncovered, rawCoveredIntervals(rawFiles));
+        if (missingRaw.length) {
+          const fetchRawStart = telemetry ? perfNow() : 0;
+          const fetched = await fetchShieldRawIntervals(source.fetchJson, missingRaw, signal);
+          if (telemetry) recordInterval(telemetry.fetchIntervals, fetchRawStart, perfNow());
+          if (!fetched) return null;
+          rawFiles = mergeManifestFiles(rawFiles, fetched);
+          ({ start: checkFromMs, end: checkToMs } = resolveCheckBounds(rawFiles));
+        }
+      }
       const replanStart = telemetry ? perfNow() : 0;
-      plan = planRollupParts(manifest.raw.files, summaries, checkFromMs, checkToMs, { capWindowFanout: true });
+      plan = planShieldingParts(rawFiles, summaries, checkFromMs, checkToMs, isSummaryFirst);
       if (telemetry) telemetry.planMs += perfNow() - replanStart;
       parts = await read(plan);
       if (filtered && parts.includes("nonempty")) return null;
@@ -1312,7 +1469,11 @@ async function standaloneShielding(
           : spec;
       const result = await queryRollup(source, {
         fromMs: checkFromMs, toMs: checkToMs, signal, spec: querySpec, residual: SHIELDING_PREFLIGHT_QUERY_RESIDUAL,
-        manifest: { ...manifest, summaries: { ...manifest.summaries, files: summaries } },
+        manifest: {
+          ...manifest,
+          raw: { files: rawFiles, complete: true },
+          summaries: { ...manifest.summaries, files: summaries },
+        },
       });
       return result && healthFromRollup(result, params);
     }

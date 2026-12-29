@@ -2049,6 +2049,85 @@ describe("security-rollup fallback diagnostics", () => {
     expect(messages.some((m) => m.includes("(custom_field:client_ip)"))).toBe(true);
     expect(messages.some((m) => m.includes("(ref_stem)"))).toBe(true);
   });
+
+  it("recovers only missing ipCoverage breakdown entries while serving other sections from summaries", async () => {
+    const t0 = Date.UTC(2027, 0, 21, 0, 0, 0);
+    const t1 = t0 + HOUR;
+    const t2 = t1 + HOUR;
+    const goodSummary = (await decodeSecuritySummary(
+      summaryParquet([
+        { ts: t0 + 60_000, ip: "10.0.0.1", tls: "fp-a", cipher: "TLS_A", hdr: 100, conn: 1, v6: true, ptype: "vpn", waf: null },
+      ]),
+    ))!;
+    const missingIpSummary = {
+      ...(await decodeSecuritySummary(
+        summaryParquet([
+          { ts: t1 + 60_000, ip: "10.0.0.2", tls: "fp-a", cipher: "TLS_B", hdr: 200, conn: 2, v6: false, ptype: "vpn", waf: null },
+          { ts: t1 + 120_000, ip: "10.0.0.3", tls: "fp-b", cipher: "TLS_B", hdr: 200, conn: 2, v6: false, ptype: "vpn", waf: null },
+        ]),
+      ))!,
+    };
+    missingIpSummary.ipCoverage = new Map(missingIpSummary.ipCoverage);
+    missingIpSummary.ipCoverage.set("tls_ciphers_sha", false);
+
+    const rollup: SecurityRollup = {
+      files: [
+        { key: "processed/summary_bundle/request/hour_bundle=00.parquet", summary: goodSummary },
+        { key: "processed/summary_bundle/request/hour_bundle=01.parquet", summary: missingIpSummary },
+      ],
+      dataFromMs: t0,
+      dataThroughMs: t2,
+    };
+    const req = {
+      start_time: new Date(t0).toISOString(),
+      end_time: new Date(t2).toISOString(),
+      sections: ["tls_fingerprints", "req_size_dist", "proxy_dist"],
+    };
+    const recoveryCalls: Array<{ key: string; fields: readonly string[] }> = [];
+    const { Hll } = await import("./dashboard/hll");
+    const hllA = new Hll();
+    hllA.add("10.0.0.2");
+    const hllB = new Hll();
+    hllB.add("10.0.0.3");
+    const out = await securityAggregatesFromRollup(
+      rollup,
+      req,
+      undefined,
+      async (requests) => {
+        for (const r of requests) recoveryCalls.push({ key: r.entry.key, fields: r.fields });
+        return new Map([[
+          0,
+          {
+            fields: new Map([["tls_ciphers_sha", new Map([["fp-a", 1], ["fp-b", 1]])]]),
+            totals: new Map([["tls_ciphers_sha", { count: 2, truncated: false }]]),
+            ipSketches: new Map([["tls_ciphers_sha", new Map([["fp-a", hllA], ["fp-b", hllB]])]]),
+            ipCoverage: new Map([["tls_ciphers_sha", true]]),
+          },
+        ]]);
+      },
+    );
+    expect(recoveryCalls).toEqual([
+      { key: "processed/summary_bundle/request/hour_bundle=01.parquet", fields: ["tls_ciphers_sha"] },
+    ]);
+    expect(out).not.toBeNull();
+    expect(out!.tls_fingerprints).toEqual([
+      { fingerprint: "fp-a", request_count: 2, ip_count: 2 },
+      { fingerprint: "fp-b", request_count: 1, ip_count: 1 },
+    ]);
+    expect(out!.proxy_dist).toEqual([{ type: "vpn", count: 3 }]);
+    expect(out!.req_size_dist?.reduce((sum, b) => sum + b.count, 0)).toBe(3);
+    // Cached summary must remain untouched.
+    expect(missingIpSummary.ipCoverage.get("tls_ciphers_sha")).toBe(false);
+
+    // When targeted recovery cannot resolve, fall back with exact gate+reason warning.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(await securityAggregatesFromRollup(rollup, req, undefined, async () => null)).toBeNull();
+      expect(warn.mock.calls.some(([msg]) => String(msg).includes("(breakdown:tls_fingerprints: ip_coverage)"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
 
 describe("security +status:<val> filtered_sec rollups", () => {
