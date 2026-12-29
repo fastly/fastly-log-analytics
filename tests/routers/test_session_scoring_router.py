@@ -3948,3 +3948,269 @@ def test_composite_fast_path_fences_probe_and_uses_aggregates_with_exact_edges(m
     assert "FROM request_facts " in edge_sql
     assert "edge_0_s" in edge_params and "edge_1_e" in edge_params
     assert rows[0]["total_count"] == 42 and rows[1]["total_edge_rows"] == 42
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_composite_probe_prewhere_short_circuits_and_fences_pending_in_chdb(monkeypatch, tmp_path) -> None:
+    chdb = pytest.importorskip("chdb")
+    from backend.high_scale.aggregate_query import _HourlyRollupPlan
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    monkeypatch.setattr(_sa, "_is_real_scoring_ch", lambda _sid: True)
+    monkeypatch.setattr(_sa, "_resolve_scoring_ch_client", lambda _sid: None)
+    monkeypatch.setattr(
+        "backend.high_scale.aggregate_query._resolve_hourly_rollup_plan",
+        lambda *_a, **_kw: _HourlyRollupPlan(clean_pairs=(), dirty_spans=()),
+    )
+
+    sess = chdb.session.Session(str(tmp_path / "chdb"))
+    try:
+        sess.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        sess.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "`_cf_edge` Nullable(UInt8), `_cf_edge_score` Nullable(Float64), "
+            "`_cf_edge_cookie_compliance` LowCardinality(String) DEFAULT '', "
+            "`_cf_edge_score_reason` LowCardinality(String) DEFAULT '', "
+            "`_cf_edge_score_rtt_us` Nullable(Int64), `_cf_edge_score_exec_us` Nullable(Int64), "
+            "`_cf_edge_sid` String DEFAULT '', `_cf_edge_score_l2` Nullable(Float64)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        sess.query(
+            "CREATE TABLE request_aggregates_v2 ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), dimension LowCardinality(String), "
+            "value String, request_count UInt64, batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2), "
+            "w_request_count Float64 DEFAULT 0"
+            ") ENGINE = MergeTree() ORDER BY (service_id, dimension, bucket_start, value, batch_id)"
+        )
+        vis_bid = "11111111-1111-1111-1111-111111111111"
+        pend_bid = "22222222-2222-2222-2222-222222222222"
+        vis_agg = "33333333-3333-3333-3333-333333333333"
+        pend_agg = "44444444-4444-4444-4444-444444444444"
+        sess.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{vis_bid}', 'visible', 1), "
+            f"('svc1', 'request', 2, '{pend_bid}', 'pending', 1), "
+            f"('svc1', 'request_aggregate', 1, '{vis_agg}', 'visible', 1), "
+            f"('svc1', 'request_aggregate', 2, '{pend_agg}', 'pending', 1)"
+        )
+        # Only the pending batch carries scoring columns; visible rows are unscored edge hits.
+        sess.query(
+            "INSERT INTO request_facts_v2 VALUES "
+            f"('svc1', '2026-12-28 05:00:30.000', '{vis_bid}', 1, NULL, '', '', NULL, NULL, '', NULL), "
+            f"('svc1', '2026-12-28 05:00:40.000', '{pend_bid}', 1, 91.0, 'missin', 'bot', 500, 100, 'pend-sid', 80.0), "
+            f"('svc1', '2026-12-28 06:00:15.000', '{vis_bid}', 1, NULL, '', '', NULL, NULL, '', NULL), "
+            f"('svc1', '2026-12-28 06:00:20.000', '{pend_bid}', 1, NULL, '', '', NULL, NULL, '', NULL)"
+        )
+        sess.query(
+            "INSERT INTO request_aggregates_v2 VALUES "
+            f"('svc1', '2026-12-28 05:01:00', 'edge', '1', 10, '{vis_agg}', 'visible', 10), "
+            f"('svc1', '2026-12-28 05:01:00', 'edge', '1', 99, '{pend_agg}', 'pending', 99)"
+        )
+
+        import json
+        from datetime import datetime as _dt
+
+        def _bind(sql: str, params: dict) -> str:
+            out = sql.replace("{service_id:String}", "'svc1'")
+            for k, v in params.items():
+                if isinstance(v, _dt):
+                    lit = f"toDateTime64('{v.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+                    out = out.replace(f"{{{k}:DateTime64(3)}}", lit)
+            return out
+
+        calls: list[str] = []
+
+        def _exec(_sid: str, sql: str, params=()):
+            calls.append(sql)
+            raw = str(sess.query(_bind(sql, dict(params or {})), "JSONEachRow"))
+            return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+        monkeypatch.setattr(_sa, "query_logs", _exec)
+        ts_pred = (
+            "timestamp >= parseDateTime64BestEffort('2026-12-28T05:00:15+00:00', 3, 'UTC') "
+            "AND timestamp < parseDateTime64BestEffort('2026-12-28T06:00:45+00:00', 3, 'UTC')"
+        )
+        src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+        rows = _sa._composite_aggregates_rows(
+            "svc1",
+            src,
+            ts_pred,
+            "hour",
+            True,
+            True,
+            need_dist=True,
+            need_comp=True,
+            need_lat_health=True,
+            need_reasons=True,
+        )
+        assert len(calls) == 2
+        probe_sql, edge_sql = calls
+        assert "scoring:composite_probe" in probe_sql
+        assert "SELECT 1 AS has_scoring" in probe_sql
+        assert "LIMIT 1" in probe_sql
+        pre_part, where_part = probe_sql.split(" WHERE ", 1)
+        assert "isNotNull(`_cf_edge_score`)" in pre_part
+        assert "`_cf_edge_cookie_compliance` != ''" in pre_part
+        assert "`_cf_edge_score_reason` != ''" in pre_part
+        assert "isNotNull(`_cf_edge_score_rtt_us`)" in pre_part
+        assert "isNotNull(`_cf_edge_score_exec_us`)" in pre_part
+        assert "high_scale_batch_publications" in where_part
+        assert "sumMapIf" not in edge_sql
+        buckets = {r["lat_bucket"][:19]: r["total_count"] for r in rows if r["g_lat"] == 0}
+        summary = next(r for r in rows if r["g_lat"] == 1)
+        assert buckets == {"2026-12-28 05:00:00": 11, "2026-12-28 06:00:00": 1}
+        assert summary["total_edge_rows"] == 12
+        assert summary["scored_rows"] == 0
+
+        # Once a visible scored row exists, probe returns 1 and full composite SQL runs.
+        sess.query(
+            "INSERT INTO request_facts_v2 VALUES "
+            f"('svc1', '2026-12-28 05:02:00.000', '{vis_bid}', 1, 77.0, 'ok', 'r1', 250, 50, 'vis-sid', 10.0)"
+        )
+        calls.clear()
+        rows_scored = _sa._composite_aggregates_rows(
+            "svc1",
+            src,
+            ts_pred,
+            "hour",
+            True,
+            True,
+            need_dist=True,
+            need_comp=True,
+            need_lat_health=True,
+            need_reasons=True,
+        )
+        assert len(calls) == 2
+        assert "scoring:composite_probe" in calls[0]
+        assert "quantilesIfState" in calls[1]
+        summary_scored = next(r for r in rows_scored if r["g_dist"] == 1 and r["g_comp"] == 1 and r["g_lat"] == 1)
+        assert summary_scored["scored_rows"] == 1
+    finally:
+        sess.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.usefixtures("_clear_analytics_cache_between_tests")
+def test_composite_fast_path_resolves_relative_window_and_pins_hourly_plan(monkeypatch) -> None:
+    from datetime import UTC
+    from datetime import datetime as _dt
+
+    from backend.high_scale.aggregate_query import _HourlyRollupPlan
+    from backend.routers.session_scoring import scoring_analytics as _sa
+
+    class _FakeDatetime(_dt):
+        fixed_now = _dt(2026, 12, 28, 12, 34, 56, 789123, tzinfo=UTC)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fixed_now if tz is None else cls.fixed_now.astimezone(tz)
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    monkeypatch.setattr(_sa, "_is_real_scoring_ch", lambda _sid: True)
+    monkeypatch.setattr(_sa, "_resolve_scoring_ch_client", lambda _sid: object())
+    monkeypatch.setattr(_sa, "datetime", _FakeDatetime)
+    monkeypatch.setattr(
+        "backend.high_scale.aggregate_query.can_use_hourly_rollup",
+        lambda _c, _d, hs, he: (
+            _dt(2026, 12, 27, 13, 0, 0, tzinfo=UTC),
+            _dt(2026, 12, 28, 12, 0, 0, tzinfo=UTC),
+        ),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.aggregate_query._resolve_hourly_rollup_plan",
+        lambda *_a, **_kw: _HourlyRollupPlan(
+            clean_pairs=((1798376400, 100),),
+            dirty_spans=(),
+        ),
+    )
+
+    ts_pred = "timestamp >= now() - INTERVAL 24 HOUR"
+    src = _sa._scoring_source("t", set(), ts_predicate=ts_pred)
+    calls: list[tuple[str, dict]] = []
+
+    def _fake_empty(_sid: str, sql: str, params=()):
+        calls.append((sql, dict(params or {})))
+        if "scoring:composite_probe" in sql:
+            return []
+        return [{"lat_bucket": "2026-12-28 12:00:00", "total_count": 7}]
+
+    monkeypatch.setattr(_sa, "query_logs", _fake_empty)
+    rows = _sa._composite_aggregates_rows(
+        "svc-rel",
+        src,
+        ts_pred,
+        "hour",
+        True,
+        True,
+        need_dist=True,
+        need_comp=True,
+        need_lat_health=True,
+        need_reasons=True,
+    )
+    assert len(calls) == 2
+    edge_sql, edge_params = calls[1]
+    assert "request_aggregates_1h_v2 " in edge_sql
+    assert "arrayJoin([(1798376400, 100)])" in edge_sql
+    assert "request_aggregates_1h_v2_marker" not in edge_sql
+    assert "request_aggregates_1h_v2_dirty" not in edge_sql
+    assert "NOT IN (SELECT bucket_start FROM _clean_pairs)" not in edge_sql
+    assert "edge_0_s" in edge_params and "edge_0_e" in edge_params
+    assert "edge_1_s" in edge_params and "edge_1_e" not in edge_params
+    assert edge_params["edge_1_s"] == _dt(2026, 12, 28, 12, 34, 0, tzinfo=UTC)
+    assert rows[0]["total_count"] == 7 and rows[1]["total_edge_rows"] == 7
+
+    # Exact whole-minute relative now still attaches an open-ended trailing edge for in-flight rows.
+    _FakeDatetime.fixed_now = _dt(2026, 12, 28, 12, 34, 0, 0, tzinfo=UTC)
+    calls.clear()
+    _sa._composite_aggregates_rows(
+        "svc-rel", src, ts_pred, "hour", False, False, need_dist=False, need_comp=False, need_lat_health=True
+    )
+    edge_sql_exact, edge_params_exact = calls[1]
+    assert "FROM request_facts_v2 PREWHERE " in edge_sql_exact
+    assert "edge_0_s" in edge_params_exact and "edge_0_e" not in edge_params_exact
+    assert edge_params_exact["edge_0_s"] == _dt(2026, 12, 28, 12, 34, 0, tzinfo=UTC)
+
+    # When no sealed hours exist, omit WITH _clean_pairs and query request_aggregates_v2 once.
+    _FakeDatetime.fixed_now = _dt(2026, 12, 28, 12, 34, 56, 0, tzinfo=UTC)
+    monkeypatch.setattr(
+        "backend.high_scale.aggregate_query._resolve_hourly_rollup_plan",
+        lambda *_a, **_kw: _HourlyRollupPlan(
+            clean_pairs=(),
+            dirty_spans=((1798376400, 1798459200),),
+        ),
+    )
+    calls.clear()
+    _sa._composite_aggregates_rows(
+        "svc-rel", src, ts_pred, "hour", False, False, need_dist=False, need_comp=False, need_lat_health=True
+    )
+    no_hourly_sql, no_hourly_params = calls[1]
+    assert "WITH _clean_pairs" not in no_hourly_sql
+    assert "request_aggregates_1h_v2" not in no_hourly_sql
+    assert no_hourly_sql.count("FROM request_aggregates_v2 ") == 1
+    assert "int_start" in no_hourly_params and "int_end" in no_hourly_params
+
+    # Sub-minute explicit window falls back to raw scan with time + edge in PREWHERE and fence in WHERE.
+    short_ts = (
+        "timestamp >= parseDateTime64BestEffort('2026-12-28T12:34:10+00:00', 3, 'UTC') "
+        "AND timestamp < parseDateTime64BestEffort('2026-12-28T12:34:40+00:00', 3, 'UTC')"
+    )
+    short_src = _sa._scoring_source("t", set(), ts_predicate=short_ts)
+    calls.clear()
+    _sa._composite_aggregates_rows(
+        "svc-rel", short_src, short_ts, "minute", False, False, need_dist=False, need_comp=False, need_lat_health=True
+    )
+    short_sql = calls[1][0]
+    short_pre, short_where = short_sql.split(" WHERE ", 1)
+    assert "ifNull(`_cf_edge` = 1, 0)" in short_pre
+    assert "event_timestamp" in short_pre
+    assert "high_scale_batch_publications" in short_where
