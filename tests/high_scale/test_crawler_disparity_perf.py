@@ -368,9 +368,11 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
         " WHERE ", 1
     )
     assert (
-        "((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') OR multiSearchAnyCaseInsensitive("
-        in pre_min
+        "((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+        "OR (positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+        "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0))" in pre_min
     )
+    assert "multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher'])" not in pre_min
     assert "AS _ref_stem" in pre_min
     assert "AND (has(['google'], _ref_stem))" in pre_min
     assert "client_ip != ''" not in pre_min
@@ -404,9 +406,11 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
         " WHERE ", 1
     )
     assert (
-        "((`_cf_referer` != '' AND `_cf_referer` != '-') OR multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher']))"
-        in pre_full
+        "((`_cf_referer` != '' AND `_cf_referer` != '-') "
+        "OR (positionCaseInsensitive(`_cf_ua`, '-user') > 0 "
+        "OR positionCaseInsensitive(`_cf_ua`, '-externalfetcher') > 0))" in pre_full
     )
+    assert "multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher'])" not in pre_full
     assert "AS _ref_stem" in pre_full
     assert "isNotNull(client_ip)" not in pre_full
     assert "batch_id" not in pre_full
@@ -422,18 +426,26 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "cutWWW(" not in sql_full
     assert "splitByChar(" not in sql_min
     assert "splitByChar(" not in sql_full
-    assert "substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1)" in pre_min
-    assert "substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1)" in pre_full
+    assert (
+        "if((custom_fields['referer'] != '' AND custom_fields['referer'] != '-'), "
+        "substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1), '')"
+    ) in pre_min
+    assert (
+        "if((`_cf_referer` != '' AND `_cf_referer` != '-'), "
+        "substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1), '')"
+    ) in pre_full
     assert pre_min.count("substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1)") == 1
     assert pre_full.count("substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1)") == 1
     assert pre_min.count("extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
     assert pre_full.count("extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
     assert (
-        "if(multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher']), "
+        "if((positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
+        "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0), "
         "lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
     ) in pre_min
     assert (
-        "if(multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher']), "
+        "if((positionCaseInsensitive(`_cf_ua`, '-user') > 0 "
+        "OR positionCaseInsensitive(`_cf_ua`, '-externalfetcher') > 0), "
         "lower(extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
     ) in pre_full
 

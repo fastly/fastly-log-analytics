@@ -173,9 +173,12 @@ def test_evaluator_24h_high_volume_uses_bounded_window_plan(monkeypatch: pytest.
 
     w_ts = int(w_start.timestamp())
     e_ts = int(now.timestamp())
-    all_windows = _parse_windows(sql)
+    outer_sql, subq_sql = sql.split("AND client_ip IN (", 1)
+    assert f"cityHash64({ip_expr}) % 500 = 0" in subq_sql
+    all_windows = _parse_windows(outer_sql)
     b_windows = [(lo, hi) for lo, hi in all_windows if hi <= w_ts]
     w_windows = [(lo, hi) for lo, hi in all_windows if lo >= w_ts]
+    subq_windows = _parse_windows(subq_sql)
     assert len(b_windows) + len(w_windows) == len(all_windows)
     assert 1 <= len(b_windows) <= 16
     assert 1 <= len(w_windows) <= 16
@@ -193,6 +196,7 @@ def test_evaluator_24h_high_volume_uses_bounded_window_plan(monkeypatch: pytest.
         w_start, now, 4, hour_counts=est_eval_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
     )
     assert w_windows == list(expected_w_plan[0])
+    assert subq_windows == list(expected_w_plan[0])
     # 40M/h burst hours hit _INSIGHTS_MIN_SLICE_S=60 (667k rows/slice), keeping total est rows bounded near 8M-10M.
     from backend.high_scale.insights.sql_queries import _pk_range_windows
 
@@ -324,7 +328,10 @@ def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.Monk
         window_sample_plan=w_plan,
     )
     assert "event_timestamp < {window_start:DateTime64(3)}" in no_b_bounds_sql
-    assert _parse_windows(no_b_bounds_sql) == list(w_plan[0])
+    nb_outer, nb_subq = no_b_bounds_sql.split("AND client_ip IN (", 1)
+    assert _parse_windows(nb_outer) == list(w_plan[0])
+    assert _parse_windows(nb_subq) == list(w_plan[0])
+    assert " % 500 = 0" in nb_subq
     assert "countIf(is_w AND rs_val > 0) AS rs_w_total" in no_b_bounds_sql
 
     # Non-None candidates branch also stays unscaled under window_sample_plan.

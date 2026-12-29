@@ -254,8 +254,9 @@ def test_direct_fact_count_guards_weight_sample_probability_near_threshold(
         assert f"sum(w_guard_reqs) >= {threshold}" in sql
         assert "sumIf(_sample_weight," not in sql
     else:
-        assert f"sum({weight}){guard_suffix}" in sql
-        assert f"sum(_sample_weight){guard_suffix}" not in sql
+        assert "GROUP BY custom_fields['pop']" not in sql
+        assert " LIMIT 1)) > 0" in sql
+        assert "sum(_sample_weight)" not in sql
     assert observed / 0.5 * stride >= threshold
     assert observed / 1.0 * stride == observed * stride
     assert observed * stride < threshold

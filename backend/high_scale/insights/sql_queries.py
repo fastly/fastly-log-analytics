@@ -193,14 +193,14 @@ def _stale_chrome_in_window_sql(table: str) -> str:
 def _shield_in_window_sql(table: str) -> str:
     if table != REQUEST_FACTS_V2_TABLE:
         return _SHIELD_IN_WINDOW
-    scope = " AND ".join(visible_fact_clauses("request", table=table))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
     return (
         f"(SELECT count() FROM (SELECT 1 FROM {table} "
-        f"PREWHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
         "AND event_timestamp < {window_end:DateTime64(3)} "
-        "WHERE `_cf_edge` = 1 "
-        "AND custom_fields['rid'] != '' AND isNotNull(`_cf_ottfb`) "
-        f"GROUP BY custom_fields['pop'] HAVING sum({_sample_weight_sql(table)}) >= 5 LIMIT 1)) > 0"
+        "AND `_cf_edge` = 1 AND custom_fields['rid'] != '' AND isNotNull(`_cf_ottfb`)"
+        f"{fence_where} LIMIT 1)) > 0"
     )
 
 
@@ -254,11 +254,11 @@ def _detection_sql_for_table(insight_id: str, body_sql: str, table: str) -> str:
         "SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
         "toFloat64OrNull(custom_fields['ottfb']) AS ottfb FROM request_facts PREWHERE __SHIELD_PREWHERE__ "
         "AND custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE') AND custom_fields['prid'] != '' "
-        "AND custom_fields['ottfb'] != '' WHERE toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL",
+        "AND custom_fields['ottfb'] != '' WHERE __SHIELD_FENCE__toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL",
         "SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
         "toFloat64(`_cf_ottfb`) AS ottfb FROM request_facts_v2 PREWHERE __SHIELD_PREWHERE__ "
         "AND `_cf_edge` = 0 AND custom_fields['prid'] != '' "
-        "AND isNotNull(`_cf_ottfb`) WHERE isNotNull(`_cf_ottfb`)",
+        "AND isNotNull(`_cf_ottfb`) WHERE __SHIELD_FENCE__isNotNull(`_cf_ottfb`)",
     )
 
 
@@ -1125,14 +1125,16 @@ _STALE_CHROME_IN_WINDOW = (
     f"AND event_timestamp < {{window_end:DateTime64(3)}}__W_SAMPLE__ WHERE {_STALE_CHROME_WIN_FILTER} "
     f"GROUP BY 1 HAVING sum({_INLINE_SAMPLE_WEIGHT})__W_SCALE__ >= 500)"
 )
+_SHIELD_PK_SCOPE, _SHIELD_BATCH_FENCE = split_visible_fact_clauses("request", table="request_facts")
 _SHIELD_IN_WINDOW = (
     "(SELECT count() FROM (SELECT 1 FROM request_facts "
-    f"PREWHERE {_CRAWLER_WIN_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+    f"PREWHERE {_SHIELD_PK_SCOPE} AND event_timestamp >= {{window_start:DateTime64(3)}} "
     "AND event_timestamp < {window_end:DateTime64(3)} "
-    "WHERE custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') "
+    "AND custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') "
     "AND custom_fields['rid'] != '' AND custom_fields['ottfb'] != '' "
-    "AND toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL "
-    f"GROUP BY custom_fields['pop'] HAVING sum({_INLINE_SAMPLE_WEIGHT}) >= 5 LIMIT 1)) > 0"
+    "AND toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL"
+    + (f" WHERE {_SHIELD_BATCH_FENCE}" if _SHIELD_BATCH_FENCE else "")
+    + " LIMIT 1)) > 0"
 )
 
 
@@ -1492,7 +1494,7 @@ DETECTIONS: dict[str, Detection] = {
     ),
     "shield_path_degradation": Detection(
         ("rid", "prid", "pop", "ottfb", "edge"),
-        """ , shield_logs AS (SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, toFloat64OrNull(custom_fields['ottfb']) AS ottfb FROM request_facts PREWHERE __SHIELD_PREWHERE__ AND custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE') AND custom_fields['prid'] != '' AND custom_fields['ottfb'] != '' WHERE toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL),
+        """ , shield_logs AS (SELECT custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, toFloat64OrNull(custom_fields['ottfb']) AS ottfb FROM request_facts PREWHERE __SHIELD_PREWHERE__ AND custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE') AND custom_fields['prid'] != '' AND custom_fields['ottfb'] != '' WHERE __SHIELD_FENCE__toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL),
     joined AS (SELECT e.pop AS edge_pop, if(ifNull(s.prid, '') = '', 'Direct to Origin', s.pop) AS shield_pop,
                (e.ottfb - ifNull(s.ottfb, 0)) / 1000.0 AS transit_ms, e._sample_weight AS _sample_weight, e.is_w AS is_w, e.is_b AS is_b
         FROM base e LEFT JOIN shield_logs s ON s.prid = e.rid WHERE e.edge IN ('1', 'true', 'True', 'TRUE') AND e.rid != '')
@@ -1869,8 +1871,15 @@ def _base_sql(
                 if insight_id in ("request_size_anomaly", "orphaned_deep_crawl")
                 else f"{cand_prewhere} AND ({prewhere_sql})"
             )
+            base_scope = scope
+            if insight_id == "shield_path_degradation":
+                base_scope, base_fence = split_visible_fact_clauses("request", table=target)
+                if base_fence:
+                    where_filter = (
+                        f" WHERE {base_fence} AND ({row_filter_sql})" if row_filter_sql else f" WHERE {base_fence}"
+                    )
             from_clause = (
-                f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
+                f"FROM {target} PREWHERE {base_scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
                 f"{pre_order}{where_filter}"
             )
@@ -1918,10 +1927,13 @@ def _base_sql(
     body_sql = weight_clickhouse_counts(det_sql) if weight_counts else det_sql
     body_sql = body_sql.replace("__CAND_FILTER__", cand_filter_fallback)
     if "__SHIELD_PREWHERE__" in body_sql:
+        shield_pk_scope, shield_batch_fence = split_visible_fact_clauses("request", table=target)
         shield_prewhere = (
-            f"{scope} AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+            f"{shield_pk_scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
         )
-        body_sql = body_sql.replace("__SHIELD_PREWHERE__", shield_prewhere)
+        shield_fence = f"{shield_batch_fence} AND " if shield_batch_fence else ""
+        body_sql = body_sql.replace("__SHIELD_PREWHERE__", shield_prewhere).replace("__SHIELD_FENCE__", shield_fence)
     sample_weight_sql = "1.0" if constant_sample_weight else sample_weight_inline
     extra_base_cols = (
         (f", {sample_weight_sql} AS _sample_weight" if weight_counts else "")
@@ -2356,11 +2368,12 @@ def crawler_disparity_referrals_sql(
     if ge3_clauses:
         match_clauses.append(f"(length(_ref_stem) >= 3 AND ({' OR '.join(ge3_clauses)}))")
     match_expr = " OR ".join(match_clauses)
-    ref_dom_expr = f"substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1)"
-    ua_ref_expr = (
-        f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
-        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
+    ref_has_expr = f"({ref_col} != '' AND {ref_col} != '-')"
+    ua_ref_cond_expr = (
+        f"(positionCaseInsensitive({ua_col}, '-user') > 0 OR positionCaseInsensitive({ua_col}, '-externalfetcher') > 0)"
     )
+    ref_dom_expr = f"if({ref_has_expr}, substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1), '')"
+    ua_ref_expr = f"if({ua_ref_cond_expr}, lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
     ref_stem_expr = f"if(({ua_ref_expr} AS _ua_stem) != '', _ua_stem, {ref_dom_expr})"
     ref_where = f"{ip_non_empty} AND {batch_fence}" if batch_fence else ip_non_empty
     sql = (
@@ -2376,8 +2389,7 @@ def crawler_disparity_referrals_sql(
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
         f"AND {ua_col} != '' "
-        f"AND (({ref_col} != '' AND {ref_col} != '-') "
-        f"OR multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher'])) "
+        f"AND ({ref_has_expr} OR {ua_ref_cond_expr}) "
         f"AND NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}) "
         f"AND ({ref_stem_expr} AS _ref_stem) != '' "
         f"AND ({match_expr}) "

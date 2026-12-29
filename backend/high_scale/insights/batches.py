@@ -2261,37 +2261,35 @@ def _build_ip_outlier(
             having_parts.append("(ca_w_total >= 5 AND ca_b_total > 0 AND max_reqs >= 50 AND max_reqs > ca_b_p95 * 3)")
         sp_non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
         sp_pos = pos_parts[0] if len(pos_parts) == 1 else f"({' OR '.join(pos_parts)})"
-        sp_row_filter = sp_non_empty
-        if stride == 1:
-            # Pure client_ip window filter avoids allocating quantileTDigestIf states for baseline-only IPs
-            # without reading req_header_bytes/conn_requests twice; stride > 1 already prunes via cityHash64.
-            pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
-            win_sample = (
-                f" AND {_pk_range_or_expr(w_plan_windows)}"
-                if w_plan_windows
-                else build_pk_time_sample_clause(
-                    w_stride=1 if window_sample_plan is not None else w_stride,
-                    window_only=True,
-                    window_start=window_start,
-                    window_end=window_end,
-                )
+        # Pure client_ip window filter avoids allocating quantileTDigestIf states for baseline-only IPs
+        # without reading req_header_bytes/conn_requests twice, including when stride > 1.
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+        win_sample = (
+            f" AND {_pk_range_or_expr(w_plan_windows)}"
+            if w_plan_windows
+            else build_pk_time_sample_clause(
+                w_stride=1 if window_sample_plan is not None else w_stride,
+                window_only=True,
+                window_start=window_start,
+                window_end=window_end,
             )
-            min_w_rows = 3 if has_rs else 5
-            win_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
-            win_where = f" WHERE {' AND '.join(win_where_parts)}" if win_where_parts else ""
-            win_having = (
-                ""
-                if (window_sample_plan is None and w_stride >= min_w_rows)
-                else f" HAVING count(){w_scale} >= {min_w_rows}"
-            )
-            win_ips = (
-                f"SELECT client_ip FROM {table} "
-                f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
-                f"AND ({ip_not_empty}){win_where} "
-                f"GROUP BY client_ip{win_having}"
-            )
-            sp_row_filter = f"{sp_non_empty} AND client_ip IN ({win_ips})"
+        )
+        min_w_rows = 3 if has_rs else 5
+        win_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+        win_where = f" WHERE {' AND '.join(win_where_parts)}" if win_where_parts else ""
+        win_having = (
+            ""
+            if (window_sample_plan is None and w_stride >= min_w_rows)
+            else f" HAVING count(){w_scale} >= {min_w_rows}"
+        )
+        win_ips = (
+            f"SELECT client_ip FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
+            f"AND ({ip_hash_pre or ip_not_empty}){win_where} "
+            f"GROUP BY client_ip{win_having}"
+        )
+        sp_row_filter = f"{sp_non_empty} AND client_ip IN ({win_ips})"
         cte, source = _base_cte(
             "ip_outlier",
             sp_proj,
@@ -4596,8 +4594,39 @@ def _build_fingerprint_spread_candidates(
         )
     if len(branches) == 1:
         return f"/* insight:batch_fingerprint_spread_candidates */ {branches[0]}"
-    wrapped = " UNION ALL ".join(f"SELECT kind, k FROM ({b})" for b in branches)
-    return f"/* insight:batch_fingerprint_spread_candidates */ {wrapped}"
+    fp_col = COLUMNS[fp]
+    cipher_col = COLUMNS["tls_ciphers_sha"]
+    if stride > 1:
+        fp_match = f"({fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0)"
+        cipher_match = f"({cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0)"
+        win_from = _window_from(
+            filter_clause=filter_clause,
+            row_filter=ip_not_empty,
+            prewhere_clause=f"({fp_match} OR {cipher_match})",
+            sample_stride=w_stride,
+            window_start=window_start,
+            window_end=window_end,
+            table=table,
+        )
+        inner_sel = (
+            f"if({fp_match}, {fp_col}, '') AS _fp, if({cipher_match}, {cipher_col}, '') AS _cipher, {ip_expr} AS _ip"
+        )
+    else:
+        win_from = _window_from(
+            filter_clause=filter_clause,
+            row_filter=f"({fp_col} != '' OR {cipher_col} != '') AND {ip_not_empty}",
+            sample_stride=w_stride,
+            window_start=window_start,
+            window_end=window_end,
+            table=table,
+        )
+        inner_sel = f"{fp_col} AS _fp, {cipher_col} AS _cipher, {ip_expr} AS _ip"
+    return (
+        "/* insight:batch_fingerprint_spread_candidates */ "
+        f"SELECT p.1 AS kind, p.2 AS k FROM (SELECT {inner_sel} {win_from}) "
+        "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p "
+        f"GROUP BY kind, k HAVING uniqCombined(_ip) >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1} BY kind"
+    )
 
 
 def _parse_fingerprint_spread_candidates(
@@ -4871,15 +4900,19 @@ def _build_beaconing(
     table = request_facts_read_table()
     ip_expr = _column_expr("ip", table)
     fp = _fp_col(present) or "ja4"
+    fp_expr = COLUMNS[fp]
+    sec_expr = COLUMNS["sec"]
     stride = max(1, row_sample_stride)
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    probe_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+    probe_where = f" WHERE {' AND '.join(probe_where_parts)}" if probe_where_parts else ""
     bot_filter = "NOT (ua != '' AND match(ua, {bot_ua_regex:String}))"
     gaps_expr = (
         "if(n_events >= 13, arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2), "
         "CAST([], 'Array(Int64)')) AS gaps_arr"
     )
-    proj = [("sec", COLUMNS["sec"]), ("ip", ip_expr), ("ua", COLUMNS["ua"]), (fp, COLUMNS[fp])]
+    proj = [("sec", sec_expr), ("ip", ip_expr), ("ua", COLUMNS["ua"]), (fp, fp_expr)]
     if stride > 1:
-        fp_expr = COLUMNS[fp]
         ip_keep = f"({ip_expr} != '' AND cityHash64({ip_expr}) % {stride} = 0)"
         fp_keep = f"({fp_expr} != '' AND cityHash64({fp_expr}) % {stride} = 0)"
         proj.extend(
@@ -4901,6 +4934,20 @@ def _build_beaconing(
                     f"event_timestamp >= toDateTime({to_utc_epoch_s(window_end) - sub_s}, 'UTC') AND {hash_prewhere}"
                 )
         row_filter = bot_filter
+        # Phase 1 probe skips ua decompression and drops <13-row / <12s entities before groupUniqArray/uniqCombined.
+        cand_probe = (
+            "SELECT p.1, p.2 FROM ("
+            f"SELECT {sec_expr} AS _sec, "
+            f"if({ip_keep}, {ip_expr}, '') AS _s_ip, "
+            f"if({fp_keep}, {fp_expr}, '') AS _s_fp "
+            f"FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {prewhere_clause}"
+            f"{probe_where}) "
+            "ARRAY JOIN arrayFilter(x -> x.2 != '', "
+            "[(toUInt8(0), _s_ip), (toUInt8(1), _s_fp)]) AS p "
+            "GROUP BY p.1, p.2 HAVING count() >= 13 AND (max(_sec) - min(_sec)) >= 12"
+        )
         meta_sql = (
             "meta AS ("
             "SELECT k.1 AS g_ip, k.2 AS entity, "
@@ -4909,6 +4956,7 @@ def _build_beaconing(
             f"{gaps_expr} "
             "FROM base "
             "ARRAY JOIN arrayFilter(x -> x.2 != '', [(toUInt8(0), s_ip), (toUInt8(1), s_fp)]) AS k "
+            f"WHERE (k.1, k.2) IN ({cand_probe}) "
             "GROUP BY g_ip, entity "
             "HAVING n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
             "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
@@ -4916,13 +4964,26 @@ def _build_beaconing(
     else:
         prewhere_clause = ""
         row_filter = bot_filter
+        ip_probe = (
+            f"SELECT {ip_expr} FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {ip_expr} != ''{probe_where} "
+            f"GROUP BY {ip_expr} HAVING count() >= 13 AND (max({sec_expr}) - min({sec_expr})) >= 12"
+        )
+        fp_probe = (
+            f"SELECT {fp_expr} FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {fp_expr} != ''{probe_where} "
+            f"GROUP BY {fp_expr} HAVING count() >= 13 AND (max({sec_expr}) - min({sec_expr})) >= 12"
+        )
         meta_sql = (
             "meta AS ("
             f"SELECT grouping(ip) AS g_ip, if(grouping(ip) = 0, ip, {fp}) AS entity, "
             "if(grouping(ip) = 0, uniqCombined(ua), uniqCombined(ip)) AS diversity, "
             "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
             f"{gaps_expr} "
-            f"FROM base GROUP BY GROUPING SETS ((ip), ({fp})) "
+            f"FROM base WHERE (ip != '' AND ip IN ({ip_probe})) OR ({fp} != '' AND {fp} IN ({fp_probe})) "
+            f"GROUP BY GROUPING SETS ((ip), ({fp})) "
             "HAVING entity != '' AND n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
             "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
         )

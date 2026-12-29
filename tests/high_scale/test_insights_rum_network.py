@@ -184,7 +184,8 @@ def test_standalone_crawler_stale_shield_use_baseline_sampling_and_window_guards
 
     shield_sql = _base_sql(DETECTIONS["shield_path_degradation"], "shield_path_degradation", baseline_hours=168.0)
     assert sample_clause in shield_sql
-    assert f"HAVING sum({sample_weight}) >= 5" in shield_sql
+    assert "GROUP BY custom_fields['pop']" not in shield_sql
+    assert " LIMIT 1)) > 0" in shield_sql
 
 
 def test_history_cache_is_registered_and_reused_for_identical_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
