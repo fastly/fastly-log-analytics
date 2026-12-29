@@ -1089,18 +1089,17 @@ fn put_request_summaries<R: Runtime>(
     }
 }
 
-/// Uploads `bytes` as `PART_BYTES` multipart parts, each checked by its ETag, and returns the
-/// whole body's MD5. The upload is aborted on any failure.
+/// Uploads `bytes` as `PART_BYTES` multipart parts, each checked by its ETag, and returns
+/// `CompleteMultipartUpload`'s normalized strong `ETag` (empty when absent or weak). The upload
+/// is aborted on any failure.
 fn put_parts<R: Runtime>(
     store: &Store<'_, R>,
     key: &str,
     bytes: Vec<u8>,
     may_put: &dyn Fn() -> Result<(), String>,
 ) -> Result<String, String> {
-    use md5::{Digest, Md5};
     let id = store.multipart_create(key)?;
     let uploaded: Result<String, String> = (|| {
-        let mut hasher = Md5::new();
         let mut etags = Vec::new();
         let mut rest = bytes;
         let mut index = 0u32;
@@ -1112,15 +1111,15 @@ fn put_parts<R: Runtime>(
             } else {
                 std::mem::take(&mut rest)
             };
-            hasher.update(&chunk);
             index += 1;
             etags.push(store.multipart_part(key, &id, index, chunk)?);
         }
-        store.multipart_complete(key, &id, &etags)?;
-        Ok(hex::encode(hasher.finalize()))
+        Ok(store
+            .multipart_complete(key, &id, &etags)?
+            .unwrap_or_default())
     })();
     match uploaded {
-        Ok(md5) => Ok(md5),
+        Ok(etag) => Ok(etag),
         Err(error) => {
             store.multipart_abort(key, &id).map_err(|_| error.clone())?;
             Err(error)
@@ -1432,13 +1431,14 @@ mod tests {
     }
 
     #[test]
-    fn put_parts_hashes_chunks_incrementally_and_matches_full_md5() {
+    fn put_parts_returns_normalized_complete_multipart_etag() {
         use md5::{Digest, Md5};
         use std::cell::RefCell;
 
         struct MultipartRt {
             parts: RefCell<Vec<usize>>,
             completed: RefCell<Vec<u8>>,
+            complete_body: RefCell<String>,
             aborted: std::cell::Cell<bool>,
         }
         impl SetupStores for MultipartRt {
@@ -1493,7 +1493,7 @@ mod tests {
                     *self.completed.borrow_mut() = request.body;
                     return Ok(FosResponse {
                         status: 200,
-                        body: b"<CompleteMultipartUploadResult/>".to_vec(),
+                        body: self.complete_body.borrow().as_bytes().to_vec(),
                         cdn_cache: None,
                         retry_after: None,
                     });
@@ -1529,10 +1529,22 @@ mod tests {
 
         let total = PART_BYTES + 12_345;
         let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
-        let expected_md5 = hex::encode(Md5::digest(&payload));
+        let whole_body_md5 = hex::encode(Md5::digest(&payload));
+        let mut combined = Md5::new();
+        for chunk in payload.chunks(PART_BYTES) {
+            combined.update(Md5::digest(chunk));
+        }
+        let multipart_hex = hex::encode(combined.finalize());
+        let expected_etag = format!("{multipart_hex}-2");
+        assert_ne!(expected_etag, whole_body_md5);
+
         let rt = MultipartRt {
             parts: RefCell::new(Vec::new()),
             completed: RefCell::new(Vec::new()),
+            complete_body: RefCell::new(format!(
+                "<CompleteMultipartUploadResult><ETag>&quot;{}-2&quot;</ETag></CompleteMultipartUploadResult>",
+                multipart_hex.to_ascii_uppercase()
+            )),
             aborted: std::cell::Cell::new(false),
         };
         let svc = worker_service("svc1", "us-east-1", "bucket-a", "").unwrap();
@@ -1544,13 +1556,40 @@ mod tests {
             started: std::time::Instant::now(),
             vcpu_start: 0,
         };
-        let got = put_parts(&store, "out.parquet", payload, &|| Ok(())).unwrap();
-        assert_eq!(got, expected_md5);
+        let got = put_parts(&store, "out.parquet", payload.clone(), &|| Ok(())).unwrap();
+        assert_eq!(got, expected_etag);
         assert_eq!(*rt.parts.borrow(), vec![PART_BYTES, 12_345]);
         assert!(!rt.aborted.get());
         let completed = String::from_utf8(rt.completed.borrow().clone()).unwrap();
         assert!(completed.contains("<PartNumber>1</PartNumber>"));
         assert!(completed.contains("<PartNumber>2</PartNumber>"));
+
+        for (label, body) in [
+            (
+                "quoted_lowercase",
+                format!(
+                    "<CompleteMultipartUploadResult><ETag>\"{expected_etag}\"</ETag></CompleteMultipartUploadResult>"
+                ),
+            ),
+            (
+                "weak",
+                format!(
+                    "<CompleteMultipartUploadResult><ETag>W/\"{expected_etag}\"</ETag></CompleteMultipartUploadResult>"
+                ),
+            ),
+            ("absent", "<CompleteMultipartUploadResult/>".to_owned()),
+        ] {
+            *rt.complete_body.borrow_mut() = body;
+            rt.aborted.set(false);
+            let res = put_parts(&store, "out.parquet", payload.clone(), &|| Ok(())).unwrap();
+            let want = if label == "quoted_lowercase" {
+                expected_etag.as_str()
+            } else {
+                ""
+            };
+            assert_eq!(res, want, "case {label}");
+            assert!(!rt.aborted.get(), "must not abort on {label}");
+        }
     }
 
     #[test]

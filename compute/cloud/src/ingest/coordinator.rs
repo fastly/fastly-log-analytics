@@ -2540,7 +2540,8 @@ fn valid_result(
         && result.outputs.iter().all(|output| {
             output.key.starts_with(processed)
                 && output.key.contains(&token)
-                && output.md5.len() == 32
+                && (output.md5.is_empty()
+                    || super::storage::normalize_strong_etag(&output.md5).is_some())
                 && super::parse_processed(&output.key).is_some_and(|name| {
                     name.end - name.start == plan.window_s && name.rows == Some(output.rows)
                 })
@@ -4841,5 +4842,120 @@ mod tests {
             ),
             (0, None)
         );
+    }
+
+    #[test]
+    fn valid_result_accepts_strong_multipart_and_empty_output_etags() {
+        let plan = Plan {
+            plan_id: "p1".into(),
+            attempt: 1,
+            stream: "request".into(),
+            table: "request".into(),
+            window_s: 60,
+            ..Plan::default()
+        };
+        let scope = "svc1/";
+        let processed = format!("{scope}processed/request/");
+        let raw_key = format!("{scope}raw/a.gz");
+        let tok = worker::run_token(&plan.plan_id, "s0");
+        let out_key = format!(
+            "{processed}year=2026/month=12/day=29/hour=06/window=1798524000-1798524060-{tok}-n10.parquet"
+        );
+        let sum_key = format!(
+            "{}year=2026/month=12/day=29/hour=06/summary=1798524000-1798524060-{tok}-n10.parquet",
+            summary::summary_prefix(scope, &plan.table)
+        );
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let make_result = |out_md5: &str, sum_md5: &str| ShardResult {
+            attempt: 1,
+            segment: None,
+            manifest: worker::manifest_key(scope, &plan.plan_id, "s0"),
+            outputs: vec![worker::Output {
+                key: out_key.clone(),
+                rows: 10,
+                bytes: 100,
+                md5: out_md5.into(),
+                metadata: None,
+            }],
+            objects: vec![worker::ObjectResult {
+                key: raw_key.clone(),
+                outputs: vec![worker::Output {
+                    key: out_key.clone(),
+                    rows: 10,
+                    bytes: 100,
+                    md5: String::new(),
+                    metadata: None,
+                }],
+                ..Default::default()
+            }],
+            summaries: vec![worker::Output {
+                key: sum_key.clone(),
+                rows: 10,
+                bytes: 50,
+                md5: sum_md5.into(),
+                metadata: None,
+            }],
+            ..Default::default()
+        };
+        let keys = vec![raw_key.clone()];
+
+        assert!(valid_result(
+            &plan,
+            "s0",
+            &keys,
+            &make_result(md5, md5),
+            &processed,
+            scope
+        ));
+        assert!(valid_result(
+            &plan,
+            "s0",
+            &keys,
+            &make_result(&format!("{md5}-2"), md5),
+            &processed,
+            scope
+        ));
+        assert!(valid_result(
+            &plan,
+            "s0",
+            &keys,
+            &make_result("", md5),
+            &processed,
+            scope
+        ));
+        for bad in [
+            format!("W/\"{md5}-2\""),
+            "not-an-etag".into(),
+            format!("{md5}-0"),
+            format!("{md5}-10001"),
+        ] {
+            assert!(
+                !valid_result(
+                    &plan,
+                    "s0",
+                    &keys,
+                    &make_result(&bad, md5),
+                    &processed,
+                    scope
+                ),
+                "expected rejection for output etag {bad}"
+            );
+        }
+        assert!(!valid_result(
+            &plan,
+            "s0",
+            &keys,
+            &make_result(md5, &format!("{md5}-2")),
+            &processed,
+            scope
+        ));
+        assert!(!valid_result(
+            &plan,
+            "s0",
+            &keys,
+            &make_result(md5, ""),
+            &processed,
+            scope
+        ));
     }
 }
