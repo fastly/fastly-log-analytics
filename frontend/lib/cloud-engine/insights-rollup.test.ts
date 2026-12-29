@@ -1890,9 +1890,9 @@ describe("1h + 1h Insights over fresh Parquet residuals", () => {
           { name: "status", type: "INT64", data: rows.map(() => BigInt(200)) },
           { name: "url", type: "STRING", data: rows.map(() => "/main.js") },
           { name: "resp_header_content_encoding", type: "STRING", data: rows.map((i) => i === 1 ? null : i <= (hour ? 80 : 10) ? "" : "Br") },
-          { name: "sample_prob", type: "DOUBLE", data: rows.map((i) => !hour && i === 3 && gap === "sampled" ? 0.5 : 1) },
+          { name: "sample_prob", type: "DOUBLE", data: rows.map((i) => !hour && i === 3 && (gap === "sampled" || gap === "exact_sampled") ? 0.5 : 1) },
           { name: "_fla_source_fields_v1", type: "STRING", data: rows.map((i) =>
-            !hour && i === 3 ? sourceMarker(fields.filter((field) => field !== gap)) : marker) },
+            !hour && i === 3 ? sourceMarker(fields.filter((field) => field !== (gap === "sampled" ? "sample_prob" : gap))) : marker) },
         ],
       });
       const key = `processed/request/residual-${hour}.parquet`;
@@ -1946,6 +1946,28 @@ describe("1h + 1h Insights over fresh Parquet residuals", () => {
       if (deferred.some((name) => name === id)) expect(card).toMatchObject({ placeholder: true, items: [] });
       else expect(card.items, id).toHaveLength(1);
     }
+    if (gap === "sampled") {
+      expect(result.sampling).toBeUndefined();
+      for (const id of detectors) {
+        expect(result.deferred_reasons?.[id]).toBe("sampling_unknown");
+      }
+    }
+  });
+
+  it("marks SAMPLED_UNEVALUATED detectors not_evaluated for exact-weighted sampled residuals without deferring as sampling_unknown", async () => {
+    const result = (await insightsFromRollup(request, [], rawPair("exact_sampled").src, signal))!;
+    expect(result.sampling).toEqual({ weighted: true, min_sample_prob: 0.5 });
+    expect(Object.values(result.deferred_reasons ?? {})).not.toContain("sampling_unknown");
+    expect(result.insights.find((c) => c.id === "crawler_disparity")).toMatchObject({
+      severity: "info",
+      items: [],
+      placeholder: false,
+      not_evaluated: { reason: "sampling" },
+    });
+    expect(result.rollup.approximate).not.toContain("crawler_disparity");
+    expect(result.rollup.lower_bound).not.toContain("crawler_disparity");
+    expect(result.unevaluated_detectors).toContainEqual({ id: "crawler_disparity", reason: "sampling" });
+    expect(result.insights.find((c) => c.id === "payload_compression_regression")?.items).toHaveLength(1);
   });
 });
 

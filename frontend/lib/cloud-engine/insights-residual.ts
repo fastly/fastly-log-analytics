@@ -216,14 +216,22 @@ const isCompressedEncoding = (enc: string): boolean => {
   return lower.includes("gzip") || lower.includes("br") || lower.includes("zstd") || lower.includes("deflate");
 };
 
+function validSampleProb(value: unknown): value is number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > 1) return false;
+  const weight = 1 / value;
+  return Number.isFinite(weight) && weight <= Number.MAX_SAFE_INTEGER;
+}
+
 export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v14",
+  id: "insights-residual-v15",
   columns: COLUMNS,
   maxBytes: 256 * 1024 * 1024,
   keys: KEYS,
   accumulate(fromMs, toMs) {
     let sourceFields: Set<string> | undefined;
     let unsampled = true;
+    let weightsExact = true;
+    let minSampleProb = 1;
     let positiveStatus = true;
     let connectionMixExact = true;
     let completeSourceCoverage = true;
@@ -346,6 +354,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const reqHeaderBytesCol = columns.get("req_header_bytes") ?? empty;
         const hasReqHeaderBytesCol = kinds.has("req_header_bytes");
         const hasSourceMarkerCol = kinds.get("_fla_source_fields_v1") === "s";
+        const validSampleProbType = !kinds.has("sample_prob") || kinds.get("sample_prob") === "f";
         const edgeCol = column("edge", "b");
         const [
           cache, ip, plainCountry, plainCity, region, pop, serverRegion, pType, protocol, protoCol,
@@ -389,23 +398,31 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           if (t === null || t < fromMs || t >= toMs) continue;
           if (!validConnectionColumns) connectionMixExact = false;
           const prob = sampleProb[i];
-          if (unsampled) {
-            const marker = sourceMarkers[i];
+          const marker = sourceMarkers[i];
+          if (unsampled || weightsExact) {
             if (!samplingMarkers.has(marker)) {
               if (samplingMarkers.size >= 128) {
                 unsampled = false;
+                weightsExact = false;
               } else {
                 samplingMarkers.set(marker, sourceMarkerCompleteProbabilityV2(marker));
               }
             }
-            const enabled = samplingMarkers.get(marker);
-            if (enabled == null || (kinds.has("sample_prob") && kinds.get("sample_prob") !== "f")
-              || (enabled ? prob !== 1 : prob != null)) unsampled = false;
+            const enabled = samplingMarkers.has(marker) ? samplingMarkers.get(marker)! : null;
+            if (!validSampleProbType || enabled == null) {
+              unsampled = false;
+              weightsExact = false;
+            } else if (enabled) {
+              if (prob !== 1) unsampled = false;
+              if (!validSampleProb(prob)) weightsExact = false;
+            } else if (prob != null) {
+              unsampled = false;
+              weightsExact = false;
+            }
           }
-          const weight = typeof prob === "number" && Number.isFinite(prob) && prob > 0 && prob < 1
-            ? Math.round(1 / Math.max(prob, 0.01))
-            : 1;
-          const marker = sourceMarkers[i];
+          const probValid = validSampleProbType && validSampleProb(prob);
+          const weight = probValid ? (prob === 1 ? 1 : 1 / prob) : 1;
+          if (probValid && prob < minSampleProb) minSampleProb = prob;
           if (!hasSourceMarkerCol || typeof marker !== "string" || marker === "") {
             completeSourceCoverage = false;
           }
@@ -751,6 +768,8 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const dims = new Map<string, Map<string, RollupAgg>>([["city", cities], ["proto", protos]]);
         if (oips.size > 0) dims.set("oip", oips);
         return {
+          weightsExact,
+          ...(minSampleProb < 1 || weightsExact ? { minSampleProb } : {}),
           dims,
           series: new Map(),
           seriesStepMs: SERIES_STEP_MS,

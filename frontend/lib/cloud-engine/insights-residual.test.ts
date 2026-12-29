@@ -6,7 +6,7 @@ import { decodeRollup, mergeRollups, type Rollup, type RollupAgg } from "./dashb
 import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { loadSummaryFixtures } from "./dashboard/summary-fixtures";
-import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, rustF64 } from "./insights-residual";
+import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, UNSAMPLED_INSIGHT_COVERAGE, rustF64 } from "./insights-residual";
 import { INSIGHTS_SUMMARY_SPEC, insightsDeferredDetectors } from "./insights-rollup";
 import { _coalesced_dim_aggregates, handleInsights } from "./insights";
 import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
@@ -338,21 +338,120 @@ describe("INSIGHTS_RESIDUAL", () => {
     });
     const residual = await residualOf([file]);
     const merged = mergeRollups([summary, residual]);
-    expect(merged.dims.get("proto")?.get(protoKey)?.requests).toBe(summaryProto.requests + 110);
+    expect(residual.weightsExact).toBe(false);
+    expect(residual.minSampleProb).toBe(0.001);
+    expect(merged.weightsExact).toBe(false);
+    expect(merged.dims.get("proto")?.get(protoKey)?.requests).toBe(summaryProto.requests + 1009.5);
     const url = merged.groups!.get("ins_url")!.get("url")!.get("/admin/login")!;
-    expect(url).toMatchObject({ requests: 110, status5xx: 110 });
+    expect(url).toMatchObject({ requests: 1009.5, status5xx: 1009.5 });
     const timed = merged.groups!.get("urls")!.get("url")!.get("/admin/login")!;
-    expect(timed.elapsedCount).toBe(110);
-    expect(timed.elapsedSum).toBe(110_000);
-    expect(timed.hists.elapsed?.count()).toBe(110);
+    expect(timed.elapsedCount).toBe(1009.5);
+    expect(timed.elapsedSum).toBe(1_009_500);
+    expect(timed.hists.elapsed?.count()).toBe(1009.5);
     const connection = merged.groups!.get("ins_ip")!.get("ip_ca")!.get("198.51.100.55")!;
-    expect(connection).toMatchObject({ requests: 110, elapsedSum: 1320 });
-    expect(connection.hists.elapsed?.count()).toBe(110);
-    expect(residual.fields.get("waf_sig_ind")?.get("SQLI")).toBe(110);
+    expect(connection).toMatchObject({ requests: 1009.5, elapsedSum: 12_114 });
+    expect(connection.hists.elapsed?.count()).toBe(1009.5);
+    expect(residual.fields.get("waf_sig_ind")?.get("SQLI")).toBe(1009.5);
     expect(residual.fieldIpSketches?.get("ja4")?.get("weighted-fingerprint")?.count()).toBe(1);
     expect(residual.present?.has("ins_source/ip")).toBe(true);
     expect(residual.present?.has("ins_source/conn_requests")).toBe(true);
     expect(residual.truncated.size).toBe(0);
+  });
+
+  it("uses exact f64 inverse-probability weights, tracks weightsExact/minSampleProb, and fails closed", async () => {
+    const sampledMarker = fixtureSourceMarker(["url", "sample_prob"], { completeProbability: true });
+    const unsampledMarker = fixtureSourceMarker(["url"], { completeProbability: true });
+    const makeExact = (probs: Array<number | null>, marker = sampledMarker, timestamps = probs.map((_, i) => new Date(1_000 + i))) =>
+      parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: timestamps },
+          { name: "url", type: "STRING", data: probs.map(() => "/exact") },
+          { name: "sample_prob", type: "DOUBLE", data: probs },
+          { name: "_fla_source_fields_v1", type: "STRING", data: probs.map(() => marker) },
+        ],
+      });
+
+    const sampled = await residualOf([makeExact([0.3, 0.005])]);
+    expect(sampled.weightsExact).toBe(true);
+    expect(sampled.minSampleProb).toBe(0.005);
+    expect(sampled.present?.has(UNSAMPLED_INSIGHT_COVERAGE)).toBe(false);
+    expect(sampled.groups!.get("ins_url")!.get("url")!.get("/exact")!.requests).toBe(1 / 0.3 + 200);
+
+    const v4Exact: Rollup = {
+      dims: new Map(),
+      series: new Map(),
+      seriesStepMs: 300_000,
+      fields: new Map(),
+      truncated: new Set(),
+      present: new Set(),
+      weightsExact: true,
+      minSampleProb: 0.25,
+    };
+    const mergedExact = mergeRollups([v4Exact, sampled]);
+    expect(mergedExact.weightsExact).toBe(true);
+    expect(mergedExact.minSampleProb).toBe(0.005);
+
+    const v4LowerMin = { ...v4Exact, minSampleProb: 0.001 };
+    const mergedLowerMin = mergeRollups([v4LowerMin, sampled]);
+    expect(mergedLowerMin.weightsExact).toBe(true);
+    expect(mergedLowerMin.minSampleProb).toBe(0.001);
+
+    const unsampled = await residualOf([makeExact([null], unsampledMarker), makeExact([1])]);
+    expect(unsampled.weightsExact).toBe(true);
+    expect(unsampled.minSampleProb).toBe(1);
+    expect(unsampled.present?.has(UNSAMPLED_INSIGHT_COVERAGE)).toBe(true);
+    expect(mergeRollups([v4Exact, unsampled])).toMatchObject({ weightsExact: true, minSampleProb: 0.25 });
+
+    const outOfRangeTainted = await residualOf(
+      [makeExact([0.3, null], sampledMarker, [new Date(1_000), new Date(5_000)])],
+      0,
+      2_000,
+    );
+    expect(outOfRangeTainted.weightsExact).toBe(true);
+    expect(outOfRangeTainted.minSampleProb).toBe(0.3);
+
+    for (const invalid of [null, 0, -0.5, 2, NaN, Infinity, -Infinity, 1e-16]) {
+      const bad = await residualOf([makeExact([0.3, invalid])]);
+      expect(bad.weightsExact, String(invalid)).toBe(false);
+      expect(bad.minSampleProb, String(invalid)).toBe(0.3);
+      expect(bad.present?.has(UNSAMPLED_INSIGHT_COVERAGE), String(invalid)).toBe(false);
+      expect(bad.groups!.get("ins_url")!.get("url")!.get("/exact")!.requests, String(invalid)).toBe(1 / 0.3 + 1);
+      expect(mergeRollups([v4Exact, bad]).weightsExact, String(invalid)).toBe(false);
+    }
+
+    const allInvalid = await residualOf([makeExact([null])]);
+    expect(allInvalid.weightsExact).toBe(false);
+    expect(allInvalid.minSampleProb).toBeUndefined();
+
+    const contradictory = await residualOf([makeExact([0.5], unsampledMarker)]);
+    expect(contradictory.weightsExact).toBe(false);
+    expect(contradictory.minSampleProb).toBe(0.5);
+
+    const legacyProbOne = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "url", type: "STRING", data: ["/legacy"] },
+        { name: "sample_prob", type: "DOUBLE", data: [1] },
+      ],
+    });
+    const legacy = await residualOf([legacyProbOne]);
+    expect(legacy.weightsExact).toBe(false);
+    expect(legacy.minSampleProb).toBeUndefined();
+    expect(mergeRollups([v4Exact, legacy]).weightsExact).toBe(false);
+
+    const floatProb = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(1_000)] },
+        { name: "url", type: "STRING", data: ["/float"] },
+        { name: "sample_prob", type: "FLOAT", data: [0.5] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [sampledMarker] },
+      ],
+    });
+    const wrongType = await residualOf([floatProb]);
+    expect(wrongType.weightsExact).toBe(false);
+    expect(wrongType.minSampleProb).toBeUndefined();
+    expect(wrongType.groups!.get("ins_url")!.get("url")!.get("/float")!.requests).toBe(1);
+    expect(mergeRollups([v4Exact, wrongType]).weightsExact).toBe(false);
   });
 
   it("weights each populated counter and histogram but leaves distinct sketches unchanged", async () => {

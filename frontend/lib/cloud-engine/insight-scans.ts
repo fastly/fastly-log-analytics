@@ -40,19 +40,12 @@ import {
 } from "./insights";
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { formatBudgetAmount, formatBudgetNeed, type CloudBudgetDetail } from "./range-loader";
-import { INSIGHTS_DEFERRED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, rollupInsightsBaseline } from "./insights-rollup";
+import { INSIGHTS_DEFERRED, SAMPLED_UNEVALUATED, insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, isExactWeightedRollup, rollupInsightsBaseline } from "./insights-rollup";
 import { rollupGroup, type Rollup, type RollupResult } from "./dashboard/rollup-query";
-import { POSITIVE_STATUS_COVERAGE } from "./insights-residual";
+import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { sourceFieldsFromMarker, sourceMarkerCompleteProbabilityV2 } from "./source-coverage";
 
 export { CLOUD_INSIGHT_DETECTORS } from "./insights";
-
-const SAMPLED_UNEVALUATED = new Set([
-  "latency_regression", "tail_latency", "city_latency_regressions", "pop_latency_regression",
-  "region_latency", "metro_delivery_degradation", "asn_metro_performance", "connection_abuse",
-  "shield_path_degradation", "origin_latency_spike", "timeout_split", "repeated_patterns", "repeated_patterns_fp",
-  "crawler_disparity", "low_and_slow",
-]);
 
 export function weightInsightAggregateSql(sql: string): string {
   return sql
@@ -507,8 +500,11 @@ export async function queryCloudInsights(
   const hasReqs = Number(totals[0]?.observed_requests ?? 0) > 0;
   const windowSources = new Set(sourceRequirements);
   const baselineSources = new Set(sourceRequirements);
+  const baselineRollup = options.baseline?.rollup;
+  const baselineUnsampled = baselineRollup?.present?.has(UNSAMPLED_INSIGHT_COVERAGE) === true;
+  const baselineExact = baselineRollup ? isExactWeightedRollup(baselineRollup) : false;
   let windowSamplingUnknown = false;
-  let baselineSamplingUnknown = false;
+  let baselineSamplingUnknown = options.baseline ? !(baselineUnsampled || baselineExact) : false;
   let windowStatusUnknown = false;
   let baselineStatusUnknown = options.baseline ? !options.baseline.rollup.present?.has(POSITIVE_STATUS_COVERAGE) : false;
   const invalidJa3 = { window: false, baseline: false };
@@ -585,7 +581,9 @@ export async function queryCloudInsights(
     baselineSamplingUnknown = true;
   }
   const windowMin = Number(totals[0]?.window_min_sample_prob ?? 1);
-  const baselineMin = Number(totals[0]?.baseline_min_sample_prob ?? 1);
+  const baselineMin = options.baseline
+    ? (baselineUnsampled ? 1 : baselineExact ? baselineRollup!.minSampleProb! : 1)
+    : Number(totals[0]?.baseline_min_sample_prob ?? 1);
   const sampled = !windowSamplingUnknown && (
     windowMin < 1 || (!baselineSamplingUnknown && baselineMin < 1)
   );

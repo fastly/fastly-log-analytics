@@ -5,7 +5,8 @@ import { ALL_TABLE_FIELDS, createNodeBackend, FIELD_DUCKDB_TYPES, type DuckDBRea
 import {
   CLOUD_INSIGHT_DETECTORS, hasBaselineFingerprintCoverage, insightFollowUpChunks, insightScanColumns, queryCloudCacheCollapse, queryCloudInsights, weightInsightAggregateSql,
 } from "./insight-scans";
-import { emptyAgg, type Rollup } from "./dashboard/rollup-query";
+import { emptyAgg, type Rollup, type RollupResult } from "./dashboard/rollup-query";
+import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { handleInsightAvailability, INSIGHT_DEFINITIONS, SELECTABLE_FINGERPRINT_INPUT_DETECTORS } from "./insights";
 import { escapeSqlLiteral } from "./sql-validator";
 import { GENERATED_CLOUD_WIRE_SLOTS, GENERATED_INSIGHT_SUMMARY_CONTRACT } from "../generated/catalogMeta.generated";
@@ -1495,5 +1496,114 @@ describe("local Parquet insight scans", () => {
     expect(hasBaselineFingerprintCoverage(makeRollup({ present: new Set(["all_fields_ip/ja4"]) }), "botnet_grouping", "ja4")).toBe(false);
     expect(GENERATED_INSIGHT_SUMMARY_CONTRACT.vary_fragmentation.window_only).toBe(true);
     expect(GENERATED_INSIGHT_SUMMARY_CONTRACT.origin_ip_failure.uncut).toEqual(["dims/oip"]);
+  });
+
+  it("honors options.baseline.rollup weightsExact and minSampleProb directly", async () => {
+    const current = endMs - 1800_000;
+    const marker = sourceMarker(["timestamp", "url", "status", "elapsed", "ddos_detected", "sample_prob"]);
+    settings.ids = new Set(["timestamp", "url", "status", "elapsed", "ddos_detected", "sample_prob"]);
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, elapsed, ddos_detected, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current} + range * 1000), ${current} + range * 1000, '/ok', 200,
+        CASE WHEN range = 0 THEN 4000000 ELSE 100000 END, range = 0, 1, '${marker}' FROM range(50)`);
+
+    const makeBaseline = (extra: Partial<Rollup>): RollupResult => ({
+      rollup: {
+        dims: new Map([["proto", new Map([["h2", { ...emptyAgg(), requests: 100 }]])]]),
+        series: new Map(),
+        seriesStepMs: 300_000,
+        fields: new Map([["ddos_detected", new Map([["false", 100]])]]),
+        truncated: new Set(),
+        present: new Set([
+          POSITIVE_STATUS_COVERAGE,
+          "ins_source/timestamp",
+          "ins_source/url",
+          "ins_source/status",
+          "ins_source/elapsed",
+          "ins_source/ddos_detected",
+          "ins_url/url",
+          "urls/url",
+          "all_fields/ddos_detected",
+        ]),
+        groups: new Map([
+          ["ins_url", new Map([["url", new Map([["/ok", { ...emptyAgg(), requests: 100 }]])]])],
+          ["urls", new Map([["url", new Map([["/ok", { ...emptyAgg(), requests: 100, elapsedCount: 100, elapsedSum: 10_000_000 }]])]])],
+        ]),
+        ...extra,
+      },
+      dataFromMs: endMs - 49 * 3_600_000,
+      dataThroughMs: endMs - 3_600_000,
+    });
+
+    const detectors = ["latency_regression", "error_spikes", "tail_latency", "ddos_detection_events"];
+
+    const sampledBaseline = await queryCloudInsights(
+      { ...body, detectors },
+      { ...options, baseline: makeBaseline({ weightsExact: true, minSampleProb: 0.25 }) },
+    );
+    expect(sampledBaseline.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    expect(sampledBaseline.insights.find((c) => c.id === "latency_regression")).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "sampling" },
+    });
+    expect(sampledBaseline.insights.find((c) => c.id === "error_spikes")).toMatchObject({
+      severity: "info", items: [], not_evaluated: { reason: "sampling" },
+    });
+    expect(sampledBaseline.insights.find((c) => c.id === "tail_latency")).toMatchObject({
+      severity: "critical", items: [{ label: "/ok" }],
+    });
+    expect(sampledBaseline.insights.find((c) => c.id === "ddos_detection_events")?.not_evaluated).toBeUndefined();
+
+    for (const uncertified of [
+      { weightsExact: false, minSampleProb: 0.25 },
+      { weightsExact: undefined, minSampleProb: 0.25 },
+      { weightsExact: true, minSampleProb: undefined },
+      { weightsExact: true, minSampleProb: Number.NaN },
+      { weightsExact: true, minSampleProb: 0 },
+    ]) {
+      const unknown = await queryCloudInsights(
+        { ...body, detectors },
+        { ...options, baseline: makeBaseline(uncertified) },
+      );
+      expect(unknown.sampling, JSON.stringify(uncertified)).toBeUndefined();
+      const errCard = unknown.insights.find((c) => c.id === "error_spikes");
+      const latCard = unknown.insights.find((c) => c.id === "latency_regression");
+      expect(errCard?.not_evaluated, JSON.stringify(uncertified)).toEqual({ reason: "sampling" });
+      expect(errCard?.summary, JSON.stringify(uncertified)).toContain("capture sampling is unknown");
+      expect(latCard?.not_evaluated, JSON.stringify(uncertified)).toEqual({ reason: "sampling" });
+      expect(latCard?.summary, JSON.stringify(uncertified)).toContain("capture sampling is unknown");
+      expect(unknown.insights.find((c) => c.id === "ddos_detection_events")?.not_evaluated, JSON.stringify(uncertified)).toBeUndefined();
+      expect(unknown.insights.find((c) => c.id === "tail_latency")?.not_evaluated, JSON.stringify(uncertified)).toBeUndefined();
+    }
+
+    const unsampledBaseline = makeBaseline({ weightsExact: true, minSampleProb: 1 });
+    unsampledBaseline.rollup.present!.add(UNSAMPLED_INSIGHT_COVERAGE);
+    for (const exact of [
+      unsampledBaseline,
+      makeBaseline({ weightsExact: true, minSampleProb: 1 }),
+    ]) {
+      const res = await queryCloudInsights({ ...body, detectors }, { ...options, baseline: exact });
+      expect(res.sampling).toBeUndefined();
+      expect(res.insights.find((c) => c.id === "error_spikes")?.not_evaluated).toBeUndefined();
+      expect(res.insights.find((c) => c.id === "latency_regression")?.not_evaluated).toBeUndefined();
+    }
+
+    await engine.reset();
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, elapsed, ddos_detected, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current} + range * 1000), ${current} + range * 1000, '/ok', 200,
+        CASE WHEN range = 0 THEN 4000000 ELSE 100000 END, range = 0, 0.5, '${marker}' FROM range(50)`);
+    const baselineLower = await queryCloudInsights(
+      { ...body, detectors: ["error_spikes"] },
+      { ...options, baseline: makeBaseline({ weightsExact: true, minSampleProb: 0.25 }) },
+    );
+    expect(baselineLower.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+
+    await engine.reset();
+    await engine.executeSql(`INSERT INTO requests (timestamp, ts_ms, url, status, elapsed, ddos_detected, sample_prob, _fla_source_fields_v1)
+      SELECT epoch_ms(${current} + range * 1000), ${current} + range * 1000, '/ok', 200,
+        CASE WHEN range = 0 THEN 4000000 ELSE 100000 END, range = 0, 0.2, '${marker}' FROM range(50)`);
+    const windowLower = await queryCloudInsights(
+      { ...body, detectors: ["error_spikes"] },
+      { ...options, baseline: makeBaseline({ weightsExact: true, minSampleProb: 0.5 }) },
+    );
+    expect(windowLower.sampling).toEqual({ weighted: true, min_sample_prob: 0.2 });
   });
 });
