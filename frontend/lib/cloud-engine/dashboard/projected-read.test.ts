@@ -22,13 +22,14 @@ import {
   prefersWholeForWideProjection,
   projectedReader,
   readPersistentRange,
+  readSharedCachedRange,
   readSharedParquetFooter,
   resetProjectedReadCache,
   wholeFileIdentity,
   writePersistentRange,
   type ProjectionSource,
 } from "./projected-read";
-import { DERIVED_BYTES_HEADER, STORE_META_CACHE } from "./file-store";
+import { bumpStoreMetaEpoch, DERIVED_BYTES_HEADER, STORE_META_CACHE } from "./file-store";
 import { browserSource, CACHE_NAME, getStoreStats } from "./sources";
 import type { ManifestFile } from "./manifest";
 
@@ -1135,5 +1136,222 @@ describe("persistent byte-range cache and unified projection identity", () => {
     const firstSet = new Set(fetchedRanges.map((r) => `${r.start}-${r.end}`));
     expect(reloadFetchedRanges.filter((r) => firstSet.has(`${r.start}-${r.end}`))).toEqual([]);
     expect(reloadFetchedRanges.length).toBeGreaterThan(0);
+  });
+});
+
+describe("readSharedCachedRange", () => {
+  it("coalesces exact and subset in-flight reads, isolates AbortSignal, honors active waiter canPersist, and enforces etag/epoch safety", async () => {
+    const fileBytes = new Uint8Array(96 * 1024);
+    for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = i % 251;
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=shared-range.parquet",
+      start: "2026-12-24T00:00:00.000Z",
+      end: "2026-12-24T01:00:00.000Z",
+      size: fileBytes.byteLength,
+      rows: 100,
+      etag: '"sr-v1"',
+    };
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const readDerivedFile = async (key: string, identity: string) => {
+      const hit = derived.get(JSON.stringify([key, identity]));
+      return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+    };
+    const writeDerivedFile = async (key: string, identity: string, bytes: ArrayBuffer, meta: string) => {
+      derived.set(JSON.stringify([key, identity]), { bytes: bytes.slice(0), meta });
+    };
+
+    let fetchCalls = 0;
+    let release!: () => void;
+    let sharedSignalSeen: AbortSignal | undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchRange = async (start: number, end: number, sig: AbortSignal) => {
+      fetchCalls += 1;
+      sharedSignalSeen = sig;
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => reject(sig.reason);
+        if (sig.aborted) {
+          onAbort();
+          return;
+        }
+        sig.addEventListener("abort", onAbort, { once: true });
+        void gate.then(() => {
+          sig.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+      return fileBytes.buffer.slice(start, end);
+    };
+
+    // Creator (A) requests [0, 48 KiB) with persistRange=false and aborts; subset waiter (B) asks for [4 KiB, 20 KiB) with persistRange=true.
+    const ctrlA = new AbortController();
+    const ctrlB = new AbortController();
+    const pA = readSharedCachedRange({
+      cacheScope: "sess:svc-sr",
+      file: entry,
+      start: 0,
+      end: 48 * 1024,
+      readDerivedFile,
+      writeDerivedFile,
+      fetchRange,
+      signal: ctrlA.signal,
+      canPersist: () => false,
+      persistRange: false,
+    });
+    const pB = readSharedCachedRange({
+      cacheScope: "sess:svc-sr",
+      file: entry,
+      start: 4 * 1024,
+      end: 20 * 1024,
+      readDerivedFile,
+      writeDerivedFile,
+      fetchRange,
+      signal: ctrlB.signal,
+      canPersist: () => true,
+      persistRange: true,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(fetchCalls).toBe(1);
+
+    ctrlA.abort(new Error("creator-aborted"));
+    await expect(pA).rejects.toThrow("creator-aborted");
+    expect(sharedSignalSeen?.aborted).toBe(false);
+
+    release();
+    const resB = await pB;
+    expect(fetchCalls).toBe(1);
+    expect(resB.networkBytes).toBe(0);
+    expect(new Uint8Array(resB.bytes)).toEqual(fileBytes.slice(4 * 1024, 20 * 1024));
+    expect(derived.has(JSON.stringify([entry.key, persistentRangeIdentity("sess:svc-sr", entry, 0, 48 * 1024)]))).toBe(true);
+
+    // Waiter B's active canPersist populated the shared LRU, so subsequent subset read hits memory with 0 fetches.
+    const cachedHit = await readSharedCachedRange({
+      cacheScope: "sess:svc-sr",
+      file: entry,
+      start: 8 * 1024,
+      end: 16 * 1024,
+      fetchRange,
+    });
+    expect(fetchCalls).toBe(1);
+    expect(cachedHit.networkBytes).toBe(0);
+    expect(new Uint8Array(cachedHit.bytes)).toEqual(fileBytes.slice(8 * 1024, 16 * 1024));
+
+    // Different ETag misses the LRU and fetches fresh bytes.
+    const updatedBytes = new Uint8Array(fileBytes.length).fill(7);
+    const v2 = await readSharedCachedRange({
+      cacheScope: "sess:svc-sr",
+      file: { ...entry, etag: '"sr-v2"' },
+      start: 8 * 1024,
+      end: 16 * 1024,
+      fetchRange: async (s, e) => {
+        fetchCalls += 1;
+        return updatedBytes.buffer.slice(s, e);
+      },
+    });
+    expect(fetchCalls).toBe(2);
+    expect(new Uint8Array(v2.bytes)).toEqual(updatedBytes.slice(8 * 1024, 16 * 1024));
+
+    // Bumping store meta epoch clears the in-memory range LRU.
+    bumpStoreMetaEpoch();
+    const afterEpoch = await readSharedCachedRange({
+      cacheScope: "sess:svc-sr",
+      file: entry,
+      start: 8 * 1024,
+      end: 16 * 1024,
+      fetchRange: async (s, e) => {
+        fetchCalls += 1;
+        return fileBytes.buffer.slice(s, e);
+      },
+    });
+    expect(fetchCalls).toBe(3);
+    expect(afterEpoch.networkBytes).toBe(8 * 1024);
+
+    // Aborting all waiters aborts the underlying fetch signal.
+    let allAborted = false;
+    const ctrl1 = new AbortController();
+    const ctrl2 = new AbortController();
+    const abortFetch = async (_s: number, _e: number, sig: AbortSignal) =>
+      new Promise<ArrayBuffer>((_resolve, reject) => {
+        sig.addEventListener("abort", () => {
+          allAborted = true;
+          reject(sig.reason);
+        }, { once: true });
+      });
+    const w1 = readSharedCachedRange({
+      cacheScope: "sess:svc-sr",
+      file: entry,
+      start: 48 * 1024,
+      end: 80 * 1024,
+      fetchRange: abortFetch,
+      signal: ctrl1.signal,
+    });
+    const w2 = readSharedCachedRange({
+      cacheScope: "sess:svc-sr",
+      file: entry,
+      start: 52 * 1024,
+      end: 76 * 1024,
+      fetchRange: abortFetch,
+      signal: ctrl2.signal,
+    });
+    ctrl1.abort(new Error("w1-abort"));
+    await expect(w1).rejects.toThrow("w1-abort");
+    expect(allAborted).toBe(false);
+    ctrl2.abort(new Error("w2-abort"));
+    await expect(w2).rejects.toThrow("w2-abort");
+    expect(allAborted).toBe(true);
+
+    // Files without etag never share cache or coalesce in-flight requests.
+    const noEtag: ManifestFile = { ...entry, etag: undefined };
+    let noEtagCalls = 0;
+    const noEtagFetch = async (s: number, e: number) => {
+      noEtagCalls += 1;
+      return fileBytes.buffer.slice(s, e);
+    };
+    await Promise.all([
+      readSharedCachedRange({ cacheScope: "sess:svc-sr", file: noEtag, start: 0, end: 4096, fetchRange: noEtagFetch }),
+      readSharedCachedRange({ cacheScope: "sess:svc-sr", file: noEtag, start: 0, end: 4096, fetchRange: noEtagFetch }),
+    ]);
+    expect(noEtagCalls).toBe(2);
+  });
+
+  it("coalesces concurrent missing gap fetches when savedBytes >= 32 KiB", async () => {
+    const fileBytes = new Uint8Array(96 * 1024);
+    for (let i = 0; i < fileBytes.length; i++) fileBytes[i] = (i * 7) % 253;
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=shared-stitch.parquet",
+      start: "2026-12-24T00:00:00.000Z",
+      end: "2026-12-24T01:00:00.000Z",
+      size: fileBytes.byteLength,
+      rows: 100,
+      etag: '"stitch-v1"',
+    };
+    await readSharedCachedRange({
+      cacheScope: "sess:svc-st",
+      file: entry,
+      start: 0,
+      end: 36 * 1024,
+      fetchRange: async (s, e) => fileBytes.buffer.slice(s, e),
+    });
+
+    let gapCalls = 0;
+    let releaseGap!: () => void;
+    const gapGate = new Promise<void>((resolve) => {
+      releaseGap = resolve;
+    });
+    const fetchGap = async (s: number, e: number) => {
+      gapCalls += 1;
+      await gapGate;
+      return fileBytes.buffer.slice(s, e);
+    };
+    const [r1, r2] = await Promise.all([
+      readSharedCachedRange({ cacheScope: "sess:svc-st", file: entry, start: 0, end: 80 * 1024, fetchRange: fetchGap }),
+      readSharedCachedRange({ cacheScope: "sess:svc-st", file: entry, start: 0, end: 80 * 1024, fetchRange: fetchGap }),
+      new Promise<void>((resolve) => setTimeout(() => { releaseGap(); resolve(); }, 10)),
+    ]);
+    expect(gapCalls).toBe(1);
+    expect(new Uint8Array(r1.bytes)).toEqual(fileBytes.slice(0, 80 * 1024));
+    expect(new Uint8Array(r2.bytes)).toEqual(fileBytes.slice(0, 80 * 1024));
+    expect(r1.networkBytes + r2.networkBytes).toBe(44 * 1024);
   });
 });
