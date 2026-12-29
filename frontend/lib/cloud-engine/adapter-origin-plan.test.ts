@@ -1057,10 +1057,10 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
   });
 
   it("enriches /api/cmcd/aggregates rollup hit with cmcd_available and skips manifest prefetch", async () => {
-    vi.mocked(cmcdFromRollup).mockResolvedValueOnce({ served: "cmcd-rollup" } as never);
+    vi.mocked(cmcdFromRollup).mockResolvedValueOnce({ served: "cmcd-rollup", available: false } as never);
     const res = await post("/api/cmcd/aggregates", { ...RANGE, sections: ["summary"] }, "svc-1");
     expect(res?.status).toBe(200);
-    expect(await res!.json()).toEqual({ served: "cmcd-rollup" });
+    expect(await res!.json()).toEqual({ served: "cmcd-rollup", available: true });
     expect(fetchPaths).toEqual(["/api/services"]);
     expect(fetchPaths).not.toContain("/api/files");
     expect(cmcdFromRollup).toHaveBeenCalledTimes(1);
@@ -1068,7 +1068,6 @@ describe("SECTION_ROLLUPS /origin proving slice and non-origin plan snapshot", (
       ...RANGE,
       service_id: "svc-1",
       sections: ["summary"],
-      available: true,
     });
     expect(ensureCloudRange).not.toHaveBeenCalled();
     expect(handleCmcdRequest).not.toHaveBeenCalled();

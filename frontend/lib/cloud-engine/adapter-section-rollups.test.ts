@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { handleCloudAnalyticalRequest } from "./adapter";
+import { handleCloudAnalyticalRequest, resetCloudMetadataCache } from "./adapter";
 import { assetsFromRollup } from "./assets-rollup";
 import { getDuckDBEngine } from "./dashboard/duckdb";
 import { ensureCloudRange } from "./range-loader";
@@ -297,5 +297,240 @@ describe("Cloud /assets and /fastly-value summary sections", () => {
     } finally {
       for (const worker of createdWorkers) worker.onerror?.(new Error("teardown"));
     }
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function waitWithin<T>(promise: Promise<T>, label: string, ms = 250): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+describe("Cloud /streaming cold startup parallelism", () => {
+  beforeEach(() => {
+    resetCloudMetadataCache();
+  });
+
+  afterEach(() => {
+    resetCloudMetadataCache();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("starts cmcd_summary listing before /api/services resolves and still gates available from service flags", async () => {
+    const servicesGate = deferred<Response>();
+    const filesStarted = deferred<string>();
+    const requestedUrls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input instanceof Request ? input.url : input);
+        requestedUrls.push(url);
+        if (url.includes("/api/services")) {
+          return servicesGate.promise;
+        }
+        if (url.includes("/api/files")) {
+          if (url.includes("dataset=cmcd_summary")) {
+            filesStarted.resolve(url);
+          }
+          return Response.json({ files: [], next_cursor: null, complete: true });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const pending = post(
+      "/api/cmcd/aggregates",
+      {
+        range_token: "1h",
+        anchor: "2026-11-06T00:00:00Z",
+        sections: ["summary"],
+      },
+      "svc-1",
+    );
+    pending.catch(() => {});
+
+    try {
+      const cmcdFilesUrl = await waitWithin(filesStarted.promise, "cmcd_summary listing");
+      expect(cmcdFilesUrl).toContain("dataset=cmcd_summary");
+      expect(cmcdFilesUrl).toContain("view=summary");
+
+      servicesGate.resolve(
+        Response.json({ services: [{ service_id: "svc-1", cmcd: { enabled: false } }] }),
+      );
+      const res = await pending;
+      expect(res?.status).toBe(200);
+      expect(await res!.json()).toMatchObject({ available: false, has_data: false });
+    } finally {
+      servicesGate.resolve(Response.json({ services: [] }));
+      await pending.catch(() => {});
+    }
+  });
+
+  it("overlaps /api/services with /api/log-extents and starts cmcd_summary before /api/services settles", async () => {
+    const extentsGate = deferred<Response>();
+    const servicesGate = deferred<Response>();
+    const servicesStarted = deferred<void>();
+    const filesStarted = deferred<void>();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input instanceof Request ? input.url : input);
+        if (url.includes("/api/log-extents")) {
+          return extentsGate.promise;
+        }
+        if (url.includes("/api/services")) {
+          servicesStarted.resolve();
+          return servicesGate.promise;
+        }
+        if (url.includes("/api/files")) {
+          if (url.includes("dataset=cmcd_summary")) {
+            filesStarted.resolve();
+          }
+          return Response.json({ files: [], next_cursor: null, complete: true });
+        }
+        return Response.json({});
+      }),
+    );
+
+    const pending = post("/api/cmcd/aggregates", { sections: ["summary"] }, "svc-1");
+    pending.catch(() => {});
+
+    try {
+      await waitWithin(servicesStarted.promise, "/api/services during /api/log-extents");
+      extentsGate.resolve(Response.json({ latest_log_at: "2026-11-06T00:00:00Z" }));
+
+      await waitWithin(filesStarted.promise, "cmcd_summary listing before /api/services resolves");
+      servicesGate.resolve(
+        Response.json({ services: [{ service_id: "svc-1", cmcd: { enabled: true } }] }),
+      );
+      const res = await pending;
+      expect(res?.status).toBe(200);
+      expect(await res!.json()).toMatchObject({ available: true, has_data: false });
+    } finally {
+      extentsGate.resolve(Response.json({ latest_log_at: "2026-11-06T00:00:00Z" }));
+      servicesGate.resolve(Response.json({ services: [] }));
+      await pending.catch(() => {});
+    }
+  });
+
+  it("reuses /api/services seeded by /api/bootstrap without issuing a redundant network request", async () => {
+    const requestedPaths: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = new URL(String(input instanceof Request ? input.url : input), "http://localhost");
+        requestedPaths.push(url.pathname + url.search);
+        if (url.pathname === "/api/bootstrap") {
+          return Response.json({
+            runtime_mode: "cloud",
+            user: { id: "u1", display_name: "User", role: "admin" },
+            services: [{ service_id: "svc-1", name: "Svc 1", cmcd: { enabled: false } }],
+            active_service_id: "svc-1",
+            active_log_field_ids: ["status"],
+            log_fields_catalog: { groups: [], fields: [] },
+            views: [],
+            build_sha: "abc123",
+            ngwaf_configured: false,
+            fastly_bots_available: false,
+            settings: { needs_login: false, is_remote_analyst: false, mask_ips: false, initializing: false },
+            debug_state: {},
+          });
+        }
+        if (url.pathname === "/api/files") {
+          return Response.json({ files: [], next_cursor: null, complete: true });
+        }
+        if (url.pathname === "/api/services") {
+          throw new Error("unexpected network fetch to /api/services");
+        }
+        return Response.json({});
+      }),
+    );
+
+    const boot = await handleCloudAnalyticalRequest(new Request("http://localhost/api/bootstrap"));
+    expect(boot?.ok).toBe(true);
+    const res = await post(
+      "/api/cmcd/aggregates",
+      {
+        range_token: "1h",
+        anchor: "2026-11-06T00:00:00Z",
+        sections: ["summary"],
+      },
+      "svc-1",
+    );
+    expect(res?.status).toBe(200);
+    expect(await res!.json()).toMatchObject({ available: false, has_data: false });
+    expect(requestedPaths.filter((path) => path.startsWith("/api/services"))).toEqual([]);
+  });
+
+  it("aborts cleanly when signal cancels while /api/services and cmcd_summary listing are both in flight", async () => {
+    const controller = new AbortController();
+    const servicesStarted = deferred<void>();
+    const filesStarted = deferred<void>();
+    const abortReject = (_url: string, signal?: AbortSignal | null) =>
+      new Promise<Response>((_resolve, reject) => {
+        const fail = () => reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        if (signal?.aborted) {
+          fail();
+          return;
+        }
+        signal?.addEventListener("abort", fail, { once: true });
+      });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input instanceof Request ? input.url : input);
+        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+        if (url.includes("/api/services")) {
+          servicesStarted.resolve();
+          return abortReject(url, signal);
+        }
+        if (url.includes("/api/files")) {
+          if (url.includes("dataset=cmcd_summary")) filesStarted.resolve();
+          return abortReject(url, signal);
+        }
+        return Response.json({});
+      }),
+    );
+
+    const pending = handleCloudAnalyticalRequest(
+      new Request("http://localhost/api/cmcd/aggregates", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-service-id": "svc-1" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          range_token: "1h",
+          anchor: "2026-11-06T00:00:00Z",
+          sections: ["summary"],
+        }),
+      }),
+    );
+
+    await waitWithin(Promise.all([servicesStarted.promise, filesStarted.promise]), "concurrent fetches");
+    controller.abort(new DOMException("cancelled", "AbortError"));
+    await expect(pending).rejects.toThrow("cancelled");
   });
 });
