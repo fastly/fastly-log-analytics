@@ -6,6 +6,7 @@ import json
 import re
 import time
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -149,7 +150,9 @@ def _norm_cov(rows: list[dict[str, Any]]) -> list[tuple[str, int, int, int]]:
     return sorted((str(r["shape"]), int(r["hour"]), int(r["covered_rows"]), int(r["batch_checksum"])) for r in rows)
 
 
-def test_scoped_effective_rollup_prewhere_tuple_in_and_post_final_join() -> None:
+def test_scoped_effective_rollup_prewhere_tuple_in_and_post_final_join(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     sql = rollup.scoped_effective_rollup_from_sql(
         "url_cache", "start", "end", columns=("url", "cf_cache", "request_count")
     )
@@ -160,7 +163,8 @@ def test_scoped_effective_rollup_prewhere_tuple_in_and_post_final_join() -> None
     assert "INNER JOIN latest_markers AS m" in after_prewhere
     assert "r.repair_generation = m.repair_generation" in after_prewhere
 
-    session = chs.Session()
+    session = chs.Session(str(tmp_path / "r25_eff"))
+    request.addfinalizer(session.close)
     session.query("CREATE DATABASE r25_eff")
     session.query("USE r25_eff")
     _create_tables(session)
@@ -248,7 +252,9 @@ def test_scoped_effective_rollup_prewhere_tuple_in_and_post_final_join() -> None
         assert "repair_generation" in plan, (analyzer, plan)
 
 
-def test_coverage_sql_for_spans_settled_hours_validation_and_chdb_parity() -> None:
+def test_coverage_sql_for_spans_settled_hours_validation_and_chdb_parity(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     h0 = datetime(2026, 12, 20, 9, 0, tzinfo=UTC)
     h1 = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
     h2 = datetime(2026, 12, 20, 11, 0, tzinfo=UTC)
@@ -289,7 +295,8 @@ def test_coverage_sql_for_spans_settled_hours_validation_and_chdb_parity() -> No
     assert rollup.ROLLUP_REPAIR_MARKER_TABLE not in all_settled_sql
     assert rollup.SETTLED_ROLLUP_MARKER_TABLE in all_settled_sql
 
-    session = chs.Session()
+    session = chs.Session(str(tmp_path / "r25_cov"))
+    request.addfinalizer(session.close)
     session.query("CREATE DATABASE r25_cov")
     session.query("USE r25_cov")
     _create_tables(session)
@@ -418,7 +425,9 @@ def _wait_mutations(session: Any, db: str, timeout_s: float = 10.0) -> None:
     raise AssertionError(f"timed out waiting for ClickHouse mutations in {db}")
 
 
-def test_cleanup_stale_repair_generations_safety_and_idempotency() -> None:
+def test_cleanup_stale_repair_generations_safety_and_idempotency(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
     now = datetime(2026, 12, 20, 15, 0, tzinfo=UTC)
     now_ms = int(now.timestamp() * 1000)
     old_ms = now_ms - 15 * 60 * 1000
@@ -435,7 +444,8 @@ def test_cleanup_stale_repair_generations_safety_and_idempotency() -> None:
     with pytest.raises(ValueError, match="grace_ms"):
         rollup_backfill.cleanup_stale_repair_generations(dummy, _SVC, grace_ms=-1, now=now)
 
-    session = chs.Session()
+    session = chs.Session(str(tmp_path / "r25_cleanup"))
+    request.addfinalizer(session.close)
     session.query("CREATE DATABASE r25_cleanup")
     session.query("USE r25_cleanup")
     _create_tables(session)

@@ -163,8 +163,11 @@ def test_repair_table_schema_codecs_match_base_table() -> None:
     assert "url String CODEC(ZSTD(1))," in body
 
 
-def test_coverage_sql_for_spans_prewhere_tuple_in_and_unmarked_gen_chdb_parity() -> None:
-    session = chs.Session()
+def test_coverage_sql_for_spans_prewhere_tuple_in_and_unmarked_gen_chdb_parity(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    session = chs.Session(str(tmp_path / "r24_cov"))
+    request.addfinalizer(session.close)
     session.query("CREATE DATABASE r24_cov")
     session.query("USE r24_cov")
     _create_rollup_tables(session)
@@ -219,8 +222,11 @@ def test_coverage_sql_for_spans_prewhere_tuple_in_and_unmarked_gen_chdb_parity()
         assert "Prewhere filter column:" in plan and "tuple(bucket_start, batch_id) IN" in plan, plan
 
 
-def test_new_probe_urls_and_error_spikes_mixed_two_phase_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-    session = chs.Session()
+def test_new_probe_urls_and_error_spikes_mixed_two_phase_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    session = chs.Session(str(tmp_path / "r24_mixed"))
+    request.addfinalizer(session.close)
     session.query("CREATE DATABASE r24_mixed")
     session.query("USE r24_mixed")
     _create_rollup_tables(session)
@@ -401,8 +407,11 @@ def test_new_probe_urls_and_error_spikes_mixed_two_phase_chdb_parity(monkeypatch
 
 
 @pytest.mark.parametrize("table", ["request_facts", REQUEST_FACTS_V2_TABLE])
-def test_orphaned_deep_crawl_two_phase_prewhere_and_chdb_parity(monkeypatch: pytest.MonkeyPatch, table: str) -> None:
-    session = chs.Session()
+def test_orphaned_deep_crawl_two_phase_prewhere_and_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, request: pytest.FixtureRequest, table: str
+) -> None:
+    session = chs.Session(str(tmp_path / f"r24_od_{table}"))
+    request.addfinalizer(session.close)
     db = f"r24_od_{table}"
     session.query(f"CREATE DATABASE {db}")
     session.query(f"USE {db}")

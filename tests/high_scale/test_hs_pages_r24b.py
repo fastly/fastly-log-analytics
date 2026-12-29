@@ -72,7 +72,7 @@ def test_pinned_clean_pairs_predicate_coalesces_contiguous_hours() -> None:
 
 @pytest.mark.no_postgres
 @pytest.mark.parametrize("analyzer", [0, 1])
-def test_pinned_clean_pairs_predicate_matches_arrayjoin_chdb(analyzer: int) -> None:
+def test_pinned_clean_pairs_predicate_matches_arrayjoin_chdb(tmp_path: Path, analyzer: int) -> None:
     pytest.importorskip("chdb")
     from chdb.session import Session
 
@@ -93,7 +93,7 @@ def test_pinned_clean_pairs_predicate_matches_arrayjoin_chdb(analyzer: int) -> N
     pred = aq._pinned_clean_pairs_predicate_sql(clean_pairs)
     assert pred is not None
     ref_sql = aq._pinned_clean_pairs_sql(clean_pairs)
-    with Session() as db:
+    with Session(str(tmp_path / f"aq-r24b-{analyzer}")) as db:
         db.query(f"SET enable_analyzer={analyzer}; SET session_timezone='UTC'")
         db.query(
             "CREATE TABLE request_aggregates_1h_v2 ("
