@@ -22,11 +22,19 @@ import type { Session, SessionsResponse } from '@/types/api'
 
 type SessionsResponseWithScope = SessionsResponse & { total_scope?: 'full' | 'loaded_slice' }
 
+export interface SessionsExpectedColumns {
+  hasRtt: boolean
+  hasJa4: boolean
+  hasEdge: boolean
+  hasEdgeSid: boolean
+}
+
 export interface SessionsTableProps {
   data: SessionsResponseWithScope | undefined
   activeServiceId: string | null
   isLoadingInitial: boolean
   isFetching: boolean
+  expectedColumns?: SessionsExpectedColumns
   error?: string | null
   onRetry?: () => void
   labelBySid: Map<string, LabelValue>
@@ -36,9 +44,13 @@ export interface SessionsTableProps {
 }
 
 export function SessionsTable({
-  data, activeServiceId, isLoadingInitial, isFetching, error = null, onRetry, labelBySid, idBySid, onFlagged, onRowClick,
+  data, activeServiceId, isLoadingInitial, isFetching, expectedColumns, error = null, onRetry, labelBySid, idBySid, onFlagged, onRowClick,
 }: SessionsTableProps) {
   const { full, relative, abbr } = useDateFormat()
+  const showRtt = data ? Boolean(data.has_rtt) : Boolean(expectedColumns?.hasRtt)
+  const showJa4 = data ? Boolean(data.has_ja4) : Boolean(expectedColumns?.hasJa4)
+  const showEdge = data ? Boolean(data.has_edge) : Boolean(expectedColumns?.hasEdge)
+  const showEdgeSid = data ? Boolean(data.has_edge_sid) : Boolean(expectedColumns?.hasEdgeSid)
 
   const columns: ColumnDef<Session>[] = React.useMemo(() => {
     const cols: ColumnDef<Session>[] = [
@@ -94,7 +106,7 @@ export function SessionsTable({
       },
     ]
 
-    if (data?.has_rtt) {
+    if (showRtt) {
       cols.push({
         accessorKey: 'median_rtt_ms', header: 'Med. RTT',
         cell: ({ row }) => {
@@ -103,7 +115,7 @@ export function SessionsTable({
         },
       })
     }
-    if (data?.has_ja4) {
+    if (showJa4) {
       cols.push({
         accessorKey: 'ja4', header: 'JA4',
         cell: ({ row }) => {
@@ -112,7 +124,7 @@ export function SessionsTable({
         },
       })
     }
-    if (data?.has_edge) {
+    if (showEdge) {
       cols.push({
         id: 'edge', header: 'Edge / Shield',
         cell: ({ row }) => {
@@ -132,7 +144,7 @@ export function SessionsTable({
       },
     })
 
-    if (data?.has_edge_sid) {
+    if (showEdgeSid) {
       cols.push({
         id: '__flag', header: 'Flag',
         cell: ({ row }) => {
@@ -163,7 +175,7 @@ export function SessionsTable({
     })
 
     return cols
-  }, [data, relative, full, abbr, labelBySid, idBySid, activeServiceId, onFlagged, onRowClick])
+  }, [data, showRtt, showJa4, showEdge, showEdgeSid, relative, full, abbr, labelBySid, idBySid, activeServiceId, onFlagged, onRowClick])
 
   const totalScope = data?.total_scope
 

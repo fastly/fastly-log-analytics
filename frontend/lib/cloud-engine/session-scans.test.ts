@@ -431,13 +431,90 @@ describe("Cloud session scans against actual Parquet", () => {
       expect(loads.map((load) => load.fromMs - dayEndMs)).toEqual([-45 * min, Date.parse(expected.at(-1)!.session_start) - dayEndMs]);
       expect(loads[0].columns).not.toEqual(expect.arrayContaining(["ua"]));
       expect(loads[0].columns).not.toEqual(expect.arrayContaining(["url"]));
-      expect(loads[1].columns).toEqual(expect.arrayContaining(["ua", "url"]));
+      expect(loads[0].columns).not.toEqual(expect.arrayContaining(["tcp_rtt"]));
+      expect(loads[1].columns).toEqual(expect.arrayContaining(["ua", "url", "tcp_rtt"]));
       expect(loads[1].fromMs).toBeGreaterThanOrEqual(dayEndMs - 15 * min);
       expect(loads[1].release).toHaveBeenCalledTimes(1);
       const loadedRows = loads.reduce((sum, load) => sum + load.rows, 0);
       const loadedBytes = loads.reduce((sum, load) => sum + load.bytes, 0);
       expect(loadedRows).toBeLessThan(rows.length / 20);
       expect(loadedBytes).toBeLessThan(wholeDayBytes() / 20);
+    });
+
+    it("keeps tcp_rtt in Pass 1 when sorting by median_rtt_ms or filtering on tcp_rtt", () => {
+      expect(sessionsListColumns({}, "session_start")).not.toContain("tcp_rtt");
+      expect(sessionsListColumns({}, "median_rtt_ms")).toContain("tcp_rtt");
+      expect(sessionsListColumns({ tcp_rtt: { mode: "include", values: ["10000"] } }, "session_start")).toContain("tcp_rtt");
+      expect(sessionsListColumns({}, "session_start", { tcp_rtt: { mode: "include", values: ["10000"] } })).toContain("tcp_rtt");
+    });
+
+    it("runs one chunk query when url hashes are collected and defers exact RTT median to Pass 2 when loadRange is set", async () => {
+      const rows: Row[] = [
+        { ...steadyRow(from + 60_000, 1, 0), ip: "192.0.2.50", ja4: "j1", url: "/a", tcp_rtt: 10_000 },
+        { ...steadyRow(from + 120_000, 1, 1), ip: "192.0.2.50", ja4: "j1", url: "/b", tcp_rtt: 20_000 },
+        { ...steadyRow(from + 180_000, 1, 2), ip: "192.0.2.50", ja4: "j1", url: "/a", tcp_rtt: 30_000 },
+        { ...steadyRow(from + 240_000, 1, 3), ip: "192.0.2.50", ja4: "j1", url: "/c", tcp_rtt: 90_000 },
+      ];
+      await engine.syncWindow([{ key: "session-chunk-single-sql", bytes: writeRows(rows) }]);
+
+      const makeRead = (sink: string[]): DuckDBReadContext => ({
+        assertCurrent: () => {},
+        release: () => {},
+        getPresentColumns: (keys) => engine.getPresentColumns(keys),
+        getCustomColumnTypes: () => engine.getCustomColumnTypes(),
+        getFileMeta: (key) => engine.getFileMeta(key),
+        querySql: (sql, params, signal) => engine.executeSql(sql, params, signal),
+        forEachRow: async () => {},
+        executeSql: async <T = Record<string, unknown>>(sql: string, params?: readonly unknown[], signal?: AbortSignal) => {
+          sink.push(sql);
+          return engine.executeSql<T>(sql, params, signal);
+        },
+      });
+      const chunkSqls: string[] = [];
+      const noLoadRangeRes = await handleSessionsListChunked(
+        { start_time: start, end_time: end, sort_by: "unique_urls", sort_dir: "desc", limit: 10 },
+        { serviceId: "fixture-service" },
+        async (onChunk) => {
+          await onChunk(makeRead(chunkSqls));
+        },
+      );
+      expect(chunkSqls).toHaveLength(1);
+      if (!("sessions" in noLoadRangeRes.body)) throw new Error("Chunked url scan failed");
+      expect(noLoadRangeRes.body.sessions[0]).toMatchObject({ ip: "192.0.2.50", unique_urls: 3, median_rtt_ms: 25 });
+
+      const deferredSqls: string[] = [];
+      const enrichCols: (readonly string[] | null)[] = [];
+      const deferredRes = await handleSessionsListChunked(
+        { start_time: start, end_time: end, sort_by: "session_start", sort_dir: "desc", limit: 10 },
+        {
+          serviceId: "fixture-service",
+          loadRange: async (_fromMs, _toMs, cols) => {
+            enrichCols.push(cols);
+            return { runSql: (sql) => engine.executeSql(sql) };
+          },
+        },
+        async (onChunk) => {
+          await onChunk(makeRead(deferredSqls));
+        },
+      );
+      expect(deferredSqls).toHaveLength(1);
+      expect(deferredSqls[0]).not.toContain("QUANTILE_CONT");
+      expect(enrichCols[0]).toEqual(expect.arrayContaining(["ua", "url", "tcp_rtt"]));
+      if (!("sessions" in deferredRes.body)) throw new Error("Chunked deferred scan failed");
+      expect(deferredRes.body.sessions[0]).toMatchObject({ ip: "192.0.2.50", unique_urls: 3, median_rtt_ms: 25 });
+    });
+
+    it("keeps tcp_rtt in Pass 1 and omits it from Pass 2 when sorting by median_rtt_ms", async () => {
+      const rows = steadyDay(2);
+      const { loads, list } = windowFiles(rows, 3_600_000);
+      const sessions = await list({ sort_by: "median_rtt_ms", sort_dir: "desc", limit: 20 });
+      const reference = referenceSessions(rows);
+      const order = (a: typeof reference[number], b: typeof reference[number]) =>
+        (b.median_rtt_ms ?? -Infinity) - (a.median_rtt_ms ?? -Infinity) ||
+        cmp(a.ip, b.ip) || cmp(String(a.ja4), String(b.ja4)) || cmp(a.session_start, b.session_start);
+      expect(exactRtt(sessions)).toEqual(exactRtt([...reference].sort(order).slice(0, 20)));
+      expect(loads[0].columns).toContain("tcp_rtt");
+      for (const load of loads.slice(1)) expect(load.columns).not.toContain("tcp_rtt");
     });
 
     it("widens to older files only until the page fills", async () => {

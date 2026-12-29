@@ -19,6 +19,7 @@ import { analyticsFiltersToSql, extractFilterFieldNames, filtersPayloadToPredica
 import { GENERATED_VIRTUAL_CSV_COLUMNS } from "../generated/catalogMeta.generated";
 import { TDigest } from "./dashboard/tdigest";
 import {
+  buildSessionsEnrichRttCountsSql,
   buildSessionsEnrichSql,
   buildSessionsEnrichUrlHashesSql,
   SESSIONS_ENRICH_COLUMNS,
@@ -463,10 +464,15 @@ export function sessionsScanColumns(filters: unknown, customFilters?: unknown): 
   return [...new Set([...SESSIONS_SCAN_COLUMNS, ...filterCols])];
 }
 
-/** The columns the ranking pass reads: `ua` only for the page, `url` too unless it ranks. */
+/** The columns the ranking pass reads: `ua` only for the page; `url`/`tcp_rtt` only if ranking or filtering on them. */
 export function sessionsListColumns(filters: unknown, sortBy?: unknown, customFilters?: unknown): string[] | null {
-  return sessionsScanColumns(filters, customFilters)?.filter((column) =>
-    column !== "ua" && (column !== "url" || sortBy === "unique_urls")) ?? null;
+  const filterCols = extractFilterFieldNames(filters, customFilters);
+  if (filterCols === null) return null;
+  const filterSet = new Set(filterCols);
+  return [...new Set([...SESSIONS_SCAN_COLUMNS, ...filterCols])].filter((column) =>
+    column !== "ua" &&
+    (column !== "url" || sortBy === "unique_urls") &&
+    (column !== "tcp_rtt" || sortBy === "median_rtt_ms" || filterSet.has("tcp_rtt")));
 }
 
 function sessionsFilterSql(
@@ -706,9 +712,28 @@ export function isDuckDbOomError(error: unknown): boolean {
   return error instanceof Error && /Out of Memory Error|could not allocate block/i.test(error.message);
 }
 
+function exactMedianFromCounts(counts: Map<number, number>): number | null {
+  let total = 0;
+  for (const c of counts.values()) total += c;
+  if (total === 0) return null;
+  const entries = [...counts.entries()].sort((a, b) => a[0] - b[0]);
+  const loIdx = Math.floor((total - 1) / 2);
+  const hiIdx = Math.ceil((total - 1) / 2);
+  let seen = 0;
+  let lo: number | null = null;
+  let hi: number | null = null;
+  for (const [val, c] of entries) {
+    seen += c;
+    if (lo === null && seen > loIdx) lo = val;
+    if (hi === null && seen > hiIdx) { hi = val; break; }
+  }
+  return ((lo! + hi!) / 2) / 1000.0;
+}
+
 /**
- * Pass 2: each page session's smallest UA and distinct URL count (unless that ranked it), read from
- * only the files its span overlaps, one merged span at a time.
+ * Pass 2: each page session's smallest UA, distinct URL count (unless that ranked it), and exact
+ * median RTT (unless that ranked it), read from only the files its span overlaps, one merged span
+ * at a time.
  */
 async function enrichSessionsPage(
   rows: Record<string, unknown>[],
@@ -719,7 +744,8 @@ async function enrichSessionsPage(
 ): Promise<Record<string, unknown>[]> {
   const ua = cols.has("ua");
   const urls = cols.has("url") && body.sort_by !== "unique_urls";
-  if (!rows.length || !ua && !urls) return rows;
+  const rtt = cols.has("tcp_rtt") && body.sort_by !== "median_rtt_ms";
+  if (!rows.length || (!ua && !urls && !rtt)) return rows;
   const msOf = (value: unknown) =>
     typeof value === "number" ? value : value instanceof Date ? value.getTime() : Date.parse(String(value));
   const keys: SessionsPageKey[] = rows.map((row) => ({
@@ -729,7 +755,8 @@ async function enrichSessionsPage(
     endMs: msOf(row.session_end),
   }));
   const wanted = SESSIONS_ENRICH_COLUMNS.filter((column) =>
-    !(SESSIONS_PAGE_ONLY_COLUMNS as readonly string[]).includes(column) || (column === "ua" ? ua : urls));
+    !(SESSIONS_PAGE_ONLY_COLUMNS as readonly string[]).includes(column) ||
+    (column === "ua" ? ua : column === "url" ? urls : rtt));
   const filterCols = extractFilterFieldNames(body.filters, body.custom_filters);
   const columns = filterCols === null ? null : [...new Set([...wanted, ...filterCols])];
   const stats = new Map<number, Record<string, unknown>>();
@@ -746,6 +773,7 @@ async function enrichSessionsPage(
           filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes, body.custom_filters),
           ua,
           urls,
+          rtt,
         }));
         for (const row of found) stats.set(inSpan[Number(row.i)], row);
       } finally {
@@ -753,14 +781,15 @@ async function enrichSessionsPage(
       }
     } catch (error) {
       if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !ctx.streamRange) throw error;
-      const merged = new Map<number, { ua: string | null; urls: Set<number> }>();
-      for (const idx of inSpan) merged.set(idx, { ua: null, urls: new Set() });
+      const merged = new Map<number, { ua: string | null; urls: Set<number>; rttCounts: Map<number, number> }>();
+      for (const idx of inSpan) merged.set(idx, { ua: null, urls: new Set(), rttCounts: new Map() });
       await ctx.streamRange(span.startMs, span.endMs + 1, columns, async (read) => {
         try {
           const chunkCols = (await read.presentColumns?.()) ?? cols;
           const chunkUa = ua && chunkCols.has("ua");
           const chunkUrls = urls && chunkCols.has("url");
-          if (!chunkUa && !chunkUrls) return;
+          const chunkRtt = rtt && chunkCols.has("tcp_rtt");
+          if (!chunkUa && !chunkUrls && !chunkRtt) return;
           const spanKeys = inSpan.map((i) => keys[i]);
           const common = {
             tableName: ctx.tableName ?? "requests",
@@ -790,6 +819,16 @@ async function enrichSessionsPage(
               if (entry && row.h != null) entry.urls.add(Number(row.h));
             }
           }
+          if (chunkRtt) {
+            const foundRtt = await read.runSql(buildSessionsEnrichRttCountsSql(common));
+            for (const row of foundRtt) {
+              const entry = merged.get(inSpan[Number(row.i)]);
+              if (entry && row.rtt != null && row.c != null) {
+                const val = Number(row.rtt);
+                entry.rttCounts.set(val, (entry.rttCounts.get(val) ?? 0) + Number(row.c));
+              }
+            }
+          }
         } finally {
           read.release?.();
         }
@@ -798,6 +837,7 @@ async function enrichSessionsPage(
         stats.set(idx, {
           ...ua ? { ua: entry.ua } : {},
           ...urls ? { unique_urls: entry.urls.size } : {},
+          ...rtt ? { median_rtt_ms: exactMedianFromCounts(entry.rttCounts) } : {},
         });
       }
     }
@@ -811,6 +851,11 @@ async function enrichSessionsPage(
             Number(stats.get(i)?.unique_urls ?? 0),
             row.req_count != null ? Number(row.req_count) : Number.POSITIVE_INFINITY,
           ),
+        }
+      : {},
+    ...rtt
+      ? {
+          median_rtt_ms: stats.get(i)?.median_rtt_ms ?? null,
         }
       : {},
   }));
@@ -896,9 +941,12 @@ export async function handleSessionsList(
     tableName: ctx.tableName ?? "requests",
     startTime: body.start_time,
     endTime: body.end_time,
-    // With a loader, `ua` and `url` (wide strings) are read only for the page's own sessions.
+    // With a loader, `ua`, `url`, and `tcp_rtt` are read only for the page unless ranking requires them.
     availableColumns: loadRange
-      ? new Set([...cols].filter((column) => column !== "ua" && (column !== "url" || body.sort_by === "unique_urls")))
+      ? new Set([...cols].filter((column) =>
+          column !== "ua" &&
+          (column !== "url" || body.sort_by === "unique_urls") &&
+          (column !== "tcp_rtt" || body.sort_by === "median_rtt_ms")))
       : cols,
     minReqsFlag,
     min4xxPctFlag,
@@ -1112,6 +1160,7 @@ export async function handleSessionsListChunked(
 
   const byKey = new Map<string, PartialSess[]>();
   const wantUrls = body.sort_by === "unique_urls" || !ctx.loadRange;
+  const wantRtt = body.sort_by === "median_rtt_ms" || !ctx.loadRange;
   const observedCols = new Set<string>(ctx.availableColumns ?? []);
 
   await streamChunks(async (read) => {
@@ -1128,7 +1177,7 @@ export async function handleSessionsListChunked(
     const hasStatus = chunkCols.has("status");
     const statusKnown = hasStatus ? `(${statusCoverageSql(chunkCols)} AND "status" > 0)` : "FALSE";
     const hasBytes = chunkCols.has("resp_bytes");
-    const hasRtt = chunkCols.has("tcp_rtt");
+    const hasRtt = chunkCols.has("tcp_rtt") && wantRtt;
     const hasUa = chunkCols.has("ua") && !ctx.loadRange;
     const hasUrl = chunkCols.has("url") && wantUrls;
     const filterSql = sessionsFilterSql(body.filters, read.getCustomColumnTypes?.() ?? ctx.customColumnTypes, body.custom_filters);
@@ -1168,9 +1217,9 @@ export async function handleSessionsListChunked(
           ) AS sid
         FROM (SELECT k, minute, first_t - LAG(last_t) OVER (PARTITION BY k ORDER BY minute) AS gap FROM minutes)
       )`;
-    const rows = await read.executeSql<Record<string, unknown>>(`
+    const combinedRows = await read.executeSql<Record<string, unknown>>(`
       ${ctesSql}
-      SELECT c."ip", c."ja4", m.sid,
+      SELECT ${hasUrl ? "0 AS _row_kind, " : ""}c."ip", c."ja4", m.sid,
         MIN(b.t)::BIGINT AS start_t, MAX(b.t)::BIGINT AS end_t, COUNT(*)::BIGINT AS req_count,
         ${hasCmcd ? `COUNT(*) FILTER (WHERE "cmcd_sid" IS NOT NULL AND "cmcd_sid" != '')::BIGINT` : "0::BIGINT"} AS streaming_reqs,
         ${hasEdgeSid ? 'MAX("edge_sid")' : "NULL::VARCHAR"} AS edge_sid,
@@ -1183,30 +1232,46 @@ export async function handleSessionsListChunked(
         COUNT(*) FILTER (WHERE status_known_row)::BIGINT AS status_known,
         ${hasBytes ? 'COALESCE(SUM("resp_bytes"), 0)::BIGINT' : "0::BIGINT"} AS total_bytes,
         ${hasRtt ? 'COUNT("tcp_rtt")::BIGINT AS rtt_n, MIN("tcp_rtt")::DOUBLE AS rtt_min, QUANTILE_CONT("tcp_rtt", [0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99]) AS rtt_qs, MAX("tcp_rtt")::DOUBLE AS rtt_max' : "0::BIGINT AS rtt_n"},
-        ${hasUa ? 'MIN("ua")' : "NULL::VARCHAR"} AS ua
+        ${hasUa ? 'MIN("ua")' : "NULL::VARCHAR"} AS ua${hasUrl ? ", NULL::BIGINT AS _url_h" : ""}
       FROM keyed b
       JOIN minute_sessions m ON b.k = m.k AND b.t // 60000 = m.minute
       JOIN clients c ON b.k = c.k
       GROUP BY c."ip", c."ja4", m.sid
+      ${hasUrl ? `
+      UNION ALL
+      SELECT 1 AS _row_kind, c."ip", c."ja4", m.sid,
+        NULL::BIGINT AS start_t, NULL::BIGINT AS end_t, NULL::BIGINT AS req_count,
+        NULL::BIGINT AS streaming_reqs,
+        NULL::VARCHAR AS edge_sid,
+        NULL::BIGINT AS edge_count,
+        NULL::BIGINT AS shield_count,
+        NULL::BIGINT AS asn,
+        NULL::VARCHAR AS country,
+        NULL::BIGINT AS reqs_4xx,
+        NULL::BIGINT AS reqs_5xx,
+        NULL::BIGINT AS status_known,
+        NULL::BIGINT AS total_bytes,
+        ${hasRtt ? "NULL::BIGINT AS rtt_n, NULL::DOUBLE AS rtt_min, NULL::DOUBLE[] AS rtt_qs, NULL::DOUBLE AS rtt_max" : "NULL::BIGINT AS rtt_n"},
+        NULL::VARCHAR AS ua,
+        CAST(HASH(b."url") >> 12 AS BIGINT) AS _url_h
+      FROM keyed b
+      JOIN minute_sessions m ON b.k = m.k AND b.t // 60000 = m.minute
+      JOIN clients c ON b.k = c.k
+      WHERE b."url" IS NOT NULL
+      GROUP BY c."ip", c."ja4", m.sid, _url_h` : ""}
     `, [], ctx.signal);
 
     const urlHashesBySess = new Map<string, Set<string>>();
-    if (hasUrl && rows.length > 0) {
-      const urlHashRows = await read.executeSql<Record<string, unknown>>(`
-        ${ctesSql}
-        SELECT c."ip", c."ja4", m.sid, CAST(HASH(b."url") >> 12 AS BIGINT) AS h
-        FROM keyed b
-        JOIN minute_sessions m ON b.k = m.k AND b.t // 60000 = m.minute
-        JOIN clients c ON b.k = c.k
-        WHERE b."url" IS NOT NULL
-        GROUP BY c."ip", c."ja4", m.sid, h
-      `, [], ctx.signal);
-      for (const ur of urlHashRows) {
-        if (ur.h == null) continue;
-        const sk = `${String(ur.ip ?? "")}\0${ur.ja4 == null ? "" : String(ur.ja4)}\0${String(ur.sid ?? "")}`;
+    const rows: Record<string, unknown>[] = [];
+    for (const r of combinedRows) {
+      if (hasUrl && Number(r._row_kind) === 1) {
+        if (r._url_h == null) continue;
+        const sk = `${String(r.ip ?? "")}\0${r.ja4 == null ? "" : String(r.ja4)}\0${String(r.sid ?? "")}`;
         let set = urlHashesBySess.get(sk);
         if (!set) { set = new Set(); urlHashesBySess.set(sk, set); }
-        set.add(String(ur.h));
+        set.add(String(r._url_h));
+      } else {
+        rows.push(r);
       }
     }
 
