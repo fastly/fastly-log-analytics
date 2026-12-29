@@ -131,7 +131,7 @@ def test_evaluator_passes_rollup_span_and_uses_fast_coverage_settings(
 
     for marker in ("/* insight:error_spikes */", "/* insight:referer_monoculture */"):
         sql, _params, settings = next(c for c in client.calls if marker in c[0])
-        assert settings == {"max_threads": "3"}
+        assert settings == {"max_threads": "3", "ignore_data_skipping_indices": "idx_publication_state"}
         rollup_branch = sql.split("UNION ALL", 1)[1]
         assert "bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}" in (
             rollup_branch

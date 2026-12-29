@@ -1847,6 +1847,8 @@ def _base_sql(
     has_url_is_probe: bool = False,
     baseline_sample_plan: BaselineSamplePlan | None = None,
     est_window_rows: float | None = None,
+    edge_only: bool = False,
+    include_ips: bool = True,
 ) -> str:
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
@@ -2049,6 +2051,15 @@ def _base_sql(
                 f"{probe_col_pre} AND {ip_non_empty}{entity_sample}"
                 f" WHERE ({prewhere_sql})"
             )
+        elif insight_id == "vary_fragmentation":
+            vary_col = _column_expr("resp_vary", target)
+            # Single Aho-Corasick pass avoids OR overhead in PREWHERE; WHERE enforces exact '*' equality.
+            from_clause = (
+                f"FROM {target} PREWHERE multiSearchAnyCaseInsensitive({vary_col}, ['*', 'cookie', 'user-agent']) "
+                f"WHERE {scope} AND event_timestamp >= {lower} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
+                f"AND ({prewhere_sql}){row_filter}"
+            )
         else:
             from_clause = (
                 f"FROM {target} PREWHERE {prewhere_sql} WHERE {scope} AND event_timestamp >= {lower} "
@@ -2112,6 +2123,34 @@ def _base_sql(
             sw_select = ""
             e_sw_proj = ""
             w_cnt_expr = f"countIf(is_w){w_scale}"
+        if edge_only:
+            if is_v2:
+                e_pre = "isNotNull(`_cf_ottfb`) AND `_cf_edge` = 1"
+                e_ottfb_ok = ""
+                e_ottfb = "toFloat64(`_cf_ottfb`)"
+            else:
+                e_pre = "custom_fields['ottfb'] != '' AND custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')"
+                e_ottfb_ok = "toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL"
+                e_ottfb = "assumeNotNull(toFloat64OrNull(custom_fields['ottfb']))"
+            e_where_parts = [p for p in (batch_fence, e_ottfb_ok, "custom_fields['rid'] != ''", probe_sql) if p]
+            if weighted:
+                e_sw_expr = sample_weight_inline
+                e_w_cnt = f"sumIf({e_sw_expr}, event_timestamp >= {{window_start:DateTime64(3)}}){w_scale}"
+            else:
+                e_w_cnt = f"countIf(event_timestamp >= {{window_start:DateTime64(3)}}){w_scale}"
+            sql = (
+                "/* insight:shield_path_degradation */ "
+                "SELECT toLowCardinality(custom_fields['pop']) AS edge_pop, 'Direct to Origin' AS shield_pop, "
+                f"quantileIf(0.50)({e_ottfb} / 1000.0, event_timestamp >= {{window_start:DateTime64(3)}}) AS w_p50, "
+                f"quantileIf(0.50)({e_ottfb} / 1000.0, event_timestamp < {{window_start:DateTime64(3)}}) AS b_p50, "
+                f"{e_w_cnt} AS w_cnt "
+                f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND ({e_pre}) "
+                f"WHERE {' AND '.join(e_where_parts)} "
+                "GROUP BY edge_pop, shield_pop "
+                "HAVING w_cnt >= 5 AND w_p50 > b_p50 * 1.5 ORDER BY (w_p50 / nullIf(b_p50, 0)) DESC LIMIT 20"
+            )
+            return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
         sql = (
             "/* insight:shield_path_degradation */ WITH base AS ("
             f"SELECT custom_fields['rid'] AS rid, custom_fields['prid'] AS prid, custom_fields['pop'] AS pop, "
@@ -2159,6 +2198,43 @@ def _base_sql(
             else f"countIf(event_timestamp < {{window_start:DateTime64(3)}}){b_scale}"
         )
         fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+        if not include_ips:
+            ua_col = _column_expr("ua", target)
+            ua_w_reqs = (
+                f"sumIf({sw_expr}, event_timestamp >= {{window_start:DateTime64(3)}})"
+                if weighted
+                else "countIf(event_timestamp >= {window_start:DateTime64(3)})"
+            )
+            ua_guard_sel = (
+                f"sumIf({sw_expr}, event_timestamp >= {{window_start:DateTime64(3)}}) AS _ua_w_guard, "
+                if separate_guard
+                else ""
+            )
+            ua_b_reqs = (
+                f"sumIf({sw_expr}, event_timestamp < {{window_start:DateTime64(3)}})"
+                if weighted
+                else "countIf(event_timestamp < {window_start:DateTime64(3)})"
+            )
+            cv_guard_sel = f"sum(_ua_w_guard){w_scale} AS w_guard_reqs, " if separate_guard else ""
+            sql = (
+                "/* insight:stale_browser_version */ WITH by_ua AS ("
+                f"SELECT {ua_col} AS ua, {ua_w_reqs} AS _ua_w_reqs, {ua_guard_sel}"
+                f"{ua_b_reqs} AS _ua_b_reqs "
+                f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+                f"{fence_where} GROUP BY ua), "
+                "by_cv AS ("
+                rf"SELECT extract(ua, 'Chrome/([0-9]+)\.') AS cv, "
+                f"sum(_ua_w_reqs){w_scale} AS w_reqs, {cv_guard_sel}sum(_ua_b_reqs){b_scale} AS b_reqs "
+                "FROM by_ua WHERE ua != '' AND positionCaseInsensitive(ua, 'chrome') > 0 "
+                "AND NOT multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider']) "
+                f"GROUP BY cv HAVING cv != '' AND toInt32OrZero(cv) < 131 AND {guard_having} >= 500) "
+                "SELECT concat('Chrome ', cv) AS label, w_reqs, toUInt64(0) AS w_ips, "
+                "w_reqs * 1.0 / greatest(b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64}, 1.0) AS surge_ratio "
+                "FROM by_cv WHERE w_reqs > b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2.5 "
+                "ORDER BY surge_ratio DESC LIMIT 10"
+            )
+            return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
         sql = (
             "/* insight:stale_browser_version */ WITH by_cv AS ("
             f"SELECT _chrome_ver AS cv, {w_reqs_expr} AS w_reqs, {guard_select}"
@@ -2180,6 +2256,87 @@ def _base_sql(
     if constant_sample_weight:
         sql = sql.replace(f"sum({sample_weight_inline})", "count()")
     sql = sql.replace("__B_SCALE__", b_scale).replace("__W_SCALE__", w_scale).replace("__W_SAMPLE__", w_only_sample)
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def shield_has_rows_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> str:
+    """Upper-bound probe for shield rows in the sampled range; omits publication_state for QCC caching."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    shield_pred = "`_cf_edge` = 0" if is_v2 else "custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE')"
+    eff_b_plan = baseline_sample_plan
+    b_stride = 1 if eff_b_plan is not None else baseline_sample_stride(baseline_hours)
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    time_sample = build_pk_time_sample_clause(
+        b_stride=b_stride,
+        w_stride=w_stride,
+        window_only=False,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        baseline_sample_plan=eff_b_plan,
+    )
+    sql = (
+        "/* insight:shield_has_rows */ "
+        f"SELECT count() AS has_shield FROM (SELECT 1 FROM {target} PREWHERE {shield_pred} "
+        "WHERE service_id={service_id:String} AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} LIMIT 1)"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def stale_browser_version_ips_sql(
+    chrome_versions: Sequence[str],
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+) -> str:
+    """Phase 2: window-only distinct IPs for stale Chrome versions surviving Phase 1."""
+    target = request_facts_read_table() if table is None else table
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    ip_col = _column_expr("ip", target)
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    cv_list = ", ".join(clickhouse_string_literal(cv) for cv in chrome_versions)
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+    sql = (
+        "/* insight:stale_browser_version_ips */ "
+        f"SELECT _chrome_ver AS cv, uniqCombined({ip_col}) AS w_ips "
+        f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+        f"AND ({_STALE_CHROME_WIN_FILTER}) AND _chrome_ver IN ({cv_list})"
+        f"{fence_where} GROUP BY cv"
+    )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 

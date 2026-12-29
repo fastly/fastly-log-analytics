@@ -718,6 +718,7 @@ _QUERY_SETTINGS = frozenset(
         "max_rows_to_read",
         "read_overflow_mode",
         "max_threads",
+        "ignore_data_skipping_indices",
         "optimize_aggregation_in_order",
         "optimize_read_in_order",
         "enable_shared_storage_snapshot_in_query",
