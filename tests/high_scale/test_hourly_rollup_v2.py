@@ -1446,22 +1446,19 @@ def test_hourly_rollup_plan_inline_predicate_and_fallback_chdb_parity(enable_ana
             ") ENGINE = MergeTree() ORDER BY (service_id, dimension, bucket_start, generation, value)"
         )
         base = datetime(2026, 12, 27, 0, 0, tzinfo=UTC)
-        hours = [int((base + timedelta(hours=h)).timestamp()) for h in range(6)]
-        # Hours 0..4 have distinct generations 10..14; hour 5 shares gen 10 with hour 0.
-        # Stale/wrong generations and a stray :30:00 sub-hour row must never match.
-        db.query(
-            "INSERT INTO request_aggregates_1h_v2 VALUES "
-            "('svc-1', '2026-12-27 00:00:00', 'pop', 'h0', 10, 10, 10.0), "
-            "('svc-1', '2026-12-27 00:00:00', 'pop', 'h0_stale', 900, 11, 900.0), "
-            "('svc-1', '2026-12-27 00:30:00', 'pop', 'sub_hour', 700, 10, 700.0), "
-            "('svc-1', '2026-12-27 01:00:00', 'pop', 'h1', 20, 10, 20.0), "
-            "('svc-1', '2026-12-27 01:00:00', 'pop', 'h1_alt', 21, 11, 21.0), "
-            "('svc-1', '2026-12-27 02:00:00', 'pop', 'h2', 30, 10, 30.0), "
-            "('svc-1', '2026-12-27 02:00:00', 'pop', 'h2_alt', 32, 12, 32.0), "
-            "('svc-1', '2026-12-27 03:00:00', 'pop', 'h3_alt', 43, 13, 43.0), "
-            "('svc-1', '2026-12-27 04:00:00', 'pop', 'h4_alt', 54, 14, 54.0), "
-            "('svc-1', '2026-12-27 05:00:00', 'pop', 'h5', 60, 10, 60.0)"
-        )
+        hours = [int((base + timedelta(hours=h)).timestamp()) for h in range(49)]
+        # Hours 0..48 carry gen 10; hours 0..32 also carry distinct gen 100+h (plus stale gen 11 on hour 0
+        # and a stray :30:00 sub-hour row that must never match).
+        values_sql: list[str] = [
+            "('svc-1', '2026-12-27 00:00:00', 'pop', 'h0_stale', 900, 11, 900.0)",
+            "('svc-1', '2026-12-27 00:30:00', 'pop', 'sub_hour', 700, 10, 700.0)",
+        ]
+        for h in range(49):
+            ts = (base + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S")
+            values_sql.append(f"('svc-1', '{ts}', 'pop', 'h{h}', {(h + 1) * 10}, 10, {float((h + 1) * 10)})")
+            if h < 33:
+                values_sql.append(f"('svc-1', '{ts}', 'pop', 'h{h}_g', {1000 + h}, {100 + h}, {float(1000 + h)})")
+        db.query("INSERT INTO request_aggregates_1h_v2 VALUES " + ", ".join(values_sql))
 
         def _run_plan(
             pairs: tuple[tuple[int, int], ...], h_start: datetime, h_end: datetime
@@ -1505,26 +1502,42 @@ def test_hourly_rollup_plan_inline_predicate_and_fallback_chdb_parity(enable_ana
         assert "arrayJoin" not in sql_noncontig
         assert got_noncontig == {"h0": 10, "h2": 30, "h5": 60}
 
-        # Four distinct generations -> grouped OR predicate, no CTE.
-        sql_4gen, got_4gen = _run_plan(
-            ((hours[0], 10), (hours[1], 11), (hours[2], 12), (hours[3], 13), (hours[5], 10)),
-            base,
-            base + timedelta(hours=6),
-        )
-        assert "WITH _clean_pairs AS (" not in sql_4gen
-        assert "arrayJoin" not in sql_4gen
-        assert " OR " in sql_4gen
-        assert got_4gen == {"h0": 10, "h1_alt": 21, "h2_alt": 32, "h3_alt": 43, "h5": 60}
+        # 20 distinct generations across 21 hourly buckets -> inline OR predicate, no CTE.
+        pairs_20g = tuple((hours[h], 100 + h) for h in range(19)) + ((hours[19], 10), (hours[20], 10))
+        sql_20g, got_20g = _run_plan(pairs_20g, base, base + timedelta(hours=21))
+        assert "WITH _clean_pairs AS (" not in sql_20g
+        assert "arrayJoin" not in sql_20g
+        assert " OR " in sql_20g
+        assert got_20g == {**{f"h{h}_g": 1000 + h for h in range(19)}, "h19": 200, "h20": 210}
 
-        # Five distinct generations -> falls back to _clean_pairs CTE cleanly.
-        sql_5gen, got_5gen = _run_plan(
-            ((hours[0], 10), (hours[1], 11), (hours[2], 12), (hours[3], 13), (hours[4], 14)),
-            base,
-            base + timedelta(hours=5),
-        )
-        assert sql_5gen.startswith("WITH _clean_pairs AS (")
-        assert "arrayJoin" in sql_5gen
-        assert got_5gen == {"h0": 10, "h1_alt": 21, "h2_alt": 32, "h3_alt": 43, "h4_alt": 54}
+        # 32 distinct generations (boundary) -> inline OR predicate, no CTE.
+        pairs_32g = tuple((hours[h], 100 + h) for h in range(32))
+        sql_32g, got_32g = _run_plan(pairs_32g, base, base + timedelta(hours=32))
+        assert "WITH _clean_pairs AS (" not in sql_32g
+        assert "arrayJoin" not in sql_32g
+        assert got_32g == {f"h{h}_g": 1000 + h for h in range(32)}
+
+        # 33 distinct generations (> 32) -> falls back to _clean_pairs CTE cleanly.
+        pairs_33g = tuple((hours[h], 100 + h) for h in range(33))
+        sql_33g, got_33g = _run_plan(pairs_33g, base, base + timedelta(hours=33))
+        assert sql_33g.startswith("WITH _clean_pairs AS (")
+        assert "arrayJoin" in sql_33g
+        assert got_33g == {f"h{h}_g": 1000 + h for h in range(33)}
+
+        # 48 pairs sharing 1 generation (boundary) -> inline IN predicate, no CTE.
+        pairs_48 = tuple((hours[h], 10) for h in range(48))
+        sql_48, got_48 = _run_plan(pairs_48, base, base + timedelta(hours=48))
+        assert "WITH _clean_pairs AS (" not in sql_48
+        assert "arrayJoin" not in sql_48
+        assert "bucket_start IN (" in sql_48
+        assert got_48 == {f"h{h}": (h + 1) * 10 for h in range(48)}
+
+        # 49 pairs sharing 1 generation (> 48) -> falls back to _clean_pairs CTE cleanly.
+        pairs_49 = tuple((hours[h], 10) for h in range(49))
+        sql_49, got_49 = _run_plan(pairs_49, base, base + timedelta(hours=49))
+        assert sql_49.startswith("WITH _clean_pairs AS (")
+        assert "arrayJoin" in sql_49
+        assert got_49 == {f"h{h}": (h + 1) * 10 for h in range(49)}
 
         assert aq._hourly_rollup_plan_cte(aq._HourlyRollupPlan(clean_pairs=(), dirty_spans=())) == ""
     finally:

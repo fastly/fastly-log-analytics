@@ -232,7 +232,8 @@ _HOURLY_ROLLUP_HOURS_SQL = "bucket_start >= {h_start:DateTime64(3)} AND bucket_s
 _CLEAN_PAIRS_REF = "SELECT bucket_start, max_generation FROM _clean_pairs"
 _MAX_PINNED_CLEAN_HOURS = 2500
 _MAX_PINNED_DIRTY_SPANS = 64
-_MAX_INLINE_CLEAN_PAIRS_GENS = 4
+_MAX_INLINE_CLEAN_PAIRS_GENS = 32
+_MAX_INLINE_CLEAN_PAIRS = 48
 _CLIENT_IP_PIGEONHOLE_SEED = 100.0
 _CLIENT_IP_PIGEONHOLE_DIRTY_SEED = 100.0
 _CLIENT_IP_PIGEONHOLE_MAX_DIRTY_HOURS = 2
@@ -273,7 +274,7 @@ def _pinned_clean_pairs_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
 
 
 def _pinned_clean_pairs_predicate_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str | None:
-    if not clean_pairs:
+    if not clean_pairs or len(clean_pairs) > _MAX_INLINE_CLEAN_PAIRS:
         return None
     hours_by_gen: dict[int, set[int]] = {}
     for hour_ts, gen in clean_pairs:
