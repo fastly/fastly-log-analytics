@@ -2088,7 +2088,13 @@ def _evaluate(
                     cand_in_sql = _url_in_sql(cand_urls, "cand_probe_url", prior_params)
                     prior_merged = {**query_params, **prior_params}
                     prior_sql = rewrite_materialized_cf(
-                        _apply_filter(new_probe_urls_prior_sql(cand_in_sql, table=table)),
+                        _apply_filter(
+                            new_probe_urls_prior_sql(
+                                cand_in_sql,
+                                table=table,
+                                has_url_is_probe=probe_col_ready,
+                            )
+                        ),
                         prior_merged,
                         use_cf=use_cf,
                         table=table,

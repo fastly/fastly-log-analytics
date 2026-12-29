@@ -337,14 +337,26 @@ def _ensure_network_dimension_columns(client: HttpClickHouseClient, log: logging
         log.warning("Failed to add R45 columns to network_minute_dimensions: %s", exc)
 
 
-def _ensure_network_projection(client: HttpClickHouseClient, log: logging.Logger) -> None:
+def _ensure_network_by_dim_projection_dropped(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    """Drop redundant ``by_dim`` projection that duplicates all sketch columns on ``network_minute_dimensions``."""
     try:
-        client.execute(
-            "ALTER TABLE network_minute_dimensions ADD PROJECTION IF NOT EXISTS by_dim "
-            "(SELECT * ORDER BY (service_id, dimension, bucket_start, value, c_speed, batch_id))"
+        rows = (
+            client.execute(
+                "SELECT name FROM system.projections "
+                "WHERE database = currentDatabase() AND table = 'network_minute_dimensions' AND name = 'by_dim'"
+            )
+            or []
         )
     except Exception as exc:
-        log.warning("Failed to add projection to network_minute_dimensions: %s", exc)
+        log.warning("Failed to inspect network_minute_dimensions projections: %s", exc)
+        return
+    if not rows:
+        return
+    try:
+        client.execute("ALTER TABLE network_minute_dimensions DROP PROJECTION IF EXISTS by_dim")
+        log.info("Dropped redundant by_dim projection from network_minute_dimensions")
+    except Exception as exc:
+        log.warning("Failed to drop by_dim projection from network_minute_dimensions: %s", exc)
 
 
 _ROUND9_WEIGHTED_COLUMNS: tuple[tuple[str, tuple[tuple[str, str], ...]], ...] = (
@@ -787,7 +799,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_publication_batch_id_index(client, active_log)
     _ensure_performance_summary_ttl_columns(client, active_log)
     _ensure_network_dimension_columns(client, active_log)
-    _ensure_network_projection(client, active_log)
+    _ensure_network_by_dim_projection_dropped(client, active_log)
     _ensure_round9_weighted_columns(client, active_log)
     _ensure_table_settings(client, active_log)
     _ensure_map_basic_settings(client, active_log)

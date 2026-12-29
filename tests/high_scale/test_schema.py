@@ -3332,3 +3332,78 @@ def test_round9_weighted_flag_defaults_false_and_ddls_upgrade_in_chdb(monkeypatc
             assert {str(k): float(v) for k, v in val_row["w_elapsed_hist"].items()} == {"10": 4.0, "20": 0.5, "30": 1.0}
         finally:
             db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")
+
+
+@pytest.mark.no_postgres
+def test_network_schema_omits_by_dim_and_migration_drops_idempotently() -> None:
+    import logging
+
+    from backend.high_scale.archive.clickhouse_batch import _ensure_network_by_dim_projection_dropped
+
+    schema_text = (
+        Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql" / "network_schema.sql"
+    ).read_text("utf-8")
+    assert "PROJECTION by_dim" not in schema_text
+
+    chdb_session = pytest.importorskip("chdb.session")
+    db_name = f"net_drop_proj_{uuid.uuid4().hex[:12]}"
+    with chdb_session.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            bid = "00000000-0000-4000-8000-000000000010"
+            db.query(
+                """
+                CREATE TABLE network_minute_dimensions (
+                    service_id LowCardinality(String),
+                    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+                    dimension LowCardinality(String),
+                    value String CODEC(ZSTD(1)),
+                    c_speed LowCardinality(String),
+                    requests UInt64,
+                    batch_id UUID,
+                    publication_state Enum8('pending' = 1, 'visible' = 2),
+                    PROJECTION by_dim (
+                        SELECT * ORDER BY (service_id, dimension, bucket_start, value, c_speed, batch_id)
+                    )
+                ) ENGINE = MergeTree()
+                PARTITION BY toYYYYMMDD(bucket_start)
+                ORDER BY (service_id, bucket_start, dimension, value, c_speed, batch_id)
+                """
+            )
+            db.query(
+                f"INSERT INTO network_minute_dimensions VALUES "
+                f"('s1', '2026-12-28 00:00:00', 'pop', 'JFK', 'B', 7, '{bid}', 'visible')"
+            )
+
+            class _ChAdapter:
+                def __init__(self) -> None:
+                    self.queries: list[str] = []
+
+                def execute(self, sql: str) -> list[dict[str, Any]]:
+                    self.queries.append(sql)
+                    raw = str(db.query(sql, "JSON")).strip()
+                    return json.loads(raw)["data"] if raw else []
+
+            adapter = _ChAdapter()
+            _ensure_network_by_dim_projection_dropped(adapter, logging.getLogger("test_drop_proj"))  # type: ignore[arg-type]
+            assert any("DROP PROJECTION IF EXISTS by_dim" in q for q in adapter.queries)
+            proj_rows = json.loads(
+                str(
+                    db.query(
+                        "SELECT name FROM system.projections "
+                        "WHERE database = currentDatabase() AND table = 'network_minute_dimensions' AND name = 'by_dim'",
+                        "JSON",
+                    )
+                )
+            )["data"]
+            assert proj_rows == []
+            row = json.loads(str(db.query("SELECT requests FROM network_minute_dimensions", "JSONEachRow")))
+            assert row == {"requests": 7}
+
+            adapter.queries.clear()
+            _ensure_network_by_dim_projection_dropped(adapter, logging.getLogger("test_drop_proj"))  # type: ignore[arg-type]
+            assert not [q for q in adapter.queries if q.startswith("ALTER TABLE ")]
+        finally:
+            db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")

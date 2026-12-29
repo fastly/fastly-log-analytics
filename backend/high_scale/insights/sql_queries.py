@@ -248,6 +248,17 @@ def _detection_sql_for_table(insight_id: str, body_sql: str, table: str) -> str:
         return body_sql
     if insight_id == "ddos_detection_events":
         return body_sql.replace("ddos_detected IN ('1', 'true', 'True', 'TRUE')", "ddos_detected = 1")
+    if insight_id == "shield_path_degradation":
+        return body_sql.replace(
+            "toFloat64OrNull(custom_fields['ottfb']) AS ottfb FROM request_facts "
+            "PREWHERE __SHIELD_PREWHERE__ AND custom_fields['edge'] IN ('0', 'false', 'False', 'FALSE') "
+            "AND custom_fields['prid'] != '' AND custom_fields['ottfb'] != '' "
+            "WHERE __SHIELD_FENCE__toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL",
+            f"toFloat64(`_cf_ottfb`) AS ottfb FROM {table} "
+            "PREWHERE __SHIELD_PREWHERE__ AND `_cf_edge` = 0 "
+            "AND custom_fields['prid'] != '' AND isNotNull(`_cf_ottfb`) "
+            "WHERE __SHIELD_FENCE__isNotNull(`_cf_ottfb`)",
+        )
     return body_sql
 
 
@@ -2481,15 +2492,18 @@ def new_probe_urls_prior_sql(
     use_cf: bool = False,
     params: Mapping[str, Any] | None = None,
     table: str | None = None,
+    has_url_is_probe: bool = False,
 ) -> str:
     """Phase 2: subset of candidate probe URLs seen in the 2 hours preceding the window."""
     target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
     scope = " AND ".join(visible_fact_clauses("request", table=target))
+    probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
     sql = (
         "/* insight:new_probe_urls_prior */ "
         f"SELECT DISTINCT url FROM {target} PREWHERE {scope} "
         "AND event_timestamp >= greatest({baseline_start:DateTime64(3)}, {window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
-        "AND event_timestamp < {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{probe_col_pre} "
         f"AND url IN {candidate_urls_sql}"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
