@@ -747,6 +747,17 @@ fn parse_v4(blob: &[u8]) -> Option<ParsedV4> {
 }
 
 fn hist_from_v4_parts(under: f64, over: f64, min: i64, max: i64, buckets: Vec<(i16, u64)>) -> Hist {
+    hist_from_v4_parts_inner(under, over, min, max, buckets, true)
+}
+
+fn hist_from_v4_parts_inner(
+    under: f64,
+    over: f64,
+    min: i64,
+    max: i64,
+    buckets: Vec<(i16, u64)>,
+    shrink: bool,
+) -> Hist {
     let all_int = under.fract() == 0.0
         && under <= u64::MAX as f64
         && over.fract() == 0.0
@@ -760,7 +771,9 @@ fn hist_from_v4_parts(under: f64, over: f64, min: i64, max: i64, buckets: Vec<(i
             .into_iter()
             .map(|(s, bits)| Bucket::new(s, f64::from_bits(bits) as u64))
             .collect();
-        int_buckets.shrink_to_fit();
+        if shrink {
+            int_buckets.shrink_to_fit();
+        }
         return Hist {
             under: under as u64,
             over: over as u64,
@@ -771,7 +784,9 @@ fn hist_from_v4_parts(under: f64, over: f64, min: i64, max: i64, buckets: Vec<(i
         };
     }
     let mut frac_buckets = buckets;
-    frac_buckets.shrink_to_fit();
+    if shrink {
+        frac_buckets.shrink_to_fit();
+    }
     Hist {
         under: 0,
         over: 0,
@@ -1182,13 +1197,25 @@ impl Hist {
     }
 
     pub fn from_bytes(blob: &[u8]) -> Option<Self> {
+        Self::from_bytes_inner(blob, true)
+    }
+
+    pub(super) fn from_bytes_for_merge(blob: &[u8]) -> Option<Self> {
+        Self::from_bytes_inner(blob, false)
+    }
+
+    fn from_bytes_inner(blob: &[u8], shrink: bool) -> Option<Self> {
         if blob.first() == Some(&VERSION_V4) {
             let (under, over, min, max, buckets, _) = parse_v4(blob)?;
-            return Some(hist_from_v4_parts(under, over, min, max, buckets));
+            return Some(hist_from_v4_parts_inner(
+                under, over, min, max, buckets, shrink,
+            ));
         }
         let mut buckets = Vec::new();
         let ([under, over], [min, max], _) = parse(blob, Some(&mut buckets))?;
-        buckets.shrink_to_fit();
+        if shrink {
+            buckets.shrink_to_fit();
+        }
         Some(Hist {
             under,
             over,
@@ -1862,6 +1889,18 @@ mod tests {
         let decoded = Hist::from_bytes(&scratch).unwrap();
         assert_eq!(decoded, h);
         assert_eq!(decoded.buckets.capacity(), decoded.buckets.len());
+
+        let for_merge = Hist::from_bytes_for_merge(&scratch).unwrap();
+        assert_eq!(for_merge, h);
+
+        let mut weighted = Hist::default();
+        weighted.add_weight(500, 1.5);
+        weighted.add_weight(25_000, 2.25);
+        let v4 = weighted.to_bytes().unwrap();
+        let v4_shrunk = Hist::from_bytes(&v4).unwrap();
+        let v4_merge = Hist::from_bytes_for_merge(&v4).unwrap();
+        assert_eq!(v4_merge, v4_shrunk);
+        assert_eq!(v4_merge, weighted);
     }
 
     #[test]

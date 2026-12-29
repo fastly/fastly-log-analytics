@@ -2168,6 +2168,7 @@ pub(crate) struct SummaryBatchWriter {
 }
 
 impl SummaryBatchWriter {
+    #[cfg(test)]
     pub(crate) fn try_new(
         schema: SchemaRef,
         metadata: Vec<KeyValue>,
