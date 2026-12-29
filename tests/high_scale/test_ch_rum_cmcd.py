@@ -145,12 +145,14 @@ def test_url_perf_raises_candidate_limit_and_drops_redundant_fallback_subquery()
         candidates={"url": ["/api/v1"]},
         candidate_params=c_params,
     )
-    prewhere_match = re.search(r"PREWHERE (.*?) WHERE (.*?) AND \(url != ''\)", prewhere_sql)
+    prewhere_match = re.search(r"PREWHERE (.*?) WHERE (.*?) AND \(url != '' AND url IN ", prewhere_sql)
     assert (
         prewhere_match is not None
-        and "url IN JSONExtract({cand_url_0:String}, 'Array(String)')" in prewhere_match.group(1)
+        and "custom_fields['elapsed'] != ''" in prewhere_match.group(1)
+        and "cand_url" not in prewhere_match.group(1)
         and "batch_id IN (" not in prewhere_match.group(1)
         and "batch_id IN (" in prewhere_match.group(2)
+        and "url IN JSONExtract({cand_url_0:String}, 'Array(String)')" in prewhere_sql.split(" WHERE ", 1)[1]
     )
     assert "WHERE url != '' " not in prewhere_sql.split("FROM base", 1)[1]
     assert c_params == {"cand_url_0": '["/api/v1"]'}

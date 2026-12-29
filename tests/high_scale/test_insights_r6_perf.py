@@ -151,45 +151,28 @@ def test_ip_outlier_skips_candidates_scan_when_24h_high_stride(monkeypatch: pyte
     assert "/* insight:batch_ip_outlier_candidates" not in seen
 
 
-def test_latency_dim_skips_win_cities_when_w_stride_ge_10() -> None:
+def test_latency_dim_skips_win_cities_at_all_strides() -> None:
     now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
     w_start = now - timedelta(hours=24)
     b_start = w_start - timedelta(days=7)
 
-    sp_sql, _ = batches._build_latency_dim(
-        {"pop_latency_regression", "region_latency", "city_latency_regressions"},
-        present=set(ALL_FIELDS),
-        rollup_span=None,
-        filter_clause="",
-        baseline_hours=168.0,
-        window_hours=24.0,
-        baseline_start=b_start,
-        window_start=w_start,
-        window_end=now,
-        row_sample_stride=100,
-    )
-    assert "IN (SELECT custom_fields['city']" not in sp_sql
-    assert "city_ok" not in sp_sql
-    assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in sp_sql
-
-    sub_sql, _ = batches._build_latency_dim(
-        {"pop_latency_regression", "region_latency", "city_latency_regressions"},
-        present=set(ALL_FIELDS),
-        rollup_span=None,
-        filter_clause="",
-        baseline_hours=168.0,
-        window_hours=24.0,
-        baseline_start=b_start,
-        window_start=w_start,
-        window_end=now,
-        row_sample_stride=4,
-    )
-    assert "IN (SELECT custom_fields['city']" in sub_sql
-    wc_pre, wc_where = (
-        sub_sql.split("IN (SELECT custom_fields['city']", 1)[1].split("GROUP BY ", 1)[0].split(" WHERE ", 1)
-    )
-    assert "batch_id" not in wc_pre
-    assert "batch_id" in wc_where or "high_scale_batch_publications" in wc_where
+    for stride in (100, 4):
+        sql, _ = batches._build_latency_dim(
+            {"pop_latency_regression", "region_latency", "city_latency_regressions"},
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=168.0,
+            window_hours=24.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+            row_sample_stride=stride,
+        )
+        assert "IN (SELECT custom_fields['city']" not in sql
+        assert "city_ok" not in sql
+        assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in sql
+        assert "grouping(city) = 0, city != '' AND w_total >= 10 AND b_total >= 50" in sql
 
 
 def test_crawler_disparity_referrals_pushes_stem_match_into_prewhere_and_matches_edge_cases() -> None:

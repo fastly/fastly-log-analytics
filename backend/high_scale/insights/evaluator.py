@@ -2521,40 +2521,17 @@ def _evaluate(
                         )
                         base_by_det: dict[str, list[dict[str, Any]]] = {}
                         nasn_tags = {
+                            "combined": "batch_network_asn_baseline",
                             "network_asn_health": "batch_network_asn_nah_baseline",
                             "asn_metro_performance": "batch_network_asn_amp_baseline",
                             "metro_delivery_degradation": "batch_network_asn_mdd_baseline",
                         }
-                        if len(phase2_specs) == 1:
-                            det_id, (b_sql, b_params) = next(iter(phase2_specs.items()))
+                        for det_id, (b_sql, b_params) in phase2_specs.items():
                             b_merged = {**query_params, **b_params}
                             b_sql = rewrite_materialized_cf(b_sql, b_merged, use_cf=use_cf, table=table)
                             base_by_det[det_id] = trace.run(
                                 nasn_tags[det_id], lambda: _exec(b_sql, b_merged), source="fact"
                             )
-                        elif phase2_specs:
-
-                            def _run_nasn_base(
-                                det_id: str, b_sql: str, b_params: dict[str, Any]
-                            ) -> tuple[str, list[dict[str, Any]]]:
-                                b_merged = {**query_params, **b_params}
-                                rewritten = rewrite_materialized_cf(b_sql, b_merged, use_cf=use_cf, table=table)
-                                return det_id, trace.run(
-                                    nasn_tags[det_id], lambda: _exec(rewritten, b_merged), source="fact"
-                                )
-
-                            with ThreadPoolExecutor(
-                                max_workers=len(phase2_specs), thread_name_prefix="hs-nasn-base"
-                            ) as bpool:
-                                futs = [
-                                    bpool.submit(
-                                        contextvars.copy_context().run, _run_nasn_base, det_id, b_sql, b_params
-                                    )
-                                    for det_id, (b_sql, b_params) in phase2_specs.items()
-                                ]
-                                for fut in futs:
-                                    det_id, rows_det = fut.result()
-                                    base_by_det[det_id] = rows_det
                         merged_rows = _merge_network_asn_phase2(cand_rows, base_by_det)
                         if overflow_ids:
                             ov_params: dict[str, Any] = {}
