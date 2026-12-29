@@ -55,6 +55,8 @@ type InFlightRange = SharedWork<{ bytes: ArrayBuffer; fromCache: boolean }> & {
   fileId: string;
   start: number;
   end: number;
+  activeCanCacheInMemory: Set<() => boolean>;
+  activeCanPersist: Set<() => boolean>;
 };
 
 type ResidualLedger = {
@@ -66,6 +68,8 @@ const rangeLru = new Map<string, CachedRange>();
 let rangeLruBytes = 0;
 const rangesByFile = new Map<string, Set<CachedRange>>();
 const inflightRangesByFile = new Map<string, Set<InFlightRange>>();
+let rangeCacheEpoch = 0;
+let rangeStoreMetaEpoch = currentStoreMetaEpoch();
 const footerLru = new Map<string, CachedFooter>();
 let footerLruBytes = 0;
 const footersByFile = new Map<string, Set<CachedFooter>>();
@@ -73,6 +77,18 @@ const inflightFooters = new Map<string, InFlightFooter>();
 let footerCacheEpoch = 0;
 let footerStoreMetaEpoch = currentStoreMetaEpoch();
 const residualLedgers = new Map<string, ResidualLedger>();
+
+function syncRangeCacheEpoch(): void {
+  const current = currentStoreMetaEpoch();
+  if (current !== rangeStoreMetaEpoch) {
+    rangeCacheEpoch += 1;
+    inflightRangesByFile.clear();
+    rangeLru.clear();
+    rangesByFile.clear();
+    rangeLruBytes = 0;
+    rangeStoreMetaEpoch = current;
+  }
+}
 
 function syncFooterCacheEpoch(): void {
   const current = currentStoreMetaEpoch();
@@ -289,6 +305,7 @@ export async function readSharedParquetFooter(params: {
 
 /** Clears the in-memory projected range cache, footer cache, in-flight coalescing maps, and residual ledger. */
 export function resetProjectedReadCache(): void {
+  rangeCacheEpoch += 1;
   for (const flights of inflightRangesByFile.values()) {
     for (const flight of flights) {
       flight.controller.abort(abortError());
@@ -298,6 +315,7 @@ export function resetProjectedReadCache(): void {
   rangeLru.clear();
   rangesByFile.clear();
   rangeLruBytes = 0;
+  rangeStoreMetaEpoch = currentStoreMetaEpoch();
   resetSharedFooterCache();
   residualLedgers.clear();
 }
@@ -323,9 +341,28 @@ function evictFileRanges(fileId: string): void {
   for (const entry of [...set]) deleteCachedRange(entry);
 }
 
+export function evictCachedRanges(
+  cacheScope: string | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+): void {
+  if (!file.etag) return;
+  syncRangeCacheEpoch();
+  evictFileRanges(parquetFooterIdentity(cacheScope, file));
+}
+
 function rememberRange(fileId: string, start: number, end: number, bytes: ArrayBuffer): void {
+  syncRangeCacheEpoch();
   const length = bytes.byteLength;
-  if (length <= 0 || length !== end - start || length > MAX_MEMORY_RANGE_ENTRY_BYTES) return;
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 0 ||
+    length <= 0 ||
+    length !== end - start ||
+    length > MAX_MEMORY_RANGE_ENTRY_BYTES
+  ) {
+    return;
+  }
   const id = `${fileId}\0${start}\0${end}`;
   const existing = rangeLru.get(id);
   if (existing) {
@@ -364,6 +401,7 @@ function planCachedRange(fileId: string, start: number, end: number): {
   parts: { start: number; end: number; entry?: CachedRange }[];
   savedBytes: number;
 } {
+  syncRangeCacheEpoch();
   const entries = rangesByFile.get(fileId);
   if (!entries || entries.size === 0) return { parts: [{ start, end }], savedBytes: 0 };
   const overlapping = [...entries].filter((entry) => entry.start < end && entry.end > start);
@@ -395,21 +433,347 @@ function planCachedRange(fileId: string, start: number, end: number): {
   return { parts, savedBytes };
 }
 
-function uncoveredRangeBytes(
-  fileId: string,
-  projection: ParquetProjection,
-): number {
-  const tailStart = projection.footer.tail?.start ?? Infinity;
-  let uncovered = 0;
-  for (const r of projection.ranges) {
+export function uncoveredRangePlan(
+  cacheScope: string | undefined,
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">,
+  plan: ParquetProjection,
+): { ranges: { start: number; end: number }[]; bytes: number; savedBytes: number } {
+  const tailStart = plan.footer.tail?.start ?? Infinity;
+  const fileId = parquetFooterIdentity(cacheScope, file);
+  const ranges: { start: number; end: number }[] = [];
+  let bytes = 0;
+  let savedBytes = 0;
+  for (const r of plan.ranges) {
     const end = Math.min(r.end, tailStart);
     if (end <= r.start) continue;
-    const length = end - r.start;
-    const { savedBytes } = planCachedRange(fileId, r.start, end);
-    const usableSaved = savedBytes === length || savedBytes >= MIN_CACHED_RANGE_SAVINGS_BYTES ? savedBytes : 0;
-    uncovered += length - usableSaved;
+    const { parts, savedBytes: rangeSaved } = planCachedRange(fileId, r.start, end);
+    const fullHit = parts.length === 1 && Boolean(parts[0].entry);
+    if (fullHit) {
+      savedBytes += rangeSaved;
+      continue;
+    }
+    if (rangeSaved < MIN_CACHED_RANGE_SAVINGS_BYTES) {
+      ranges.push({ start: r.start, end });
+      bytes += end - r.start;
+      continue;
+    }
+    savedBytes += rangeSaved;
+    for (const part of parts) {
+      if (!part.entry) {
+        ranges.push({ start: part.start, end: part.end });
+        bytes += part.end - part.start;
+      }
+    }
   }
-  return uncovered;
+  return { ranges, bytes, savedBytes };
+}
+
+function findCoveringInFlightRange(fileId: string, start: number, end: number): InFlightRange | undefined {
+  const flights = inflightRangesByFile.get(fileId);
+  if (!flights) return undefined;
+  for (const active of flights) {
+    if (active.start <= start && end <= active.end && !active.settled && !active.controller.signal.aborted) {
+      return active;
+    }
+  }
+  return undefined;
+}
+
+async function joinInFlightRange(
+  active: InFlightRange,
+  start: number,
+  end: number,
+  signal: AbortSignal | undefined,
+  canCacheWaiter: () => boolean,
+  canPersistWaiter: () => boolean,
+  sliceCopy: boolean,
+): Promise<{ bytes: ArrayBuffer; networkBytes: number }> {
+  active.activeCanCacheInMemory.add(canCacheWaiter);
+  active.activeCanPersist.add(canPersistWaiter);
+  const resolved = await joinSharedWork(active, signal, {
+    abortedSignal: "leave",
+    settleWithoutSignal: !signal,
+    onLeave: () => {
+      active.activeCanCacheInMemory.delete(canCacheWaiter);
+      active.activeCanPersist.delete(canPersistWaiter);
+    },
+  });
+  return {
+    bytes: sliceCopy
+      ? resolved.bytes.slice(start - active.start, end - active.start)
+      : resolved.bytes.slice(0),
+    networkBytes: sliceCopy || resolved.fromCache ? 0 : resolved.bytes.byteLength,
+  };
+}
+
+async function fetchSingleSharedRange(params: {
+  cacheScope: string | undefined;
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">;
+  fileId: string;
+  start: number;
+  end: number;
+  readDerivedFile?: BrowserFileSource["readDerivedFile"];
+  writeDerivedFile?: BrowserFileSource["writeDerivedFile"];
+  fetchRange: (start: number, end: number, signal: AbortSignal) => Promise<ArrayBuffer>;
+  signal?: AbortSignal;
+  canPersist: () => boolean;
+  storeInCache: boolean;
+  persistRange: boolean;
+}): Promise<{ bytes: ArrayBuffer; networkBytes: number }> {
+  const {
+    cacheScope, file, fileId, start, end, readDerivedFile, writeDerivedFile,
+    fetchRange, signal, canPersist, storeInCache, persistRange,
+  } = params;
+  signal?.throwIfAborted();
+  syncRangeCacheEpoch();
+  const canCacheWaiter = () => storeInCache && canPersist() && !signal?.aborted;
+  const canPersistWaiter = () => persistRange && canPersist() && !signal?.aborted;
+  const covering = findCoveringInFlightRange(fileId, start, end);
+  if (covering) {
+    return joinInFlightRange(covering, start, end, signal, canCacheWaiter, canPersistWaiter, true);
+  }
+  const controller = new AbortController();
+  const startEpoch = rangeCacheEpoch;
+  const startStoreEpoch = currentStoreMetaEpoch();
+  const activeCanCacheInMemory = new Set<() => boolean>();
+  const activeCanPersist = new Set<() => boolean>();
+  const canCacheInMemoryShared = () =>
+    !controller.signal.aborted &&
+    startEpoch === rangeCacheEpoch &&
+    startStoreEpoch === currentStoreMetaEpoch() &&
+    [...activeCanCacheInMemory].some((fn) => fn());
+  const canPersistShared = () =>
+    !controller.signal.aborted &&
+    startEpoch === rangeCacheEpoch &&
+    startStoreEpoch === currentStoreMetaEpoch() &&
+    [...activeCanPersist].some((fn) => fn());
+  const created: InFlightRange = {
+    fileId,
+    start,
+    end,
+    controller,
+    waiters: 0,
+    settled: false,
+    activeCanCacheInMemory,
+    activeCanPersist,
+    promise: undefined as unknown as Promise<{ bytes: ArrayBuffer; fromCache: boolean }>,
+  };
+  created.promise = (async () => {
+    const persisted = await readPersistentRange(
+      cacheScope,
+      readDerivedFile,
+      file,
+      start,
+      end,
+      controller.signal,
+    );
+    if (persisted) {
+      controller.signal.throwIfAborted();
+      if (canCacheInMemoryShared()) rememberRange(fileId, start, end, persisted);
+      return { bytes: persisted, fromCache: true };
+    }
+    const buf = await fetchRange(start, end, controller.signal);
+    if (!controller.signal.aborted) {
+      if (canCacheInMemoryShared()) rememberRange(fileId, start, end, buf);
+      if (canPersistShared()) {
+        void writePersistentRange(
+          cacheScope,
+          writeDerivedFile,
+          file,
+          start,
+          end,
+          buf,
+        )?.catch?.(() => {});
+      }
+    }
+    return { bytes: buf, fromCache: false };
+  })()
+    .finally(() => {
+      created.settled = true;
+      const set = inflightRangesByFile.get(fileId);
+      if (set) {
+        set.delete(created);
+        if (set.size === 0) inflightRangesByFile.delete(fileId);
+      }
+    });
+  created.promise.catch(() => {});
+  let flights = inflightRangesByFile.get(fileId);
+  if (!flights) {
+    flights = new Set();
+    inflightRangesByFile.set(fileId, flights);
+  }
+  flights.add(created);
+  return joinInFlightRange(created, start, end, signal, canCacheWaiter, canPersistWaiter, false);
+}
+
+/**
+ * Shared byte-range reader across `projectedReader` and `range-loader`:
+ * serves hits from one bounded ETag-keyed LRU, coalesces exact/superset
+ * in-flight reads with independent per-waiter abort signals, and persists
+ * eligible ranges in CacheStorage when `canPersist` allows.
+ */
+export async function readSharedCachedRange(params: {
+  cacheScope: string | undefined;
+  file: Pick<ManifestFile, "key" | "etag" | "size" | "schema_version">;
+  start: number;
+  end: number;
+  readDerivedFile?: BrowserFileSource["readDerivedFile"];
+  writeDerivedFile?: BrowserFileSource["writeDerivedFile"];
+  fetchRange: (start: number, end: number, signal: AbortSignal) => Promise<ArrayBuffer>;
+  signal?: AbortSignal;
+  canPersist?: () => boolean;
+  persistRange?: boolean;
+}): Promise<{ bytes: ArrayBuffer; networkBytes: number }> {
+  const {
+    cacheScope,
+    file,
+    start,
+    end,
+    readDerivedFile,
+    writeDerivedFile,
+    fetchRange,
+    signal,
+    canPersist = () => !signal?.aborted,
+    persistRange = true,
+  } = params;
+  signal?.throwIfAborted();
+  if (!file.etag) {
+    const bytes = await fetchRange(start, end, signal ?? new AbortController().signal);
+    return { bytes, networkBytes: bytes.byteLength };
+  }
+  syncRangeCacheEpoch();
+  const fileId = parquetFooterIdentity(cacheScope, file);
+  const length = end - start;
+  const { parts, savedBytes } = planCachedRange(fileId, start, end);
+  if (parts.length === 1 && parts[0].entry) {
+    touchCachedRange(parts[0].entry);
+    return {
+      bytes: parts[0].entry.bytes.slice(start - parts[0].entry.start, end - parts[0].entry.start),
+      networkBytes: 0,
+    };
+  }
+  const covering = findCoveringInFlightRange(fileId, start, end);
+  if (covering) {
+    return joinInFlightRange(
+      covering,
+      start,
+      end,
+      signal,
+      () => canPersist() && !signal?.aborted,
+      () => persistRange && canPersist() && !signal?.aborted,
+      true,
+    );
+  }
+  if (savedBytes < MIN_CACHED_RANGE_SAVINGS_BYTES) {
+    return fetchSingleSharedRange({
+      cacheScope,
+      file,
+      fileId,
+      start,
+      end,
+      readDerivedFile,
+      writeDerivedFile,
+      fetchRange,
+      signal,
+      canPersist,
+      storeInCache: true,
+      persistRange,
+    });
+  }
+  const startEpoch = rangeCacheEpoch;
+  const startStoreEpoch = currentStoreMetaEpoch();
+  const persistedFull = await readPersistentRange(
+    cacheScope,
+    readDerivedFile,
+    file,
+    start,
+    end,
+    signal,
+  );
+  if (persistedFull) {
+    if (
+      !signal?.aborted &&
+      startEpoch === rangeCacheEpoch &&
+      startStoreEpoch === currentStoreMetaEpoch() &&
+      canPersist()
+    ) {
+      rememberRange(fileId, start, end, persistedFull);
+    }
+    return { bytes: persistedFull, networkBytes: 0 };
+  }
+  const latest = planCachedRange(fileId, start, end);
+  if (latest.parts.length === 1 && latest.parts[0].entry) {
+    touchCachedRange(latest.parts[0].entry);
+    return {
+      bytes: latest.parts[0].entry.bytes.slice(start - latest.parts[0].entry.start, end - latest.parts[0].entry.start),
+      networkBytes: 0,
+    };
+  }
+  const latestCovering = findCoveringInFlightRange(fileId, start, end);
+  if (latestCovering) {
+    return joinInFlightRange(
+      latestCovering,
+      start,
+      end,
+      signal,
+      () => canPersist() && !signal?.aborted,
+      () => persistRange && canPersist() && !signal?.aborted,
+      true,
+    );
+  }
+  const stitchCacheable = length <= MAX_MEMORY_RANGE_ENTRY_BYTES && latest.parts.every(
+    (part) => !part.entry || (part.entry.start >= start && part.entry.end <= end),
+  );
+  const snapshots = latest.parts.map((part) => {
+    if (!part.entry) return null;
+    touchCachedRange(part.entry);
+    return part.entry.bytes.slice(part.start - part.entry.start, part.end - part.entry.start);
+  });
+  let networkBytes = 0;
+  const resolved = await Promise.all(latest.parts.map(async (part, index) => {
+    const snap = snapshots[index];
+    if (snap) return snap;
+    const fetched = await fetchSingleSharedRange({
+      cacheScope,
+      file,
+      fileId,
+      start: part.start,
+      end: part.end,
+      readDerivedFile,
+      writeDerivedFile,
+      fetchRange,
+      signal,
+      canPersist,
+      storeInCache: !stitchCacheable,
+      persistRange: persistRange && !stitchCacheable,
+    });
+    networkBytes += fetched.networkBytes;
+    return fetched.bytes;
+  }));
+  const out = new Uint8Array(length);
+  for (let i = 0; i < latest.parts.length; i++) {
+    out.set(new Uint8Array(resolved[i]), latest.parts[i].start - start);
+  }
+  if (
+    stitchCacheable &&
+    !signal?.aborted &&
+    startEpoch === rangeCacheEpoch &&
+    startStoreEpoch === currentStoreMetaEpoch() &&
+    canPersist()
+  ) {
+    rememberRange(fileId, start, end, out.buffer);
+    if (persistRange) {
+      void writePersistentRange(
+        cacheScope,
+        writeDerivedFile,
+        file,
+        start,
+        end,
+        out.buffer,
+      )?.catch?.(() => {});
+    }
+  }
+  return { bytes: out.buffer, networkBytes };
 }
 
 function residualLedgerKey(
@@ -954,160 +1318,24 @@ export function projectedReader(
   };
   const fetchRange = (file: ManifestFile, start: number, end: number) =>
     runInSlot(signal, () => fetchFrom(file, start, end, signal, "low"));
-  const fetchSingleRange = async (
+  const fetchCachedRange = (
     file: ManifestFile,
-    fileId: string,
-    start: number,
-    end: number,
-    storeInCache: boolean,
-    persistRange = storeInCache,
-    checkPersistent = true,
-  ): Promise<{ bytes: ArrayBuffer; networkBytes: number }> => {
-    signal?.throwIfAborted();
-    let flights = inflightRangesByFile.get(fileId);
-    if (flights) {
-      for (const active of flights) {
-        if (active.start <= start && end <= active.end && !active.settled && !active.controller.signal.aborted) {
-          const resolved = await joinSharedWork(active, signal, { abortedSignal: "leave" });
-          return { bytes: resolved.bytes.slice(start - active.start, end - active.start), networkBytes: 0 };
-        }
-      }
-    }
-    const controller = new AbortController();
-    const created: InFlightRange = {
-      fileId,
-      start,
-      end,
-      controller,
-      waiters: 0,
-      settled: false,
-      promise: undefined as unknown as Promise<{ bytes: ArrayBuffer; fromCache: boolean }>,
-    };
-    created.promise = (async () => {
-      if (checkPersistent) {
-        const persisted = await readPersistentRange(
-          source.cacheScope,
-          source.readDerivedFile,
-          file,
-          start,
-          end,
-          controller.signal,
-        );
-        if (persisted) {
-          controller.signal.throwIfAborted();
-          if (storeInCache) rememberRange(fileId, start, end, persisted);
-          return { bytes: persisted, fromCache: true };
-        }
-      }
-      const buf = await runInSlot(controller.signal, () => fetchFrom(file, start, end, controller.signal, "low"));
-      if (!controller.signal.aborted) {
-        if (storeInCache) rememberRange(fileId, start, end, buf);
-        if (persistRange) {
-          void writePersistentRange(
-            source.cacheScope,
-            source.writeDerivedFile,
-            file,
-            start,
-            end,
-            buf,
-          )?.catch?.(() => {});
-        }
-      }
-      return { bytes: buf, fromCache: false };
-    })()
-      .finally(() => {
-        created.settled = true;
-        const set = inflightRangesByFile.get(fileId);
-        if (set) {
-          set.delete(created);
-          if (set.size === 0) inflightRangesByFile.delete(fileId);
-        }
-      });
-    created.promise.catch(() => {});
-    if (!flights) {
-      flights = new Set();
-      inflightRangesByFile.set(fileId, flights);
-    }
-    flights.add(created);
-    const resolved = await joinSharedWork(created, signal, { abortedSignal: "leave" });
-    return {
-      bytes: resolved.bytes.slice(0),
-      networkBytes: resolved.fromCache ? 0 : resolved.bytes.byteLength,
-    };
-  };
-  const fetchCachedRange = async (
-    file: ManifestFile,
-    fileId: string,
     start: number,
     end: number,
     persistRange = true,
-  ): Promise<{ bytes: ArrayBuffer; networkBytes: number }> => {
-    const length = end - start;
-    const { parts, savedBytes } = planCachedRange(fileId, start, end);
-    if (parts.length === 1 && parts[0].entry) {
-      touchCachedRange(parts[0].entry);
-      return {
-        bytes: parts[0].entry.bytes.slice(start - parts[0].entry.start, end - parts[0].entry.start),
-        networkBytes: 0,
-      };
-    }
-    if (savedBytes < MIN_CACHED_RANGE_SAVINGS_BYTES) {
-      return fetchSingleRange(file, fileId, start, end, true, persistRange);
-    }
-    const persistedFull = await readPersistentRange(
-      source.cacheScope,
-      source.readDerivedFile,
+  ) =>
+    readSharedCachedRange({
+      cacheScope: source.cacheScope,
       file,
       start,
       end,
+      readDerivedFile: source.readDerivedFile,
+      writeDerivedFile: source.writeDerivedFile,
+      fetchRange: (s, e, sharedSignal) => runInSlot(sharedSignal, () => fetchFrom(file, s, e, sharedSignal, "low")),
       signal,
-    );
-    if (persistedFull) {
-      rememberRange(fileId, start, end, persistedFull);
-      return { bytes: persistedFull, networkBytes: 0 };
-    }
-    const stitchCacheable = length <= MAX_MEMORY_RANGE_ENTRY_BYTES && parts.every(
-      (part) => !part.entry || (part.entry.start >= start && part.entry.end <= end),
-    );
-    const snapshots = parts.map((part) => {
-      if (!part.entry) return null;
-      touchCachedRange(part.entry);
-      return part.entry.bytes.slice(part.start - part.entry.start, part.end - part.entry.start);
+      canPersist: () => !signal?.aborted,
+      persistRange,
     });
-    let networkBytes = 0;
-    const resolved = await Promise.all(parts.map(async (part, index) => {
-      const snap = snapshots[index];
-      if (snap) return snap;
-      const fetched = await fetchSingleRange(
-        file,
-        fileId,
-        part.start,
-        part.end,
-        !stitchCacheable,
-        persistRange && !stitchCacheable,
-      );
-      networkBytes += fetched.networkBytes;
-      return fetched.bytes;
-    }));
-    const out = new Uint8Array(length);
-    for (let i = 0; i < parts.length; i++) {
-      out.set(new Uint8Array(resolved[i]), parts[i].start - start);
-    }
-    if (stitchCacheable) {
-      rememberRange(fileId, start, end, out.buffer);
-      if (persistRange) {
-        void writePersistentRange(
-          source.cacheScope,
-          source.writeDerivedFile,
-          file,
-          start,
-          end,
-          out.buffer,
-        )?.catch?.(() => {});
-      }
-    }
-    return { bytes: out.buffer, networkBytes };
-  };
   return async (file) => {
     file = { ...file };
     assertStrongFileRevision(file);
@@ -1263,7 +1491,7 @@ export function projectedReader(
       } else {
         const knownTail = footer.tail;
         const fetchHead = async (start: number, end: number) => {
-          if (file.etag) return fetchCachedRange(file, footerKey, start, end, false);
+          if (file.etag) return fetchCachedRange(file, start, end, false);
           const bytes = await fetchRange(file, start, end);
           return { bytes, networkBytes: bytes.byteLength };
         };
@@ -1315,7 +1543,7 @@ export function projectedReader(
     }
     if (trackResidual) {
       const ledger = await loadLedger();
-      const uncovered = uncoveredRangeBytes(footerKey, projection);
+      const uncovered = uncoveredRangePlan(source.cacheScope, file, projection).bytes;
       if (shouldPromoteFromLedger(ledger, projSig, uncovered, file.size)) {
         return { bytes: file.size, read: readWholeFallback };
       }
@@ -1325,7 +1553,7 @@ export function projectedReader(
       read: async () => {
         if (trackResidual) {
           const latestLedger = getMemoryLedger(ledgerKey);
-          const uncovered = uncoveredRangeBytes(footerKey, projection);
+          const uncovered = uncoveredRangePlan(source.cacheScope, file, projection).bytes;
           if (latestLedger && shouldPromoteFromLedger(latestLedger, projSig, uncovered, file.size)) {
             return readWholeFallback();
           }
@@ -1333,7 +1561,7 @@ export function projectedReader(
         let dataDownloaded = 0;
         const readRange = file.etag
           ? async (start: number, end: number) => {
-              const result = await fetchCachedRange(file, footerKey, start, end);
+              const result = await fetchCachedRange(file, start, end);
               dataDownloaded += result.networkBytes;
               downloaded += result.networkBytes;
               return result.bytes;

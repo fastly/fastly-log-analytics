@@ -5503,4 +5503,120 @@ describe("cross-reload unified derived projection and persistent byte-range cach
     expect(params.get("from")).toBe(start40hIso);
     expect(params.get("to")).toBe(endIso);
   });
+
+  it("shares in-flight coalescing and memory range LRU across projectedReader and ensureCloudRange with isolated AbortSignals", async () => {
+    const { bytes, totalRows, startMs, endMs } = makeWideCompact(200);
+    const { bytes: bytesV2 } = makeWideCompact(503);
+    const entry: ManifestFile = {
+      ...file,
+      key: "processed/request/year=2026/month=11/day=01/compact=cross-module-range.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"cm-range-v1"',
+    };
+    // Keep derived empty so only the unified in-memory range LRU and in-flight map can deduplicate reads.
+    source.readDerivedFile.mockResolvedValue(null);
+    source.writeDerivedFile.mockResolvedValue(undefined);
+    source.fetchFile.mockImplementation(async () => ({ bytes: bytes.slice(0), cached: false }));
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entry], complete: true });
+
+    const dataRangeCalls: Array<{ start: number; end: number }> = [];
+    let releaseData!: () => void;
+    let dataGate = new Promise<void>((resolve) => {
+      releaseData = resolve;
+    });
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number, reqSignal?: AbortSignal) => {
+      if (end < bytes.byteLength) {
+        dataRangeCalls.push({ start, end });
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(reqSignal?.reason ?? new Error("aborted"));
+          if (reqSignal?.aborted) {
+            onAbort();
+            return;
+          }
+          reqSignal?.addEventListener("abort", onAbort, { once: true });
+          void dataGate.then(() => {
+            reqSignal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+      }
+      return bytes.slice(start, end);
+    });
+
+    // 1. Creator (projectedReader) starts non-footer range fetches; ensureCloudRange joins them (exact/subset),
+    //    and aborting the creator (projectedReader) does NOT abort ensureCloudRange.
+    const projCtrl = new AbortController();
+    const rangeCtrl = new AbortController();
+    const projRead = await projectedReader(cloudFileSource("svc-cm"), ["timestamp", "status", "ua"], projCtrl.signal)(entry);
+    const pProj = projRead.read();
+    await vi.waitFor(() => expect(dataRangeCalls.length).toBeGreaterThan(0));
+    const inflightCount = dataRangeCalls.length;
+    const pRange = ensureCloudRange(from, to, rangeCtrl.signal, ["request"], {
+      serviceId: "svc-cm",
+      projection: { columns: ["timestamp", "status", "ua"] },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(dataRangeCalls).toHaveLength(inflightCount);
+
+    projCtrl.abort(new Error("proj-aborted"));
+    await expect(pProj).rejects.toThrow("proj-aborted");
+    releaseData();
+    const loaded = await pRange;
+    expect(await loaded.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
+    loaded.release?.();
+    expect(dataRangeCalls).toHaveLength(inflightCount);
+
+    // 2. Subsequent read through projectedReader hits the memory LRU populated by ensureCloudRange (0 new data fetches).
+    const afterRangeHits = await (await projectedReader(cloudFileSource("svc-cm"), ["timestamp", "status", "ua"])(entry)).read();
+    expect(afterRangeHits.cached).toBe(true);
+    expect(afterRangeHits.downloaded).toBe(0);
+    expect(dataRangeCalls).toHaveLength(inflightCount);
+
+    // 3. Concurrent ensureCloudRange calls with different column sets (distinct inflightProjections keys)
+    //    sharing non-footer byte ranges coalesce in-flight with zero duplicate range requests.
+    resetRangeLoaderCache();
+    await getDuckDBEngine().reset();
+    dataRangeCalls.length = 0;
+    dataGate = new Promise<void>((resolve) => {
+      releaseData = resolve;
+    });
+    const rlA = ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-cm",
+      projection: { columns: ["timestamp", "status", "ua"] },
+    });
+    const rlB = ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-cm",
+      projection: { columns: ["timestamp", "status", "ua", "url"] },
+    });
+    await vi.waitFor(() => expect(dataRangeCalls.length).toBeGreaterThan(0));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    const uniqueRangeKeys = new Set(dataRangeCalls.map((r) => `${r.start}-${r.end}`));
+    expect(dataRangeCalls.length).toBe(uniqueRangeKeys.size);
+    releaseData();
+    const [resA, resB] = await Promise.all([rlA, rlB]);
+    expect(await resA.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: totalRows }]);
+    expect(await resB.executeSql("SELECT count(*)::INT AS n, count(url)::INT AS u FROM requests"))
+      .toEqual([{ n: totalRows, u: totalRows }]);
+    resA.release?.();
+    resB.release?.();
+    expect(dataRangeCalls.length).toBe(uniqueRangeKeys.size);
+
+    // 4. Changing ETag invalidates the shared memory LRU and serves fresh status=503 bytes.
+    const entryV2 = { ...entry, size: bytesV2.byteLength, etag: '"cm-range-v2"' };
+    source.fetchRange.mockImplementation(async (_f: ManifestFile, start: number, end: number) => {
+      if (end < bytesV2.byteLength) dataRangeCalls.push({ start, end });
+      return bytesV2.slice(start, end);
+    });
+    vi.mocked(fetchManifest).mockResolvedValue({ files: [entryV2], complete: true });
+    const v2Read = await ensureCloudRange(from, to, signal, ["request"], {
+      serviceId: "svc-cm",
+      projection: { columns: ["timestamp", "status", "ua"] },
+    });
+    expect(await v2Read.executeSql("SELECT DISTINCT status FROM requests")).toEqual([{ status: 503 }]);
+    v2Read.release?.();
+    expect(dataRangeCalls.length).toBeGreaterThan(uniqueRangeKeys.size);
+  });
 });
