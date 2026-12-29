@@ -232,6 +232,7 @@ _HOURLY_ROLLUP_HOURS_SQL = "bucket_start >= {h_start:DateTime64(3)} AND bucket_s
 _CLEAN_PAIRS_REF = "SELECT bucket_start, max_generation FROM _clean_pairs"
 _MAX_PINNED_CLEAN_HOURS = 2500
 _MAX_PINNED_DIRTY_SPANS = 64
+_MAX_INLINE_CLEAN_PAIRS_GENS = 4
 _CLIENT_IP_PIGEONHOLE_SEED = 100.0
 _CLIENT_IP_PIGEONHOLE_DIRTY_SEED = 100.0
 _CLIENT_IP_PIGEONHOLE_MAX_DIRTY_HOURS = 2
@@ -271,9 +272,31 @@ def _pinned_clean_pairs_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
     )
 
 
+def _pinned_clean_pairs_predicate_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str | None:
+    if not clean_pairs:
+        return None
+    hours_by_gen: dict[int, set[int]] = {}
+    for hour_ts, gen in clean_pairs:
+        hours_by_gen.setdefault(gen, set()).add(hour_ts)
+    if len(hours_by_gen) > _MAX_INLINE_CLEAN_PAIRS_GENS:
+        return None
+    clauses: list[str] = []
+    for gen in sorted(hours_by_gen):
+        hours = sorted(hours_by_gen[gen])
+        if len(hours) == 1:
+            hour_pred = f"bucket_start = toDateTime({hours[0]}, 'UTC')"
+        else:
+            hour_lits = ", ".join(f"toDateTime({h}, 'UTC')" for h in hours)
+            hour_pred = f"bucket_start IN ({hour_lits})"
+        clauses.append(f"{hour_pred} AND generation = toUInt64({gen})")
+    if len(clauses) == 1:
+        return clauses[0]
+    return "(" + " OR ".join(f"({clause})" for clause in clauses) + ")"
+
+
 def _hourly_rollup_plan_cte(plan: _HourlyRollupPlan | None) -> str:
     if plan is not None:
-        if not plan.clean_pairs:
+        if not plan.clean_pairs or _pinned_clean_pairs_predicate_sql(plan.clean_pairs) is not None:
             return ""
         return f"WITH _clean_pairs AS ({_pinned_clean_pairs_sql(plan.clean_pairs)}) "
     return f"WITH _clean_pairs AS ({_hourly_rollup_clean_pairs_sql()}) "
@@ -357,10 +380,14 @@ def _hourly_rollup_v2_sql(
         branches: list[str] = []
         if plan.clean_pairs:
             pairs_subquery = clean_pairs_sql if clean_pairs_sql is not None else _CLEAN_PAIRS_REF
+            direct_pred = (
+                _pinned_clean_pairs_predicate_sql(plan.clean_pairs) if pairs_subquery == _CLEAN_PAIRS_REF else None
+            )
+            pairs_pred = direct_pred if direct_pred is not None else f"(bucket_start, generation) IN ({pairs_subquery})"
             branches.append(
                 f"SELECT {select} FROM request_aggregates_1h_v2 "
                 f"WHERE service_id={{service_id:String}} AND {where} AND {_HOURLY_ROLLUP_HOURS_SQL} "
-                f"AND (bucket_start, generation) IN ({pairs_subquery}){grouping}"
+                f"AND {pairs_pred}{grouping}"
             )
         if plan.dirty_spans:
             fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
@@ -562,12 +589,14 @@ def _query_client_ip_pigeonhole(
         else (dirty_time_parts[0] if dirty_time_parts else "")
     )
 
+    direct_pred = _pinned_clean_pairs_predicate_sql(plan.clean_pairs)
+    pairs_pred = direct_pred if direct_pred is not None else f"(bucket_start, generation) IN ({_CLEAN_PAIRS_REF})"
     tot_sql = f"{cte_prefix}SELECT sum(agg_cnt) AS total_count FROM ({tot_union})"
     pass1_clean_sql = (
         f"{cte_prefix}SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS observed_w, count() AS seen_clean_rows "
         "FROM request_aggregates_1h_v2 "
         f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {_HOURLY_ROLLUP_HOURS_SQL} "
-        f"AND (bucket_start, generation) IN ({_CLEAN_PAIRS_REF}) "
+        f"AND {pairs_pred} "
         f"AND {_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}} "
         "GROUP BY value"
     )
@@ -656,7 +685,7 @@ def _query_client_ip_pigeonhole(
                 f"{cte_prefix}SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS clean_w "
                 "FROM request_aggregates_1h_v2 "
                 f"WHERE service_id={{service_id:String}} AND dimension={{dimension:String}} AND {_HOURLY_ROLLUP_HOURS_SQL} "
-                f"AND (bucket_start, generation) IN ({_CLEAN_PAIRS_REF}) "
+                f"AND {pairs_pred} "
                 f"AND value IN ({literals}) GROUP BY value"
             )
             for row in client.execute(sql, h_params):

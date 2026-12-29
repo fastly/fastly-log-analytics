@@ -1423,7 +1423,8 @@ def _build_latency_dim(
                 ]
             )
         else:
-            # Pure-LowCardinality window check avoids reading _cf_elapsed twice while bounding baseline city groups.
+            # Pure-LowCardinality single-column city IN avoids tuple construction/hashing per baseline row;
+            # HAVING w_total >= 10 on (city, region_raw, country_raw) enforces exact per-tuple counts.
             pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
             win_sample = build_pk_time_sample_clause(
                 w_stride=w_stride,
@@ -1434,15 +1435,14 @@ def _build_latency_dim(
             wc_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
             wc_where = f" WHERE {' AND '.join(wc_where_parts)}" if wc_where_parts else ""
             city_count = f"count(){w_scale}" if w_stride > 1 else "count()"
-            city_tuple = f"({city_col}, {region_col}, {country_col})"
             win_cities = (
-                f"SELECT {city_col}, {region_col}, {country_col} FROM {table} "
+                f"SELECT {city_col} FROM {table} "
                 f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
                 f"AND ({city_col} != ''){wc_where} "
                 f"GROUP BY {city_col}, {region_col}, {country_col} HAVING {city_count} >= 10"
             )
-            city_ok = f"{city_col} != '' AND {city_tuple} IN ({win_cities})"
+            city_ok = f"{city_col} != '' AND {city_col} IN ({win_cities})"
             proj.extend(
                 [
                     ("city_ok", city_ok),
@@ -1515,11 +1515,13 @@ def _build_latency_dim(
         )
         non_empty_branches: list[str] = []
         if "pop" in dims:
-            non_empty_branches.append("grouping(pop) = 0, pop != ''")
+            non_empty_branches.append("grouping(pop) = 0, pop != '' AND w_total >= 20 AND b_total >= 50")
         if "reg" in dims:
-            non_empty_branches.append("grouping(server_region) = 0, server_region != ''")
+            non_empty_branches.append(
+                "grouping(server_region) = 0, server_region != '' AND w_total >= 20 AND b_total >= 50"
+            )
         if has_city:
-            non_empty_branches.append("grouping(city) = 0, city != ''")
+            non_empty_branches.append("grouping(city) = 0, city != '' AND w_total >= 10 AND b_total >= 50")
         if len(non_empty_branches) > 1:
             having_non_empty = f"HAVING multiIf({', '.join(non_empty_branches)}, 0)"
         else:
@@ -2215,10 +2217,33 @@ def _build_ip_outlier(
             having_parts.append("(ca_w_total >= 5 AND ca_b_total > 0 AND max_reqs >= 50 AND max_reqs > ca_b_p95 * 3)")
         sp_non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
         sp_pos = pos_parts[0] if len(pos_parts) == 1 else f"({' OR '.join(pos_parts)})"
+        sp_row_filter = sp_non_empty
+        if stride == 1:
+            # Pure client_ip window filter avoids allocating quantileTDigestIf states for baseline-only IPs
+            # without reading req_header_bytes/conn_requests twice; stride > 1 already prunes via cityHash64.
+            pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+            win_sample = build_pk_time_sample_clause(
+                w_stride=w_stride,
+                window_only=True,
+                window_start=window_start,
+                window_end=window_end,
+            )
+            min_w_rows = 3 if has_rs else 5
+            win_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+            win_where = f" WHERE {' AND '.join(win_where_parts)}" if win_where_parts else ""
+            win_having = "" if w_stride >= min_w_rows else f" HAVING count(){w_scale} >= {min_w_rows}"
+            win_ips = (
+                f"SELECT client_ip FROM {table} "
+                f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
+                f"AND ({ip_not_empty}){win_where} "
+                f"GROUP BY client_ip{win_having}"
+            )
+            sp_row_filter = f"{sp_non_empty} AND client_ip IN ({win_ips})"
         cte, source = _base_cte(
             "ip_outlier",
             sp_proj,
-            row_filter=sp_non_empty,
+            row_filter=sp_row_filter,
             prewhere_clause=ip_hash_pre or ip_not_empty,
             filter_clause=filter_clause,
             baseline_sample_stride=b_stride,

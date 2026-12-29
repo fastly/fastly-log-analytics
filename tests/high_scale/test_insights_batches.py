@@ -3688,8 +3688,10 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
     ) in lat_all
     assert "grouping(pop) AS g_pop" in lat_all
     assert (
-        "HAVING multiIf(grouping(pop) = 0, pop != '', grouping(server_region) = 0, server_region != '', grouping(city) = 0, city != '', 0)"
-        in lat_all
+        "HAVING multiIf("
+        "grouping(pop) = 0, pop != '' AND w_total >= 20 AND b_total >= 50, "
+        "grouping(server_region) = 0, server_region != '' AND w_total >= 20 AND b_total >= 50, "
+        "grouping(city) = 0, city != '' AND w_total >= 10 AND b_total >= 50, 0)" in lat_all
     )
     city_win_sub = (
         lat_all.split("win_cities", 1)[0]
@@ -4218,9 +4220,11 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         )
         fb_pre, fb_rest = fb_sql.split("event_timestamp < {window_end:DateTime64(3)}", 1)[1].split(" WHERE ", 1)
         assert f"AND ({ip_pred})" in fb_pre
-        assert ip_pred not in fb_rest
+        fb_outer_where, fb_subq = fb_rest.split("AND client_ip IN (", 1)
+        assert ip_pred not in fb_outer_where
+        assert f"AND ({ip_pred})" in fb_subq.split(" WHERE ", 1)[0]
 
-    # 2. batch_latency_dim: win_cities uses (city, region, country) tuple IN.
+    # 2. batch_latency_dim: win_cities uses single-column LowCardinality city IN with tuple GROUP BY.
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
     lat_sql, _ = _build_latency_dim(
         {"pop_latency_regression", "region_latency", "city_latency_regressions"},
@@ -4228,10 +4232,8 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         rollup_span=None,
         filter_clause="",
     )
-    assert (
-        "(custom_fields['city'], custom_fields['region'], country) IN (SELECT custom_fields['city'], custom_fields['region'], country "
-        in lat_sql
-    )
+    assert "custom_fields['city'] != '' AND custom_fields['city'] IN (SELECT custom_fields['city'] " in lat_sql
+    assert "(custom_fields['city'], custom_fields['region'], country) IN (" not in lat_sql
     assert "GROUP BY custom_fields['city'], custom_fields['region'], country HAVING count() >= 10" in lat_sql
 
     # 3. batch_network_asn_candidates pushes minimal non-empty predicate into PREWHERE,
@@ -5044,3 +5046,254 @@ def test_r79_detection_batch_min_members_for_ip_outlier_and_network_asn() -> Non
     batches, standalone = plan_execution([_pair("latency_regression")], {"url", "elapsed"})
     assert [(b.name, [d.id for d, _ in m]) for b, m in batches] == [("url_perf", ["latency_regression"])]
     assert standalone == []
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_r17_latency_dim_and_ip_outlier_chdb_parity(monkeypatch: pytest.MonkeyPatch, enable_analyzer: int) -> None:
+    import json as _json
+    import re as _re
+    import uuid as _uuid
+
+    from chdb.session import Session
+
+    from backend.high_scale.insights.batches import _build_ip_outlier, _build_latency_dim
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    now = datetime(2026, 12, 28, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=24)
+    b_vis = str(_uuid.UUID(int=1))
+    b_pend = str(_uuid.UUID(int=2))
+
+    def _render(sql: str, params: dict[str, Any]) -> str:
+        def _sub(m: _re.Match[str]) -> str:
+            val = params[m.group(1)]
+            if isinstance(val, datetime):
+                return f"toDateTime64('{val.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+            return "'" + str(val).replace("'", "\\'") + "'"
+
+        return _re.sub(r"\{([a-zA-Z_][a-zA-Z0-9_]*):[^}]+\}", _sub, sql)
+
+    db = Session()
+    db_name = f"r17_insights_{_uuid.uuid4().hex[:10]}"
+    db.query(f"CREATE DATABASE {db_name}")
+    db.query(f"USE {db_name}")
+    try:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id UUID, service_id LowCardinality(String), domain LowCardinality(String), "
+            "generation String, manifest_version UInt64, publication_state LowCardinality(String)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), "
+            "batch_id UUID, publication_state LowCardinality(String), "
+            "client_ip Nullable(IPv6), country LowCardinality(String), "
+            "`_cf_pop` LowCardinality(String), `_cf_server_region` LowCardinality(String), "
+            "`_cf_city` LowCardinality(String), `_cf_region` LowCardinality(String), "
+            "`_cf_elapsed` Nullable(Float64), `_cf_req_header_bytes` Nullable(Int32), "
+            "`_cf_conn_requests` Nullable(Int32)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"(toUUID('{b_vis}'), 'svc-r17', 'request', 'g1', 1, 'visible'), "
+            f"(toUUID('{b_pend}'), 'svc-r17', 'request', 'g1', 1, 'pending')"
+        )
+        rows: list[str] = []
+
+        def _add(
+            ts: datetime,
+            bid: str,
+            ip: str | None,
+            country: str,
+            pop: str,
+            sreg: str,
+            city: str,
+            reg: str,
+            elapsed: float | None,
+            rs: int | None,
+            ca: int | None,
+        ) -> None:
+            ts_s = ts.strftime("%Y-%m-%d %H:%M:%S.000")
+            ip_s = f"toIPv6('{ip}')" if ip is not None else "NULL"
+            el_s = "NULL" if elapsed is None else str(elapsed)
+            rs_s = "NULL" if rs is None else str(rs)
+            ca_s = "NULL" if ca is None else str(ca)
+            rows.append(
+                f"('svc-r17', toDateTime64('{ts_s}', 3, 'UTC'), toUUID('{bid}'), 'visible', "
+                f"{ip_s}, '{country}', '{pop}', '{sreg}', '{city}', '{reg}', {el_s}, {rs_s}, {ca_s})"
+            )
+
+        # City latency: Springfield/IL passes (10 win slow, 50 base fast); Springfield/OH shares city name
+        # but has only 2 win rows (must be dropped); NullEl/TX has 10 win rows with 5 NULL elapsed (dropped);
+        # Ghost/CA is baseline-only (dropped); pop IAD with city='' still regresses.
+        for i in range(50):
+            _add(
+                b_start + timedelta(minutes=i),
+                b_vis,
+                "10.0.0.1",
+                "US",
+                "IAD",
+                "NA",
+                "Springfield",
+                "IL",
+                100_000,
+                100,
+                5,
+            )
+            _add(
+                b_start + timedelta(minutes=i),
+                b_vis,
+                "10.0.0.1",
+                "US",
+                "JFK",
+                "EU",
+                "Springfield",
+                "OH",
+                100_000,
+                100,
+                5,
+            )
+            _add(b_start + timedelta(minutes=i), b_vis, "10.0.0.1", "US", "LAX", "AP", "NullEl", "TX", 100_000, 100, 5)
+            _add(b_start + timedelta(minutes=i), b_vis, "10.0.0.1", "US", "ORD", "SA", "Ghost", "CA", 100_000, 100, 5)
+        for i in range(10):
+            _add(
+                w_start + timedelta(minutes=i),
+                b_vis,
+                "10.0.0.1",
+                "US",
+                "IAD",
+                "NA",
+                "Springfield",
+                "IL",
+                800_000,
+                100,
+                5,
+            )
+            _add(
+                w_start + timedelta(minutes=i),
+                b_vis,
+                "10.0.0.1",
+                "US",
+                "LAX",
+                "AP",
+                "NullEl",
+                "TX",
+                800_000 if i < 5 else None,
+                100,
+                5,
+            )
+        for i in range(2):
+            _add(
+                w_start + timedelta(minutes=i),
+                b_vis,
+                "10.0.0.1",
+                "US",
+                "JFK",
+                "EU",
+                "Springfield",
+                "OH",
+                900_000,
+                100,
+                5,
+            )
+        for i in range(20):
+            _add(w_start + timedelta(minutes=i), b_vis, None, "US", "SJC", "OC", "", "", 900_000, 100, 5)
+        for i in range(50):
+            _add(b_start + timedelta(minutes=i), b_vis, None, "US", "SJC", "OC", "", "", 100_000, 100, 5)
+
+        # IP outlier (stride=1 overflow):
+        # 10.1.0.1: 3 visible win rows (huge rs) + 5 base rows (small rs) -> included.
+        # 10.1.0.2: 2 visible win rows (huge rs) + 5 base rows (small rs) -> excluded (< 3).
+        # 10.1.0.3: 2 visible + 3 pending win rows (huge rs) + 5 base rows (small rs) -> excluded (fence).
+        # 10.1.0.4: 4 visible win rows (ca=100) + 5 base rows (ca=5) -> excluded for ca-only (< 5).
+        # 10.1.0.5: 5 visible win rows (ca=100) + 5 base rows (ca=5) -> included for ca-only (>= 5).
+        for ip, vis_w, pend_w, rs_w, ca_w in (
+            ("10.1.0.1", 3, 0, 5000, 1),
+            ("10.1.0.2", 2, 0, 5000, 1),
+            ("10.1.0.3", 2, 3, 5000, 1),
+            ("10.1.0.4", 4, 0, 0, 100),
+            ("10.1.0.5", 5, 0, 0, 100),
+        ):
+            for i in range(5):
+                _add(b_start + timedelta(minutes=i), b_vis, ip, "US", "DFW", "NA", "", "", None, 100, 5)
+            for i in range(vis_w):
+                _add(w_start + timedelta(minutes=i), b_vis, ip, "US", "DFW", "NA", "", "", None, rs_w, ca_w)
+            for i in range(pend_w):
+                _add(w_start + timedelta(minutes=i), b_pend, ip, "US", "DFW", "NA", "", "", None, rs_w, ca_w)
+
+        db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(rows))
+        params = {"service_id": "svc-r17", "baseline_start": b_start, "window_start": w_start, "window_end": now}
+
+        from backend.high_scale.insights.sql_queries import rewrite_materialized_cf
+
+        lat_sql, _ = _build_latency_dim(
+            {"pop_latency_regression", "region_latency", "city_latency_regressions"},
+            present={"pop", "server_region", "city", "region", "country", "elapsed"},
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=24.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+            row_sample_stride=1,
+        )
+        assert "custom_fields['city'] != '' AND custom_fields['city'] IN (SELECT custom_fields['city'] " in lat_sql
+        assert "(custom_fields['city'], custom_fields['region'], country) IN (" not in lat_sql
+        expanded_sql = lat_sql.split("expanded AS (", 1)[1].split("SELECT g_pop, g_reg", 1)[0]
+        assert "w_total >= 20 AND b_total >= 50" in expanded_sql
+        assert "w_total >= 10 AND b_total >= 50" in expanded_sql
+        lat_rewritten = rewrite_materialized_cf(lat_sql, params, use_cf=True, table="request_facts_v2")
+        lat_rows = list(_json.loads(str(db.query(_render(lat_rewritten, params), "JSON")))["data"])
+        cities = {(r["city"], r["region"], r["country"]) for r in lat_rows if int(r["g_city"]) == 0}
+        assert cities == {("Springfield", "IL", "US")}
+        pops = {r["pop"] for r in lat_rows if int(r["g_pop"]) == 0}
+        assert pops == {"SJC"}
+
+        ip_both_sql, _ = _build_ip_outlier(
+            {"request_size_anomaly", "connection_abuse"},
+            present={"ip", "req_header_bytes", "conn_requests"},
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=24.0,
+            window_hours=1.0,
+            candidates={"ip": None},
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+            row_sample_stride=1,
+        )
+        assert "AND client_ip IN (SELECT client_ip " in ip_both_sql
+        ip_both_pre, ip_both_where = ip_both_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in ip_both_pre
+        assert "batch_id" in ip_both_where or "high_scale_batch_publications" in ip_both_where
+        assert ip_both_sql.count("ifNull(toInt64(`_cf_req_header_bytes`), toInt64(0))") == 1
+        assert ip_both_sql.count("toInt64(`_cf_conn_requests`)") == 1
+        ip_both_rw = rewrite_materialized_cf(ip_both_sql, params, use_cf=True, table="request_facts_v2")
+        ip_both_rows = list(_json.loads(str(db.query(_render(ip_both_rw, params), "JSON")))["data"])
+        assert {str(r["ip"]) for r in ip_both_rows} == {"10.1.0.1", "10.1.0.5"}
+
+        ip_ca_sql, _ = _build_ip_outlier(
+            {"connection_abuse"},
+            present={"ip", "conn_requests"},
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=24.0,
+            window_hours=1.0,
+            candidates={"ip": None},
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+            row_sample_stride=1,
+        )
+        assert "HAVING count() >= 5" in ip_ca_sql
+        ip_ca_rw = rewrite_materialized_cf(ip_ca_sql, params, use_cf=True, table="request_facts_v2")
+        ip_ca_rows = list(_json.loads(str(db.query(_render(ip_ca_rw, params), "JSON")))["data"])
+        assert {str(r["ip"]) for r in ip_ca_rows} == {"10.1.0.5"}
+    finally:
+        db.query("USE default")
+        db.query(f"DROP DATABASE IF EXISTS {db_name}")
