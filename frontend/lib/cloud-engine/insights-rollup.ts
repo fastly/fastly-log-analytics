@@ -590,7 +590,7 @@ function isExactWeightedRollup(rollup: Rollup): boolean {
     && rollup.minSampleProb !== undefined
     && Number.isFinite(rollup.minSampleProb)
     && rollup.minSampleProb > 0
-    && rollup.minSampleProb < 1;
+    && rollup.minSampleProb <= 1;
 }
 
 function hasTrustedSampling(rollup: Rollup): boolean {
@@ -1206,6 +1206,7 @@ async function querySummaryFirstWithRecovery(
     initialFetchedIntervals?: readonly TimeInterval[];
     rawListing?: RawListingMemo;
     onRawManifest?: RawManifestCallback;
+    abortIfNoRemainingSummaries?: boolean;
   },
 ): Promise<{
   result: RollupResult | null;
@@ -1250,6 +1251,9 @@ async function querySummaryFirstWithRecovery(
     for (const k of newKeys) excluded.add(k);
 
     const remainingSummaries = manifest.summaries.files.filter((f) => !excluded.has(f.key));
+    if (options?.abortIfNoRemainingSummaries && remainingSummaries.length === 0) {
+      return { result: null, manifest: curManifest, recoveredIntervals, excludedSummaryKeys: [...excluded] };
+    }
     const coverage = planBundleCoverage(remainingSummaries, fromMs, toMs);
     const needed: TimeInterval[] = [...coverage.uncovered];
     for (const k of newKeys) {
@@ -2651,8 +2655,14 @@ export async function insightsFromRollup(
         rawListing,
         onRawManifest: options?.onRawManifest,
       });
-      if (!initial.result || hasTrustedSampling(initial.result.rollup)
-        || !initial.result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE)) {
+      if (!initial.result || hasTrustedSampling(initial.result.rollup)) {
+        return initial;
+      }
+      const hasMissingUnsampled = initial.result.missingRanges?.has(UNSAMPLED_INSIGHT_COVERAGE) === true;
+      const canHaveMixedExact =
+        initial.result.rollup.weightsExact === false &&
+        initial.manifest.summaries.files.length > 0;
+      if (!hasMissingUnsampled && !canHaveMixedExact) {
         return initial;
       }
       const certified = await querySummaryFirstWithRecovery(source, qFrom, qTo, qSpec, initial.manifest, signal, {
@@ -2660,9 +2670,10 @@ export async function insightsFromRollup(
         acceptPart: (part) => hasTrustedSampling(part),
         acceptPartId: "ins-trusted-sampling-v1",
         describeRejection: (part) => (hasTrustedSampling(part) ? null : "sampling_untrusted"),
-        initialFetchedIntervals: initialFetched,
+        initialFetchedIntervals: mergeTimeIntervals([...initialFetched, ...initial.recoveredIntervals]),
         rawListing,
         onRawManifest: options?.onRawManifest,
+        abortIfNoRemainingSummaries: !hasMissingUnsampled,
       });
       if (!certified.result) return initial;
       return {

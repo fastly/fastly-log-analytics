@@ -7137,4 +7137,300 @@ describe("round 9 exact-weighted v4 insights sampling", () => {
     expect(fetched3).not.toContain(s1Key);
     expect(fetched3).not.toContain(s2Key);
   });
+
+  it("replaces only the uncertified hour in a 6h exact-weighted v4 window and keeps summary-backed detectors evaluated", async () => {
+    const startMs = H0;
+    const windowStartMs = startMs + HOUR;
+    const endMs = windowStartMs + 6 * HOUR;
+    const exactV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+      { key: "flp_summary_weights_exact", value: "1" },
+    ];
+    const unverifiedV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+    ];
+    const summaryFiles: {
+      key: string; start: string; end: string; size: number; rows: number; etag: string; kind: "hour"; sources: number;
+    }[] = [];
+    const rawFiles: {
+      key: string; start: string; end: string; size: number; rows: number; etag: string;
+    }[] = [];
+    const bufs: Record<string, ArrayBuffer> = {};
+    for (let i = 0; i < 7; i++) {
+      const sMs = startMs + i * HOUR;
+      const eMs = sMs + HOUR;
+      const hh = String(10 + i).padStart(2, "0");
+      const sKey = `processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=${hh}-c1-n10-h6ew${i}.parquet`;
+      const sBuf = makeSamplingSummary(sMs, i === 6 ? unverifiedV4 : exactV4);
+      bufs[sKey] = sBuf;
+      summaryFiles.push({
+        key: sKey, start: new Date(sMs).toISOString(), end: new Date(eMs).toISOString(),
+        size: sBuf.byteLength, rows: 10, etag: `"h6ew-s${i}"`, kind: "hour", sources: 1,
+      });
+      const rKey = `processed/request/year=2026/month=12/day=21/hour=${hh}/window=${Math.floor(sMs / 1000)}-${Math.floor(eMs / 1000)}-r6ew${i}-n1.parquet`;
+      const rBuf = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(sMs + 60_000)] },
+          { name: "status", type: "INT64", data: [BigInt(200)] },
+          { name: "cache", type: "STRING", data: ["HIT"] },
+          { name: "resp_bytes", type: "INT64", data: [BigInt(100)] },
+          { name: "ddos_detected", type: "BOOLEAN", data: [false] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [sourceMarker(["timestamp", "status", "cache", "resp_bytes", "ddos_detected"])] },
+        ],
+      });
+      bufs[rKey] = rBuf;
+      rawFiles.push({
+        key: rKey, start: new Date(sMs).toISOString(), end: new Date(eMs).toISOString(),
+        size: rBuf.byteLength, rows: 1, etag: `"h6ew-r${i}"`,
+      });
+    }
+    const rawListings: Array<{ from: string; to: string }> = [];
+    const fetchedFiles: string[] = [];
+    const src = {
+      cacheScope: `r25-6h-exact-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const from = parsed.searchParams.get("from") ?? "";
+        const to = parsed.searchParams.get("to") ?? "";
+        const fromMs = Date.parse(from);
+        const toMs = Date.parse(to);
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        if (!isSummary) rawListings.push({ from, to });
+        const pool = isSummary ? summaryFiles : rawFiles;
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        fetchedFiles.push(key);
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+    };
+    const res = await insightsFromRollup(
+      withSettings({
+        service_id: "example",
+        window_size_hrs: 6,
+        baseline_hours: 1,
+        clamp_end: new Date(endMs).toISOString(),
+        earliest_log_at: new Date(startMs).toISOString(),
+      }),
+      [],
+      src,
+      new AbortController().signal,
+    );
+    expect(res).not.toBeNull();
+    expect(rawListings).toEqual([{ from: new Date(startMs + 6 * HOUR).toISOString(), to: new Date(endMs).toISOString() }]);
+    expect(fetchedFiles).toContain(rawFiles[6].key);
+    for (let i = 0; i < 6; i++) expect(fetchedFiles).not.toContain(rawFiles[i].key);
+    expect(res!.sampling).toEqual({ weighted: true, min_sample_prob: 0.25 });
+    expect(Object.values(res!.deferred_reasons ?? {})).not.toContain("sampling_unknown");
+    expect(res!.deferred_detectors).not.toContain("ddos_detection_events");
+  });
+
+  it("replaces only the uncertified hour in a 6h unsampled_v2 window and preserves unsampled_v2", async () => {
+    const startMs = H0;
+    const windowStartMs = startMs + HOUR;
+    const endMs = windowStartMs + 6 * HOUR;
+    const v3Meta = [{ key: "flp_summary", value: "3" }];
+    const summaryFiles: {
+      key: string; start: string; end: string; size: number; rows: number; etag: string; kind: "hour"; sources: number;
+    }[] = [];
+    const rawFiles: {
+      key: string; start: string; end: string; size: number; rows: number; etag: string;
+    }[] = [];
+    const bufs: Record<string, ArrayBuffer> = {};
+    for (let i = 0; i < 7; i++) {
+      const sMs = startMs + i * HOUR;
+      const eMs = sMs + HOUR;
+      const hh = String(10 + i).padStart(2, "0");
+      const sKey = `processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=${hh}-c1-n10-h6u${i}.parquet`;
+      const sBuf = makeSamplingSummary(sMs, v3Meta, { unsampled: i !== 6 });
+      bufs[sKey] = sBuf;
+      summaryFiles.push({
+        key: sKey, start: new Date(sMs).toISOString(), end: new Date(eMs).toISOString(),
+        size: sBuf.byteLength, rows: 10, etag: `"h6u-s${i}"`, kind: "hour", sources: 1,
+      });
+      const rKey = `processed/request/year=2026/month=12/day=21/hour=${hh}/window=${Math.floor(sMs / 1000)}-${Math.floor(eMs / 1000)}-r6u${i}-n1.parquet`;
+      const rBuf = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(sMs + 60_000)] },
+          { name: "status", type: "INT64", data: [BigInt(200)] },
+          { name: "cache", type: "STRING", data: ["HIT"] },
+          { name: "resp_bytes", type: "INT64", data: [BigInt(100)] },
+          { name: "ddos_detected", type: "BOOLEAN", data: [false] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [sourceMarker(["timestamp", "status", "cache", "resp_bytes", "ddos_detected"])] },
+        ],
+      });
+      bufs[rKey] = rBuf;
+      rawFiles.push({
+        key: rKey, start: new Date(sMs).toISOString(), end: new Date(eMs).toISOString(),
+        size: rBuf.byteLength, rows: 1, etag: `"h6u-r${i}"`,
+      });
+    }
+    const rawListings: Array<{ from: string; to: string }> = [];
+    const fetchedFiles: string[] = [];
+    const src = {
+      cacheScope: `r25-6h-unsampled-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const from = parsed.searchParams.get("from") ?? "";
+        const to = parsed.searchParams.get("to") ?? "";
+        const fromMs = Date.parse(from);
+        const toMs = Date.parse(to);
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        if (!isSummary) rawListings.push({ from, to });
+        const pool = isSummary ? summaryFiles : rawFiles;
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        fetchedFiles.push(key);
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+    };
+    const res = await insightsFromRollup(
+      withSettings({
+        service_id: "example",
+        window_size_hrs: 6,
+        baseline_hours: 1,
+        clamp_end: new Date(endMs).toISOString(),
+        earliest_log_at: new Date(startMs).toISOString(),
+      }),
+      [],
+      src,
+      new AbortController().signal,
+    );
+    expect(res).not.toBeNull();
+    expect(rawListings).toEqual([{ from: new Date(startMs + 6 * HOUR).toISOString(), to: new Date(endMs).toISOString() }]);
+    expect(fetchedFiles).toContain(rawFiles[6].key);
+    for (let i = 0; i < 6; i++) expect(fetchedFiles).not.toContain(rawFiles[i].key);
+    expect(res!.sampling).toBeUndefined();
+    expect(Object.values(res!.deferred_reasons ?? {})).not.toContain("sampling_unknown");
+    expect(res!.deferred_detectors).not.toContain("ddos_detection_events");
+  });
+
+  it("bails out without listing raw files when every summary in a window is uncertified", async () => {
+    const startMs = H0;
+    const windowStartMs = startMs + HOUR;
+    const endMs = windowStartMs + 6 * HOUR;
+    const legacyV3 = [{ key: "flp_summary", value: "3" }];
+    const summaryFiles: {
+      key: string; start: string; end: string; size: number; rows: number; etag: string; kind: "hour"; sources: number;
+    }[] = [];
+    const bufs: Record<string, ArrayBuffer> = {};
+    for (let i = 0; i < 7; i++) {
+      const sMs = startMs + i * HOUR;
+      const eMs = sMs + HOUR;
+      const hh = String(10 + i).padStart(2, "0");
+      const sKey = `processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=${hh}-c1-n10-h6all${i}.parquet`;
+      const sBuf = makeSamplingSummary(sMs, legacyV3, { unsampled: false });
+      bufs[sKey] = sBuf;
+      summaryFiles.push({
+        key: sKey, start: new Date(sMs).toISOString(), end: new Date(eMs).toISOString(),
+        size: sBuf.byteLength, rows: 10, etag: `"h6all-s${i}"`, kind: "hour", sources: 1,
+      });
+    }
+    const rawListings: string[] = [];
+    const src = {
+      cacheScope: `r25-6h-allbad-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        if (!isSummary) rawListings.push(url);
+        const pool = isSummary
+          ? summaryFiles
+          : [{ key: "processed/request/raw.parquet", start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString(), size: 100, rows: 1, etag: '"r-allbad"' }];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+    };
+    const res = await insightsFromRollup(
+      withSettings({
+        service_id: "example",
+        window_size_hrs: 6,
+        baseline_hours: 1,
+        clamp_end: new Date(endMs).toISOString(),
+        earliest_log_at: new Date(startMs).toISOString(),
+      }),
+      [],
+      src,
+      new AbortController().signal,
+    );
+    expect(res).not.toBeNull();
+    expect(rawListings).toEqual([]);
+    expect(res!.sampling).toBeUndefined();
+    expect(res!.deferred_reasons?.ddos_detection_events).toBe("sampling_unknown");
+  });
+
+  it("treats weightsExact === true with minSampleProb === 1 as exact without deferring as sampling_unknown", async () => {
+    const H3 = H2 + HOUR;
+    const bKey = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=10-c1-n10-hprob1b.parquet";
+    const wKey = "processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=11-c1-n10-hprob1w.parquet";
+    const v3Meta = [{ key: "flp_summary", value: "3" }];
+    const bBuf = makeSamplingSummary(H0, v3Meta, { unsampled: false });
+    const wBuf = makeSamplingSummary(H1, v3Meta, { unsampled: true });
+    const decodedBase = (await decodeRollup(bBuf, 300_000, INSIGHTS_BASELINE_SUMMARY_SPEC))!;
+    const exactProbOne = { ...decodedBase, weightsExact: true, minSampleProb: 1 };
+    const serializedBase = serializeDecodedRollup(exactProbOne);
+    const derivedMeta = JSON.stringify({ v: 2, from: H0, through: H1, missing: [] });
+    const summaryFiles = [
+      { key: bKey, start: new Date(H0).toISOString(), end: new Date(H1).toISOString(), size: bBuf.byteLength, rows: 10, etag: '"p1-b"', kind: "hour" as const, sources: 1 },
+      { key: wKey, start: new Date(H1).toISOString(), end: new Date(H2).toISOString(), size: wBuf.byteLength, rows: 10, etag: '"p1-w"', kind: "hour" as const, sources: 1 },
+    ];
+    const bufs: Record<string, ArrayBuffer> = { [bKey]: bBuf, [wKey]: wBuf };
+    const src = {
+      cacheScope: `r25-prob1-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+        const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+        const pool = parsed.searchParams.get("view") === "summary" ? summaryFiles : [];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+      async readDerivedFile(key: string) {
+        if (key.includes("insights-baseline")) {
+          return { byteLength: serializedBase.byteLength, meta: derivedMeta, bytes: async () => serializedBase.slice(0) };
+        }
+        return null;
+      },
+    };
+    const res = await insightsFromRollup(
+      withSettings({
+        service_id: "example",
+        window_size_hrs: 1,
+        baseline_hours: 1,
+        clamp_end: new Date(H3 - HOUR).toISOString(),
+        earliest_log_at: new Date(H0).toISOString(),
+      }),
+      [],
+      src,
+      new AbortController().signal,
+    );
+    expect(res).not.toBeNull();
+    expect(res!.sampling).toBeUndefined();
+    expect(Object.values(res!.deferred_reasons ?? {})).not.toContain("sampling_unknown");
+    expect(res!.deferred_reasons?.cache_hit_cliff).not.toBe("sampling_unknown");
+  });
 });

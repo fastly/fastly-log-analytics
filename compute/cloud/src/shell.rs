@@ -937,6 +937,9 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
         if request.body.len() > BEACON_MAX_BYTES {
             return error(413, "Beacon too large");
         }
+        if !crate::telemetry::dev_telemetry_available(self.runtime) {
+            return Response::new(204, Vec::new()).private();
+        }
         let page_load_id = request.header("x-page-load-id");
         // Folded file reads are request accounting, so they are kept even with query telemetry off.
         let harness = api::sanitize_harness_label(request.header("x-fla-harness"));
@@ -7822,5 +7825,95 @@ mod tests {
                 .unwrap()
                 .contains("worker_executions_metrics")
         );
+    }
+
+    #[test]
+    fn beacon_short_circuits_before_settings_lookup_when_dev_telemetry_unavailable() {
+        struct BeaconRt {
+            base: MemRuntime,
+            dev_telemetry: &'static str,
+            settings_reads: std::cell::Cell<u32>,
+        }
+        impl crate::setup::SetupStores for BeaconRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.base.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.base.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for BeaconRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                Ok((name == "dev_telemetry").then(|| self.dev_telemetry.into()))
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(&self.base)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(&self.base)
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.base.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                if key == "settings:operational_logs" {
+                    self.settings_reads.set(self.settings_reads.get() + 1);
+                    return Ok(Some(crate::admin::Record {
+                        generation: "1".into(),
+                        value: json!({"browser_query_telemetry": true}),
+                    }));
+                }
+                Ok(None)
+            }
+        }
+
+        let state = MemoryStore::default();
+        let off_rt = BeaconRt {
+            base: MemRuntime::default(),
+            dev_telemetry: "0",
+            settings_reads: std::cell::Cell::new(0),
+        };
+        let off_shell = Shell::new(&off_rt, &state, &[]);
+        let invalid = Request {
+            method: "POST".into(),
+            path: "/api/telemetry/query".into(),
+            body: b"not-json".to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(off_shell.beacon(&invalid).status, 204);
+        assert_eq!(off_rt.settings_reads.get(), 0);
+
+        let oversized = Request {
+            method: "POST".into(),
+            path: "/api/telemetry/query".into(),
+            body: vec![b'x'; crate::telemetry::api::BEACON_MAX_BYTES + 1],
+            ..Default::default()
+        };
+        assert_eq!(off_shell.beacon(&oversized).status, 413);
+        assert_eq!(off_rt.settings_reads.get(), 0);
+
+        let on_rt = BeaconRt {
+            base: MemRuntime::default(),
+            dev_telemetry: "1",
+            settings_reads: std::cell::Cell::new(0),
+        };
+        let on_shell = Shell::new(&on_rt, &state, &[]);
+        assert_eq!(on_shell.beacon(&invalid).status, 400);
+        assert_eq!(on_rt.settings_reads.get(), 1);
     }
 }

@@ -3905,7 +3905,8 @@ for analyzer in (0, 1):
 explain = session.query("SET enable_analyzer = 1", "TSV")
 plan = session.query("EXPLAIN actions=1 " + _bind(scoped_sql), "TSV").bytes().decode()
 assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, plan
-assert plan.count("Prewhere filter column:") == 3, plan
+assert plan.count("Prewhere filter column:") == 4, plan
+assert "tuple(bucket_start, batch_id) IN" in plan, plan
 assert plan.count("shape = \\'url_status\\'") >= 3 or plan.count("shape = 'url_status'") >= 3, plan
 assert plan.count("service_id = \\'svc1\\'") >= 3 or plan.count("service_id = 'svc1'") >= 3, plan
 assert "bucket_start >=" in plan and "bucket_start <" in plan, plan

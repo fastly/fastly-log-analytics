@@ -494,6 +494,7 @@ fn sweep(runtime: &impl Runtime) -> Outcome {
 const BILLING_MAX_SPAN_S: u64 = 31 * 86_400;
 
 /// Fastly's billed Compute usage for `from`..`to` (epoch ms), to reconcile the logged counts.
+const COMPUTE_BILLING_CLOSED_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 const COMPUTE_BILLING_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 const COMPUTE_BILLING_PARTIAL_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -508,16 +509,34 @@ fn is_billing_partial(billing: &Value) -> bool {
         })
 }
 
-fn apply_billing_cache_headers(response: Response, billing: &Value) -> Response {
+fn billing_cache_ttl(billing: &Value, granularity: &str, to: u64, now: u64) -> std::time::Duration {
+    if is_billing_partial(billing) {
+        return COMPUTE_BILLING_PARTIAL_CACHE_TTL;
+    }
+    let bucket_s = if granularity == "daily" {
+        86_400
+    } else {
+        3_600
+    };
+    let current_bucket = now - (now % bucket_s);
+    if to > current_bucket {
+        COMPUTE_BILLING_PARTIAL_CACHE_TTL
+    } else if to > current_bucket.saturating_sub(bucket_s) {
+        COMPUTE_BILLING_CACHE_TTL
+    } else {
+        COMPUTE_BILLING_CLOSED_CACHE_TTL
+    }
+}
+
+fn apply_billing_cache_headers(response: Response, billing: &Value, max_age_s: u64) -> Response {
     if billing["available"].as_bool() == Some(false)
         || billing["status"].as_str() == Some("unavailable")
     {
         return response.header("cache-control", "private, no-store");
     }
-    let max_age = if is_billing_partial(billing) { 30 } else { 120 };
     response
-        .header("cache-control", format!("private, max-age={max_age}"))
-        .header("surrogate-control", format!("max-age={max_age}"))
+        .header("cache-control", format!("private, max-age={max_age_s}"))
+        .header("surrogate-control", format!("max-age={max_age_s}"))
         .header("surrogate-key", "fla-compute-billing")
 }
 
@@ -537,37 +556,50 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     } else {
         "hour"
     };
+    let now = runtime.now();
     let scope = runtime.compute_service_id().unwrap_or_default();
     let cache_key = format!("billing-v1:{scope}:{granularity}:{}:{}", from / 60, to / 60);
     if crate::shell::cache_ops_remaining(runtime) > 2 {
-        if let Ok(Some((body, _))) = runtime.core_cache_lookup(&cache_key) {
+        if let Ok(Some((body, meta))) = runtime.core_cache_lookup(&cache_key) {
             if let Ok(billing) = serde_json::from_slice::<Value>(&body) {
+                let current_ttl = billing_cache_ttl(&billing, granularity, to, now).as_secs();
+                let stored_ttl = std::str::from_utf8(&meta)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .filter(|&s| {
+                        s == COMPUTE_BILLING_PARTIAL_CACHE_TTL.as_secs()
+                            || s == COMPUTE_BILLING_CACHE_TTL.as_secs()
+                            || s == COMPUTE_BILLING_CLOSED_CACHE_TTL.as_secs()
+                    })
+                    .unwrap_or(COMPUTE_BILLING_CACHE_TTL.as_secs());
                 let mut outcome = done(billing.clone(), None);
-                outcome.response = apply_billing_cache_headers(outcome.response, &billing);
+                outcome.response = apply_billing_cache_headers(
+                    outcome.response,
+                    &billing,
+                    stored_ttl.min(current_ttl),
+                );
                 return outcome;
             }
         }
     }
     match runtime.compute_billing(from, to) {
         Ok(billing) => {
+            let ttl = billing_cache_ttl(&billing, granularity, to, now);
             if crate::shell::cache_ops_remaining(runtime) > 2 {
-                let ttl = if is_billing_partial(&billing) {
-                    COMPUTE_BILLING_PARTIAL_CACHE_TTL
-                } else {
-                    COMPUTE_BILLING_CACHE_TTL
-                };
                 if let Ok(bytes) = serde_json::to_vec(&billing) {
+                    let meta = ttl.as_secs().to_string().into_bytes();
                     let _ = runtime.core_cache_put(
                         &cache_key,
                         &["fla-compute-billing"],
                         ttl,
                         bytes,
-                        Vec::new(),
+                        meta,
                     );
                 }
             }
             let mut outcome = done(billing.clone(), None);
-            outcome.response = apply_billing_cache_headers(outcome.response, &billing);
+            outcome.response =
+                apply_billing_cache_headers(outcome.response, &billing, ttl.as_secs());
             outcome
         }
         Err(error) if error == "platform_metrics_empty" => {
@@ -583,7 +615,11 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
                 "roles": {},
             });
             let mut outcome = done(payload.clone(), None);
-            outcome.response = apply_billing_cache_headers(outcome.response, &payload);
+            outcome.response = apply_billing_cache_headers(
+                outcome.response,
+                &payload,
+                COMPUTE_BILLING_PARTIAL_CACHE_TTL.as_secs(),
+            );
             outcome
         }
         Err(error) => {
@@ -598,7 +634,7 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
                 "roles": {},
             });
             let mut outcome = done(payload.clone(), None);
-            outcome.response = apply_billing_cache_headers(outcome.response, &payload);
+            outcome.response = apply_billing_cache_headers(outcome.response, &payload, 0);
             outcome
         }
     }
@@ -6359,13 +6395,26 @@ mod tests {
     }
 
     #[test]
-    fn compute_billing_caches_partial_for_30s_and_full_for_120s() {
+    fn compute_billing_splits_cache_ttl_by_partial_and_bucket_state() {
         struct BillingRt {
             base: TestRt,
+            now_s: std::cell::Cell<u64>,
             reply: RefCell<Result<Value, String>>,
             calls: std::cell::Cell<u32>,
             cache: RefCell<BTreeMap<String, crate::shell::CoreCacheEntry>>,
             ttls: RefCell<BTreeMap<String, std::time::Duration>>,
+        }
+        impl BillingRt {
+            fn new(now_s: u64, reply: Result<Value, String>) -> Self {
+                Self {
+                    base: TestRt::default(),
+                    now_s: std::cell::Cell::new(now_s),
+                    reply: RefCell::new(reply),
+                    calls: std::cell::Cell::new(0),
+                    cache: RefCell::new(BTreeMap::new()),
+                    ttls: RefCell::new(BTreeMap::new()),
+                }
+            }
         }
         impl crate::setup::SetupStores for BillingRt {
             fn config_present(&self, name: &str) -> Result<bool, String> {
@@ -6389,7 +6438,7 @@ mod tests {
                 self.base.random()
             }
             fn now(&self) -> u64 {
-                self.base.now()
+                self.now_s.get()
             }
             fn checks(&self, front_rl: bool) -> Result<Value, String> {
                 self.base.checks(front_rl)
@@ -6430,106 +6479,171 @@ mod tests {
             }
         }
 
-        let query = "from=1700000000000&to=1700003600000";
-        let partial_rt = BillingRt {
-            base: TestRt::default(),
-            reply: RefCell::new(Ok(json!({
-                "available": true,
-                "scorer_unavailable": true,
-                "services": []
-            }))),
-            calls: std::cell::Cell::new(0),
-            cache: RefCell::new(BTreeMap::new()),
-            ttls: RefCell::new(BTreeMap::new()),
+        let now = 1_700_000_000u64;
+        let current_hour = now - (now % 3_600);
+        let current_day = now - (now % 86_400);
+        let range = |from_s: u64, to_s: u64| format!("from={}000&to={}000", from_s, to_s);
+        let live_query = range(now, now + 3_600);
+        let just_closed_hour = range(current_hour - 3_600, current_hour);
+        let closed_hour = range(current_hour - 2 * 3_600, current_hour - 3_600);
+        let open_day = range(current_day - 45 * 86_400, current_day + 3_600);
+        let just_closed_day = range(current_day - 45 * 86_400, current_day);
+        let closed_day = range(current_day - 45 * 86_400, current_day - 86_400);
+
+        let full_ok = json!({"available": true, "services": []});
+        let partial_ok = json!({"available": true, "scorer_unavailable": true, "services": []});
+        let role_partial_ok = json!({
+            "available": true,
+            "services": [],
+            "roles": {"worker": {"available": false, "reason": "platform_metrics_status_502"}}
+        });
+        let unconfigured_front_ok = json!({
+            "available": true,
+            "services": [],
+            "roles": {"front": {"available": false, "reason": "not_configured"}}
+        });
+
+        let assert_cached_ttl = |rt: &BillingRt, q: &str, expected_ttl: std::time::Duration| {
+            let expected_hdr = format!("max-age={}", expected_ttl.as_secs());
+            let first = compute_billing(rt, q);
+            assert_eq!(first.response.status, 200);
+            assert_eq!(
+                first
+                    .response
+                    .headers
+                    .get("surrogate-control")
+                    .map(String::as_str),
+                Some(expected_hdr.as_str()),
+                "first response for {q}"
+            );
+            assert_eq!(
+                first
+                    .response
+                    .headers
+                    .get("surrogate-key")
+                    .map(String::as_str),
+                Some("fla-compute-billing")
+            );
+            let second = compute_billing(rt, q);
+            assert_eq!(second.response.status, 200);
+            assert_eq!(
+                second
+                    .response
+                    .headers
+                    .get("surrogate-control")
+                    .map(String::as_str),
+                Some(expected_hdr.as_str()),
+                "cached response for {q}"
+            );
+            assert_eq!(rt.calls.get(), 1);
+            assert_eq!(
+                rt.ttls.borrow().values().copied().collect::<Vec<_>>(),
+                vec![expected_ttl],
+                "stored ttl for {q}"
+            );
         };
-        let first = compute_billing(&partial_rt, query);
-        assert_eq!(first.response.status, 200);
+
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(partial_ok.clone())),
+            &live_query,
+            COMPUTE_BILLING_PARTIAL_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(full_ok.clone())),
+            &live_query,
+            COMPUTE_BILLING_PARTIAL_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(full_ok.clone())),
+            &just_closed_hour,
+            COMPUTE_BILLING_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(partial_ok.clone())),
+            &just_closed_hour,
+            COMPUTE_BILLING_PARTIAL_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(full_ok.clone())),
+            &closed_hour,
+            COMPUTE_BILLING_CLOSED_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(partial_ok)),
+            &closed_hour,
+            COMPUTE_BILLING_PARTIAL_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(role_partial_ok)),
+            &closed_hour,
+            COMPUTE_BILLING_PARTIAL_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(unconfigured_front_ok)),
+            &closed_hour,
+            COMPUTE_BILLING_CLOSED_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(full_ok.clone())),
+            &open_day,
+            COMPUTE_BILLING_PARTIAL_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(full_ok.clone())),
+            &just_closed_day,
+            COMPUTE_BILLING_CACHE_TTL,
+        );
+        assert_cached_ttl(
+            &BillingRt::new(now, Ok(full_ok.clone())),
+            &closed_day,
+            COMPUTE_BILLING_CLOSED_CACHE_TTL,
+        );
+
+        let pre_close_rt = BillingRt::new(current_hour - 10, Ok(full_ok.clone()));
         assert_eq!(
-            first
+            compute_billing(&pre_close_rt, &just_closed_hour)
                 .response
                 .headers
                 .get("surrogate-control")
                 .map(String::as_str),
             Some("max-age=30")
         );
+        pre_close_rt.now_s.set(current_hour + 5);
         assert_eq!(
-            first
-                .response
-                .headers
-                .get("surrogate-key")
-                .map(String::as_str),
-            Some("fla-compute-billing")
-        );
-        let second = compute_billing(&partial_rt, query);
-        assert_eq!(second.response.status, 200);
-        assert_eq!(
-            second
+            compute_billing(&pre_close_rt, &just_closed_hour)
                 .response
                 .headers
                 .get("surrogate-control")
                 .map(String::as_str),
             Some("max-age=30")
         );
-        assert_eq!(partial_rt.calls.get(), 1);
-        assert_eq!(
-            partial_rt
-                .ttls
-                .borrow()
-                .values()
-                .copied()
-                .collect::<Vec<_>>(),
-            vec![COMPUTE_BILLING_PARTIAL_CACHE_TTL]
-        );
+        assert_eq!(pre_close_rt.calls.get(), 1);
 
-        let full_rt = BillingRt {
-            base: TestRt::default(),
-            reply: RefCell::new(Ok(json!({"available": true, "services": []}))),
-            calls: std::cell::Cell::new(0),
-            cache: RefCell::new(BTreeMap::new()),
-            ttls: RefCell::new(BTreeMap::new()),
-        };
-        let full_first = compute_billing(&full_rt, query);
-        assert_eq!(full_first.response.status, 200);
+        let legacy_rt = BillingRt::new(now, Ok(full_ok));
+        let legacy_key = format!(
+            "billing-v1:svc-bill:hourly:{}:{}",
+            (current_hour - 2 * 3_600) / 60,
+            (current_hour - 3_600) / 60
+        );
+        legacy_rt.cache.borrow_mut().insert(
+            legacy_key,
+            (
+                serde_json::to_vec(&json!({"available": true, "services": []})).unwrap(),
+                Vec::new(),
+            ),
+        );
         assert_eq!(
-            full_first
+            compute_billing(&legacy_rt, &closed_hour)
                 .response
                 .headers
                 .get("surrogate-control")
                 .map(String::as_str),
             Some("max-age=120")
         );
-        assert_eq!(
-            full_first
-                .response
-                .headers
-                .get("surrogate-key")
-                .map(String::as_str),
-            Some("fla-compute-billing")
-        );
-        let full_second = compute_billing(&full_rt, query);
-        assert_eq!(full_second.response.status, 200);
-        assert_eq!(
-            full_second
-                .response
-                .headers
-                .get("surrogate-control")
-                .map(String::as_str),
-            Some("max-age=120")
-        );
-        assert_eq!(full_rt.calls.get(), 1);
-        assert_eq!(
-            full_rt.ttls.borrow().values().copied().collect::<Vec<_>>(),
-            vec![COMPUTE_BILLING_CACHE_TTL]
-        );
+        assert_eq!(legacy_rt.calls.get(), 0);
 
-        let err_rt = BillingRt {
-            base: TestRt::default(),
-            reply: RefCell::new(Err("upstream_down".into())),
-            calls: std::cell::Cell::new(0),
-            cache: RefCell::new(BTreeMap::new()),
-            ttls: RefCell::new(BTreeMap::new()),
-        };
-        let err_resp = compute_billing(&err_rt, query);
+        let err_rt = BillingRt::new(now, Err("upstream_down".into()));
+        let err_resp = compute_billing(&err_rt, &closed_hour);
         assert_eq!(err_resp.response.status, 200);
         assert_eq!(
             err_resp
@@ -6550,14 +6664,8 @@ mod tests {
         assert_eq!(err_body["roles"], json!({}));
         assert!(err_rt.cache.borrow().is_empty());
 
-        let empty_rt = BillingRt {
-            base: TestRt::default(),
-            reply: RefCell::new(Err("platform_metrics_empty".into())),
-            calls: std::cell::Cell::new(0),
-            cache: RefCell::new(BTreeMap::new()),
-            ttls: RefCell::new(BTreeMap::new()),
-        };
-        let empty_resp = compute_billing(&empty_rt, query);
+        let empty_rt = BillingRt::new(now, Err("platform_metrics_empty".into()));
+        let empty_resp = compute_billing(&empty_rt, &closed_hour);
         assert_eq!(empty_resp.response.status, 200);
         assert_eq!(
             empty_resp
@@ -6576,66 +6684,15 @@ mod tests {
         assert_eq!(empty_body["services"], json!([]));
         assert_eq!(empty_body["roles"], json!({}));
 
-        let role_partial_rt = BillingRt {
-            base: TestRt::default(),
-            reply: RefCell::new(Ok(json!({
-                "available": true,
-                "services": [],
-                "roles": {"worker": {"available": false, "reason": "platform_metrics_status_502"}}
-            }))),
-            calls: std::cell::Cell::new(0),
-            cache: RefCell::new(BTreeMap::new()),
-            ttls: RefCell::new(BTreeMap::new()),
-        };
-        let role_partial = compute_billing(&role_partial_rt, query);
-        assert_eq!(
-            role_partial
-                .response
-                .headers
-                .get("surrogate-control")
-                .map(String::as_str),
-            Some("max-age=30")
-        );
-
-        let unconfigured_front_rt = BillingRt {
-            base: TestRt::default(),
-            reply: RefCell::new(Ok(json!({
-                "available": true,
-                "services": [],
-                "roles": {"front": {"available": false, "reason": "not_configured"}}
-            }))),
-            calls: std::cell::Cell::new(0),
-            cache: RefCell::new(BTreeMap::new()),
-            ttls: RefCell::new(BTreeMap::new()),
-        };
-        let unconfigured_front = compute_billing(&unconfigured_front_rt, query);
-        assert_eq!(
-            unconfigured_front
-                .response
-                .headers
-                .get("surrogate-control")
-                .map(String::as_str),
-            Some("max-age=120")
-        );
-
-        let daily_query = format!(
-            "from={}&to={}",
-            1_700_000_000_000u64,
-            (1_700_000_000u64 + 45 * 86_400) * 1000
-        );
-        let daily_err = compute_billing(&err_rt, &daily_query);
+        let daily_err = compute_billing(&err_rt, &closed_day);
         assert_eq!(daily_err.response.status, 200);
         let daily_body: Value = serde_json::from_slice(&daily_err.response.body).unwrap();
         assert_eq!(daily_body["status"], "unavailable");
         assert_eq!(daily_body["by"], "day");
 
-        let too_long_query = format!(
-            "from={}&to={}",
-            1_700_000_000_000u64,
-            (1_700_000_000u64 + 367 * 86_400) * 1000
-        );
+        let too_long_query = range(now, now + 367 * 86_400);
         assert_eq!(
-            compute_billing(&full_rt, &too_long_query).response.status,
+            compute_billing(&legacy_rt, &too_long_query).response.status,
             400
         );
     }

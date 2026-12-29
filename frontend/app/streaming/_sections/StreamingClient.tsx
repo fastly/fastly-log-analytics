@@ -319,6 +319,9 @@ function StreamingBody({
     <div className="space-y-2 mb-3">
       <div className="flex flex-wrap justify-between items-center gap-2 min-h-[28px]">
         <div className="flex items-center gap-2">
+          <h2 className="text-sm font-semibold tracking-tight text-foreground">
+            Streaming Quality Overview
+          </h2>
           {isApprox && approxNote && <ApproxBadge message={approxNote} />}
         </div>
         <Link
@@ -329,11 +332,13 @@ function StreamingBody({
           Inspect Streaming Sessions
         </Link>
       </div>
-      {hasStreamingData && isApprox && approxNote && (
-        <p className="text-xs text-muted-foreground" role="note">
-          {approxNote}
-        </p>
-      )}
+      <div className="min-h-8">
+        {hasStreamingData && isApprox && approxNote && (
+          <p className="text-xs text-muted-foreground leading-4" role="note">
+            {approxNote}
+          </p>
+        )}
+      </div>
     </div>
   )
 

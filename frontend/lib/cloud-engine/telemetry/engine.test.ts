@@ -14,6 +14,7 @@ import {
   type OpsSource,
 } from "./engine";
 import { MissingCloudFileError } from "../dashboard/file-errors";
+import { resetSharedFooterCache } from "../dashboard/projected-read";
 import { clearOpsManifestCache, deleteDecodedParquet } from "./decoded-cache";
 import { compactTag } from "../parquet-key";
 import { DEFAULT_SETTINGS, summarizeUsage, type FosUsageRow } from "../usage/summary";
@@ -4721,6 +4722,99 @@ describe("fos_billing rollup reader", () => {
       client.resetOpsLogsClient();
     } finally {
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("caches Parquet footers in readSharedParquetFooter per cacheScope and etag and invalidates on etag change", async () => {
+    clearOpsDecodedCache();
+    resetSharedFooterCache();
+    const rowCount = 24_000;
+    const baseTs = DAY_MS + 10 * 3_600_000;
+    const bigParquet = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
+        { name: "event_id", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `evt-${i}-${(i * 9973).toString(16)}-${(i * 2654435761).toString(16)}`) },
+        { name: "raw_key", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `raw/f-${i % 20}.log.gz`) },
+        { name: "raw_size", type: "INT64", data: Array.from({ length: rowCount }, (_, i) => BigInt(1024 + (i % 10))) },
+      ],
+      codec: "SNAPPY",
+    });
+    expect(bigParquet.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
+
+    const key = "processed/ops/ingest_files/year=2026/month=10/day=29/compact=200-300-c2-n24000.parquet";
+    const makeSrc = (etag: string, rangeCalls: Array<{ start: number; end: number }>) => {
+      const { src } = source({
+        live: noLive,
+        manifest: [
+          {
+            files: [
+              {
+                key,
+                start: "2026-10-29T10:00:00Z",
+                end: "2026-10-29T11:00:00Z",
+                size: bigParquet.byteLength,
+                rows: rowCount,
+                etag,
+              },
+            ],
+            next_cursor: null,
+          },
+        ],
+        files: { [key]: bigParquet },
+      });
+      src.cacheScope = "ops-shared-footer-scope";
+      src.fetchRange = async (_file, start, end) => {
+        rangeCalls.push({ start, end });
+        return { bytes: bigParquet.slice(start, end), cached: false, cdn: "HIT" };
+      };
+      return src;
+    };
+
+    try {
+      const calls1: Array<{ start: number; end: number }> = [];
+      const r1 = await readLogs(makeSrc('"etag-v1"', calls1), {
+        kind: "ingest_files",
+        ...range,
+        columns: ["timestamp", "event_id", "raw_key"],
+        dedupe: false,
+        sort: false,
+      });
+      expect(r1.rows).toHaveLength(rowCount);
+      expect(calls1.length).toBeGreaterThan(0);
+      const tailProbe = calls1[0];
+      expect(tailProbe.end).toBe(bigParquet.byteLength);
+
+      // Clear decoded row cache only: shared footer LRU must satisfy the tail without re-probing.
+      clearOpsDecodedCache();
+      clearOpsManifestCache();
+      const calls2: Array<{ start: number; end: number }> = [];
+      const r2 = await readLogs(makeSrc('"etag-v1"', calls2), {
+        kind: "ingest_files",
+        ...range,
+        columns: ["timestamp", "event_id", "raw_key"],
+        dedupe: false,
+        sort: false,
+      });
+      expect(r2.rows).toHaveLength(rowCount);
+      expect(calls2.some((c) => c.start === tailProbe.start && c.end === tailProbe.end)).toBe(false);
+
+      // Mutating etag must miss the shared footer LRU and re-probe the tail.
+      clearOpsDecodedCache();
+      clearOpsManifestCache();
+      const calls3: Array<{ start: number; end: number }> = [];
+      const r3 = await readLogs(makeSrc('"etag-v2"', calls3), {
+        kind: "ingest_files",
+        ...range,
+        columns: ["timestamp", "event_id", "raw_key"],
+        dedupe: false,
+        sort: false,
+      });
+      expect(r3.rows).toHaveLength(rowCount);
+      expect(calls3.some((c) => c.start === tailProbe.start && c.end === tailProbe.end)).toBe(true);
+    } finally {
+      resetSharedFooterCache();
+      clearOpsDecodedCache();
+      clearOpsManifestCache();
     }
   });
 });
