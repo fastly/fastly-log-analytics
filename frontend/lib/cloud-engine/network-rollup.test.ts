@@ -3789,4 +3789,62 @@ describe("standaloneShielding fanout cap, preflight spec isolation, and telemetr
       ),
     ).toBe(true);
   });
+
+  it("skips raw residual preflight when rejected uncertified hour_bundle already proves shield rows", async () => {
+    const h0 = HOURS[0];
+    const h0Start = Date.parse(h0.start);
+    const h0End = Date.parse(h0.end);
+    const h0Raw = RAW.filter((f) => Date.parse(f.start) >= h0Start && Date.parse(f.end) <= h0End);
+    const uncertH0Buf = await makeShieldSummary(h0Start, { includeRoute: false, shieldReqs: 4 });
+    const h0File: ManifestFile = { ...h0, size: uncertH0Buf.byteLength, etag: `"h0-uncert-skip-raw"`, kind: "hour" };
+    const edgeOnlyRaw = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(h0Start)] },
+        { name: "edge", type: "BOOLEAN", data: [true] },
+      ],
+    });
+    const telemetry: RollupTelemetry[] = [];
+    const src = Object.assign(
+      fixtureSource(
+        [fixturePage(h0Raw)],
+        {
+          [h0File.key]: uncertH0Buf,
+          ...Object.fromEntries(h0Raw.map((f) => [f.key, edgeOnlyRaw])),
+        },
+        { json: [], files: [] },
+        [fixturePage([h0File])],
+      ),
+      {
+        cacheScope: "r22-shield-skip-raw-preflight",
+        onRollupTelemetry: (sample: RollupTelemetry) => telemetry.push(sample),
+      },
+    );
+    expect(
+      await networkFromRollup(
+        "/api/network-health",
+        { start_time: h0File.start, end_time: h0File.end, sections: ["shielding_analysis"] },
+        src,
+      ),
+    ).toBeNull();
+    expect(src.log.files.filter((k) => k.includes("/window="))).toEqual([]);
+    expect(
+      telemetry.some(
+        (t) =>
+          t.replanCount === 1 &&
+          t.rejectedCount === 1 &&
+          t.rejectedReason === "missing_parts" &&
+          t.rejectedKinds?.hour === 1,
+      ),
+    ).toBe(true);
+
+    // Sub-window strictly inside the uncertified hour_bundle must still check its own raw file.
+    const sub = h0Raw[0];
+    const subAnswer = await networkFromRollup(
+      "/api/network-health",
+      { start_time: sub.start, end_time: sub.end, sections: ["shielding_analysis"] },
+      src,
+    ) as { shielding_analysis: { has_data: boolean; rows: unknown[]; total_routes: number } };
+    expect(subAnswer.shielding_analysis).toMatchObject({ has_data: false, rows: [], total_routes: 0 });
+    expect(src.log.files).toContain(sub.key);
+  });
 });
