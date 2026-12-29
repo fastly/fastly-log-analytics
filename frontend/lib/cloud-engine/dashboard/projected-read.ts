@@ -878,6 +878,7 @@ const VERY_WIDE_PROJECTION_MIN_COLUMNS = 25;
 const WIDE_PROJECTION_MIN_OVERLAP = 0.5;
 const WIDE_PROJECTION_MAX_BYTES = 32 * 1024 * 1024;
 const WIDE_PROJECTION_WHOLE_MAX_BYTES = 6 * 1024 * 1024;
+const VERY_WIDE_PROJECTION_WHOLE_MAX_BYTES = 12 * 1024 * 1024;
 
 const LEGACY_PROJECTED_ALIAS_GROUPS: readonly (readonly string[])[] = [
   ["timestamp", "ts_ms"],
@@ -994,10 +995,11 @@ export function isPartialCompactWindow(
 }
 
 /**
- * Wide projections (dashboard cards, security residual) covering most of a compact's
- * span up to `WIDE_PROJECTION_WHOLE_MAX_BYTES` fetch whole-first to skip serial footer
- * probes. Larger (>6 MiB) compacts probe the footer first so `planParquetProjection`
- * measures the actual column footprint before `shouldFallbackToWhole` decides to promote.
+ * Wide projections (dashboard cards, security residual, insights) covering most of a
+ * compact's span fetch whole-first to skip serial footer probes and range fan-out:
+ * up to `WIDE_PROJECTION_WHOLE_MAX_BYTES` for 16–24 columns and
+ * `VERY_WIDE_PROJECTION_WHOLE_MAX_BYTES` for >=25 columns. Larger or clipped compacts
+ * probe the footer first so `planParquetProjection` measures the actual footprint.
  */
 export function prefersWholeForWideProjection(
   file: Pick<ManifestFile, "size" | "start" | "end"> & { key?: string },
@@ -1007,7 +1009,10 @@ export function prefersWholeForWideProjection(
   if (wholeReadLimits.closedHourUpToBytes <= 0) return false;
   if (columnCount < WIDE_PROJECTION_MIN_COLUMNS) return false;
   const minBytes = columnCount >= VERY_WIDE_PROJECTION_MIN_COLUMNS ? 0 : wholeReadLimits.closedHourUpToBytes;
-  if (!(Number.isSafeInteger(file.size) && file.size > minBytes && file.size <= WIDE_PROJECTION_WHOLE_MAX_BYTES)) {
+  const maxBytes = columnCount >= VERY_WIDE_PROJECTION_MIN_COLUMNS
+    ? VERY_WIDE_PROJECTION_WHOLE_MAX_BYTES
+    : WIDE_PROJECTION_WHOLE_MAX_BYTES;
+  if (!(Number.isSafeInteger(file.size) && file.size > minBytes && file.size <= maxBytes)) {
     return false;
   }
   if (!window) return true;
