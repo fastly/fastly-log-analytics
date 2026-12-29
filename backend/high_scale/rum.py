@@ -1046,86 +1046,199 @@ def _rum_analytics_compute(
             vitals_good_l = vitals_good.replace("lower(metric_name)", "metric_name_l")
             vitals_ni_l = vitals_ni.replace("lower(metric_name)", "metric_name_l")
             vitals_poor_l = vitals_poor.replace("lower(metric_name)", "metric_name_l")
-            pageview_l = "src = 'vitals' AND NOT is_ev"
-            interaction_l = "src = 'vitals' AND is_ev"
-            events_ctp_folded = (
-                f"WITH events AS ("
-                f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'vitals' AS src, "
-                f"metric_name, lower(metric_name) AS metric_name_l, startsWith(metric_name, 'event_') AS is_ev, "
-                f"metric_value, pathname, {vitals_read.weight} AS w, w AS beacon_w "
-                f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} "
-                f"UNION ALL "
-                f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'errors' AS src, "
-                f"'' AS metric_name, '' AS metric_name_l, toUInt8(0) AS is_ev, "
-                f"CAST(NULL AS Nullable(Float64)) AS metric_value, pathname, {errors_read.weight} AS w, "
-                f"{error_beacon_w} AS beacon_w "
-                f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
-            )
-            beacon_scale = (uniform_v if vitals_read.windows else uniform_e) if uniform_scalar_sampled else None
-            # Keep vitals and env_* in separate branches so GROUPING SETS only builds
-            # uniqCombined64/quantileExactInclusive states for the groups that read them.
-            counts_trends_pages_sql = (
-                events_ctp_folded + "/* rum_analytics_counts_trends_pages */ "
-                "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
-                "sampled, avg_load, lcp, cls, fcp, ttfb, v_p75, v_total, v_good, v_ni, v_poor, "
-                "error_rate, page_rn FROM ("
-                "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
-                "sampled, avg_load, lcp, cls, fcp, ttfb, v_p75, v_total, v_good, v_ni, v_poor, "
-                "errors * 100.0 / nullIf(views + errors, 0) AS error_rate, "
-                "row_number() OVER (PARTITION BY kind "
-                "ORDER BY errors * 100.0 / nullIf(views + errors, 0) DESC, avg_load DESC, path ASC) AS page_rn "
-                "FROM ("
-                "SELECT multiIf(grouping(bucket_col) = 0, 'trend', grouping(pathname) = 0, 'page', 'count') AS kind, "
-                "bucket_col AS bucket, "
-                "if(grouping(pathname) = 0, pathname, '') AS path, "
-                f"{_event_beacons('beacon_w > 0' if uniform_scalar_sampled else '1', weight='beacon_w', scale=beacon_scale)} AS beacons, "
-                f"{_event_beacons(is_vital, scale=uniform_v, unit=vitals_unit_weight)} AS views, "
-                f"{_event_beacons(pageview_l, scale=uniform_v, unit=vitals_unit_weight)} AS pageviews, "
-                f"{_event_beacons(interaction_l, scale=uniform_v, unit=vitals_unit_weight)} AS interactions, "
-                f"{_event_beacons(is_error, scale=uniform_e, unit=rum_stride == 1 and not errors_sub_sampled)} AS errors, "
-                "toUInt8(countIf(w > 1) > 0) AS sampled, "
-                f"{average('metric_value', when=page_load)} AS avg_load, "
-                f"{_vital_p75_l('lcp')} AS lcp, "
-                f"{_vital_p75_l('cls')} AS cls, "
-                f"{_vital_p75_l('fcp')} AS fcp, "
-                f"{_vital_p75_l('ttfb')} AS ttfb, "
-                "CAST(NULL AS Nullable(Float64)) AS v_p75, "
-                "toFloat64(0) AS v_total, toFloat64(0) AS v_good, toFloat64(0) AS v_ni, toFloat64(0) AS v_poor "
-                "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ()) "
-                "UNION ALL "
-                "SELECT 'vital' AS kind, toDateTime('1970-01-01 00:00:00', 'UTC') AS bucket, metric_name_l AS path, "
-                "toUInt64(0) AS beacons, toUInt64(0) AS views, toUInt64(0) AS pageviews, "
-                "toUInt64(0) AS interactions, toUInt64(0) AS errors, toUInt8(0) AS sampled, "
-                "CAST(NULL AS Nullable(Float64)) AS avg_load, CAST(NULL AS Nullable(Float64)) AS lcp, "
-                "CAST(NULL AS Nullable(Float64)) AS cls, CAST(NULL AS Nullable(Float64)) AS fcp, "
-                "CAST(NULL AS Nullable(Float64)) AS ttfb, "
-                f"{quantile(0.75, 'metric_value', weight='w', combine='OrNull')} AS v_p75, "
-                "toFloat64(sum(w)) AS v_total, "
-                f"toFloat64(sumIf(w, {vitals_good_l})) AS v_good, "
-                f"toFloat64(sumIf(w, {vitals_ni_l})) AS v_ni, "
-                f"toFloat64(sumIf(w, {vitals_poor_l})) AS v_poor "
-                "FROM (SELECT lower(metric_name) AS metric_name_l, metric_value, metric_rating, "
-                f"{vitals_read.weight} AS w FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause}) "
-                "GROUP BY metric_name_l "
-                "UNION ALL "
-                "SELECT multiIf(grouping(browser) = 0, 'env_browser', grouping(os) = 0, 'env_os', 'env_device') AS kind, "
-                "toDateTime('1970-01-01 00:00:00', 'UTC') AS bucket, "
-                "multiIf(grouping(browser) = 0, browser, grouping(os) = 0, os, device) AS path, "
-                "toUInt64(0) AS beacons, "
-                f"{_event_beacons('1', scale=uniform_v, unit=vitals_unit_weight)} AS views, "
-                "toUInt64(0) AS pageviews, toUInt64(0) AS interactions, toUInt64(0) AS errors, "
-                "toUInt8(0) AS sampled, "
-                "CAST(NULL AS Nullable(Float64)) AS avg_load, CAST(NULL AS Nullable(Float64)) AS lcp, "
-                "CAST(NULL AS Nullable(Float64)) AS cls, CAST(NULL AS Nullable(Float64)) AS fcp, "
-                "CAST(NULL AS Nullable(Float64)) AS ttfb, CAST(NULL AS Nullable(Float64)) AS v_p75, "
-                "toFloat64(0) AS v_total, toFloat64(0) AS v_good, toFloat64(0) AS v_ni, toFloat64(0) AS v_poor "
-                f"FROM (SELECT {beacon_expr} AS {beacon_col}, browser, os, device, {vitals_read.weight} AS w "
-                f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause}) "
-                "GROUP BY GROUPING SETS ((browser), (os), (device))) "
-                "WHERE kind != 'page' OR views > 0) "
-                "WHERE kind != 'page' OR page_rn <= 5 "
-                "ORDER BY kind ASC, bucket ASC, page_rn ASC"
-            )
+            errors_unit_weight = rum_stride == 1 and not errors_sub_sampled
+            if vitals_unit_weight and errors_unit_weight:
+                # Materialize vitals once so beacon hashing, publication fencing, and rating
+                # classification run a single time while each output builds only its needed states.
+                rating_code = (
+                    "multiIf("
+                    "metric_rating = 'good', 1, "
+                    "metric_rating IN ('needs-improvement', 'needs_improvement'), 2, "
+                    "metric_rating = 'poor', 3, "
+                    "metric_rating != '', 0, "
+                    "metric_name_l = 'lcp', multiIf(metric_value <= 2500, 1, metric_value <= 4000, 2, metric_value > 4000, 3, 0), "
+                    "metric_name_l = 'cls', multiIf(metric_value <= 0.1, 1, metric_value <= 0.25, 2, metric_value > 0.25, 3, 0), "
+                    "metric_name_l = 'inp', multiIf(metric_value <= 200, 1, metric_value <= 500, 2, metric_value > 500, 3, 0), "
+                    "metric_name_l = 'fcp', multiIf(metric_value <= 1800, 1, metric_value <= 3000, 2, metric_value > 3000, 3, 0), "
+                    "metric_name_l = 'ttfb', multiIf(metric_value <= 800, 1, metric_value <= 1800, 2, metric_value > 1800, 3, 0), "
+                    "0)"
+                )
+                counts_trends_pages_sql = (
+                    "WITH "
+                    "vitals_base AS MATERIALIZED ("
+                    f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, "
+                    "lower(metric_name) AS metric_name_l, metric_name = 'page_load' AS is_pl, "
+                    f"startsWith(metric_name, 'event_') AS is_ev, metric_value, {rating_code} AS rc, "
+                    "browser, os, device, pathname "
+                    "FROM (SELECT event_timestamp, req_id, request_event_id, client_id, event_id, "
+                    "metric_name, lower(metric_name) AS metric_name_l, metric_value, metric_rating, "
+                    f"browser, os, device, pathname FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause})), "
+                    "vit_tv AS MATERIALIZED ("
+                    f"SELECT bucket_col, uniqCombined64State({beacon_col}) AS v_s, "
+                    f"uniqCombined64StateIf({beacon_col}, NOT is_ev) AS pv_s, "
+                    f"uniqCombined64StateIf({beacon_col}, is_ev) AS in_s "
+                    "FROM vitals_base GROUP BY bucket_col), "
+                    "err_agg AS MATERIALIZED ("
+                    f"SELECT grouping(bucket_col) AS gb, grouping(pathname) AS gp, bucket_col, pathname, "
+                    f"uniqCombined64State({beacon_col}) AS e_s "
+                    f"FROM (SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, pathname "
+                    f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
+                    "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())) "
+                    "/* rum_analytics_counts_trends_pages */ "
+                    "SELECT 'beacons' AS kind, toDateTime('1970-01-01 00:00:00', 'UTC') AS bucket, '' AS path, "
+                    "toUInt64(uniqCombined64Merge(s)) AS beacons, toUInt64(0) AS views, toUInt64(0) AS pageviews, "
+                    "toUInt64(0) AS interactions, toUInt64(0) AS errors, toUInt8(0) AS sampled, "
+                    "CAST(NULL AS Nullable(Float64)) AS avg_load, CAST(NULL AS Nullable(Float64)) AS lcp, "
+                    "CAST(NULL AS Nullable(Float64)) AS cls, CAST(NULL AS Nullable(Float64)) AS v_p75, "
+                    "toFloat64(0) AS v_total, toFloat64(0) AS v_good, toFloat64(0) AS v_ni, toFloat64(0) AS v_poor "
+                    "FROM (SELECT v_s AS s FROM vit_tv UNION ALL SELECT e_s AS s FROM err_agg WHERE gb = 1 AND gp = 1) "
+                    "UNION ALL "
+                    "SELECT if(grouping(bucket_col) = 0, 'trend_v', 'count_v'), bucket_col, '', "
+                    "toUInt64(0), toUInt64(uniqCombined64Merge(v_s)), toUInt64(uniqCombined64Merge(pv_s)), "
+                    "toUInt64(uniqCombined64Merge(in_s)), toUInt64(0), toUInt8(0), "
+                    "CAST(NULL AS Nullable(Float64)), CAST(NULL AS Nullable(Float64)), "
+                    "CAST(NULL AS Nullable(Float64)), CAST(NULL AS Nullable(Float64)), "
+                    "toFloat64(0), toFloat64(0), toFloat64(0), toFloat64(0) "
+                    "FROM vit_tv GROUP BY GROUPING SETS ((bucket_col), ()) "
+                    "UNION ALL "
+                    "SELECT if(grouping(bucket_col) = 0, 'trend_q', 'vital'), bucket_col, metric_name_l, "
+                    "toUInt64(0), toUInt64(0), toUInt64(0), toUInt64(0), toUInt64(0), toUInt8(0), "
+                    "CAST(NULL AS Nullable(Float64)), CAST(NULL AS Nullable(Float64)), "
+                    "CAST(NULL AS Nullable(Float64)), quantileExactInclusiveOrNullMerge(0.75)(q_s), "
+                    "sum(tot), sum(gd), sum(ni), sum(pr) "
+                    "FROM (SELECT bucket_col, metric_name_l, "
+                    "quantileExactInclusiveOrNullState(0.75)(metric_value) AS q_s, "
+                    "toFloat64(count()) AS tot, toFloat64(countIf(rc = 1)) AS gd, "
+                    "toFloat64(countIf(rc = 2)) AS ni, toFloat64(countIf(rc = 3)) AS pr "
+                    "FROM vitals_base GROUP BY bucket_col, metric_name_l) "
+                    "GROUP BY GROUPING SETS ((bucket_col, metric_name_l), (metric_name_l)) "
+                    "UNION ALL "
+                    "SELECT 'page_v', toDateTime('1970-01-01 00:00:00', 'UTC'), pathname, "
+                    f"toUInt64(0), toUInt64(uniqCombined64({beacon_col})), toUInt64(0), toUInt64(0), toUInt64(0), "
+                    "toUInt8(0), avgOrNullIf(metric_value, is_pl), "
+                    "quantileExactInclusiveOrNullIf(0.75)(metric_value, metric_name_l = 'lcp'), "
+                    "quantileExactInclusiveOrNullIf(0.75)(metric_value, metric_name_l = 'cls'), "
+                    "CAST(NULL AS Nullable(Float64)), toFloat64(0), toFloat64(0), toFloat64(0), toFloat64(0) "
+                    "FROM vitals_base GROUP BY pathname "
+                    "UNION ALL "
+                    "SELECT multiIf(gb = 0, 'trend_e', gp = 0, 'page_e', 'count_e'), bucket_col, "
+                    "if(gp = 0, pathname, ''), toUInt64(0), toUInt64(0), toUInt64(0), toUInt64(0), "
+                    "toUInt64(finalizeAggregation(e_s)), toUInt8(0), CAST(NULL AS Nullable(Float64)), "
+                    "CAST(NULL AS Nullable(Float64)), CAST(NULL AS Nullable(Float64)), "
+                    "CAST(NULL AS Nullable(Float64)), toFloat64(0), toFloat64(0), toFloat64(0), toFloat64(0) "
+                    "FROM err_agg "
+                    "UNION ALL "
+                    "SELECT multiIf(grouping(browser) = 0, 'env_browser', grouping(os) = 0, 'env_os', 'env_device'), "
+                    "toDateTime('1970-01-01 00:00:00', 'UTC'), "
+                    "multiIf(grouping(browser) = 0, browser, grouping(os) = 0, os, device), "
+                    f"toUInt64(0), toUInt64(uniqCombined64({beacon_col})), toUInt64(0), toUInt64(0), toUInt64(0), "
+                    "toUInt8(0), CAST(NULL AS Nullable(Float64)), CAST(NULL AS Nullable(Float64)), "
+                    "CAST(NULL AS Nullable(Float64)), CAST(NULL AS Nullable(Float64)), "
+                    "toFloat64(0), toFloat64(0), toFloat64(0), toFloat64(0) "
+                    "FROM vitals_base GROUP BY GROUPING SETS ((browser), (os), (device)) "
+                    "SETTINGS enable_materialized_cte = 1"
+                )
+            else:
+                pageview_l = "src = 'vitals' AND NOT is_ev"
+                interaction_l = "src = 'vitals' AND is_ev"
+                vitals_w_expr = "toFloat64(1)" if vitals_unit_weight else vitals_read.weight
+                errors_w_expr = "toFloat64(1)" if errors_unit_weight else errors_read.weight
+                vital_total_expr = "toFloat64(count())" if vitals_unit_weight else "toFloat64(sum(w))"
+                vital_w_sel = "" if vitals_unit_weight else f", {vitals_read.weight} AS w"
+                vital_good_expr = (
+                    f"toFloat64(countIf({vitals_good_l}))"
+                    if vitals_unit_weight
+                    else f"toFloat64(sumIf(w, {vitals_good_l}))"
+                )
+                vital_ni_expr = (
+                    f"toFloat64(countIf({vitals_ni_l}))"
+                    if vitals_unit_weight
+                    else f"toFloat64(sumIf(w, {vitals_ni_l}))"
+                )
+                vital_poor_expr = (
+                    f"toFloat64(countIf({vitals_poor_l}))"
+                    if vitals_unit_weight
+                    else f"toFloat64(sumIf(w, {vitals_poor_l}))"
+                )
+                env_w_sel = "" if vitals_unit_weight else f", {vitals_read.weight} AS w"
+                events_ctp_folded = (
+                    f"WITH events AS ("
+                    f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'vitals' AS src, "
+                    f"metric_name, lower(metric_name) AS metric_name_l, startsWith(metric_name, 'event_') AS is_ev, "
+                    f"metric_value, pathname, {vitals_w_expr} AS w, w AS beacon_w "
+                    f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause} "
+                    f"UNION ALL "
+                    f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, 'errors' AS src, "
+                    f"'' AS metric_name, '' AS metric_name_l, toUInt8(0) AS is_ev, "
+                    f"CAST(NULL AS Nullable(Float64)) AS metric_value, pathname, {errors_w_expr} AS w, "
+                    f"{error_beacon_w} AS beacon_w "
+                    f"FROM rum_error_facts PREWHERE {errors_prewhere}{errors_where_clause}) "
+                )
+                beacon_scale = (uniform_v if vitals_read.windows else uniform_e) if uniform_scalar_sampled else None
+                # Keep vitals and env_* in separate branches so GROUPING SETS only builds
+                # uniqCombined64/quantileExactInclusive states for the groups that read them.
+                counts_trends_pages_sql = (
+                    events_ctp_folded + "/* rum_analytics_counts_trends_pages */ "
+                    "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
+                    "sampled, avg_load, lcp, cls, fcp, ttfb, v_p75, v_total, v_good, v_ni, v_poor, "
+                    "error_rate, page_rn FROM ("
+                    "SELECT kind, bucket, path, beacons, views, pageviews, interactions, errors, "
+                    "sampled, avg_load, lcp, cls, fcp, ttfb, v_p75, v_total, v_good, v_ni, v_poor, "
+                    "errors * 100.0 / nullIf(views + errors, 0) AS error_rate, "
+                    "row_number() OVER (PARTITION BY kind "
+                    "ORDER BY errors * 100.0 / nullIf(views + errors, 0) DESC, avg_load DESC, path ASC) AS page_rn "
+                    "FROM ("
+                    "SELECT multiIf(grouping(bucket_col) = 0, 'trend', grouping(pathname) = 0, 'page', 'count') AS kind, "
+                    "bucket_col AS bucket, "
+                    "if(grouping(pathname) = 0, pathname, '') AS path, "
+                    f"{_event_beacons('beacon_w > 0' if uniform_scalar_sampled else '1', weight='beacon_w', scale=beacon_scale)} AS beacons, "
+                    f"{_event_beacons(is_vital, scale=uniform_v, unit=vitals_unit_weight)} AS views, "
+                    f"{_event_beacons(pageview_l, scale=uniform_v, unit=vitals_unit_weight)} AS pageviews, "
+                    f"{_event_beacons(interaction_l, scale=uniform_v, unit=vitals_unit_weight)} AS interactions, "
+                    f"{_event_beacons(is_error, scale=uniform_e, unit=errors_unit_weight)} AS errors, "
+                    "toUInt8(countIf(w > 1) > 0) AS sampled, "
+                    f"{average('metric_value', when=page_load)} AS avg_load, "
+                    f"{_vital_p75_l('lcp')} AS lcp, "
+                    f"{_vital_p75_l('cls')} AS cls, "
+                    f"{_vital_p75_l('fcp')} AS fcp, "
+                    f"{_vital_p75_l('ttfb')} AS ttfb, "
+                    "CAST(NULL AS Nullable(Float64)) AS v_p75, "
+                    "toFloat64(0) AS v_total, toFloat64(0) AS v_good, toFloat64(0) AS v_ni, toFloat64(0) AS v_poor "
+                    "FROM events GROUP BY GROUPING SETS ((bucket_col), (pathname), ()) "
+                    "UNION ALL "
+                    "SELECT 'vital' AS kind, toDateTime('1970-01-01 00:00:00', 'UTC') AS bucket, metric_name_l AS path, "
+                    "toUInt64(0) AS beacons, toUInt64(0) AS views, toUInt64(0) AS pageviews, "
+                    "toUInt64(0) AS interactions, toUInt64(0) AS errors, toUInt8(0) AS sampled, "
+                    "CAST(NULL AS Nullable(Float64)) AS avg_load, CAST(NULL AS Nullable(Float64)) AS lcp, "
+                    "CAST(NULL AS Nullable(Float64)) AS cls, CAST(NULL AS Nullable(Float64)) AS fcp, "
+                    "CAST(NULL AS Nullable(Float64)) AS ttfb, "
+                    f"{quantile(0.75, 'metric_value', weight='w', combine='OrNull')} AS v_p75, "
+                    f"{vital_total_expr} AS v_total, "
+                    f"{vital_good_expr} AS v_good, "
+                    f"{vital_ni_expr} AS v_ni, "
+                    f"{vital_poor_expr} AS v_poor "
+                    "FROM (SELECT lower(metric_name) AS metric_name_l, metric_value, metric_rating"
+                    f"{vital_w_sel} FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause}) "
+                    "GROUP BY metric_name_l "
+                    "UNION ALL "
+                    "SELECT multiIf(grouping(browser) = 0, 'env_browser', grouping(os) = 0, 'env_os', 'env_device') AS kind, "
+                    "toDateTime('1970-01-01 00:00:00', 'UTC') AS bucket, "
+                    "multiIf(grouping(browser) = 0, browser, grouping(os) = 0, os, device) AS path, "
+                    "toUInt64(0) AS beacons, "
+                    f"{_event_beacons('1', scale=uniform_v, unit=vitals_unit_weight)} AS views, "
+                    "toUInt64(0) AS pageviews, toUInt64(0) AS interactions, toUInt64(0) AS errors, "
+                    "toUInt8(0) AS sampled, "
+                    "CAST(NULL AS Nullable(Float64)) AS avg_load, CAST(NULL AS Nullable(Float64)) AS lcp, "
+                    "CAST(NULL AS Nullable(Float64)) AS cls, CAST(NULL AS Nullable(Float64)) AS fcp, "
+                    "CAST(NULL AS Nullable(Float64)) AS ttfb, CAST(NULL AS Nullable(Float64)) AS v_p75, "
+                    "toFloat64(0) AS v_total, toFloat64(0) AS v_good, toFloat64(0) AS v_ni, toFloat64(0) AS v_poor "
+                    f"FROM (SELECT {beacon_expr} AS {beacon_col}, browser, os, device{env_w_sel} "
+                    f"FROM rum_vitals_facts PREWHERE {vitals_prewhere}{vitals_where_clause}) "
+                    "GROUP BY GROUPING SETS ((browser), (os), (device))) "
+                    "WHERE kind != 'page' OR views > 0) "
+                    "WHERE kind != 'page' OR page_rn <= 5 "
+                    "ORDER BY kind ASC, bucket ASC, page_rn ASC"
+                )
         ttlb_unit_weight = rum_stride == 1 and not ttlb_sub_sampled
         if ttlb_unit_weight:
             ttlb_w_sel = ""
@@ -1225,10 +1338,77 @@ def _rum_analytics_compute(
                 pool.shutdown(wait=True)
         count_rows = [r for r in events_rows if r.get("kind") == "count"]
         trend_rows = [r for r in events_rows if r.get("kind") == "trend"]
+        if not trend_rows and any(r.get("kind") in ("trend_v", "trend_q", "trend_e") for r in events_rows):
+            merged_trends: dict[datetime, dict[str, Any]] = {}
+            for r in events_rows:
+                kind = r.get("kind")
+                if kind not in ("trend_v", "trend_q", "trend_e"):
+                    continue
+                ts = r["bucket"]
+                dt = ts if isinstance(ts, datetime) else range_value(ts)
+                norm_dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+                entry = merged_trends.setdefault(
+                    norm_dt,
+                    {
+                        "bucket": norm_dt,
+                        "views": 0,
+                        "pageviews": 0,
+                        "interactions": 0,
+                        "errors": 0,
+                        "lcp": None,
+                        "cls": None,
+                        "fcp": None,
+                        "ttfb": None,
+                    },
+                )
+                if kind == "trend_v":
+                    entry["views"] = int(r.get("views") or 0)
+                    entry["pageviews"] = int(r.get("pageviews") or 0)
+                    entry["interactions"] = int(r.get("interactions") or 0)
+                elif kind == "trend_q":
+                    metric = str(r.get("path") or "")
+                    if metric in ("lcp", "cls", "fcp", "ttfb"):
+                        entry[metric] = r.get("v_p75")
+                else:
+                    entry["errors"] = int(r.get("errors") or 0)
+            trend_rows = [merged_trends[k] for k in sorted(merged_trends)]
         page_rows = sorted(
             ({**r, "page_errors": r.get("errors", 0)} for r in events_rows if r.get("kind") == "page"),
             key=lambda r: int(r.get("page_rn") or 0),
         )
+        if not page_rows and any(r.get("kind") == "page_v" for r in events_rows):
+            page_errors_by_path = {
+                str(r.get("path") or ""): int(r.get("errors") or 0) for r in events_rows if r.get("kind") == "page_e"
+            }
+            folded_pages: list[dict[str, Any]] = []
+            for r in events_rows:
+                if r.get("kind") != "page_v":
+                    continue
+                views = int(r.get("views") or 0)
+                if views <= 0:
+                    continue
+                path = str(r.get("path") or "")
+                errs = page_errors_by_path.get(path, 0)
+                folded_pages.append(
+                    {
+                        "path": path,
+                        "views": views,
+                        "page_errors": errs,
+                        "avg_load": r.get("avg_load"),
+                        "lcp": r.get("lcp"),
+                        "cls": r.get("cls"),
+                        "error_rate": errs * 100.0 / (views + errs),
+                    }
+                )
+            folded_pages.sort(
+                key=lambda r: (
+                    -r["error_rate"],
+                    r["avg_load"] is None,
+                    -(float(r["avg_load"]) if r["avg_load"] is not None else 0.0),
+                    r["path"],
+                )
+            )
+            page_rows = folded_pages[:5]
         rows = [
             {
                 "metric_name": r["path"],
@@ -1254,11 +1434,19 @@ def _rum_analytics_compute(
             for r in events_rows
             if r.get("kind") in ("env_browser", "env_os", "env_device")
         ]
-        counts = (
-            count_rows[0]
-            if count_rows
-            else {"beacons": 0, "pageviews": 0, "interactions": 0, "errors": 0, "sampled": 0}
-        )
+        if count_rows:
+            counts = count_rows[0]
+        else:
+            counts = {"beacons": 0, "pageviews": 0, "interactions": 0, "errors": 0, "sampled": 0}
+            for r in events_rows:
+                kind = r.get("kind")
+                if kind == "beacons":
+                    counts["beacons"] = int(r.get("beacons") or 0)
+                elif kind == "count_v":
+                    counts["pageviews"] = int(r.get("pageviews") or 0)
+                    counts["interactions"] = int(r.get("interactions") or 0)
+                elif kind == "count_e":
+                    counts["errors"] = int(r.get("errors") or 0)
         if rum_stride > 1 and not counts["beacons"]:
             return _rum_analytics_compute(
                 service,

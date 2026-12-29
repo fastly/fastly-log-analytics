@@ -77,7 +77,10 @@ class _ChdbRealClient:
         bound = dict(params or {})
         self.calls.append((sql, bound))
         rendered = _bind_params(sql, bound)
-        raw = str(self._db.query(f"{rendered} SETTINGS enable_analyzer = {self._enable_analyzer}", "JSON"))
+        if "SETTINGS enable_materialized_cte = 1" in rendered:
+            raw = str(self._db.query(f"{rendered}, enable_analyzer = {self._enable_analyzer}", "JSON"))
+        else:
+            raw = str(self._db.query(f"{rendered} SETTINGS enable_analyzer = {self._enable_analyzer}", "JSON"))
         if not raw.strip():
             return []
         return list(json.loads(raw).get("data", []))
@@ -501,10 +504,12 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
         assert not any("/* rum_analytics_vitals */" in sql for sql, _ in client.calls)
         assert not any("/* rum_analytics_environments */" in sql for sql, _ in client.calls)
         ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-        assert ctp_sql.count("FROM rum_vitals_facts") == 3
+        assert ctp_sql.count("FROM rum_vitals_facts") == 1
         assert ctp_sql.count("FROM rum_error_facts") == 1
-        assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
-        assert "GROUP BY metric_name_l" in ctp_sql
+        assert "vitals_base AS MATERIALIZED" in ctp_sql
+        assert "SETTINGS enable_materialized_cte = 1" in ctp_sql
+        assert "sample_rate" not in ctp_sql
+        assert "GROUP BY bucket_col, metric_name_l" in ctp_sql
         assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
         slow_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
         slow_params = next(p for sql, p in client.calls if "/* rum_analytics_slowest */" in sql)
@@ -668,10 +673,12 @@ def test_rum_3branch_parity_subsampled_and_req_edge_bounds_chdb(
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
             res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z")
         ctp_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
-        assert ctp_sql.count("FROM rum_vitals_facts") == 3
+        assert ctp_sql.count("FROM rum_vitals_facts") == 1
         assert ctp_sql.count("FROM rum_error_facts") == 1
-        assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sql
-        assert "GROUP BY metric_name_l" in ctp_sql
+        assert "vitals_base AS MATERIALIZED" in ctp_sql
+        assert "SETTINGS enable_materialized_cte = 1" in ctp_sql
+        assert "sample_rate" not in ctp_sql
+        assert "GROUP BY bucket_col, metric_name_l" in ctp_sql
         assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
         assert res["beacon_count"] == 4
         assert res["pageview_count"] == 2
