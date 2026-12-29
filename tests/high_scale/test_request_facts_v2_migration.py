@@ -454,6 +454,89 @@ def test_ts_ms_recovery_type_coercion_and_retrans_large_uint64() -> None:
         assert r6["_cf__fla_insight_capture_v1"] == 0
 
 
+def test_map_only_transition_rows_recover_promoted_cf_fields_from_custom_fields() -> None:
+    with _isolated_chdb() as db:
+        client = _EmbeddedMigrationClient(db)
+        now = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+        base_dt = now - timedelta(hours=2)
+        ts = base_dt.strftime("%Y-%m-%d %H:15:00.123")
+        _insert_v1_rows(
+            db,
+            [
+                # Transition-hour map-only row: direct _cf_* columns are empty while values sit in custom_fields.
+                _base_v1_row(
+                    "svc-map-only",
+                    _E1,
+                    ts,
+                    _B1,
+                    _cf_transport="",
+                    _cf__fla_insight_capture_v1="",
+                    _cf_status="",
+                    _cf_is_bot="",
+                    _cf_ua="",
+                    custom_fields={
+                        "transport": "tcp",
+                        "_fla_insight_capture_v1": "4194271",
+                        "status": "200",
+                        "is_bot": "true",
+                        "ua": "curl/8.0",
+                    },
+                ),
+                # Direct column takes precedence when both are populated.
+                _base_v1_row(
+                    "svc-map-only",
+                    _E2,
+                    ts,
+                    _B1,
+                    _cf_transport="quic",
+                    _cf__fla_insight_capture_v1="7",
+                    custom_fields={"transport": "tcp", "_fla_insight_capture_v1": "4194271"},
+                ),
+                # Missing in both stays default empty / 0 / NULL.
+                _base_v1_row(
+                    "svc-map-only",
+                    _E3,
+                    ts,
+                    _B1,
+                    _cf_transport="",
+                    _cf__fla_insight_capture_v1="",
+                    _cf_status="",
+                    _cf_is_bot="",
+                    custom_fields={},
+                ),
+            ],
+        )
+
+        report = mig.backfill_request_facts_v2(
+            client, service_id="svc-map-only", start=base_dt, end=now, now=now, apply=True, verify=True
+        )
+        assert report.ok is True
+        assert report.parity is not None and report.parity.ok is True
+
+        by_id = {
+            r["event_id"]: r
+            for r in _query_json(
+                db,
+                "SELECT toString(event_id) AS event_id, "
+                "_cf_transport, _cf__fla_insight_capture_v1, _cf_status, _cf_is_bot, _cf_ua "
+                f"FROM {mig.TARGET_TABLE}",
+            )
+        }
+        assert by_id[_E1]["_cf_transport"] == "tcp"
+        assert by_id[_E1]["_cf__fla_insight_capture_v1"] == 4194271
+        assert by_id[_E1]["_cf_status"] == 200
+        assert by_id[_E1]["_cf_is_bot"] == 1
+        assert by_id[_E1]["_cf_ua"] == "curl/8.0"
+
+        assert by_id[_E2]["_cf_transport"] == "quic"
+        assert by_id[_E2]["_cf__fla_insight_capture_v1"] == 7
+
+        assert by_id[_E3]["_cf_transport"] == ""
+        assert by_id[_E3]["_cf__fla_insight_capture_v1"] == 0
+        assert by_id[_E3]["_cf_status"] is None
+        assert by_id[_E3]["_cf_is_bot"] is None
+
+
 def test_verify_parity_fails_on_tampered_row_and_cli_modes(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -503,9 +586,10 @@ def test_verify_parity_fails_on_tampered_row_and_cli_modes(
 
         # Tamper with a single row value in v2 and ensure verify_parity catches the hash mismatch.
         db.query(f"TRUNCATE TABLE {mig.TARGET_TABLE}")
+        retrans_expr = f"toUInt64OrNull({mig._cf_src_expr('_cf_retrans')})"
         db.query(
             f"INSERT INTO {mig.TARGET_TABLE} ({mig._TARGET_COLUMNS_SQL}) "
-            f"SELECT {mig._INSERT_SELECT_SQL.replace('toUInt64OrNull(`_cf_retrans`)', 'toNullable(toUInt64(99999))')} "
+            f"SELECT {mig._INSERT_SELECT_SQL.replace(retrans_expr, 'toNullable(toUInt64(99999))')} "
             f"FROM {mig.SOURCE_TABLE}"
         )
         rc_tampered = mig.main(["--service-id", "svc-cli", "--days", "1", "--verify", "--json"])
