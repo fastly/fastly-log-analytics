@@ -928,13 +928,22 @@ def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.
                 bt_calls = [q for q, _p in bt_pairs]
                 assert bt_calls
                 assert all("lagInFrame" not in q and "WINDOW " not in q for q in bt_calls)
-                assert all(q.count(fence_sql) <= 2 for q in bt_calls)
-                assert all(q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") <= 2 for q in bt_calls)
-                assert all(q.count(f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} ") <= 2 for q in bt_calls)
-                bt_sql = next(q for q in bt_calls if q.count(fence_sql) == 2)
+                assert all(q.count(" UNION ALL ") < sessions._BOUNDARY_EDGE_UNION_BATCH_SIZE for q in bt_calls)
+                assert all(q.count(fence_sql) <= 2 * sessions._BOUNDARY_EDGE_UNION_BATCH_SIZE for q in bt_calls)
+                assert all(
+                    q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") <= 2 * sessions._BOUNDARY_EDGE_UNION_BATCH_SIZE
+                    for q in bt_calls
+                )
+                assert all(
+                    q.count(f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} ")
+                    <= 2 * sessions._BOUNDARY_EDGE_UNION_BATCH_SIZE
+                    for q in bt_calls
+                )
+                assert any(" UNION ALL " in q and "edge_idx" in q for q in bt_calls)
+                bt_sql = max(bt_calls, key=lambda q: q.count(fence_sql))
 
-        # Verify rewrite_publication_fence stays bounded per query (at most 2 live fences per edge).
-        from backend.core.clickhouse.client import ClickHouseClient, PendingBatchSnapshot
+        # Verify rewrite_publication_fence stays bounded per batched query (even at _PUB_FENCE_MAX_IDS).
+        from backend.core.clickhouse.client import _PUB_FENCE_MAX_IDS, ClickHouseClient, PendingBatchSnapshot
 
         fake_ch = object.__new__(ClickHouseClient)
         fake_ch._replicated_profile = lambda: False  # type: ignore[method-assign]
@@ -947,7 +956,7 @@ def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.
         for q in bt_calls:
             rewritten = fake_ch.rewrite_publication_fence(q, {"service_id": _SERVICE_ID}, rewrite_cf=False)
             assert rewritten.count("toUUID('") == q.count(fence_sql) * 100
-            assert len(rewritten) < 15_000
+            assert len(rewritten) < 100_000
         # Leading/trailing partial edges resolve to session_gap_buckets; only interior raw gaps (slots 7, 18) touch request_facts_v2.
         raw_param_keys = sorted(
             k for q, p in bt_pairs if "FROM request_facts_v2 " in q for k in p if k.endswith("_start")
@@ -956,10 +965,21 @@ def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.
         raw_starts = {p[k] for q, p in bt_pairs if "FROM request_facts_v2 " in q for k in p if k.endswith("_start")}
         assert raw_starts == {slots[7].start_dt, slots[18].start_dt}
         assert slots[0].start_dt not in raw_starts and slots[21].start_dt not in raw_starts
+        bt_fences = bt_sql.count(fence_sql)
+        assert bt_fences >= 2
+        bt_all_fences = bt_sql.count("high_scale_batch_publications")
         rewritten_live = fake_ch.rewrite_publication_fence(bt_sql, {"service_id": _SERVICE_ID}, rewrite_cf=False)
-        assert rewritten_live.count("toUUID('") == 200
-        assert rewritten_live.count("toUUID(batch_id)") == 2
-        assert len(rewritten_live) < 15_000
+        assert rewritten_live.count("toUUID('") == bt_fences * 100
+        assert rewritten_live.count("toUUID(batch_id)") == bt_all_fences
+        assert len(rewritten_live) < 100_000
+        max_pending_ids = tuple(str(uuid4()) for _ in range(_PUB_FENCE_MAX_IDS))
+        fake_ch._get_pending_batches = lambda _sid: PendingBatchSnapshot(  # type: ignore[method-assign]
+            taken_at=now,
+            by_domain={"session_gap_buckets": max_pending_ids},
+        )
+        rewritten_max = fake_ch.rewrite_publication_fence(bt_sql, {"service_id": _SERVICE_ID}, rewrite_cf=False)
+        assert rewritten_max.count("toUUID('") == bt_fences * _PUB_FENCE_MAX_IDS
+        assert len(rewritten_max) < 262_144
 
         # Verify scattered live slots (alternating settled/live), isolated live slot (no edges),
         # and missing settled->settled continuation edge (need_rows empty, need_edges non-empty).
@@ -983,29 +1003,43 @@ def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.
         assert len(client.calls) == 1 and "lagInFrame" not in client.calls[0]
         assert client.calls[0].count(fence_sql) == 1
 
-        # Scattered live slots between settled buckets: 2 edge queries, each with 1 fence & 1 settled scan.
+        # Scattered live slots between settled buckets: settled->live and live->settled normalize to LEFT JOIN
+        # and batch into 1 UNION ALL query with exact per-edge deltas across analyzer/join_use_nulls.
         scattered_slots = (
             sessions._SessionSlot(_slot(3), _slot(4), "settled", generation=m3.generation),
             sessions._SessionSlot(_slot(4), _slot(5), "live"),
             sessions._SessionSlot(_slot(18), _slot(19), "live"),
             sessions._SessionSlot(_slot(19), _slot(20), "settled", generation=m19.generation),
         )
-        client.calls.clear()
-        scattered_total = sessions._compute_boundary_total_sessions(
-            svc, scattered_slots, joins, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
-        )
-        assert scattered_total == 11
-        assert len(client.calls) == 2
-        for q in client.calls:
-            assert q.count(fence_sql) == 1
-            assert q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 1
-            assert q.count(f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} ") == 1
-            assert "lagInFrame" not in q and "WINDOW " not in q
+        for analyzer in (0, 1):
+            for nulls in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                db.query(f"SET join_use_nulls = {nulls}")
+                client.calls.clear()
+                scattered_total = sessions._compute_boundary_total_sessions(
+                    svc, scattered_slots, joins, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+                )
+                assert scattered_total == 11, (analyzer, nulls)
+                assert len(client.calls) == 1, (analyzer, nulls, client.calls)
+                q = client.calls[0]
+                assert q.count(" UNION ALL ") == 1
+                assert q.count("LEFT JOIN") == 2 and "RIGHT JOIN" not in q
+                assert q.count(fence_sql) == 2
+                assert q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 2
+                assert q.count(f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} ") == 2
+                assert "edge_idx" in q and "lagInFrame" not in q and "WINDOW " not in q
+                edge_rows = client.execute(q, {"service_id": _SERVICE_ID})
+                assert {(int(r["edge_idx"]), int(r["delta"])) for r in edge_rows} == {(0, 4), (1, 1)}, (
+                    analyzer,
+                    nulls,
+                    edge_rows,
+                )
 
-        # Missing settled->settled edge while both bucket_rows exist (need_rows == [], need_edges != []).
-        pair_slots = (
+        # Missing settled->settled edges while bucket_rows exist (need_rows == [], need_edges != []) batch into 1 INNER UNION ALL.
+        triple_slots = (
             sessions._SessionSlot(_slot(1), _slot(2), "settled", generation=m1.generation),
             sessions._SessionSlot(_slot(2), _slot(3), "settled", generation=m2.generation),
+            sessions._SessionSlot(_slot(3), _slot(4), "settled", generation=m3.generation),
         )
         partial_joins = {
             (int(_slot(1).timestamp()), m1.generation, 0): session_settled_rollup.SettledSessionBucketJoin(
@@ -1024,16 +1058,40 @@ def test_r16_boundary_totals_single_live_scan_and_exactness(monkeypatch: pytest.
                 prev_continued_sessions=0,
                 built_at=1,
             ),
+            (int(_slot(3).timestamp()), m3.generation, 999999): session_settled_rollup.SettledSessionBucketJoin(
+                bucket=int(_slot(3).timestamp()),
+                cur_gen=m3.generation,
+                prev_gen=999999,
+                bucket_rows=4,
+                prev_continued_sessions=0,
+                built_at=1,
+            ),
         }
-        client.calls.clear()
-        pair_total = sessions._compute_boundary_total_sessions(
-            svc, pair_slots, partial_joins, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
-        )
-        assert pair_total == 3
-        assert len(client.calls) == 1
-        assert not re.search(rf"\b{SESSION_GAP_BUCKETS_TABLE}\b", client.calls[0])
-        assert "INNER JOIN" in client.calls[0]
-        assert "lagInFrame" not in client.calls[0] and "WINDOW " not in client.calls[0]
+        for analyzer in (0, 1):
+            for nulls in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                db.query(f"SET join_use_nulls = {nulls}")
+                client.calls.clear()
+                triple_total = sessions._compute_boundary_total_sessions(
+                    svc,
+                    triple_slots,
+                    partial_joins,
+                    table="request_facts_v2",
+                    req_ts_sql="event_timestamp",
+                    is_real_ch=True,
+                )
+                assert triple_total == 7, (analyzer, nulls)
+                assert len(client.calls) == 1, (analyzer, nulls, client.calls)
+                q = client.calls[0]
+                assert not re.search(rf"\b{SESSION_GAP_BUCKETS_TABLE}\b", q)
+                assert q.count(" UNION ALL ") == 1 and q.count("INNER JOIN") == 2
+                assert "edge_idx" in q and "lagInFrame" not in q and "WINDOW " not in q
+                edge_rows = client.execute(q, {"service_id": _SERVICE_ID})
+                assert {(int(r["edge_idx"]), int(r["delta"])) for r in edge_rows} == {(0, -1), (1, 0)}, (
+                    analyzer,
+                    nulls,
+                    edge_rows,
+                )
 
 
 def test_r27b_boundary_totals_partial_edges_use_covering_buckets(monkeypatch: pytest.MonkeyPatch) -> None:

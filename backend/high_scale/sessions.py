@@ -220,6 +220,8 @@ _SUFFIX_MAX_NEEDED = 500
 _SUFFIX_INITIAL_BUCKETS = 2
 _SUFFIX_MAX_BUCKETS = 16
 _SUFFIX_MAX_EXTEND_BUCKETS = 16
+# Caps non-replicated fence expansion (<=16 fences) under ClickHouse's 256 KiB default max_query_size.
+_BOUNDARY_EDGE_UNION_BATCH_SIZE = 8
 
 
 def _coalesce_30m_spans(buckets: list[datetime]) -> tuple[tuple[datetime, datetime], ...]:
@@ -3213,12 +3215,18 @@ def _compute_boundary_total_sessions(
             if uses_live and in_order_settings is not None
             else service.client.execute(sql, params)
         )
-        return int(rows[0].get("delta") or 0) if rows else 0
+        return sum(int(row.get("delta") or 0) for row in rows)
 
-    # Consume overlapping row counts inside each per-edge query so interior slots are read at most twice
-    # while keeping at most one bucket hashed in memory at a time (no global WINDOW sort across slots).
+    # Consume overlapping row counts inside edge queries and batch same-shape edges with UNION ALL
+    # so each branch scopes its own per-bucket GROUP BY / JOIN without a global WINDOW sort.
     pending_rows = set(need_rows_set)
     gap_ok = f"intDiv(cur.b_min_ms, 1000) - intDiv(prev.b_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}"
+    join_on = "ON prev.has_ip = cur.has_ip AND prev.client_ip = cur.client_ip AND prev.ja4 = cur.ja4"
+    edge_batches: dict[str, list[tuple[str, dict[str, Any], bool]]] = {
+        "full": [],
+        "left": [],
+        "inner": [],
+    }
     for e_idx, (p_idx, c_idx) in enumerate(need_edges):
         p_need = p_idx in pending_rows
         c_need = c_idx in pending_rows
@@ -3234,43 +3242,53 @@ def _compute_boundary_total_sessions(
             bound_col="b_min_ms",
             include_ok=p_need,
         )
-        join_on = "ON prev.has_ip = cur.has_ip AND prev.client_ip = cur.client_ip AND prev.ja4 = cur.ja4"
         if p_need and c_need:
             pending_rows.discard(p_idx)
             pending_rows.discard(c_idx)
-            edge_sql = (
-                "/* sessions:boundary_totals */ "
-                "SELECT toInt64(countIf(ifNull(prev.ok, 0) = 1)) "
+            shape = "full"
+            branch_sql = (
+                f"SELECT toInt32({e_idx}) AS edge_idx, "
+                "toInt64(countIf(ifNull(prev.ok, 0) = 1)) "
                 "+ toInt64(countIf(ifNull(cur.ok, 0) = 1)) "
                 f"- toInt64(countIf(ifNull(prev.ok, 0) = 1 AND ifNull(cur.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
                 f"FROM ({p_sql}) AS prev FULL OUTER JOIN ({c_sql}) AS cur {join_on}"
             )
         elif p_need:
             pending_rows.discard(p_idx)
-            edge_sql = (
-                "/* sessions:boundary_totals */ "
-                f"SELECT toInt64(count()) - toInt64(countIf(ifNull(cur.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
+            shape = "left"
+            branch_sql = (
+                f"SELECT toInt32({e_idx}) AS edge_idx, "
+                f"toInt64(count()) - toInt64(countIf(ifNull(cur.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
                 f"FROM ({p_sql}) AS prev LEFT JOIN ({c_sql}) AS cur {join_on}"
             )
         elif c_need:
             pending_rows.discard(c_idx)
-            edge_sql = (
-                "/* sessions:boundary_totals */ "
-                f"SELECT toInt64(count()) - toInt64(countIf(ifNull(prev.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
-                f"FROM ({p_sql}) AS prev RIGHT JOIN ({c_sql}) AS cur {join_on}"
+            # Flip RIGHT JOIN to LEFT JOIN so settled->live and live->settled edges share one UNION ALL shape.
+            shape = "left"
+            branch_sql = (
+                f"SELECT toInt32({e_idx}) AS edge_idx, "
+                f"toInt64(count()) - toInt64(countIf(ifNull(prev.ok, 0) = 1 AND ifNull({gap_ok}, 0))) AS delta "
+                f"FROM ({c_sql}) AS cur LEFT JOIN ({p_sql}) AS prev {join_on}"
             )
         else:
-            edge_sql = (
-                "/* sessions:boundary_totals */ "
-                "SELECT -toInt64(count()) AS delta "
+            shape = "inner"
+            branch_sql = (
+                f"SELECT toInt32({e_idx}) AS edge_idx, "
+                "-toInt64(count()) AS delta "
                 f"FROM ({p_sql}) AS prev INNER JOIN ({c_sql}) AS cur {join_on} "
                 f"WHERE {gap_ok}"
             )
-        total_delta += _run_delta(
-            edge_sql,
-            {"service_id": service.service_id, **p_params, **c_params},
-            uses_live=p_live or c_live,
-        )
+        edge_batches[shape].append((branch_sql, {**p_params, **c_params}, p_live or c_live))
+
+    for shape in ("full", "left", "inner"):
+        branches = edge_batches[shape]
+        for start_i in range(0, len(branches), _BOUNDARY_EDGE_UNION_BATCH_SIZE):
+            batch = branches[start_i : start_i + _BOUNDARY_EDGE_UNION_BATCH_SIZE]
+            batch_params: dict[str, Any] = {"service_id": service.service_id}
+            for _b_sql, b_params, _b_live in batch:
+                batch_params.update(b_params)
+            batch_sql = "/* sessions:boundary_totals */ " + " UNION ALL ".join(b_sql for b_sql, _p, _l in batch)
+            total_delta += _run_delta(batch_sql, batch_params, uses_live=any(b_live for _s, _p, b_live in batch))
 
     rem_idxs = sorted(pending_rows)
     live_rem = [idx for idx in rem_idxs if resolved_kinds[idx] == "live"]
