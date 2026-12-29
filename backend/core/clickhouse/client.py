@@ -252,8 +252,13 @@ _PUB_FENCE_MIN_STALE_S = 300
 if _PUB_FENCE_MIN_STALE_S < 2 * _PUB_FENCE_DELTA_MARGIN_S:
     raise RuntimeError("publication stale threshold must stay well above the heartbeat plus clock-skew margin")
 _PUB_FENCE_MAX_IDS = 250
+_PUB_FENCE_REFRESH_AGE_S = 30.0
 # Batches publish within seconds, so a list from before a quiet spell would hide ones that have long been published.
 _PUB_FENCE_MAX_AGE_S = 120.0
+# Non-empty pending lists usually clear within seconds; poll sooner and stop serving them stale past the cutoff.
+_PUB_FENCE_PENDING_REFRESH_AGE_S = 5.0
+_PUB_FENCE_PENDING_MAX_AGE_S = 10.0
+_PUB_FENCE_PENDING_WAIT_TIMEOUT_S = 10.0
 _PUB_FENCE_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _PUB_FENCE_SERVICE_RE = re.compile(r"(?<![A-Za-z0-9_])service_id\s*=\s*(\{service_id:String\}|'(?:\\.|[^'\\])*'(?!'))")
 _PUB_FENCE_DELTA_RE = re.compile(
@@ -399,6 +404,8 @@ class ClickHouseClient:
         self.default_workload = PAGE_WORKLOAD
         self._workload_refused = False
         self._pub_fence_cache: LRUCache[str, tuple[float, PendingBatchSnapshot | None]] = LRUCache(maxsize=256)
+        self._pub_fence_applied_seq: LRUCache[str, int] = LRUCache(maxsize=256)
+        self._pub_fence_seq = 0
         self._pub_fence_refreshing: set[str] = set()
         self._pub_fence_inflight: dict[str, threading.Event] = {}
         # A pending batch must not look stale while one chunk insert can still be queued and running.
@@ -624,9 +631,14 @@ class ClickHouseClient:
         _PENDING_BATCHES_TLS.defer_stale_probe = False
         _PENDING_BATCHES_TLS.needs_bg_probe = False
         try:
+            with self._pub_fence_lock:
+                self._pub_fence_seq += 1
+                seq = self._pub_fence_seq
             snapshot = self._compute_pending_batches(service_id)
             with self._pub_fence_lock:
-                self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+                if seq > self._pub_fence_applied_seq.get(service_id, -1):
+                    self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+                    self._pub_fence_applied_seq[service_id] = seq
         finally:
             _PENDING_BATCHES_TLS.background = prev_bg
             _PENDING_BATCHES_TLS.defer_stale_probe = prev_defer
@@ -640,8 +652,11 @@ class ClickHouseClient:
         with self._pub_fence_lock:
             cached = self._pub_fence_cache.get(service_id)
             age = time.monotonic() - cached[0] if cached is not None else 0.0
-            if cached is not None and age < _PUB_FENCE_MAX_AGE_S:
-                if age >= 30.0 and service_id not in self._pub_fence_refreshing:
+            has_pending = cached is not None and cached[1] is not None and bool(cached[1].by_domain)
+            refresh_age_s = _PUB_FENCE_PENDING_REFRESH_AGE_S if has_pending else _PUB_FENCE_REFRESH_AGE_S
+            max_age_s = _PUB_FENCE_PENDING_MAX_AGE_S if has_pending else _PUB_FENCE_MAX_AGE_S
+            if cached is not None and age < max_age_s:
+                if age >= refresh_age_s and service_id not in self._pub_fence_refreshing:
                     self._pub_fence_refreshing.add(service_id)
                     threading.Thread(target=self._refresh_pending_batches_bg, args=(service_id,), daemon=True).start()
                 return cached[1]
@@ -649,8 +664,11 @@ class ClickHouseClient:
             leader = flight is None
             if flight is None:
                 flight = self._pub_fence_inflight[service_id] = threading.Event()
+                self._pub_fence_seq += 1
+                seq = self._pub_fence_seq
         if not leader:
-            flight.wait()
+            if not flight.wait(timeout=_PUB_FENCE_PENDING_WAIT_TIMEOUT_S if has_pending else None):
+                return None
             with self._pub_fence_lock:
                 cached = self._pub_fence_cache.get(service_id)
             return cached[1] if cached is not None else None
@@ -666,7 +684,11 @@ class ClickHouseClient:
             snapshot = self._compute_pending_batches(service_id)
             needs_bg_probe = bool(getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False))
             with self._pub_fence_lock:
-                self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+                if seq > self._pub_fence_applied_seq.get(service_id, -1):
+                    self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+                    self._pub_fence_applied_seq[service_id] = seq
+                elif (newer := self._pub_fence_cache.get(service_id)) is not None:
+                    snapshot = newer[1]
                 if needs_bg_probe and service_id not in self._pub_fence_refreshing:
                     self._pub_fence_refreshing.add(service_id)
                     spawn_bg = True
