@@ -42,7 +42,7 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 // Delta pagination is single-chain, so uncovered strips wider than 6h fall back to a
 // snapshot listing (inline up to discovery::MIN_HOURS_PER_FORK = 26, forked beyond).
-const MAX_DELTA_STRIP_MS = 6 * HOUR_MS;
+export const MAX_DELTA_STRIP_MS = 6 * HOUR_MS;
 
 function uncoveredStripMs(
   baseFrom: number,
@@ -265,6 +265,140 @@ export function catalogBaseIdentity(fetchJson: FetchJson): string {
   const identity = scope(fetchJson);
   const requirement = requirements.get(identity);
   return JSON.stringify([identity, epoch, requirement?.reset ?? 0]);
+}
+
+export type CatalogCacheState = {
+  epoch: number;
+  reset: number;
+  recentEpoch: number;
+};
+
+export type RawDeltaBaseRange = {
+  fromMs: number;
+  toMs: number;
+  generation: number;
+};
+
+export function captureCatalogCacheState(fetchJson: FetchJson): CatalogCacheState {
+  const identity = scope(fetchJson);
+  return {
+    epoch,
+    reset: requirements.get(identity)?.reset ?? 0,
+    recentEpoch,
+  };
+}
+
+/**
+ * Returns cached or persisted raw catalog snapshot bounds usable as a delta
+ * base overlapping `[fromMs, toMs]` without exceeding the replay window.
+ */
+export async function findRawDeltaBaseRanges(
+  fetchJson: FetchJson,
+  fromMs: number,
+  toMs: number,
+): Promise<RawDeltaBaseRange[]> {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return [];
+  const callEpoch = epoch;
+  const callIdentity = scope(fetchJson);
+  const key = manifestCacheKey(fetchJson, undefined, "raw", false);
+  const candidates: Snapshot[] = [...(snapshots.get(key) ?? [])];
+  const hasCoveringInMemory = candidates.some((s) => {
+    const sFrom = Date.parse(s.from);
+    const sTo = Date.parse(s.to);
+    return Number.isFinite(sFrom) && Number.isFinite(sTo) && sFrom <= fromMs && toMs <= sTo;
+  });
+  if (
+    !hasCoveringInMemory &&
+    typeof caches !== "undefined" &&
+    !globalHydrationBlocked &&
+    !blockedHydrationScopes.has(key)
+  ) {
+    const saved = await readManifestSnapshotWithAge(key);
+    if (saved && callEpoch === epoch && scope(fetchJson) === callIdentity) {
+      candidates.push(saved.snapshot, ...(saved.windows ?? []));
+    }
+  }
+  const requiredGeneration = requirements.get(callIdentity)?.generation;
+  const seen = new Set<string>();
+  const out: RawDeltaBaseRange[] = [];
+  for (const s of candidates) {
+    if (requiredGeneration !== undefined && requiredGeneration - s.generation > MAX_REPLAY) continue;
+    const sFrom = Date.parse(s.from);
+    const sTo = Date.parse(s.to);
+    if (!Number.isFinite(sFrom) || !Number.isFinite(sTo) || sTo <= sFrom) continue;
+    if (Math.min(toMs, sTo) <= Math.max(fromMs, sFrom)) continue;
+    const dedupKey = `${sFrom}|${sTo}|${s.generation}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    out.push({ fromMs: sFrom, toMs: sTo, generation: s.generation });
+  }
+  return out;
+}
+
+/**
+ * Seeds the current thread's short-lived raw manifest cache with a complete
+ * listing fetched by the dashboard worker during the same page load, so a
+ * subsequent follow-up scan can slice it without re-listing.
+ */
+export function seedRawManifestRecent(
+  fetchJson: FetchJson,
+  from: string,
+  to: string,
+  manifest: Manifest,
+  expected: CatalogCacheState,
+): void {
+  if (!manifest.complete) return;
+  const identity = scope(fetchJson);
+  const reqNow = requirements.get(identity);
+  if (
+    expected.epoch !== epoch ||
+    expected.recentEpoch !== recentEpoch ||
+    expected.reset !== (reqNow?.reset ?? 0)
+  ) {
+    return;
+  }
+  const fromMs = Date.parse(from);
+  const toMs = Date.parse(to);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) return;
+  if (
+    reqNow?.generation !== undefined &&
+    (manifest.catalogGeneration === undefined || manifest.catalogGeneration < reqNow.generation)
+  ) {
+    return;
+  }
+  const key = manifestCacheKey(fetchJson, undefined, "raw", false);
+  const shareKey = `${key}|${from}|${to}`;
+  const prev = recent.get(shareKey);
+  if (
+    prev &&
+    prev.epoch === epoch &&
+    prev.reset === expected.reset &&
+    prev.manifest.catalogGeneration !== undefined &&
+    (manifest.catalogGeneration === undefined ||
+      prev.manifest.catalogGeneration > manifest.catalogGeneration)
+  ) {
+    return;
+  }
+  recent.set(shareKey, {
+    key,
+    fromMs,
+    toMs,
+    manifest,
+    at: Date.now(),
+    epoch,
+    reset: expected.reset,
+    commits: reqNow?.commits ?? 0,
+    required: reqNow?.generation,
+  });
+  while (recent.size > MAX_SNAPSHOTS) {
+    recent.delete(recent.keys().next().value!);
+  }
+  if (manifest.catalogGeneration !== undefined) {
+    const existing = (snapshots.get(key) ?? []).find((s) => s.from === from && s.to === to);
+    if (!existing || manifest.catalogGeneration > existing.generation) {
+      saveMemorySnapshot(key, { from, to, generation: manifest.catalogGeneration, manifest }, false);
+    }
+  }
 }
 
 export function invalidateCatalogRecent(): void {

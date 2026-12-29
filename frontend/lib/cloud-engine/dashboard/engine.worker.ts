@@ -113,6 +113,7 @@ export type WorkerMessage =
   | { id: number; type: "apiCall"; call: BrowserSourceCallEvent }
   | { id: number; type: "result"; result: DashboardResult | null }
   | { id: number; type: "rollupResult"; result: unknown }
+  | { id: number; type: "rawManifests"; manifests: Array<{ from: string; to: string; manifest: Manifest }> }
   | { id: number; type: "rollupTelemetry"; telemetry: RollupTelemetry }
   | {
       id: number;
@@ -285,6 +286,7 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
     const source = collector
       ? { ...baseSource, onRollupTelemetry: collector.record }
       : baseSource;
+    const rawManifests: Array<{ from: string; to: string; manifest: Manifest }> = [];
     let result: unknown;
     try {
       result = await answerFromRollup(
@@ -292,12 +294,11 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
         msg.params,
         source,
         ctx.signal,
-        msg.rawManifest || msg.rollupManifest
-          ? {
-              ...(msg.rawManifest ? { rawManifest: msg.rawManifest } : {}),
-              ...(msg.rollupManifest ? { rollupManifest: msg.rollupManifest } : {}),
-            }
-          : undefined,
+        {
+          ...(msg.rawManifest ? { rawManifest: msg.rawManifest } : {}),
+          ...(msg.rollupManifest ? { rollupManifest: msg.rollupManifest } : {}),
+          onRawManifest: (entry) => rawManifests.push(entry),
+        },
       );
     } finally {
       if (collector && !ctx.signal.aborted) {
@@ -309,6 +310,9 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
     }
     if (!ctx.signal.aborted) {
       await baseSource.drainPendingStores?.();
+    }
+    if (!ctx.signal.aborted && rawManifests.length > 0) {
+      ctx.post({ id: msg.id, type: "rawManifests", manifests: rawManifests });
     }
     ctx.post({ id: msg.id, type: "rollupResult", result });
     return;

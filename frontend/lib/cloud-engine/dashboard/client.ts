@@ -40,6 +40,11 @@ import {
   invalidateManifestRecent,
   type Manifest,
 } from "./manifest";
+import {
+  captureCatalogCacheState,
+  seedRawManifestRecent,
+  type CatalogCacheState,
+} from "./catalog-manifest";
 import type { PrefetchedRollupManifest } from "./rollup-query";
 import { clearRollupQueryCache } from "./rollup-query";
 import {
@@ -90,6 +95,7 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
       onProgress?: (progress: RunProgress) => void;
       serviceId?: string | null;
       origin?: CloudQueryContext;
+      manifestState?: CatalogCacheState;
     }
   >();
 
@@ -112,6 +118,16 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
     if (msg.type === "apiCall") {
       const state = useDebugStore.getState();
       if (state.apiCallsEnabled) state.addApiCall(msg.call);
+      return;
+    }
+    if (msg.type === "rawManifests") {
+      if (cb.manifestState) {
+        const base = getInlineSource();
+        const fetchJson = cb.serviceId ? base.withOptions({ serviceId: cb.serviceId }).fetchJson : base.fetchJson;
+        for (const entry of msg.manifests) {
+          seedRawManifestRecent(fetchJson, entry.from, entry.to, entry.manifest, cb.manifestState);
+        }
+      }
       return;
     }
     if (msg.type === "rollupTelemetry") {
@@ -252,10 +268,15 @@ class DashboardWorkerClient extends BaseWorkerRpcClient<WorkerMessage> {
     const id = this.allocateId();
     const observe = canObserveCloudWorker();
     const origin = observe ? captureCloudQueryContext() : undefined;
+    const base = getInlineSource();
+    const fetchJson = serviceId ? base.withOptions({ serviceId }).fetchJson : base.fetchJson;
+    const manifestState = captureCatalogCacheState(fetchJson);
     return new Promise((resolve, reject) => {
       this.callbacks.set(id, {
         resolve,
-        ...(observe ? { serviceId: serviceId ?? null, origin } : {}),
+        serviceId: serviceId ?? null,
+        manifestState,
+        ...(observe ? { origin } : {}),
       });
       this.registerJob(id, worker, signal, reject, () => {
         this.callbacks.delete(id);

@@ -19,6 +19,7 @@ export type RollupAnswerSource = Parameters<typeof networkFromRollup>[2];
 export type RollupAnswerOptions = {
   rawManifest?: Manifest;
   rollupManifest?: PrefetchedRollupManifest;
+  onRawManifest?: (entry: { from: string; to: string; manifest: Manifest }) => void;
 };
 
 type Answer = (
@@ -61,8 +62,15 @@ const ANSWERS: Record<string, Answer> = {
     const result = await insightsBaselineFromRollup(body as InsightsRequest, [], source, signal, undefined, options);
     return result && insightsBaselineRollup(result);
   },
-  "/api/insights/rollup": (_path, body, source, signal) =>
-    insightsFromRollup(body as InsightsRollupRequest, [], source, signal),
+  "/api/insights/rollup": (_path, body, source, signal, options) =>
+    insightsFromRollup(
+      body as InsightsRollupRequest,
+      [],
+      source,
+      signal,
+      undefined,
+      options?.onRawManifest ? { onRawManifest: options.onRawManifest } : undefined,
+    ),
 };
 
 /**

@@ -94,6 +94,91 @@ describe("answerRollupInWorker", () => {
     worker.onmessage!({ data: { id: secondMessage.id, type: "rollupResult", result: { ok: true } } });
     await expect(pending).resolves.toEqual({ ok: true });
   });
+
+  it("seeds main-thread raw manifest cache from worker rawManifests and ignores stale deliveries after invalidation", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const { answerRollupInWorker, notifyDashboardCatalogChange } = await import("./client");
+    const { fetchManifest, observeManifestCommit } = await import("./manifest");
+    const { browserSource } = await import("./sources");
+
+    const from = "2026-11-05T00:00:00.000Z";
+    const to = "2026-11-06T04:00:00.000Z";
+    const subFrom = "2026-11-05T04:00:00.000Z";
+    const subTo = "2026-11-06T04:00:00.000Z";
+    const widerFrom = "2026-11-04T00:00:00.000Z";
+    const seededFile = {
+      key: "processed/request/seeded.parquet",
+      start: "2026-11-05T05:00:00.000Z",
+      end: "2026-11-05T06:00:00.000Z",
+      size: 100,
+      rows: 1,
+    };
+
+    const pending = answerRollupInWorker("/api/insights/rollup", {}, "svc-seed");
+    const [worker] = FakeWorker.created;
+    const [{ id }] = worker.postMessage.mock.calls[0] as [{ id: number }];
+    worker.onmessage!({
+      data: {
+        id,
+        type: "rawManifests",
+        manifests: [{ from, to, manifest: { files: [seededFile], complete: true, catalogGeneration: 10 } }],
+      },
+    });
+    worker.onmessage!({ data: { id, type: "rollupResult", result: { ok: true } } });
+    await expect(pending).resolves.toEqual({ ok: true });
+
+    const base = browserSource("").withOptions({ serviceId: "svc-seed" });
+    const fetchJson = Object.assign(
+      vi.fn(async () => ({ files: [], next_cursor: null, complete: true, catalog_generation: 11 })),
+      { manifestCacheScope: base.fetchJson.manifestCacheScope },
+    );
+    const hit = await fetchManifest(fetchJson, subFrom, subTo, undefined, "request", "raw", undefined, 256);
+    expect(hit.files).toEqual([seededFile]);
+    expect(fetchJson).not.toHaveBeenCalled();
+
+    // Window extending past the seeded manifest still hits the server (delta strip).
+    await fetchManifest(fetchJson, widerFrom, to, undefined, "request", "raw", undefined, 256);
+    expect(fetchJson).toHaveBeenCalledTimes(1);
+
+    // A rawManifests delivery whose request started before invalidateDashboardCatalogChange is dropped.
+    const stalePending = answerRollupInWorker("/api/insights/rollup", {}, "svc-stale");
+    const [{ id: staleId }] = worker.postMessage.mock.calls[worker.postMessage.mock.calls.length - 1] as [{ id: number }];
+    notifyDashboardCatalogChange();
+    worker.onmessage!({
+      data: {
+        id: staleId,
+        type: "rawManifests",
+        manifests: [{ from, to, manifest: { files: [seededFile], complete: true, catalogGeneration: 12 } }],
+      },
+    });
+    worker.onmessage!({ data: { id: staleId, type: "rollupResult", result: { ok: true } } });
+    await expect(stalePending).resolves.toEqual({ ok: true });
+
+    const staleBase = browserSource("").withOptions({ serviceId: "svc-stale" });
+    const staleFetchJson = Object.assign(
+      vi.fn(async () => ({ files: [], next_cursor: null, complete: true, catalog_generation: 20 })),
+      { manifestCacheScope: staleBase.fetchJson.manifestCacheScope },
+    );
+    await fetchManifest(staleFetchJson, from, to, undefined, "request", "raw", undefined, 256);
+    expect(staleFetchJson).toHaveBeenCalledTimes(1);
+
+    // A generation older than an observed commit is also rejected.
+    observeManifestCommit(staleFetchJson, { type: "commit", generation: 20 });
+    const oldGenPending = answerRollupInWorker("/api/insights/rollup", {}, "svc-stale");
+    const [{ id: oldGenId }] = worker.postMessage.mock.calls[worker.postMessage.mock.calls.length - 1] as [{ id: number }];
+    worker.onmessage!({
+      data: {
+        id: oldGenId,
+        type: "rawManifests",
+        manifests: [{ from: "2026-11-01T00:00:00.000Z", to: "2026-11-02T00:00:00.000Z", manifest: { files: [seededFile], complete: true, catalogGeneration: 19 } }],
+      },
+    });
+    worker.onmessage!({ data: { id: oldGenId, type: "rollupResult", result: { ok: true } } });
+    await expect(oldGenPending).resolves.toEqual({ ok: true });
+    staleFetchJson.mockClear();
+    await fetchManifest(staleFetchJson, "2026-11-01T00:00:00.000Z", "2026-11-02T00:00:00.000Z", undefined, "request", "raw", undefined, 256);
+    expect(staleFetchJson).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("persistent storage", () => {

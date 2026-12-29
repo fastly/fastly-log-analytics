@@ -17,6 +17,7 @@ import { MissingCloudFileError } from "./dashboard/file-errors";
 import { BOUNDS, Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { clearRollupQueryCache, flushIdleWrites, decodeRollup, deserializeDecodedRollup, emptyAgg, mergeRollups, serializeDecodedRollup, SHIELD_ROUTE_PROOF, type RollupResult } from "./dashboard/rollup-query";
+import { fetchManifest, invalidateManifestRecent, type Manifest } from "./dashboard/manifest";
 import {
   FIXTURE_START,
   SUMMARY_FIXTURE_BUFFERS as BUFFERS,
@@ -3218,6 +3219,251 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
     const p = new URL(rawCalls[0], "http://x").searchParams;
     expect(p.get("from")).toBe(new Date(gapHour).toISOString());
     expect(p.get("to")).toBe(new Date(gapHour + HOUR).toISOString());
+  });
+
+  it("coalesces multiple uncovered gaps into one since_generation delta listing and filters client-side", async () => {
+    const END = Date.UTC(2025, 0, 9, 0, 0, 0);
+    const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
+    const missingHourStartsMs = [
+      day8 + 1 * HOUR,
+      day8 + 5 * HOUR,
+      day8 + 12 * HOUR,
+      day8 + 20 * HOUR,
+    ];
+    const coveredDecoyHour = day8 + 8 * HOUR;
+    const { src: baseSrc, rawCalls, summaryCalls } = makeMultiDayServer({
+      endMs: END,
+      missingHourStartsMs,
+      omitInlineSummaries: true,
+      rawTruncatedOverMs: DAY,
+    });
+    const decoyRawKey = `processed/request/decoy-covered-${coveredDecoyHour}.parquet`;
+    const decoyBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(coveredDecoyHour + 60_000), new Date(coveredDecoyHour + 120_000), new Date(coveredDecoyHour + 180_000)] },
+        { name: "status", type: "INT64", data: [BigInt(200), BigInt(200), BigInt(200)] },
+        { name: "url", type: "STRING", data: ["/decoy", "/decoy", "/decoy"] },
+        { name: "ip", type: "STRING", data: ["2.2.2.2", "2.2.2.2", "2.2.2.2"] },
+      ],
+    });
+    const decoyFile = {
+      key: decoyRawKey,
+      start: new Date(coveredDecoyHour).toISOString(),
+      end: new Date(coveredDecoyHour + HOUR).toISOString(),
+      size: decoyBuf.byteLength,
+      rows: 3,
+    };
+    const deltaCalls: string[] = [];
+    const scopeId = `delta-coalesce-${Math.random().toString(36).slice(2)}`;
+    const fetchJson = Object.assign(
+      async (url: string) => {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "summary") return baseSrc.fetchJson(url);
+        const fromMs = Date.parse(params.get("from")!);
+        const toMs = Date.parse(params.get("to")!);
+        if (params.has("since_generation")) {
+          deltaCalls.push(url);
+          const includesDecoy = fromMs < coveredDecoyHour + HOUR && toMs > coveredDecoyHour;
+          return {
+            files: [],
+            changes: includesDecoy
+              ? [{ generation: 101, files: [decoyFile], replaces: [] }]
+              : [],
+            summary_partitions: [],
+            base_generation: Number(params.get("since_generation")),
+            catalog_generation: 101,
+            next_cursor: null,
+            complete: true,
+          };
+        }
+        const initial = (await baseSrc.fetchJson(url)) as { files: unknown[]; next_cursor: null; complete: boolean };
+        return { ...initial, catalog_generation: 100 };
+      },
+      { manifestCacheScope: () => scopeId },
+    );
+    const src = {
+      ...baseSrc,
+      fetchJson,
+      async fetchFile(key: string) {
+        if (key === decoyRawKey) return { bytes: decoyBuf, cached: false };
+        return baseSrc.fetchFile(key);
+      },
+    };
+    // Seed a covering 24h raw snapshot at generation 100, then expire recent so delta runs.
+    await fetchManifest(fetchJson, new Date(day8).toISOString(), new Date(END).toISOString());
+    invalidateManifestRecent();
+    rawCalls.length = 0;
+
+    const emitted: Array<{ from: string; to: string; manifest: Manifest }> = [];
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(END - 14 * DAY).toISOString(),
+      }),
+      [],
+      src,
+      signal,
+      undefined,
+      { onRawManifest: (entry) => emitted.push(entry) },
+    );
+    expect(result).not.toBeNull();
+    expect(summaryCalls).toHaveLength(1);
+    expect(deltaCalls).toHaveLength(1);
+    const dp = new URL(deltaCalls[0], "http://x").searchParams;
+    expect(dp.get("from")).toBe(new Date(day8 + 1 * HOUR).toISOString());
+    expect(dp.get("to")).toBe(new Date(day8 + 21 * HOUR).toISOString());
+    expect(dp.get("since_generation")).toBe("100");
+    // Decoy raw file inside the covered hour must be filtered out (only 20 bundled hours + 4 uncovered hours * 2 rows).
+    const hourReq = (await decodeRollup(sampleHourBuf, 300_000))!.dims.get("proto")!;
+    let perHourReqs = 0;
+    for (const agg of hourReq.values()) perHourReqs += agg.requests;
+    expect(result!.window_total_requests).toBe(20 * perHourReqs + 4 * 2);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({
+      from: new Date(day8 + 1 * HOUR).toISOString(),
+      to: new Date(day8 + 21 * HOUR).toISOString(),
+      manifest: { complete: true, catalogGeneration: 101 },
+    });
+  });
+
+  it("only delta-coalesces gaps covered by the base snapshot without bridging outside-base covered bundles", async () => {
+    const END = Date.UTC(2025, 0, 9, 0, 0, 0);
+    const day2 = Date.UTC(2025, 0, 2, 0, 0, 0);
+    const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
+    const missingHourStartsMs = [
+      day2 + 2 * HOUR,
+      day8 + 1 * HOUR,
+      day8 + 5 * HOUR,
+      day8 + 12 * HOUR,
+    ];
+    const { src: baseSrc, rawCalls } = makeMultiDayServer({
+      endMs: END,
+      missingHourStartsMs,
+      omitInlineSummaries: true,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const deltaCalls: string[] = [];
+    const scopeId = `delta-mixed-${Math.random().toString(36).slice(2)}`;
+    const fetchJson = Object.assign(
+      async (url: string) => {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "summary") return baseSrc.fetchJson(url);
+        if (params.has("since_generation")) {
+          deltaCalls.push(url);
+          return {
+            files: [],
+            changes: [],
+            summary_partitions: [],
+            base_generation: Number(params.get("since_generation")),
+            catalog_generation: 51,
+            next_cursor: null,
+            complete: true,
+          };
+        }
+        const initial = (await baseSrc.fetchJson(url)) as { files: unknown[]; next_cursor: null; complete: boolean };
+        return { ...initial, catalog_generation: 50 };
+      },
+      { manifestCacheScope: () => scopeId },
+    );
+    const seedSrc = {
+      ...baseSrc,
+      fetchJson: Object.assign(
+        async (url: string) => ({
+          files: [],
+          next_cursor: null,
+          complete: true,
+          catalog_generation: 50,
+        }),
+        { manifestCacheScope: fetchJson.manifestCacheScope },
+      ),
+    };
+    await fetchManifest(seedSrc.fetchJson, new Date(day8).toISOString(), new Date(END).toISOString());
+    invalidateManifestRecent();
+    rawCalls.length = 0;
+
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(END - 14 * DAY).toISOString(),
+      }),
+      [],
+      { ...baseSrc, fetchJson },
+      signal,
+    );
+    expect(result).not.toBeNull();
+    // 1 standalone call for day2+2h (outside base) + 1 coalesced delta call for the 3 day8 gaps.
+    expect(rawCalls).toHaveLength(1);
+    expect(new URL(rawCalls[0], "http://x").searchParams.get("from")).toBe(new Date(day2 + 2 * HOUR).toISOString());
+    expect(new URL(rawCalls[0], "http://x").searchParams.get("to")).toBe(new Date(day2 + 3 * HOUR).toISOString());
+    expect(deltaCalls).toHaveLength(1);
+    expect(new URL(deltaCalls[0], "http://x").searchParams.get("from")).toBe(new Date(day8 + 1 * HOUR).toISOString());
+    expect(new URL(deltaCalls[0], "http://x").searchParams.get("to")).toBe(new Date(day8 + 13 * HOUR).toISOString());
+  });
+
+  it("falls back to individual gap listings if a delta-coalesced span resyncs and truncates", async () => {
+    const END = Date.UTC(2025, 0, 9, 0, 0, 0);
+    const day8 = Date.UTC(2025, 0, 8, 0, 0, 0);
+    const missingHourStartsMs = [
+      day8 + 1 * HOUR,
+      day8 + 5 * HOUR,
+      day8 + 9 * HOUR,
+    ];
+    const { src: baseSrc, rawCalls } = makeMultiDayServer({
+      endMs: END,
+      missingHourStartsMs,
+      omitInlineSummaries: true,
+      rawTruncatedOverMs: 2 * HOUR,
+    });
+    const scopeId = `delta-fallback-${Math.random().toString(36).slice(2)}`;
+    const fetchJson = Object.assign(
+      async (url: string) => {
+        const params = new URL(url, "http://x").searchParams;
+        if (params.get("view") === "summary") return baseSrc.fetchJson(url);
+        if (params.has("since_generation")) {
+          throw Object.assign(new Error("catalog_resync_required"), { status: 409 });
+        }
+        const initial = (await baseSrc.fetchJson(url)) as { files: unknown[]; next_cursor: null; complete: boolean };
+        return { ...initial, catalog_generation: 80 };
+      },
+      { manifestCacheScope: () => scopeId },
+    );
+    const seedJson = Object.assign(
+      async () => ({ files: [], next_cursor: null, complete: true, catalog_generation: 79 }),
+      { manifestCacheScope: fetchJson.manifestCacheScope },
+    );
+    await fetchManifest(seedJson, new Date(day8).toISOString(), new Date(END).toISOString());
+    invalidateManifestRecent();
+    rawCalls.length = 0;
+
+    const result = await insightsFromRollup(
+      withSettings({
+        ...body,
+        clamp_end: new Date(END).toISOString(),
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        earliest_log_at: new Date(END - 14 * DAY).toISOString(),
+      }),
+      [],
+      { ...baseSrc, fetchJson },
+      signal,
+    );
+    expect(result).not.toBeNull();
+    // 1 truncated resync snapshot for [01..10) + 3 individual 1h fallbacks.
+    expect(rawCalls.map((url) => {
+      const p = new URL(url, "http://x").searchParams;
+      return [p.get("from"), p.get("to")];
+    })).toEqual([
+      [new Date(day8 + 1 * HOUR).toISOString(), new Date(day8 + 10 * HOUR).toISOString()],
+      [new Date(day8 + 1 * HOUR).toISOString(), new Date(day8 + 2 * HOUR).toISOString()],
+      [new Date(day8 + 5 * HOUR).toISOString(), new Date(day8 + 6 * HOUR).toISOString()],
+      [new Date(day8 + 9 * HOUR).toISOString(), new Date(day8 + 10 * HOUR).toISOString()],
+    ]);
   });
 
   it("avoids splitting a mid-day boundary when earliest_log_at starts after splitDay", async () => {
