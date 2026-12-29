@@ -20,6 +20,7 @@ import { CloudBudgetError } from "./range-loader";
 import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import {
   dispatchInsightsRequest,
+  handleInsightsWorkOom,
   prepareInsightsWorkScan,
   recordInsightBaseline,
   type InsightsAdapterDeps,
@@ -232,5 +233,101 @@ describe("insights-adapter sampled baseline guard and windowScoped failure domin
     // First call is the combined prepareInsightsScan; after splitting, error_spikes (windowScoped, cols: url, status)
     // fails and must dominate credential_enumeration (full-range raw, cols: ip, url, status) with no extra scan.
     expect(scannedDetectors).toEqual([["error_spikes", "credential_enumeration"], ["error_spikes"]]);
+  });
+
+  it("overlaps loadInsightsBaselineRollup with window-only follow-up chunk execution", async () => {
+    const baseline = makeRollupResult({
+      present: new Set([
+        UNSAMPLED_INSIGHT_COVERAGE,
+        POSITIVE_STATUS_COVERAGE,
+        "ins_url/url",
+        "ins_source/url",
+        "ins_source/status",
+        "ins_source/timestamp",
+      ]),
+      groups: new Map([["ins_url", new Map([["url", new Map()]])]]),
+      weightsExact: true,
+    });
+    let releaseBaseline!: () => void;
+    let baselineStarted = false;
+    let windowRanBeforeBaselineResolved = false;
+    const baselineGate = new Promise<void>((resolve) => {
+      releaseBaseline = resolve;
+    });
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 1,
+        baseline_hours: 24,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-20T00:00:00.000Z",
+        detectors: ["cache_ttl_mismatch", "error_spikes"],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => {
+        baselineStarted = true;
+        await Promise.race([
+          baselineGate,
+          new Promise<void>((resolve) => setTimeout(resolve, 100)),
+        ]);
+        return baseline;
+      },
+      prepareCloudScan: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        if (body.detectors.length === 2) {
+          throw new CloudBudgetError("split", {
+            unit: "bytes",
+            needed: 20 * 1024 * 1024,
+            limit: 16 * 1024 * 1024,
+          });
+        }
+        if (body.detectors.length === 1 && body.detectors[0] === "cache_ttl_mismatch" && baselineStarted) {
+          windowRanBeforeBaselineResolved = true;
+          releaseBaseline();
+        }
+        return scanReq;
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-21T11:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-20T11:00:00.000Z",
+            baseline_end: "2026-12-21T11:00:00.000Z",
+            window_hours: 1,
+            baseline_hours: 24,
+            window_total_requests: 10,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await handleInsightsWorkOom(
+      req,
+      new Error("Out of Memory Error"),
+      undefined,
+      0,
+      undefined,
+      deps,
+    );
+    expect(out).not.toBeNull();
+    expect(baselineStarted).toBe(true);
+    expect(windowRanBeforeBaselineResolved).toBe(true);
+    const body = (await out!.json()) as {
+      insights: Array<{ id: string }>;
+    };
+    expect(body.insights.map((c) => c.id).sort()).toEqual(["cache_ttl_mismatch", "error_spikes"]);
   });
 });

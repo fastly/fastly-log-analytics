@@ -1731,70 +1731,110 @@ describe("queryRollup", () => {
       return { rawList, sumList, buffers };
     };
 
-    const large9 = makeSeries(9, largeBuf, "p0l");
-    const s9 = projectingSource(fixtureSource([], large9.buffers), large9.buffers);
-    s9.cacheScope = "many-unbundled-9:svc-1";
-    await queryRollup(s9, {
-      fromMs: T0,
-      toMs: T0 + 9 * 900_000,
-      spec,
-      manifest: {
-        raw: { files: large9.rawList, complete: true },
-        summaries: { files: large9.sumList, complete: true },
-      },
-    });
-    expect(s9.ranges.length).toBeGreaterThan(0);
-    expect(s9.log.files).toEqual([]);
+    const prevLimit = summaryProjectionLimits.wholeBelowBytes;
+    expect(prevLimit).toBe(256 * 1024);
+    summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
+    try {
+      const large9 = makeSeries(9, largeBuf, "p0l");
+      const s9 = projectingSource(fixtureSource([], large9.buffers), large9.buffers);
+      s9.cacheScope = "many-unbundled-9:svc-1";
+      await queryRollup(s9, {
+        fromMs: T0,
+        toMs: T0 + 9 * 900_000,
+        spec,
+        manifest: {
+          raw: { files: large9.rawList, complete: true },
+          summaries: { files: large9.sumList, complete: true },
+        },
+      });
+      expect(s9.ranges.length).toBeGreaterThan(0);
+      expect(s9.log.files).toEqual([]);
 
-    // 9 hour_bundle files (> 8) are bundled and must NOT trigger the unbundled 512 KiB cliff.
-    clearRollupQueryCache();
-    const hourBundles9 = makeSeries(9, largeBuf, "p0hb", "hour");
-    const sh9 = projectingSource(fixtureSource([], hourBundles9.buffers), hourBundles9.buffers);
-    sh9.cacheScope = "many-hour-bundles-9:svc-1";
-    await queryRollup(sh9, {
-      fromMs: T0,
-      toMs: T0 + 9 * HOUR,
-      spec,
-      manifest: {
-        raw: { files: [], complete: true },
-        summaries: { files: hourBundles9.sumList, complete: true },
-        summaryFirst: true,
-      },
-    });
-    expect(sh9.log.files).toHaveLength(9);
-    expect(sh9.ranges).toEqual([]);
+      // With global limit at 1 MiB, 9 hour_bundle files (> 8) do NOT trigger the unbundled 512 KiB cliff.
+      clearRollupQueryCache();
+      const hourBundles9 = makeSeries(9, largeBuf, "p0hb", "hour");
+      const sh9 = projectingSource(fixtureSource([], hourBundles9.buffers), hourBundles9.buffers);
+      sh9.cacheScope = "many-hour-bundles-9:svc-1";
+      await queryRollup(sh9, {
+        fromMs: T0,
+        toMs: T0 + 9 * HOUR,
+        spec,
+        manifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: hourBundles9.sumList, complete: true },
+          summaryFirst: true,
+        },
+      });
+      expect(sh9.log.files).toHaveLength(9);
+      expect(sh9.ranges).toEqual([]);
 
-    // 9 unbundled files between 256 KiB and 512 KiB stay whole (1 GET each).
-    clearRollupQueryCache();
-    const med9 = makeSeries(9, mediumBuf, "p0m");
-    const sm9 = projectingSource(fixtureSource([], med9.buffers), med9.buffers);
-    sm9.cacheScope = "many-unbundled-9-med:svc-1";
-    await queryRollup(sm9, {
-      fromMs: T0,
-      toMs: T0 + 9 * 900_000,
-      spec,
-      manifest: {
-        raw: { files: med9.rawList, complete: true },
-        summaries: { files: med9.sumList, complete: true },
-      },
-    });
-    expect(sm9.log.files).toHaveLength(9);
-    expect(sm9.ranges).toEqual([]);
+      // With global limit at 1 MiB, 9 unbundled files between 256 KiB and 512 KiB stay whole (1 GET each).
+      clearRollupQueryCache();
+      const med9 = makeSeries(9, mediumBuf, "p0m");
+      const sm9 = projectingSource(fixtureSource([], med9.buffers), med9.buffers);
+      sm9.cacheScope = "many-unbundled-9-med:svc-1";
+      await queryRollup(sm9, {
+        fromMs: T0,
+        toMs: T0 + 9 * 900_000,
+        spec,
+        manifest: {
+          raw: { files: med9.rawList, complete: true },
+          summaries: { files: med9.sumList, complete: true },
+        },
+      });
+      expect(sm9.log.files).toHaveLength(9);
+      expect(sm9.ranges).toEqual([]);
 
-    clearRollupQueryCache();
-    const s8 = projectingSource(fixtureSource([], large9.buffers), large9.buffers);
-    s8.cacheScope = "many-unbundled-8:svc-1";
-    await queryRollup(s8, {
-      fromMs: T0,
-      toMs: T0 + 8 * 900_000,
-      spec,
-      manifest: {
-        raw: { files: large9.rawList.slice(0, 8), complete: true },
-        summaries: { files: large9.sumList.slice(0, 8), complete: true },
-      },
-    });
-    expect(s8.log.files).toHaveLength(8);
-    expect(s8.ranges).toEqual([]);
+      clearRollupQueryCache();
+      const s8 = projectingSource(fixtureSource([], large9.buffers), large9.buffers);
+      s8.cacheScope = "many-unbundled-8:svc-1";
+      await queryRollup(s8, {
+        fromMs: T0,
+        toMs: T0 + 8 * 900_000,
+        spec,
+        manifest: {
+          raw: { files: large9.rawList.slice(0, 8), complete: true },
+          summaries: { files: large9.sumList.slice(0, 8), complete: true },
+        },
+      });
+      expect(s8.log.files).toHaveLength(8);
+      expect(s8.ranges).toEqual([]);
+
+      // At the 256 KiB default, >8 unbundled 256-512 KiB summaries must NOT be raised to 512 KiB.
+      summaryProjectionLimits.wholeBelowBytes = prevLimit;
+      clearRollupQueryCache();
+      const sm9Default = projectingSource(fixtureSource([], med9.buffers), med9.buffers);
+      sm9Default.cacheScope = "many-unbundled-9-med-default:svc-1";
+      await queryRollup(sm9Default, {
+        fromMs: T0,
+        toMs: T0 + 9 * 900_000,
+        spec,
+        manifest: {
+          raw: { files: med9.rawList, complete: true },
+          summaries: { files: med9.sumList, complete: true },
+        },
+      });
+      expect(sm9Default.ranges.length).toBeGreaterThan(0);
+      expect(sm9Default.log.files).toEqual([]);
+
+      clearRollupQueryCache();
+      const sh9Default = projectingSource(fixtureSource([], hourBundles9.buffers), hourBundles9.buffers);
+      sh9Default.cacheScope = "many-hour-bundles-9-default:svc-1";
+      await queryRollup(sh9Default, {
+        fromMs: T0,
+        toMs: T0 + 9 * HOUR,
+        spec,
+        manifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: hourBundles9.sumList, complete: true },
+          summaryFirst: true,
+        },
+      });
+      expect(sh9Default.ranges.length).toBeGreaterThan(0);
+      expect(sh9Default.log.files).toEqual([]);
+    } finally {
+      summaryProjectionLimits.wholeBelowBytes = prevLimit;
+    }
 
     // Overflow beyond the idle write queue flushes instead of silently dropping writes.
     clearRollupQueryCache();
