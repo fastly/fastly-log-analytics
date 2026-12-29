@@ -3583,7 +3583,16 @@ describe("standaloneShielding fanout cap, preflight spec isolation, and telemetr
     if (!isShieldingPartial(answer)) return;
     expect(answer.intervals).toEqual([{ startMs: h1Start, endMs: Date.parse(rawCompact.end) }]);
     expect(src.log.files.filter((k) => k.includes("/summary="))).toEqual([]);
-    expect(telemetry.some((t) => t.replanCount === 1 && t.rejectedCount === 1 && t.rejectedKinds?.day === 1)).toBe(true);
+    expect(
+      telemetry.some(
+        (t) =>
+          t.replanCount === 1 &&
+          t.rejectedCount === 1 &&
+          t.rejectedReason === "missing_parts" &&
+          t.rejectedCounts?.missing_parts === 1 &&
+          t.rejectedKinds?.day === 1,
+      ),
+    ).toBe(true);
   });
 
   it("uses SHIELDING_PREFLIGHT_SUMMARY_SPEC when uncached without poisoning NETWORK_SUMMARY_SPEC and reuses warm bundle entries", async () => {

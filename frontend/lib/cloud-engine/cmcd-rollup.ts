@@ -7,7 +7,14 @@ import { MissingCloudFileError } from "./dashboard/file-errors";
 import { Hll } from "./dashboard/hll";
 import { mergeHistogramBytes, mergeHllBytes } from "./rollup-merge";
 import { filesOverlapping, fetchManifest, type ManifestFile } from "./dashboard/manifest";
-import type { RollupBundleKind, RollupRejectedReason, RollupTelemetry } from "./dashboard/rollup-query";
+import {
+  mergeTimeIntervals,
+  recordInterval,
+  type RollupBundleKind,
+  type RollupRejectedReason,
+  type RollupTelemetry,
+  type TimeInterval,
+} from "./dashboard/rollup-query";
 import { hasLegacyUncatalogedFiles } from "./dashboard/catalog-manifest";
 import { readColumns } from "./dashboard/parquet";
 import { wholeFileIdentity } from "./dashboard/projected-read";
@@ -45,10 +52,17 @@ function cmcdBundleKind(file: ManifestFile): RollupBundleKind {
   return "summary";
 }
 
+const sumCmcdIntervalsMs = (intervals: readonly TimeInterval[]) => {
+  if (!intervals.length) return 0;
+  let total = 0;
+  for (const iv of mergeTimeIntervals(intervals)) total += iv.endMs - iv.startMs;
+  return total;
+};
+
 type CmcdTelemetryState = {
   planMs: number;
-  cacheLookupMs: number;
-  fetchWaitMs: number;
+  cacheIntervals: TimeInterval[];
+  fetchIntervals: TimeInterval[];
   decodeMs: number;
   mergeMs: number;
   replanCount: number;
@@ -61,8 +75,8 @@ type CmcdTelemetryState = {
 function createCmcdTelemetry(): CmcdTelemetryState {
   return {
     planMs: 0,
-    cacheLookupMs: 0,
-    fetchWaitMs: 0,
+    cacheIntervals: [],
+    fetchIntervals: [],
     decodeMs: 0,
     mergeMs: 0,
     replanCount: 0,
@@ -91,8 +105,8 @@ function emitCmcdTelemetry(source: CmcdRollupSource, telemetry: CmcdTelemetrySta
   const hasKinds = Object.keys(telemetry.rejectedKinds).length > 0;
   source.onRollupTelemetry({
     planMs: roundCmcdMs(telemetry.planMs),
-    cacheLookupMs: roundCmcdMs(telemetry.cacheLookupMs),
-    fetchWaitMs: roundCmcdMs(telemetry.fetchWaitMs),
+    cacheLookupMs: roundCmcdMs(sumCmcdIntervalsMs(telemetry.cacheIntervals)),
+    fetchWaitMs: roundCmcdMs(sumCmcdIntervalsMs(telemetry.fetchIntervals)),
     decodeMs: roundCmcdMs(telemetry.decodeMs),
     mergeMs: roundCmcdMs(telemetry.mergeMs),
     replanCount: telemetry.replanCount,
@@ -583,9 +597,7 @@ async function cmcdFromFiles(
         });
       });
       if (telemetry) {
-        const elapsed = cmcdPerfNow() - fetchT0;
-        if (cached) telemetry.cacheLookupMs += elapsed;
-        else telemetry.fetchWaitMs += elapsed;
+        recordInterval(cached ? telemetry.cacheIntervals : telemetry.fetchIntervals, fetchT0, cmcdPerfNow());
       }
       if (statusPivotUnavailable) return;
       const decodeT0 = telemetry ? cmcdPerfNow() : 0;
@@ -670,8 +682,12 @@ async function cmcdFromFiles(
         if (rawKey && truncCol?.[i] === true) {
           truncated.add(rawKey);
           if (statusFilter !== null && rawKey === "status_pivot") {
+            const kind = cmcdBundleKind(file);
+            if (!statusPivotUnavailable) {
+              console.warn(`fla: cmcd status_pivot rejected kind=${kind} reason=truncated`);
+            }
             statusPivotUnavailable = true;
-            noteCmcdRejection(telemetry, "missing_parts", cmcdBundleKind(file));
+            noteCmcdRejection(telemetry, "missing_parts", kind);
             if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
             return;
           }
@@ -845,8 +861,12 @@ async function cmcdFromFiles(
     }
     if (statusFilter !== null) {
       if (!dims.has("status_pivot")) {
+        const kind = cmcdBundleKind(file);
+        if (!statusPivotUnavailable) {
+          console.warn(`fla: cmcd status_pivot rejected kind=${kind} reason=missing`);
+        }
         statusPivotUnavailable = true;
-        noteCmcdRejection(telemetry, "missing_parts", cmcdBundleKind(file));
+        noteCmcdRejection(telemetry, "missing_parts", kind);
         if (telemetry) telemetry.mergeMs += cmcdPerfNow() - mergeT0;
         return;
       }

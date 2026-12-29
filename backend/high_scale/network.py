@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import bisect
 import contextvars
 import math
 import os
 import sys
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field as _dc_field
@@ -116,6 +117,8 @@ _NETWORK_DIMENSIONS_V2_SEMANTIC_VERSION = 3
 _NETWORK_DIMENSIONS_V2_MIN_SEMANTIC_VERSION = 2
 _NETWORK_V2_MAX_GAP_MINUTES = 60
 _NETWORK_V2_MAX_GAP_SPANS = 16
+_NETWORK_V2_MAX_MIXED_GAP_SPANS = 64
+_ACTIVE_SLICE_MAX_WINDOWS = 32
 _MAX_PINNED_NETWORK_HOURLY_HOURS = 2500
 _MAX_PINNED_NETWORK_MINUTE_SPANS = 64
 _TOP_ASN_WAIT_TIMEOUT_S = 5.0
@@ -618,10 +621,23 @@ class _NetworkV2Plan:
     status: str
     gap_spans: tuple[tuple[datetime, datetime], ...] = ()
     edges: tuple[tuple[datetime, datetime], ...] = ()
+    mixed_gap_spans: tuple[tuple[datetime, datetime], ...] = ()
 
     @property
     def raw_spans(self) -> tuple[tuple[datetime, datetime], ...]:
         return (*self.edges, *self.gap_spans)
+
+    @property
+    def stitch_gap_spans(self) -> tuple[tuple[datetime, datetime], ...]:
+        return self.gap_spans if self.status == "v2" else self.mixed_gap_spans
+
+    @property
+    def can_stitch_v2(self) -> bool:
+        return self.status == "v2" or bool(self.mixed_gap_spans)
+
+    @property
+    def stitch_raw_spans(self) -> tuple[tuple[datetime, datetime], ...]:
+        return (*self.edges, *self.stitch_gap_spans)
 
 
 def _network_v2_split_minutes(
@@ -878,6 +894,111 @@ def _network_v2_centroid_expr(col: str, bounds_name: str = "_hist_bounds") -> st
     return f"if({col} == 0.0, 0.0, if({col} < 0.0, -({mid}), {mid}))"
 
 
+def _network_v2_coverage_inner_sql(agg_table: str, net_fence: str, agg_fence: str) -> str:
+    return (
+        "SELECT bucket_start, "
+        "sum(d_legacy) AS d_legacy, "
+        "sum(summary_rows) AS summary_rows, "
+        "max(has_v2) AS has_v2, "
+        "sum(net_reqs) AS net_reqs, "
+        "max(has_agg) AS has_agg, "
+        "sum(agg_status_reqs) AS agg_status_reqs, "
+        "sum(agg_cache_reqs) AS agg_cache_reqs "
+        "FROM ("
+        "SELECT bucket_start, "
+        "countIf(semantic_version < {net_sem_ver:UInt8}) AS d_legacy, "
+        "countIf(dimension = 'summary' AND semantic_version >= {net_sem_ver:UInt8}) AS summary_rows, "
+        "toUInt8(countIf(dimension = 'summary' AND semantic_version >= {net_sem_ver:UInt8}) > 0) AS has_v2, "
+        "sumIf(requests, dimension = 'summary' AND semantic_version >= {net_sem_ver:UInt8}) AS net_reqs, "
+        "toUInt8(0) AS has_agg, "
+        "toUInt64(0) AS agg_status_reqs, "
+        "toUInt64(0) AS agg_cache_reqs "
+        "FROM network_minute_dimensions "
+        "PREWHERE service_id={service_id:String} "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+        f"WHERE {net_fence} "
+        "GROUP BY bucket_start "
+        "UNION ALL "
+        "SELECT bucket_start, "
+        "toUInt64(0) AS d_legacy, "
+        "toUInt64(0) AS summary_rows, "
+        "toUInt8(0) AS has_v2, "
+        "toUInt64(0) AS net_reqs, "
+        "toUInt8(1) AS has_agg, "
+        "sumIf(request_count, dimension = 'status') AS agg_status_reqs, "
+        "sumIf(request_count, dimension = 'cache') AS agg_cache_reqs "
+        f"FROM {agg_table} "
+        "PREWHERE service_id={service_id:String} "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+        "AND dimension IN ('status', 'cache') "
+        f"WHERE {agg_fence} "
+        "GROUP BY bucket_start"
+        ") GROUP BY bucket_start"
+    )
+
+
+def _fetch_network_non_v2_spans(
+    client: Any,
+    service_id: str,
+    int_start: datetime,
+    int_end: datetime,
+    *,
+    agg_table: str,
+    net_fence: str,
+    agg_fence: str,
+    non_v2_cond: str,
+    max_spans: int,
+) -> tuple[tuple[datetime, datetime], ...] | None:
+    inner_sql = _network_v2_coverage_inner_sql(agg_table, net_fence, agg_fence)
+    sql = (
+        "/* network:non_v2_spans */ "
+        "SELECT toUInt32(min(ts)) AS span_lo, toUInt32(max(ts) + 60) AS span_hi "
+        "FROM ("
+        "SELECT ts, ts - toInt64(row_number() OVER (ORDER BY ts)) * 60 AS grp "
+        "FROM ("
+        f"SELECT toInt64(toUnixTimestamp(bucket_start)) AS ts FROM ({inner_sql}) WHERE {non_v2_cond}"
+        ")"
+        ") GROUP BY grp ORDER BY span_lo "
+        f"LIMIT {max_spans + 1}"
+    )
+    try:
+        rows = client.execute(
+            sql,
+            {
+                "service_id": service_id,
+                "start": int_start,
+                "end": int_end,
+                "net_sem_ver": _NETWORK_DIMENSIONS_V2_MIN_SEMANTIC_VERSION,
+            },
+        )
+    except Exception:
+        return None
+    if not rows or len(rows) > max_spans:
+        return None
+    spans: list[tuple[datetime, datetime]] = []
+    for row in rows:
+        lo_ts = _strict_nonneg_int(row.get("span_lo"))
+        hi_ts = _strict_nonneg_int(row.get("span_hi"))
+        if lo_ts is None or hi_ts is None or hi_ts <= lo_ts:
+            return None
+        lo_dt = datetime.fromtimestamp(lo_ts, UTC)
+        hi_dt = datetime.fromtimestamp(hi_ts, UTC)
+        if (
+            lo_dt.second != 0
+            or lo_dt.microsecond != 0
+            or hi_dt.second != 0
+            or hi_dt.microsecond != 0
+            or lo_dt < int_start
+            or hi_dt > int_end
+        ):
+            return None
+        if spans and lo_dt <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(spans[-1][1], hi_dt))
+        else:
+            spans.append((lo_dt, hi_dt))
+    return tuple(spans) if spans and len(spans) <= max_spans else None
+
+
 def _network_v2_coverage_plan(
     client: Any,
     service_id: str,
@@ -920,6 +1041,9 @@ def _network_v2_coverage_plan(
                 "OR (has_agg = 1 AND d_legacy = 0 "
                 "AND (has_v2 = 0 OR agg_status_reqs > net_reqs OR agg_cache_reqs != net_reqs))"
             )
+            v2_covered_cond = f"d_legacy = 0 AND has_v2 = 1 AND NOT ({gap_cond})"
+            non_v2_cond = f"d_legacy > 0 OR ({gap_cond})"
+            inner_sql = _network_v2_coverage_inner_sql(agg_table, net_fence, agg_fence)
             sql = (
                 "/* network:v2_coverage */ "
                 "SELECT "
@@ -928,47 +1052,11 @@ def _network_v2_coverage_plan(
                 "sum(agg_cache_reqs) AS total_rows, "
                 f"countIf({gap_cond}) AS uncovered_minutes, "
                 f"countIf({legacy_gap_cond}) AS legacy_uncovered_minutes, "
+                f"countIf({v2_covered_cond}) AS v2_covered_minutes, "
+                f"countIf({non_v2_cond}) AS non_v2_minutes, "
                 f"arraySort(groupArrayIf({_NETWORK_V2_MAX_GAP_MINUTES})("
                 f"toUInt32(toUnixTimestamp(bucket_start)), {gap_cond})) AS gap_buckets "
-                "FROM ("
-                "SELECT bucket_start, "
-                "sum(d_legacy) AS d_legacy, "
-                "sum(summary_rows) AS summary_rows, "
-                "max(has_v2) AS has_v2, "
-                "sum(net_reqs) AS net_reqs, "
-                "max(has_agg) AS has_agg, "
-                "sum(agg_status_reqs) AS agg_status_reqs, "
-                "sum(agg_cache_reqs) AS agg_cache_reqs "
-                "FROM ("
-                "SELECT bucket_start, "
-                "countIf(semantic_version < {net_sem_ver:UInt8}) AS d_legacy, "
-                "countIf(dimension = 'summary' AND semantic_version >= {net_sem_ver:UInt8}) AS summary_rows, "
-                "toUInt8(countIf(dimension = 'summary' AND semantic_version >= {net_sem_ver:UInt8}) > 0) AS has_v2, "
-                "sumIf(requests, dimension = 'summary' AND semantic_version >= {net_sem_ver:UInt8}) AS net_reqs, "
-                "toUInt8(0) AS has_agg, "
-                "toUInt64(0) AS agg_status_reqs, "
-                "toUInt64(0) AS agg_cache_reqs "
-                "FROM network_minute_dimensions "
-                "PREWHERE service_id={service_id:String} "
-                "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-                f"WHERE {net_fence} "
-                "GROUP BY bucket_start "
-                "UNION ALL "
-                "SELECT bucket_start, "
-                "toUInt64(0) AS d_legacy, "
-                "toUInt64(0) AS summary_rows, "
-                "toUInt8(0) AS has_v2, "
-                "toUInt64(0) AS net_reqs, "
-                "toUInt8(1) AS has_agg, "
-                "sumIf(request_count, dimension = 'status') AS agg_status_reqs, "
-                "sumIf(request_count, dimension = 'cache') AS agg_cache_reqs "
-                f"FROM {agg_table} "
-                "PREWHERE service_id={service_id:String} "
-                "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-                "AND dimension IN ('status', 'cache') "
-                f"WHERE {agg_fence} "
-                "GROUP BY bucket_start"
-                ") GROUP BY bucket_start)"
+                f"FROM ({inner_sql})"
             )
             rows = client.execute(
                 sql,
@@ -999,6 +1087,28 @@ def _network_v2_coverage_plan(
                 plan = _NetworkV2Plan("legacy", (), edges)
             else:
                 plan = _NetworkV2Plan("incomplete")
+            window_minutes = int((int_end - int_start).total_seconds() // 60)
+            v2_covered_minutes = _strict_nonneg_int(row0.get("v2_covered_minutes")) or 0
+            non_v2_minutes = _strict_nonneg_int(row0.get("non_v2_minutes")) or 0
+            if (
+                plan.status != "v2"
+                and v2_covered_minutes > 0
+                and 0 < non_v2_minutes
+                and non_v2_minutes * 2 <= window_minutes
+            ):
+                mixed_spans = _fetch_network_non_v2_spans(
+                    client,
+                    service_id,
+                    int_start,
+                    int_end,
+                    agg_table=agg_table,
+                    net_fence=net_fence,
+                    agg_fence=agg_fence,
+                    non_v2_cond=non_v2_cond,
+                    max_spans=_NETWORK_V2_MAX_MIXED_GAP_SPANS,
+                )
+                if mixed_spans:
+                    plan = _NetworkV2Plan(plan.status, plan.gap_spans, edges, mixed_gap_spans=mixed_spans)
             if (
                 not edges
                 and (uncovered_minutes == 0 or (dim_legacy > 0 and legacy_uncovered_minutes == 0))
@@ -1555,6 +1665,129 @@ def _hs_active_minute_pk_clause(
     if spans == [(start_ts, end_ceil_ts)]:
         return ""
     return _pk_range_or_clause(spans)
+
+
+def _build_active_slices_from_buckets(
+    buckets: Sequence[tuple[int, int, int]],
+    *,
+    max_rows: int = _HS_EXACT_MAX_ROWS,
+    max_slices: int = _ACTIVE_SLICE_MAX_WINDOWS,
+) -> tuple[str, float]:
+    """Return bounded monotonic PK ranges covering active traffic (exact if ``<= max_rows``, else stratified)."""
+    active = [(lo, hi, cnt) for lo, hi, cnt in buckets if hi > lo and cnt > 0]
+    total_rows = sum(cnt for _, _, cnt in active)
+    if total_rows <= 0:
+        return "", 1.0
+    if total_rows <= max_rows:
+        spans: list[tuple[int, int]] = []
+        for lo, hi, _cnt in active:
+            if spans and lo <= spans[-1][1]:
+                spans[-1] = (spans[-1][0], max(spans[-1][1], hi))
+            else:
+                spans.append((lo, hi))
+        while len(spans) > max_slices:
+            best_idx = min(range(len(spans) - 1), key=lambda idx: spans[idx + 1][0] - spans[idx][1])
+            spans[best_idx : best_idx + 2] = [(spans[best_idx][0], spans[best_idx + 1][1])]
+        return _pk_range_or_clause(spans), 1.0
+
+    cum_ends: list[int] = []
+    running = 0
+    for _, _, cnt in active:
+        running += cnt
+        cum_ends.append(running)
+    n_strata = min(max_slices, len(active))
+    stratum_budget = max(1.0, float(max_rows)) / n_strata
+    budget_by_idx: dict[int, float] = {}
+    for s_idx in range(n_strata):
+        pos = (s_idx + 0.5) * total_rows / n_strata
+        b_idx = min(len(active) - 1, bisect.bisect_right(cum_ends, pos))
+        budget_by_idx[b_idx] = budget_by_idx.get(b_idx, 0.0) + stratum_budget
+
+    windows: list[tuple[int, int]] = []
+    sampled_est = 0.0
+    for b_idx, budget in sorted(budget_by_idx.items()):
+        lo, hi, cnt = active[b_idx]
+        dur = hi - lo
+        frac = min(1.0, budget / cnt)
+        w_dur = max(1, min(dur, int(round(dur * frac))))
+        slack = dur - w_dur
+        offset = ((b_idx * 13) % 24) * slack // 24 if slack > 0 else 0
+        w_lo, w_hi = lo + offset, lo + offset + w_dur
+        if windows and w_lo <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], w_hi))
+        else:
+            windows.append((w_lo, w_hi))
+        sampled_est += cnt * (w_dur / dur)
+    if not windows or sampled_est <= 0.0:
+        return "", 1.0
+    raw_scale = total_rows / sampled_est
+    scale = round(raw_scale) if abs(raw_scale - round(raw_scale)) < 1e-6 else round(raw_scale, 4)
+    return _pk_range_or_clause(windows), float(max(1.0, scale))
+
+
+def _hs_active_slice_pk_clause(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    max_rows: int = _HS_EXACT_MAX_ROWS,
+    max_slices: int = _ACTIVE_SLICE_MAX_WINDOWS,
+) -> tuple[str, float]:
+    """Query request aggregates for bounded monotonic PK ranges covering active traffic across large spans."""
+    if start is None or end is None:
+        return "", 1.0
+    start_utc, end_utc = ensure_utc(start), ensure_utc(end)
+    if start_utc >= end_utc:
+        return "", 1.0
+    span_s = (end_utc - start_utc).total_seconds()
+    use_hourly = span_s > 48 * 3600
+    bucket_w = 3600 if use_hourly else 60
+    bucket_expr = "toStartOfHour(bucket_start)" if use_hourly else "bucket_start"
+    start_min = start_utc.replace(second=0, microsecond=0)
+    end_floor = end_utc.replace(second=0, microsecond=0)
+    end_min = end_floor if end_floor == end_utc else end_floor + timedelta(minutes=1)
+    if start_min >= end_min:
+        return "", 1.0
+    agg_table = request_aggregates_read_table()
+    try:
+        agg_fence = visible_publication_fence_sql("request_aggregate", client=client, service_id=service_id)
+        sql = (
+            "/* hs_network:active_slices */ "
+            f"SELECT toUInt32(toUnixTimestamp({bucket_expr})) AS bucket_ts, "
+            "toUInt64(sum(request_count)) AS row_count "
+            f"FROM {agg_table} "
+            "PREWHERE service_id={service_id:String} "
+            "AND bucket_start >= {start_min:DateTime64(3)} AND bucket_start < {end_min:DateTime64(3)} "
+            "AND dimension='cache' "
+            f"WHERE {agg_fence} "
+            "GROUP BY bucket_ts HAVING row_count > 0 "
+            "ORDER BY bucket_ts ASC"
+        )
+        rows = client.execute(sql, {"service_id": service_id, "start_min": start_min, "end_min": end_min})
+    except Exception:
+        return "", 1.0
+    if not rows:
+        return "", 1.0
+    start_ts = _to_utc_epoch_s(start_utc)
+    end_ceil_ts = _to_utc_epoch_s(end_utc) + (1 if end_utc.microsecond else 0)
+    buckets: list[tuple[int, int, int]] = []
+    for row in rows:
+        b_ts = _strict_nonneg_int(row.get("bucket_ts"))
+        cnt = _strict_nonneg_int(row.get("row_count"))
+        if b_ts is None or cnt is None or cnt <= 0:
+            continue
+        lo = max(start_ts, b_ts)
+        hi = min(end_ceil_ts, b_ts + bucket_w)
+        if hi > lo:
+            buckets.append((lo, hi, cnt))
+    if not buckets:
+        return "", 1.0
+    buckets.sort()
+    win_key_info = _window_rows_cache_key(client, service_id, start_utc, end_utc)
+    if win_key_info is not None:
+        _window_rows_cache[win_key_info[0]] = float(sum(cnt for _, _, cnt in buckets))
+    return _build_active_slices_from_buckets(buckets, max_rows=max_rows, max_slices=max_slices)
 
 
 def _network_time_sample_windows(stride: int, *, start: datetime, end: datetime) -> list[tuple[int, int]]:
@@ -3833,45 +4066,113 @@ def network_health(
                 if separate_metro and not q_results.get("metro"):
                     fallback_specs.append(("metro", metro_sql))
                 if fallback_specs:
-                    fb_stride = _burst_ordinal_fallback_stride(nh_span_s, sample_stride)
-                    ord_clause = f" AND line_ordinal % {fb_stride} = 0"
-                    if fb_stride > 1 and ord_clause != stride_sql:
-                        ord_tasks = [
-                            (
-                                f"{name}_fallback",
-                                partial(service.client.execute, sql.replace(stride_sql, ord_clause), params),
+                    if nh_span_s > 86400:
+                        slice_clause, slice_scale = _hs_active_slice_pk_clause(
+                            service.client, service.service_id, start, end
+                        )
+                        if slice_clause:
+                            slice_tasks = [
+                                (
+                                    f"{name}_fallback",
+                                    partial(service.client.execute, sql.replace(stride_sql, slice_clause), params),
+                                )
+                                for name, sql in fallback_specs
+                            ]
+                            slice_res = trace.run_parallel(
+                                slice_tasks,
+                                source="fact",
+                                max_workers=len(slice_tasks),
+                                thread_name_prefix="hs-net-health-fb",
                             )
-                            for name, sql in fallback_specs
-                        ]
-                        ord_res = trace.run_parallel(
-                            ord_tasks,
-                            source="fact",
-                            max_workers=len(ord_tasks),
-                            thread_name_prefix="hs-net-health-fb",
-                        )
-                        still_empty: list[tuple[str, str]] = []
-                        for name, sql in fallback_specs:
-                            fb_rows = ord_res.get(f"{name}_fallback", [])
-                            if fb_rows:
-                                q_results[name] = fb_rows
-                                section_strides[name] = fb_stride
-                            else:
-                                still_empty.append((name, sql))
-                        fallback_specs = still_empty
-                    if fallback_specs:
-                        exact_tasks = [
-                            (f"{name}_fallback", partial(service.client.execute, sql.replace(stride_sql, ""), params))
-                            for name, sql in fallback_specs
-                        ]
-                        exact_res = trace.run_parallel(
-                            exact_tasks,
-                            source="fact",
-                            max_workers=len(exact_tasks),
-                            thread_name_prefix="hs-net-health-fb",
-                        )
-                        for name, _ in fallback_specs:
-                            q_results[name] = exact_res.get(f"{name}_fallback", [])
-                            section_strides[name] = 1
+                            for name, _ in fallback_specs:
+                                fb_rows = slice_res.get(f"{name}_fallback", [])
+                                if fb_rows:
+                                    q_results[name] = fb_rows
+                                    section_strides[name] = slice_scale
+                        elif _hs_window_small_enough_for_exact(
+                            service.client, service.service_id, start, end, max_span_s=math.inf
+                        ):
+                            exact_tasks = [
+                                (
+                                    f"{name}_fallback",
+                                    partial(service.client.execute, sql.replace(stride_sql, ""), params),
+                                )
+                                for name, sql in fallback_specs
+                            ]
+                            exact_res = trace.run_parallel(
+                                exact_tasks,
+                                source="fact",
+                                max_workers=len(exact_tasks),
+                                thread_name_prefix="hs-net-health-fb",
+                            )
+                            for name, _ in fallback_specs:
+                                q_results[name] = exact_res.get(f"{name}_fallback", [])
+                                section_strides[name] = 1
+                        else:
+                            wider_stride = max(10, int(sample_stride) // 10)
+                            wider_clause = _network_time_sample_clause(wider_stride, start=start, end=end)
+                            if wider_clause and wider_clause != stride_sql:
+                                wider_tasks = [
+                                    (
+                                        f"{name}_fallback",
+                                        partial(service.client.execute, sql.replace(stride_sql, wider_clause), params),
+                                    )
+                                    for name, sql in fallback_specs
+                                ]
+                                wider_res = trace.run_parallel(
+                                    wider_tasks,
+                                    source="fact",
+                                    max_workers=len(wider_tasks),
+                                    thread_name_prefix="hs-net-health-fb",
+                                )
+                                for name, _ in fallback_specs:
+                                    fb_rows = wider_res.get(f"{name}_fallback", [])
+                                    if fb_rows:
+                                        q_results[name] = fb_rows
+                                        section_strides[name] = wider_stride
+                    else:
+                        fb_stride = _burst_ordinal_fallback_stride(nh_span_s, sample_stride)
+                        ord_clause = f" AND line_ordinal % {fb_stride} = 0"
+                        if fb_stride > 1 and ord_clause != stride_sql:
+                            ord_tasks = [
+                                (
+                                    f"{name}_fallback",
+                                    partial(service.client.execute, sql.replace(stride_sql, ord_clause), params),
+                                )
+                                for name, sql in fallback_specs
+                            ]
+                            ord_res = trace.run_parallel(
+                                ord_tasks,
+                                source="fact",
+                                max_workers=len(ord_tasks),
+                                thread_name_prefix="hs-net-health-fb",
+                            )
+                            still_empty: list[tuple[str, str]] = []
+                            for name, sql in fallback_specs:
+                                fb_rows = ord_res.get(f"{name}_fallback", [])
+                                if fb_rows:
+                                    q_results[name] = fb_rows
+                                    section_strides[name] = fb_stride
+                                else:
+                                    still_empty.append((name, sql))
+                            fallback_specs = still_empty
+                        if fallback_specs:
+                            exact_tasks = [
+                                (
+                                    f"{name}_fallback",
+                                    partial(service.client.execute, sql.replace(stride_sql, ""), params),
+                                )
+                                for name, sql in fallback_specs
+                            ]
+                            exact_res = trace.run_parallel(
+                                exact_tasks,
+                                source="fact",
+                                max_workers=len(exact_tasks),
+                                thread_name_prefix="hs-net-health-fb",
+                            )
+                            for name, _ in fallback_specs:
+                                q_results[name] = exact_res.get(f"{name}_fallback", [])
+                                section_strides[name] = 1
             heatmap_stride = section_strides["heatmap"]
             map_stride = section_strides["map"]
             metro_stride = section_strides["metro"]
@@ -4523,7 +4824,7 @@ def network_quality(
                 if (quality_v2_plan.status == "v2" and quality_v2_plan.gap_spans)
                 else quality_v2_plan.status
             )
-            use_v2_quality = v2_cov_status == "v2"
+            use_v2_quality = quality_v2_plan.can_stitch_v2
             q_span_s = (end - start).total_seconds() if start is not None and end is not None else 0.0
             if not use_v2_quality:
                 region_scale = (
@@ -4536,10 +4837,15 @@ def network_quality(
                 region_scale = 1
                 region_hash = ""
 
-            def _build_region_sql(r_hash: str, r_scale: int) -> str:
+            def _build_region_sql(r_hash: str, r_scale: int | float) -> str:
+                reqs_expr = (
+                    f"toUInt64(count() * {int(round(r_scale))}) AS reqs"
+                    if abs(r_scale - round(r_scale)) < 1e-6
+                    else f"toUInt64(round(count() * {r_scale})) AS reqs"
+                )
                 return (
                     f"SELECT 'region' AS dimension, custom_fields['region'] AS label, avg({rtt_expr} / 1000.0) AS rtt_ms, "
-                    f"toUInt64(count() * {r_scale}) AS reqs "
+                    f"{reqs_expr} "
                     f"FROM {table} PREWHERE {base_where}{r_hash} AND country = {{region_country:String}} "
                     f"AND custom_fields['region'] != '' AND {rtt_prewhere_cond} "
                     f"WHERE {rtt_expr} > 0 GROUP BY label ORDER BY reqs DESC LIMIT 25"
@@ -4710,8 +5016,12 @@ def network_quality(
                     dim_limit = 30 if top_asn_sink is not None else 25
                     geo_parts = "splitByChar('\\t', value)"
                     pop_cols = ""
-                    q_edges = quality_v2_plan.edges
-                    q_hourly_plan = _resolve_network_hourly_plan(service.client, service.service_id, start, end)
+                    q_gap_spans = quality_v2_plan.stitch_gap_spans
+                    q_raw_spans = quality_v2_plan.stitch_raw_spans
+                    q_gap_excl = _network_v2_gap_exclude_sql(q_gap_spans)
+                    q_hourly_plan = _resolve_network_hourly_plan(
+                        service.client, service.service_id, start, end, q_gap_spans
+                    )
                     q_params = dict(params)
                     q_dim_prewhere = "dimension IN ('country', 'asn', 'pop', 'geo') AND value != ''"
                     q_extra_where = (
@@ -4730,70 +5040,13 @@ def network_quality(
                         f"{_net_col('tcp_rtt_sum', alias='tcp_rtt_sum', is_float=True)}, "
                         f"{_net_col('tcp_rtt_count', alias='tcp_rtt_count')}"
                     )
-                    if q_hourly_plan is not None:
-                        q_dim_src = _network_v2_dim_union_sql(
-                            q_hourly_plan,
-                            hourly_select=q_hourly_sel,
-                            minute_select=q_minute_sel,
-                            dim_prewhere=q_dim_prewhere,
-                            minute_fence=fence,
-                            extra_where=q_extra_where,
-                        )
-                        if q_edges and start is not None and end is not None:
-                            raw_time_pred = _network_v2_raw_pred(q_edges, q_params)
-                            raw_fact_fence = visible_publication_fence_sql(
-                                "request", client=service.client, service_id=service.service_id, table=table
-                            )
-                            q_raw_src = (
-                                "SELECT tupleElement(_dp, 1) AS dim_out, tupleElement(_dp, 2) AS label, "
-                                "if(rtt_ok, rtt_val * _sample_weight, toFloat64(0)) AS tcp_rtt_sum, "
-                                "if(rtt_ok, _sample_weight, toFloat64(0)) AS tcp_rtt_count "
-                                "FROM ("
-                                f"WITH ifNull({rtt_expr} > 0 AND isFinite({rtt_expr}), 0) AS rtt_ok, "
-                                f"if(rtt_ok, ifNull({rtt_expr}, 0.0), 0.0) AS rtt_val, "
-                                f"if(ifNull({asn_expr}, 0) > 0, toString({asn_expr}), '') AS _asn_s, "
-                                "if(country = {region_country:String}, custom_fields['region'], '') AS _reg_s "
-                                "SELECT rtt_ok, rtt_val, _sample_weight, "
-                                "[tuple('country', country), tuple('asn', _asn_s), "
-                                "tuple('pop', custom_fields['pop']), tuple('region', _reg_s)] AS _dps "
-                                f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
-                                f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence})"
-                                ") ARRAY JOIN _dps AS _dp "
-                                "WHERE tupleElement(_dp, 2) != '' AND (rtt_ok = 1 OR tupleElement(_dp, 1) = 'pop')"
-                            )
-                            q_union = f"{q_dim_src} UNION ALL {q_raw_src}"
-                        else:
-                            q_union = q_dim_src
-                        sql = (
-                            "/* hs_network:quality_v2 */ "
-                            "SELECT dim_out AS dimension, label, "
-                            "sum(tcp_rtt_sum) / nullIf(sum(tcp_rtt_count), 0) / 1000.0 AS rtt_ms, "
-                            f"toUInt64(round(sum(tcp_rtt_count))) AS reqs{pop_cols} "
-                            f"FROM ({q_union}) "
-                            "GROUP BY dim_out, label HAVING (reqs > 0 OR dim_out = 'pop') "
-                            f"ORDER BY dim_out ASC, reqs DESC LIMIT {dim_limit} BY dim_out"
-                        )
-                    elif q_edges and start is not None and end is not None:
-                        int_s, int_e, _ = _network_v2_split_minutes(ensure_utc(start), ensure_utc(end))
-                        q_params["net_int_start"] = int_s
-                        q_params["net_int_end"] = int_e
-                        raw_time_pred = _network_v2_raw_pred(q_edges, q_params)
+
+                    def _build_q_raw_src() -> str:
+                        raw_time_pred = _network_v2_raw_pred(q_raw_spans, q_params)
                         raw_fact_fence = visible_publication_fence_sql(
                             "request", client=service.client, service_id=service.service_id, table=table
                         )
-                        sql = (
-                            "/* hs_network:quality_v2 */ "
-                            "SELECT dim_out AS dimension, label, "
-                            "sum(tcp_rtt_sum) / nullIf(sum(tcp_rtt_count), 0) / 1000.0 AS rtt_ms, "
-                            "toUInt64(round(sum(tcp_rtt_count))) AS reqs "
-                            "FROM ("
-                            f"SELECT {q_minute_sel} "
-                            "FROM network_minute_dimensions "
-                            "PREWHERE service_id={service_id:String} "
-                            "AND bucket_start >= {net_int_start:DateTime64(3)} AND bucket_start < {net_int_end:DateTime64(3)} "
-                            f"AND {q_dim_prewhere} "
-                            f"WHERE {fence} AND {q_extra_where} "
-                            "UNION ALL "
+                        return (
                             "SELECT tupleElement(_dp, 1) AS dim_out, tupleElement(_dp, 2) AS label, "
                             "if(rtt_ok, rtt_val * _sample_weight, toFloat64(0)) AS tcp_rtt_sum, "
                             "if(rtt_ok, _sample_weight, toFloat64(0)) AS tcp_rtt_count "
@@ -4809,6 +5062,51 @@ def network_quality(
                             f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence})"
                             ") ARRAY JOIN _dps AS _dp "
                             "WHERE tupleElement(_dp, 2) != '' AND (rtt_ok = 1 OR tupleElement(_dp, 1) = 'pop')"
+                        )
+
+                    if q_hourly_plan is not None:
+                        q_dim_src = _network_v2_dim_union_sql(
+                            q_hourly_plan,
+                            hourly_select=q_hourly_sel,
+                            minute_select=q_minute_sel,
+                            dim_prewhere=q_dim_prewhere,
+                            minute_fence=fence,
+                            extra_where=q_extra_where,
+                            minute_gap_excl=q_gap_excl,
+                        )
+                        q_union = (
+                            f"{q_dim_src} UNION ALL {_build_q_raw_src()}"
+                            if (q_raw_spans and start is not None and end is not None)
+                            else q_dim_src
+                        )
+                        sql = (
+                            "/* hs_network:quality_v2 */ "
+                            "SELECT dim_out AS dimension, label, "
+                            "sum(tcp_rtt_sum) / nullIf(sum(tcp_rtt_count), 0) / 1000.0 AS rtt_ms, "
+                            f"toUInt64(round(sum(tcp_rtt_count))) AS reqs{pop_cols} "
+                            f"FROM ({q_union}) "
+                            "GROUP BY dim_out, label HAVING (reqs > 0 OR dim_out = 'pop') "
+                            f"ORDER BY dim_out ASC, reqs DESC LIMIT {dim_limit} BY dim_out"
+                        )
+                    elif q_raw_spans and start is not None and end is not None:
+                        int_s, int_e, _ = _network_v2_split_minutes(ensure_utc(start), ensure_utc(end))
+                        q_params["net_int_start"] = int_s
+                        q_params["net_int_end"] = int_e
+                        q_raw_src = _build_q_raw_src()
+                        sql = (
+                            "/* hs_network:quality_v2 */ "
+                            "SELECT dim_out AS dimension, label, "
+                            "sum(tcp_rtt_sum) / nullIf(sum(tcp_rtt_count), 0) / 1000.0 AS rtt_ms, "
+                            "toUInt64(round(sum(tcp_rtt_count))) AS reqs "
+                            "FROM ("
+                            f"SELECT {q_minute_sel} "
+                            "FROM network_minute_dimensions "
+                            "PREWHERE service_id={service_id:String} "
+                            "AND bucket_start >= {net_int_start:DateTime64(3)} AND bucket_start < {net_int_end:DateTime64(3)}"
+                            f"{q_gap_excl} "
+                            f"AND {q_dim_prewhere} "
+                            f"WHERE {fence} AND {q_extra_where} "
+                            f"UNION ALL {q_raw_src}"
                             ") "
                             "GROUP BY dim_out, label HAVING (reqs > 0 OR dim_out = 'pop') "
                             f"ORDER BY dim_out ASC, reqs DESC LIMIT {dim_limit} BY dim_out"
@@ -4900,10 +5198,18 @@ def network_quality(
                 by_asn = rollup_bars.get("asn") or _bar(asn_expr, "")
                 by_pop = rollup_bars.get("pop", [])
                 if region_hash and not region_rows and any(row["value"] == region_country for row in by_country):
+                    cached_win_rows = _cached_window_rows(service.client, service.service_id, start, end)
+                    large_known = (
+                        q_span_s > 86400 and cached_win_rows is not None and cached_win_rows > _HS_EXACT_MAX_ROWS
+                    )
                     active_clause = (
-                        active_minutes_fn()
-                        if active_minutes_fn is not None
-                        else _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                        ""
+                        if large_known
+                        else (
+                            active_minutes_fn()
+                            if active_minutes_fn is not None
+                            else _hs_active_minute_pk_clause(service.client, service.service_id, start, end)
+                        )
                     )
                     if active_clause:
                         region_rows = trace.run(
@@ -4915,11 +5221,46 @@ def network_quality(
                             source="fact",
                         )
                     if not region_rows:
-                        region_rows = trace.run(
-                            "region_bars_fallback",
-                            lambda: service.client.execute(_build_region_sql("", 1), params),
-                            source="fact",
-                        )
+                        if q_span_s > 86400:
+                            if not active_clause:
+                                slice_clause, slice_scale = _hs_active_slice_pk_clause(
+                                    service.client, service.service_id, start, end
+                                )
+                                if slice_clause:
+                                    region_rows = trace.run(
+                                        "region_bars_fallback",
+                                        lambda: service.client.execute(
+                                            _build_region_sql(slice_clause, slice_scale),
+                                            params,
+                                        ),
+                                        source="fact",
+                                    )
+                            if not region_rows and _hs_window_small_enough_for_exact(
+                                service.client, service.service_id, start, end, max_span_s=math.inf
+                            ):
+                                region_rows = trace.run(
+                                    "region_bars_fallback",
+                                    lambda: service.client.execute(_build_region_sql("", 1), params),
+                                    source="fact",
+                                )
+                            elif not region_rows and not active_clause and not slice_clause:
+                                wider_stride = max(10, region_scale // 10)
+                                wider_clause = _network_time_sample_clause(wider_stride, start=start, end=end)
+                                if wider_clause and wider_clause != region_hash:
+                                    region_rows = trace.run(
+                                        "region_bars_fallback",
+                                        lambda: service.client.execute(
+                                            _build_region_sql(wider_clause, wider_stride),
+                                            params,
+                                        ),
+                                        source="fact",
+                                    )
+                        else:
+                            region_rows = trace.run(
+                                "region_bars_fallback",
+                                lambda: service.client.execute(_build_region_sql("", 1), params),
+                                source="fact",
+                            )
                 by_region = [
                     {
                         "value": str(r["label"]),
@@ -5042,17 +5383,18 @@ def get_pop_health(
             else _NetworkV2Plan("unavailable")
         )
         pop_v2_cov = pop_v2_plan.status
-        if pop_v2_cov == "v2":
+        if pop_v2_plan.can_stitch_v2:
             net_fence = visible_publication_fence_sql(
                 "network_dimensions", client=service.client, service_id=service.service_id
             )
-            pop_raw_spans = pop_v2_plan.raw_spans
+            pop_gap_spans = pop_v2_plan.stitch_gap_spans
+            pop_raw_spans = pop_v2_plan.stitch_raw_spans
             pop_hourly_plan = _resolve_network_hourly_plan(
-                service.client, service.service_id, start, end, pop_v2_plan.gap_spans
+                service.client, service.service_id, start, end, pop_gap_spans
             )
             pop_params = dict(params)
             if pop_raw_spans or pop_hourly_plan is not None:
-                pop_gap_excl = _network_v2_gap_exclude_sql(pop_v2_plan.gap_spans)
+                pop_gap_excl = _network_v2_gap_exclude_sql(pop_gap_spans)
                 pop_hourly_sel = (
                     "value AS pop, sum(requests) AS requests, sum(errors) AS errors, "
                     f"{_hourly_sketch_state_sql('tcp_rtt')} AS rtt_st, "
@@ -5184,11 +5526,81 @@ def get_pop_health(
             approx_meta = _network_approximation(1, approximate_quantiles=True)
         elif is_real_ch:
             pop_span_s = (end - start).total_seconds()
-            pop_stride = _network_sample_stride(pop_span_s)
+            pop_stride: int | float = _network_sample_stride(pop_span_s)
             if pop_stride > 1 and _hs_window_small_enough_for_exact(service.client, service.service_id, start, end):
                 pop_stride = 1
             dim_stride = 1
-            hash_clause = _network_time_sample_clause(pop_stride, start=start, end=end)
+            hash_clause = _network_time_sample_clause(int(pop_stride), start=start, end=end)
+
+            def _run_pop_fact_fallback(
+                base_sql: str, *, allow_burst_fallback: bool
+            ) -> tuple[list[dict[str, Any]], int | float]:
+                if not allow_burst_fallback:
+                    return (
+                        trace.run(
+                            "pop_health_fallback",
+                            lambda: service.client.execute(base_sql.replace(hash_clause, ""), params),
+                            source="fact",
+                        ),
+                        1,
+                    )
+                if pop_span_s > 86400:
+                    slice_clause, slice_scale = _hs_active_slice_pk_clause(
+                        service.client, service.service_id, start, end
+                    )
+                    if slice_clause:
+                        return (
+                            trace.run(
+                                "pop_health_fallback",
+                                lambda: service.client.execute(base_sql.replace(hash_clause, slice_clause), params),
+                                source="fact",
+                            ),
+                            slice_scale,
+                        )
+                    if _hs_window_small_enough_for_exact(
+                        service.client, service.service_id, start, end, max_span_s=math.inf
+                    ):
+                        return (
+                            trace.run(
+                                "pop_health_fallback",
+                                lambda: service.client.execute(base_sql.replace(hash_clause, ""), params),
+                                source="fact",
+                            ),
+                            1,
+                        )
+                    wider_stride = max(10, int(pop_stride) // 10)
+                    wider_clause = _network_time_sample_clause(wider_stride, start=start, end=end)
+                    if wider_clause and wider_clause != hash_clause:
+                        return (
+                            trace.run(
+                                "pop_health_fallback",
+                                lambda: service.client.execute(base_sql.replace(hash_clause, wider_clause), params),
+                                source="fact",
+                            ),
+                            wider_stride,
+                        )
+                    return [], pop_stride
+                fb_stride = _burst_ordinal_fallback_stride(pop_span_s, int(pop_stride))
+                if fb_stride > 1:
+                    fb_rows = trace.run(
+                        "pop_health_fallback",
+                        lambda: service.client.execute(
+                            base_sql.replace(hash_clause, f" AND line_ordinal % {fb_stride} = 0"),
+                            params,
+                        ),
+                        source="fact",
+                    )
+                    if fb_rows:
+                        return fb_rows, fb_stride
+                return (
+                    trace.run(
+                        "pop_health_fallback",
+                        lambda: service.client.execute(base_sql.replace(hash_clause, ""), params),
+                        source="fact",
+                    ),
+                    1,
+                )
+
             fact_sql = (
                 f"SELECT custom_fields['pop'] AS pop, count() AS requests, countIf({status_expr} >= 500) AS errors, "
                 f"quantileTDigest(0.5)({rtt_expr}) AS p50_rtt_us, quantileTDigest(0.95)({ttfb_expr}) * 1000.0 AS p95_ttfb_ms, "
@@ -5247,7 +5659,7 @@ def get_pop_health(
                     rollup_by_pop = shared_rollup
                     if pop_fact_cache_key is not None:
 
-                        def _fetch_pop_fact() -> tuple[list[dict[str, Any]], int]:
+                        def _fetch_pop_fact() -> tuple[list[dict[str, Any]], int | float]:
                             if (cached := _pop_fact_cache.get(pop_fact_cache_key)) is not None:
                                 return cached
                             rows = trace.run(
@@ -5339,7 +5751,9 @@ def get_pop_health(
                         "GROUP BY pop"
                     )
 
-                    def _run_combined() -> tuple[dict[str, tuple[int, int, Any, Any]], list[dict[str, Any]], int]:
+                    def _run_combined() -> tuple[
+                        dict[str, tuple[int, int, Any, Any]], list[dict[str, Any]], int | float
+                    ]:
                         combined_rows = trace.run(
                             "pop_health",
                             lambda: service.client.execute(combined_sql, params),
@@ -5381,7 +5795,7 @@ def get_pop_health(
                     if pop_fact_cache_key is not None:
 
                         def _fetch_pop_combined() -> tuple[
-                            dict[str, tuple[int, int, Any, Any]], list[dict[str, Any]], int
+                            dict[str, tuple[int, int, Any, Any]], list[dict[str, Any]], int | float
                         ]:
                             cached_r = _pop_rollup_cache.get(pop_rollup_cache_key)
                             cached_f = _pop_fact_cache.get(pop_fact_cache_key)
@@ -5400,30 +5814,9 @@ def get_pop_health(
                 if (not fact_rows and (shared_fact is None or pop_stride > 1)) or (
                     not rollup_by_pop and pop_stride == 1 and shared_fact is None
                 ):
-                    fb_stride = (
-                        _burst_ordinal_fallback_stride(pop_span_s, pop_stride)
-                        if (not fact_rows and pop_stride > 1 and hash_clause)
-                        else 1
-                    )
                     base_fb_sql = light_sql if rollup_by_pop else fact_sql
-                    fact_rows = []
-                    if fb_stride > 1:
-                        pop_stride = fb_stride
-                        fact_rows = trace.run(
-                            "pop_health_fallback",
-                            lambda: service.client.execute(
-                                base_fb_sql.replace(hash_clause, f" AND line_ordinal % {fb_stride} = 0"),
-                                params,
-                            ),
-                            source="fact",
-                        )
-                    if not fact_rows:
-                        pop_stride = 1
-                        fact_rows = trace.run(
-                            "pop_health_fallback",
-                            lambda: service.client.execute(base_fb_sql.replace(hash_clause, ""), params),
-                            source="fact",
-                        )
+                    allow_burst = not fact_rows and pop_stride > 1 and bool(hash_clause)
+                    fact_rows, pop_stride = _run_pop_fact_fallback(base_fb_sql, allow_burst_fallback=allow_burst)
                     if pop_fact_cache_key is not None and fact_rows and rollup_by_pop:
                         _pop_fact_cache[pop_fact_cache_key] = (fact_rows, pop_stride)
             else:
@@ -5433,24 +5826,7 @@ def get_pop_health(
                     source="fact",
                 )
                 if pop_stride > 1 and not fact_rows and hash_clause:
-                    fb_stride = _burst_ordinal_fallback_stride(pop_span_s, pop_stride)
-                    if fb_stride > 1:
-                        pop_stride = fb_stride
-                        fact_rows = trace.run(
-                            "pop_health_fallback",
-                            lambda: service.client.execute(
-                                fact_sql.replace(hash_clause, f" AND line_ordinal % {fb_stride} = 0"),
-                                params,
-                            ),
-                            source="fact",
-                        )
-                    if not fact_rows:
-                        pop_stride = 1
-                        fact_rows = trace.run(
-                            "pop_health_fallback",
-                            lambda: service.client.execute(fact_sql.replace(hash_clause, ""), params),
-                            source="fact",
-                        )
+                    fact_rows, pop_stride = _run_pop_fact_fallback(fact_sql, allow_burst_fallback=True)
             rows = []
             seen_pops: set[str] = set()
             for r in fact_rows:
@@ -5459,7 +5835,7 @@ def get_pop_health(
                 r_entry = rollup_by_pop.get(pop_key, (0, 0, None, None))
                 sampled_reqs = max(1, int(r.get("requests") or 0))
                 if pop_stride > 1:
-                    exact_reqs = r_entry[0] if r_entry[0] > 0 else sampled_reqs * pop_stride
+                    exact_reqs = r_entry[0] if r_entry[0] > 0 else int(round(sampled_reqs * pop_stride))
                     scale = exact_reqs / sampled_reqs
                     row_reqs = exact_reqs
                     row_errors = (
@@ -6104,14 +6480,14 @@ def network_bundle(
             if (share_pop_rollup and bundle_start is not None and bundle_end is not None)
             else _NetworkV2Plan("unavailable")
         )
-        bundle_v2_cov = (
-            "incomplete" if (bundle_v2_plan.status == "v2" and bundle_v2_plan.gap_spans) else bundle_v2_plan.status
-        )
+        bundle_can_stitch = bundle_v2_plan.can_stitch_v2
         pop_rollup_fut: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = (
-            Future() if (share_pop_rollup and bundle_v2_cov not in ("v2", "incomplete")) else None
+            Future() if (share_pop_rollup and not bundle_can_stitch and bundle_v2_plan.status != "incomplete") else None
         )
         pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = (
-            Future() if (share_pop_rollup and want_transport and bundle_v2_cov not in ("v2", "incomplete")) else None
+            Future()
+            if (share_pop_rollup and want_transport and not bundle_can_stitch and bundle_v2_plan.status != "incomplete")
+            else None
         )
         top_asn_fut: Future[list[int] | None] | None = (
             Future() if (is_real_ch and want_quality and want_health and not getattr(req, "filters", None)) else None

@@ -1278,6 +1278,8 @@ async function standaloneShielding(
       if (telemetry) {
         telemetry.replanCount += 1;
         telemetry.rejectedCount += rejectedDays.size;
+        telemetry.rejectedReason ??= "missing_parts";
+        telemetry.rejectedCounts.missing_parts = (telemetry.rejectedCounts.missing_parts ?? 0) + rejectedDays.size;
         telemetry.rejectedKinds.day = (telemetry.rejectedKinds.day ?? 0) + rejectedDays.size;
       }
       summaries = summaries.filter(file => !rejectedDays.has(file.key));

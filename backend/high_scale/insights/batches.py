@@ -254,6 +254,62 @@ def _ip_candidate_in_clause(
     return f"client_ip IN arrayFilter(x -> isNotNull(x), arrayMap(x -> toIPv6OrNull(x), {arr_sql}))"
 
 
+def _pk_time_sample_clause_with_window_plan(
+    *,
+    b_stride: int,
+    window_only: bool,
+    baseline_start: datetime | None,
+    window_start: datetime | None,
+    window_end: datetime | None,
+    rollup_span: tuple[datetime, datetime] | None,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None,
+    baseline_sample_plan: BaselineSamplePlan | None,
+    window_sample_plan: BaselineSamplePlan,
+) -> str:
+    w_windows = list(window_sample_plan[0])
+    if not w_windows:
+        return build_pk_time_sample_clause(
+            b_stride=b_stride,
+            w_stride=1,
+            window_only=window_only,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_end,
+            rollup_span=rollup_span,
+            rollup_spans=rollup_spans,
+            baseline_sample_plan=baseline_sample_plan,
+        )
+    if window_only:
+        return f" AND {_pk_range_or_expr(w_windows)}"
+    has_b_rollup = rollup_span is not None or bool(rollup_spans)
+    b_windows: list[tuple[int, int]] = []
+    if baseline_sample_plan is not None and baseline_sample_plan[0]:
+        b_windows = list(baseline_sample_plan[0])
+    elif baseline_sample_plan is not None and has_b_rollup:
+        return f" AND {_pk_range_or_expr(w_windows)}"
+    elif baseline_start is not None and window_start is not None:
+        b_uncov = _uncovered_spans(
+            to_utc_epoch_s(baseline_start),
+            to_utc_epoch_s(window_start),
+            rollup_span,
+            exclude_spans=rollup_spans,
+        )
+        if b_stride > 1 and baseline_sample_plan is None:
+            for lo, hi in b_uncov:
+                b_windows.extend(_pk_range_windows(lo, hi, b_stride))
+        else:
+            b_windows = b_uncov
+    else:
+        b_cond = (
+            "(event_timestamp < {window_start:DateTime64(3)} "
+            f"AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_stride} = 0)"
+            if b_stride > 1 and baseline_sample_plan is None
+            else "event_timestamp < {window_start:DateTime64(3)}"
+        )
+        return f" AND ({b_cond} OR {_pk_range_or_expr(w_windows)})"
+    return f" AND {_pk_range_or_expr(b_windows + w_windows)}"
+
+
 def _base_cte(
     name: str,
     projections: list[tuple[str, str]],
@@ -283,6 +339,7 @@ def _base_cte(
     cte_name: str = "base",
     table: str | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    window_sample_plan: BaselineSamplePlan | None = None,
     uncovered_window_rows: float | None = None,
     branch_wrapper: Callable[[str, Literal["raw", "b_rollup", "w_rollup"]], str] | None = None,
     prewhere_first: bool = False,
@@ -309,8 +366,9 @@ def _base_cte(
     use_b_rollup = bool(rollup_shape and b_spans and not filter_clause and not window_only)
     use_w_rollup = bool(rollup_shape and w_spans and not filter_clause and not window_only)
     use_mixed_rollup = use_b_rollup or use_w_rollup
-    w_sample = window_sample_stride
-    if use_w_rollup and window_start is not None and window_end is not None:
+    eff_w_plan = window_sample_plan if (window_sample_plan is not None and not use_w_rollup) else None
+    w_sample = 1 if eff_w_plan is not None else window_sample_stride
+    if eff_w_plan is None and use_w_rollup and window_start is not None and window_end is not None:
         w_ts = to_utc_epoch_s(window_start)
         e_ts = to_utc_epoch_s(window_end)
         uncovered_w_s = sum(hi - lo for lo, hi in _uncovered_spans(w_ts, e_ts, None, exclude_spans=w_spans))
@@ -319,19 +377,32 @@ def _base_cte(
             uncovered_window_rows is None or uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
         ):
             w_sample = 1
-    baseline_sample = build_pk_time_sample_clause(
-        b_stride=baseline_sample_stride if not window_only else 1,
-        w_stride=w_sample,
-        window_only=window_only,
-        baseline_start=baseline_start,
-        window_start=window_start,
-        window_end=window_end,
-        rollup_span=rollup_span if (use_b_rollup and len(b_spans) <= 1) else None,
-        rollup_spans=b_spans if (use_b_rollup and len(b_spans) > 1) else None,
-        window_rollup_span=window_rollup_span if (use_w_rollup and len(w_spans) <= 1) else None,
-        window_rollup_spans=w_spans if (use_w_rollup and len(w_spans) > 1) else None,
-        baseline_sample_plan=eff_b_plan,
-    )
+    if eff_w_plan is not None:
+        baseline_sample = _pk_time_sample_clause_with_window_plan(
+            b_stride=baseline_sample_stride if not window_only else 1,
+            window_only=window_only,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_end,
+            rollup_span=rollup_span if (use_b_rollup and len(b_spans) <= 1) else None,
+            rollup_spans=b_spans if (use_b_rollup and len(b_spans) > 1) else None,
+            baseline_sample_plan=eff_b_plan,
+            window_sample_plan=eff_w_plan,
+        )
+    else:
+        baseline_sample = build_pk_time_sample_clause(
+            b_stride=baseline_sample_stride if not window_only else 1,
+            w_stride=w_sample,
+            window_only=window_only,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_end,
+            rollup_span=rollup_span if (use_b_rollup and len(b_spans) <= 1) else None,
+            rollup_spans=b_spans if (use_b_rollup and len(b_spans) > 1) else None,
+            window_rollup_span=window_rollup_span if (use_w_rollup and len(w_spans) <= 1) else None,
+            window_rollup_spans=w_spans if (use_w_rollup and len(w_spans) > 1) else None,
+            baseline_sample_plan=eff_b_plan,
+        )
     b_weight = eff_b_plan[1] if eff_b_plan is not None else float(b_sample)
     b_weight_active = b_weight > 1.0
     b_weight_sql = f"toFloat64({_format_sample_weight_num(b_weight)})"
@@ -2105,6 +2176,7 @@ def _build_ip_outlier(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    window_sample_plan: BaselineSamplePlan | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -2143,7 +2215,8 @@ def _build_ip_outlier(
         prewhere_clause = ip_hash_pre or ip_not_empty
     b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = _window_sample_stride(window_hours)
-    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_scale = "" if window_sample_plan is not None else (f" * {w_stride}" if w_stride > 1 else "")
+    w_plan_windows = list(window_sample_plan[0]) if window_sample_plan is not None else []
     if ip_cands is None:
         has_rs = "request_size_anomaly" in active
         has_ca = "connection_abuse" in active
@@ -2193,16 +2266,24 @@ def _build_ip_outlier(
             # Pure client_ip window filter avoids allocating quantileTDigestIf states for baseline-only IPs
             # without reading req_header_bytes/conn_requests twice; stride > 1 already prunes via cityHash64.
             pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
-            win_sample = build_pk_time_sample_clause(
-                w_stride=w_stride,
-                window_only=True,
-                window_start=window_start,
-                window_end=window_end,
+            win_sample = (
+                f" AND {_pk_range_or_expr(w_plan_windows)}"
+                if w_plan_windows
+                else build_pk_time_sample_clause(
+                    w_stride=1 if window_sample_plan is not None else w_stride,
+                    window_only=True,
+                    window_start=window_start,
+                    window_end=window_end,
+                )
             )
             min_w_rows = 3 if has_rs else 5
             win_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
             win_where = f" WHERE {' AND '.join(win_where_parts)}" if win_where_parts else ""
-            win_having = "" if w_stride >= min_w_rows else f" HAVING count(){w_scale} >= {min_w_rows}"
+            win_having = (
+                ""
+                if (window_sample_plan is None and w_stride >= min_w_rows)
+                else f" HAVING count(){w_scale} >= {min_w_rows}"
+            )
             win_ips = (
                 f"SELECT client_ip FROM {table} "
                 f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
@@ -2218,12 +2299,13 @@ def _build_ip_outlier(
             prewhere_clause=ip_hash_pre or ip_not_empty,
             filter_clause=filter_clause,
             baseline_sample_stride=b_stride,
-            window_sample_stride=w_stride,
+            window_sample_stride=1 if window_sample_plan is not None else w_stride,
             baseline_start=baseline_start,
             window_start=window_start,
             window_end=window_end,
             table=table,
             baseline_sample_plan=baseline_sample_plan,
+            window_sample_plan=window_sample_plan,
             split_batch_fence=True,
         )
         return (
@@ -2238,12 +2320,13 @@ def _build_ip_outlier(
         prewhere_clause=prewhere_clause,
         filter_clause=filter_clause,
         baseline_sample_stride=b_stride,
-        window_sample_stride=w_stride,
+        window_sample_stride=1 if window_sample_plan is not None else w_stride,
         baseline_start=baseline_start,
         window_start=window_start,
         window_end=window_end,
         table=table,
         baseline_sample_plan=baseline_sample_plan,
+        window_sample_plan=window_sample_plan,
     )
     sql = (
         f"{cte} SELECT ip, "

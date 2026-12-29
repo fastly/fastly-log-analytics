@@ -1412,4 +1412,128 @@ describe("cmcdFromRollup status pivot", () => {
     expect(telemetry[0].decodeMs).toBeGreaterThanOrEqual(0);
     expect(telemetry[0].mergeMs).toBeGreaterThanOrEqual(0);
   });
+
+  it("reports wall-clock union for concurrent fetchWaitMs and cacheLookupMs instead of summing overlaps", async () => {
+    const perGroup = 4;
+    const total = perGroup * 2;
+    const files: ManifestFile[] = [];
+    const buffers: Record<string, ArrayBuffer> = {};
+    const cachedKeys = new Set<string>();
+    for (let i = 0; i < total; i++) {
+      const start = T0 + i * MIN_5;
+      const key = `processed/request/cmcd_summary/r19-par-${i}.parquet`;
+      files.push(makeFile(key, start, start + MIN_5, { etag: `"r19-par-${i}"` }));
+      buffers[key] = makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        simpleBucketRow(start, 1),
+      ]);
+      if (i >= perGroup) cachedKeys.add(key);
+    }
+
+    let arrivedFetch = 0;
+    let releaseFetch!: () => void;
+    const fetchBarrier = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    let arrivedCache = 0;
+    let releaseCache!: () => void;
+    const cacheBarrier = new Promise<void>((resolve) => {
+      releaseCache = resolve;
+    });
+    const fetchDurations: number[] = [];
+    const cacheDurations: number[] = [];
+    const telemetry: RollupTelemetry[] = [];
+
+    const source: CmcdRollupSource = {
+      cacheScope: "r19-cmcd-parallel-telemetry",
+      onRollupTelemetry: (sample) => telemetry.push(sample),
+      fetchJson: async () => ({ files, next_cursor: null, complete: true }),
+      async fetchFile(key: string) {
+        const isCached = cachedKeys.has(key);
+        const t0 = performance.now();
+        if (isCached) {
+          arrivedCache += 1;
+          if (arrivedCache === perGroup) setTimeout(releaseCache, 40);
+          await cacheBarrier;
+          cacheDurations.push(performance.now() - t0);
+        } else {
+          arrivedFetch += 1;
+          if (arrivedFetch === perGroup) setTimeout(releaseFetch, 60);
+          await fetchBarrier;
+          fetchDurations.push(performance.now() - t0);
+        }
+        return { bytes: buffers[key].slice(0), cached: isCached };
+      },
+    };
+
+    const wallStart = performance.now();
+    const res = await cmcdFromRollup(rangeParams(T0, T0 + total * MIN_5), source);
+    const wallMs = performance.now() - wallStart;
+
+    expect(res?.summary.total_requests).toBe(total);
+    expect(telemetry).toHaveLength(1);
+    expect(fetchDurations).toHaveLength(perGroup);
+    expect(cacheDurations).toHaveLength(perGroup);
+    const summedFetch = fetchDurations.reduce((sum, d) => sum + d, 0);
+    const summedCache = cacheDurations.reduce((sum, d) => sum + d, 0);
+    expect(telemetry[0].fetchWaitMs).toBeGreaterThanOrEqual(50);
+    expect(telemetry[0].fetchWaitMs).toBeLessThanOrEqual(wallMs + 10);
+    expect(telemetry[0].fetchWaitMs).toBeLessThan(summedFetch * 0.6);
+    expect(telemetry[0].cacheLookupMs).toBeGreaterThanOrEqual(30);
+    expect(telemetry[0].cacheLookupMs).toBeLessThanOrEqual(wallMs + 10);
+    expect(telemetry[0].cacheLookupMs).toBeLessThan(summedCache * 0.6);
+  });
+
+  it("warns once with redacted bundle kind distinguishing missing and truncated status_pivot", async () => {
+    const missingKeyA = "processed/request/cmcd_summary/r19-missing-a.parquet";
+    const missingKeyB = "processed/request/cmcd_summary/r19-missing-b.parquet";
+    const truncKey = "processed/request/cmcd_summary/r19-trunc.parquet";
+    const buffers: Record<string, ArrayBuffer> = {
+      [missingKeyA]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        simpleBucketRow(T0, 1),
+      ]),
+      [missingKeyB]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        simpleBucketRow(T0 + MIN_5, 1),
+      ]),
+      [truncKey]: makeSummaryBuffer([
+        { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+        { kind: "dim_totals", key: "status_pivot", reqs: 17 },
+        { kind: "totals", key: "status_pivot", reqs: 17, truncated: true },
+      ]),
+    };
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(
+        await cmcdFromRollup(
+          rangeParams(T0, T0 + 2 * MIN_5, { filters: status200Filter }),
+          staticSource([makeFile(missingKeyA), makeFile(missingKeyB, T0 + MIN_5, T0 + 2 * MIN_5)], buffers),
+        ),
+      ).toBeNull();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const missingMsg = String(warn.mock.calls[0]?.[0] ?? "");
+      expect(missingMsg).toContain("reason=missing");
+      expect(missingMsg).toContain("kind=summary");
+      expect(missingMsg).not.toContain(missingKeyA);
+      expect(missingMsg).not.toContain(missingKeyB);
+      expect(missingMsg).not.toContain("200");
+
+      warn.mockClear();
+      expect(
+        await cmcdFromRollup(
+          rangeParams(T0, T0 + MIN_5, { filters: status200Filter }),
+          staticSource([makeFile(truncKey)], buffers),
+        ),
+      ).toBeNull();
+      expect(warn).toHaveBeenCalledTimes(1);
+      const truncMsg = String(warn.mock.calls[0]?.[0] ?? "");
+      expect(truncMsg).toContain("reason=truncated");
+      expect(truncMsg).toContain("kind=summary");
+      expect(truncMsg).not.toContain(truncKey);
+      expect(truncMsg).not.toContain("200");
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

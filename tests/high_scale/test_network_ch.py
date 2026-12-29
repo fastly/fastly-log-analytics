@@ -81,7 +81,9 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
 
     pop_client = _RecordingCHClient(
         lambda sql, _p: (
-            [
+            []
+            if ("UNION ALL" in sql or "/* hs_network:active_slices */" in sql or "/* hs_network:window_rows */" in sql)
+            else [
                 {
                     "pop": "SJC",
                     "requests": 1000,
@@ -92,17 +94,16 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
                     "bandwidth_bytes": 100_000,
                 }
             ]
-            if "UNION ALL" not in sql
-            else []
         )
     )
     pop_svc = HighScaleService(service_id="svc-pop-30d", client=pop_client, cursor_secret=b"s", request_watermark=None)
     pop_res = get_pop_health(pop_svc, start_30d, end)
-    pop_calls = [c for c in pop_client.calls if "/* network:v2_coverage */" not in c[0]]
+    pop_calls = [c for c in pop_client.calls if "FROM request_facts" in c[0]]
     assert len(pop_calls) == 2
     assert _RANGE_RE.search(pop_calls[0][0])
     assert "% 100" not in pop_calls[0][0]
-    assert not _RANGE_RE.search(pop_calls[1][0])
+    assert _RANGE_RE.search(pop_calls[1][0])
+    assert "line_ordinal %" not in pop_calls[1][0]
     assert pop_res.data[0].pop == "SJC"
 
     q_client = _RecordingCHClient(
@@ -153,7 +154,7 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
                 if "AS rtt_quants" in sql
                 and "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql
                 and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND)" not in sql
-                and "line_ordinal % 10 = 0" not in sql
+                and "line_ordinal" not in sql
                 else []
             )
         )
@@ -171,23 +172,18 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
         if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s
         and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND) IN (" in s
     ]
-    hm_fallback = [
+    hm_wider_fallback = [
         s
         for s, _, _ in nh_client.calls
         if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s
         and "toStartOfInterval(" not in s
-        and not _RANGE_RE.search(s)
+        and _RANGE_RE.search(s)
         and "line_ordinal" not in s
-    ]
-    hm_ord_fallback = [
-        s
-        for s, _, _ in nh_client.calls
-        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s and "line_ordinal % 10 = 0" in s
     ]
     assert len(hm_sampled) == 1 and hm_sampled[0].count("toDateTime(") == 720
     assert "AND line_ordinal % 5 = 0" in hm_sampled[0]
-    assert len(hm_ord_fallback) == 1
-    assert len(hm_fallback) == 1
+    assert len(hm_wider_fallback) == 1
+    assert not any("line_ordinal % 10" in s for s, _, _ in nh_client.calls)
     assert nh_resp.available is True
 
     tr_client = _RecordingCHClient(
@@ -261,13 +257,13 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
         "total_reqs": 3,
     }
 
-    # 1a: Only map is empty at stride=1000; map hits at line_ordinal % 10 = 0, heatmap stays at 1000x.
+    # 1a: Only map is empty at stride=1000; map hits via wider monotonic PK slices, heatmap stays at 1000x.
     def _map_only_empty(sql: str, _p: dict) -> list[dict]:
         if "FROM request_aggregates" in sql:
             return [{"asn": 13335, "cnt": 1000}]
         if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
             return [hm_row]
-        if "AS lat" in sql and "line_ordinal % 10 = 0" in sql:
+        if "AS lat" in sql and _RANGE_RE.search(sql):
             return [map_row]
         return []
 
@@ -283,13 +279,13 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
     map_calls = [s for s, _, _ in c1.calls if "AS lat" in s]
     assert len(hm_calls) == 1
     assert len(map_calls) == 2
-    assert "line_ordinal % 10 = 0" in map_calls[1]
+    assert _RANGE_RE.search(map_calls[1]) and "line_ordinal %" not in map_calls[1]
     assert r1.heatmap[0].total_reqs == 5000
-    assert r1.map_buckets[0].cities[0].reqs == 70
+    assert r1.map_buckets[0].cities[0].reqs == 700
     assert r1.approx is True
     assert "1/1000" in (r1.approx_note or "")
 
-    # 1b: Only heatmap is empty at stride=1000 and misses % 10; falls back unsampled (1x), map stays at 1000x.
+    # 1b: Only heatmap is empty at stride=1000 and misses wider PK slices; no line_ordinal % or unbounded 30d scan.
     hs_network._invalidate_network_caches("all")
 
     def _hm_only_empty(sql: str, _p: dict) -> list[dict]:
@@ -297,12 +293,6 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
             return [{"asn": 13335, "cnt": 1000}]
         if "AS lat" in sql:
             return [map_row]
-        if (
-            "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql
-            and "toStartOfInterval(" not in sql
-            and "line_ordinal" not in sql
-        ):
-            return [hm_row]
         return []
 
     c2 = _RecordingCHClient(_hm_only_empty)
@@ -316,14 +306,13 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
     hm_calls2 = [s for s, _, _ in c2.calls if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s]
     map_calls2 = [s for s, _, _ in c2.calls if "AS lat" in s]
     assert len(map_calls2) == 1
-    assert len(hm_calls2) == 3
-    assert "line_ordinal % 10 = 0" in hm_calls2[1]
-    assert "toStartOfInterval(" not in hm_calls2[2] and "line_ordinal" not in hm_calls2[2]
-    assert r2.heatmap[0].total_reqs == 5
+    assert len(hm_calls2) == 2
+    assert _RANGE_RE.search(hm_calls2[1]) and "line_ordinal %" not in hm_calls2[1]
+    assert r2.heatmap == []
     assert r2.map_buckets[0].cities[0].reqs == 7000
     assert "1/1000" in (r2.approx_note or "")
 
-    # 1c: separate_metro=True where only metro is empty at stride=1000; metro hits at line_ordinal % 10 = 0.
+    # 1c: separate_metro=True where only metro is empty at stride=1000; metro hits via wider monotonic PK slices.
     hs_network._invalidate_network_caches("all")
 
     def _metro_only_empty(sql: str, _p: dict) -> list[dict]:
@@ -333,7 +322,7 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
             return [hm_row]
         if "AS lat" in sql:
             return [map_row]
-        if "AS total_reqs" in sql and "line_ordinal % 10 = 0" in sql:
+        if "AS total_reqs" in sql and _RANGE_RE.search(sql):
             return [metro_row]
         return []
 
@@ -351,13 +340,15 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
     assert len(hm_calls3) == 1
     assert len(map_calls3) == 1
     assert len(metro_calls3) == 2
-    assert "line_ordinal % 10 = 0" in metro_calls3[1]
-    assert r3.metro_leaderboard[0].total_reqs == 30
+    assert _RANGE_RE.search(metro_calls3[1]) and "line_ordinal %" not in metro_calls3[1]
+    assert r3.metro_leaderboard[0].total_reqs == 300
 
-    # 1d: Both empty at stride=1000 and % 10, hit unsampled -> sample note cleared.
+    # 1d: Both empty at stride=1000 and wider slices, small window confirmed -> falls back unsampled (1x).
     hs_network._invalidate_network_caches("all")
 
     def _both_tiny(sql: str, _p: dict) -> list[dict]:
+        if "/* hs_network:window_rows */" in sql:
+            return [{"total_rows": 500}]
         if "FROM request_aggregates" in sql:
             return [{"asn": 13335, "cnt": 1000}]
         if "toStartOfInterval(" in sql or "line_ordinal" in sql or _RANGE_RE.search(sql):

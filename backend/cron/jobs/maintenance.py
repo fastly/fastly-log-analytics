@@ -102,6 +102,7 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
     _seal_session_settled_rollup(client, service_id)
     _seal_network_hourly_rollup(client, service_id)
     _seal_performance_hourly_rollup(client, service_id)
+    _seal_origin_hourly_rollup(client, service_id)
     _seal_cmcd_session_hourly_rollup(client, service_id)
 
 
@@ -208,6 +209,30 @@ def _seal_performance_hourly_rollup(client: object, service_id: str) -> None:
             )
     except Exception as exc:
         logger.warning("[hourly_rollup_seal] %s: performance hourly rollup seal failed: %s", service_id, exc)
+
+
+def _seal_origin_hourly_rollup(client: object, service_id: str) -> None:
+    try:
+        from backend.high_scale.origin_hourly_rollup import backfill_origin_hours
+
+        origin_report = backfill_origin_hours(
+            client,  # type: ignore[arg-type]
+            service_id,
+            days=1,
+            max_hours=4,
+            apply=True,
+        )
+        if origin_report.rebuilt or origin_report.aborted:
+            logger.info(
+                "[hourly_rollup_seal] %s: origin sealed=%d rebuilt=%d open=%d aborted=%d",
+                service_id,
+                len(origin_report.sealed),
+                len(origin_report.rebuilt),
+                len(origin_report.open_or_unpublished),
+                len(origin_report.aborted),
+            )
+    except Exception as exc:
+        logger.warning("[hourly_rollup_seal] %s: origin hourly rollup seal failed: %s", service_id, exc)
 
 
 def _seal_cmcd_session_hourly_rollup(client: object, service_id: str) -> None:

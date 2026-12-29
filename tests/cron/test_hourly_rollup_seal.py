@@ -200,3 +200,63 @@ def test_hourly_rollup_seal_logs_performance_failure_without_breaking_other_seal
         _run_hourly_rollup_seal("svc-1")
 
     assert any("performance hourly rollup seal failed" in rec.getMessage() for rec in caplog.records)
+
+
+def test_hourly_rollup_seal_seals_origin_hourly_rollup(monkeypatch: pytest.MonkeyPatch) -> None:
+    origin_calls: list[dict[str, object]] = []
+    monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
+    monkeypatch.setattr(
+        "backend.high_scale.hourly_rollup.backfill_service",
+        lambda _c, _sid, **_kw: SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=()),
+    )
+    monkeypatch.setattr("backend.high_scale.postgres_control.PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_migration.PostgresMigrationStore",
+        lambda _c: MagicMock(next_repair_generation=lambda: 1),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.seal_recent_hours",
+        lambda _c, _sid, **_kw: SimpleNamespace(scanned=0, rewritten=0, skipped_clean=0, plans=()),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.origin_hourly_rollup.backfill_origin_hours",
+        lambda _c, sid, **kw: (
+            origin_calls.append({"service_id": sid, **kw})
+            or SimpleNamespace(sealed=(), rebuilt=(1,), open_or_unpublished=(), aborted=())
+        ),
+    )
+
+    _run_hourly_rollup_seal("svc-1")
+
+    assert len(origin_calls) == 1
+    assert origin_calls[0] == {"service_id": "svc-1", "days": 1, "max_hours": 4, "apply": True}
+
+
+def test_hourly_rollup_seal_logs_origin_failure_without_breaking_other_seals(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: object())
+    monkeypatch.setattr(
+        "backend.high_scale.hourly_rollup.backfill_service",
+        lambda _c, _sid, **_kw: SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=()),
+    )
+    monkeypatch.setattr("backend.high_scale.postgres_control.PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_migration.PostgresMigrationStore",
+        lambda _c: MagicMock(next_repair_generation=lambda: 1),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.seal_recent_hours",
+        lambda _c, _sid, **_kw: SimpleNamespace(scanned=0, rewritten=0, skipped_clean=0, plans=()),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.origin_hourly_rollup.backfill_origin_hours",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("origin hourly boom")),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="backend.scheduler"):
+        _run_hourly_rollup_seal("svc-1")
+
+    assert any("origin hourly rollup seal failed" in rec.getMessage() for rec in caplog.records)

@@ -193,6 +193,7 @@ def test_clickhouse_schema_separates_domains_and_fences_visibility() -> None:
     )
 
 
+@pytest.mark.no_postgres
 def test_origin_projection_schema_is_bounded_and_mergeable() -> None:
     sql = (Path(__file__).parents[2] / "backend/high_scale/sql/origin_schema.sql").read_text()
     for required in (
@@ -246,6 +247,13 @@ def test_origin_projection_schema_is_bounded_and_mergeable() -> None:
         assert f"\n    {sk_v_col},\n" in body
         assert f"\n    {tail}\n" in body
     assert "ALTER TABLE" not in sql
+    assert sql.count("CREATE TABLE IF NOT EXISTS") == 5
+    for table in (
+        "origin_hourly_dimensions_v1",
+        "origin_hourly_dimensions_v1_marker",
+        "origin_hourly_dimensions_v1_dirty",
+    ):
+        assert _create_body(sql, table)
 
 
 @pytest.mark.no_postgres

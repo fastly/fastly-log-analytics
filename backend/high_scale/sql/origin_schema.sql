@@ -85,3 +85,54 @@ ORDER BY (service_id, bucket_start, dimension, value, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1,
          merge_selector_base = 8;
+
+-- Batch-free hourly rollup populated by rebuilding settled v2/v3 hours from visible
+-- origin_minute_dimensions rows. generation isolates concurrent/repeated rebuilds
+-- atomically via origin_hourly_dimensions_v1_marker, while
+-- origin_hourly_dimensions_v1_dirty routes modified hours back to minute rows until rebuilt.
+CREATE TABLE IF NOT EXISTS origin_hourly_dimensions_v1
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
+    dimension LowCardinality(String),
+    value String CODEC(ZSTD(1)),
+    generation UInt64 CODEC(ZSTD(1)),
+    capture_v1 UInt32 DEFAULT 0,
+    requests Float64,
+    origin_5xx Float64,
+    origin_bytes Float64,
+    latency_count Float64,
+    latency_sk_v Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1))
+)
+ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_hourly_dimensions_v1', '{replica}')
+PARTITION BY toYYYYMM(bucket_start)
+ORDER BY (service_id, dimension, bucket_start, generation, value)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS origin_hourly_dimensions_v1_marker
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    generation UInt64,
+    source_digest String,
+    source_rows UInt64,
+    source_requests UInt64,
+    built_at UInt64,
+    source_w_requests Float64 DEFAULT 0
+)
+ENGINE = ReplicatedReplacingMergeTree(generation)
+('/clickhouse/tables/{shard}/origin_hourly_dimensions_v1_marker', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 90 DAY;
+
+CREATE TABLE IF NOT EXISTS origin_hourly_dimensions_v1_dirty
+(
+    service_id LowCardinality(String),
+    bucket_start DateTime('UTC'),
+    dirty_at UInt64
+)
+ENGINE = ReplicatedReplacingMergeTree(dirty_at)
+('/clickhouse/tables/{shard}/origin_hourly_dimensions_v1_dirty', '{replica}')
+ORDER BY (service_id, bucket_start)
+TTL bucket_start + INTERVAL 35 DAY;

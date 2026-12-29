@@ -931,13 +931,15 @@ def test_network_v2_partial_coverage_falls_back_to_raw(monkeypatch: pytest.Monke
     assert sum(r["reqs"] for r in nq.by_country) == sum(1 for e in events if e.get("tcp_rtt"))
     assert client.matching("/* network:v2_coverage */")
     assert client.matching("FROM request_facts"), f"{gap_mode} must read request_facts for uncovered data"
-    # transport and quality still fall back completely; pop_health and network_health stitch pure-v2 uncovered minutes.
+    # Pure-v2 gap modes stitch rollups + raw in pop_health, network_health, and quality;
+    # mixed modes over 50% uncovered fall back completely.
     assert not client.matching("/* hs_network:transport_v2 */")
-    assert not client.matching("/* hs_network:quality_v2 */")
     if gap_mode in ("missing_minute", "partial_batch"):
+        assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:quality_v2 */"))
         assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:pop_v2 */"))
         assert any("UNION ALL" in sql for sql in client.matching("/* hs_network:heatmap_v2 */"))
     else:
+        assert not client.matching("/* hs_network:quality_v2 */")
         assert not client.matching("/* hs_network:pop_v2 */")
         assert not client.matching("/* hs_network:heatmap_v2 */")
 
@@ -993,14 +995,18 @@ def test_network_v2_legacy_and_mixed_windows_stay_on_v1_rollups(monkeypatch: pyt
     assert any("FROM network_minute_dimensions" in s for s, _ in pop_calls)
     assert not any("quantileTDigest" in s for s, _ in pop_calls)
     assert any("FROM network_minute_dimensions" in s for s, _ in nq_calls)
-    assert not any("/* hs_network:pop_v2 */" in s for s, _ in pop_calls)
-    assert not any("/* hs_network:quality_v2 */" in s for s, _ in nq_calls)
+    if mode == "all_v1":
+        assert not any("/* hs_network:pop_v2 */" in s for s, _ in pop_calls)
+        assert not any("/* hs_network:quality_v2 */" in s for s, _ in nq_calls)
+        for sql, _ in nq_calls:
+            if "FROM request_facts" in sql:
+                assert "cache_state" in sql or "'region' AS dimension" in sql, (
+                    f"Unexpected raw bar scan in legacy network_quality: {sql}"
+                )
+    else:
+        assert any("/* hs_network:pop_v2 */" in s and "UNION ALL" in s for s, _ in pop_calls)
+        assert any("/* hs_network:quality_v2 */" in s and "UNION ALL" in s for s, _ in nq_calls)
     assert not any("/* hs_network:heatmap_v2 */" in s for s, _ in nh_calls)
-    for sql, _ in nq_calls:
-        if "FROM request_facts" in sql:
-            assert "cache_state" in sql or "'region' AS dimension" in sql, (
-                f"Unexpected raw bar scan in legacy network_quality: {sql}"
-            )
 
 
 @pytest.mark.no_postgres
