@@ -1183,6 +1183,8 @@ describe("cmcdFromRollup single-pass Parquet decode and fetch identity", () => {
     expect(utf8).toBe(true);
     expect(wanted).toContain("kind");
     expect(wanted).toContain("sid_hll");
+    expect(wanted).not.toContain("min_ts");
+    expect(wanted).not.toContain("max_ts");
     expect([...(options?.binaryColumns ?? [])].sort()).toEqual([
       "bl_hist", "mtp_hist", "rebuffer_sid_hll", "sid_hll", "v_bl_hist", "v_mtp_hist",
     ]);

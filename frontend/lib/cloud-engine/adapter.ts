@@ -683,14 +683,16 @@ function isLocalScan(path: string, method: string): boolean {
     /^\/api\/services\/[^/]+\/rum\/(?:analytics|live-events)$/.test(path);
 }
 
-async function loadServiceRollupFlags(
-  serviceId: string | undefined,
-  signal: AbortSignal,
-): Promise<{
+type ServiceRollupFlags = {
   active_log_field_ids?: string[];
   edge_only?: boolean;
   cmcd_available?: boolean;
-}> {
+};
+
+async function loadServiceRollupFlags(
+  serviceId: string | undefined,
+  signal: AbortSignal,
+): Promise<ServiceRollupFlags> {
   try {
     const response = await fetchCloudMetadata("/api/services", signal);
     if (!response.ok) return {};
@@ -825,14 +827,11 @@ type SectionRollup = {
     params: Record<string, unknown>;
     body: Record<string, unknown>;
   }) => void;
-  enrichRollupParams?: (
-    params: Record<string, unknown>,
-    serviceFlags: {
-      active_log_field_ids?: string[];
-      edge_only?: boolean;
-      cmcd_available?: boolean;
-    },
-  ) => Record<string, unknown>;
+  /** Applies serviceFlags to the rollup answer so the rollup read can overlap flag loading. */
+  enrichRollupAnswer?: (
+    answer: unknown,
+    serviceFlags: ServiceRollupFlags,
+  ) => unknown;
   scanColumns?: (
     path: string,
     params: Record<string, unknown>,
@@ -1231,12 +1230,21 @@ const SECTION_ROLLUPS: Record<string, SectionRollup> = {
     eligible: (_path, params) => cmcdRollupEligible(params as CmcdQueryParams),
     loadsServiceFlags: true,
     prefetchRollupManifest: false,
-    enrichRollupParams: (params, serviceFlags) => ({
-      ...params,
-      ...(typeof serviceFlags.cmcd_available === "boolean"
-        ? { available: serviceFlags.cmcd_available }
-        : {}),
-    }),
+    enrichRollupAnswer: (answer, serviceFlags) => {
+      if (
+        typeof serviceFlags.cmcd_available !== "boolean" ||
+        !answer ||
+        typeof answer !== "object" ||
+        Array.isArray(answer) ||
+        !Object.hasOwn(answer, "available")
+      ) {
+        return answer;
+      }
+      return {
+        ...(answer as Record<string, unknown>),
+        available: serviceFlags.cmcd_available,
+      };
+    },
     scanColumns: (_path, params) =>
       cmcdScanColumns(params.filters, params.sections, params.custom_filters),
     requireAnyColumns: CMCD_REQUIRED_ANY_COLUMNS,
@@ -1291,6 +1299,12 @@ async function cloudSectionRollup(
     : params;
   if (!resourcesOnly && !route.eligible(path, eligibilityParams)) return null;
   if (!resourcesOnly) prewarmRollupWorker();
+  const serviceId = pathServiceId ?? bodyOrHeaderServiceId(request, params, decodeUriStrict);
+  const serviceFlagsPromise: Promise<ServiceRollupFlags> = route.loadsServiceFlags
+    ? loadServiceRollupFlags(serviceId, request.signal)
+    : Promise.resolve({});
+  // Swallow rejections on early returns/aborts before serviceFlagsPromise is awaited below.
+  serviceFlagsPromise.catch(() => {});
   let end = tokenWindow?.end ?? String(params.end_time ?? params.end ?? "");
   if (!end) {
     const response = await withLoading("range", () => fetchCloudMetadata("/api/log-extents", request.signal));
@@ -1300,10 +1314,8 @@ async function cloudSectionRollup(
     assertAdapterEpoch(request, entryMetaEpoch);
   }
   const { start } = tokenWindow ?? queryRange({ ...params, end }, 24);
-  const serviceId = pathServiceId ?? bodyOrHeaderServiceId(request, params, decodeUriStrict);
-  const serviceFlags = route.loadsServiceFlags
-    ? await loadServiceRollupFlags(serviceId, request.signal)
-    : {};
+  const deferServiceFlags = Boolean(route.loadsServiceFlags && route.enrichRollupAnswer);
+  const initialServiceFlags = deferServiceFlags ? {} : await serviceFlagsPromise;
   assertAdapterEpoch(request, entryMetaEpoch);
   const finish = route.decorate?.(
     start,
@@ -1394,26 +1406,29 @@ async function cloudSectionRollup(
         throw enrichError;
       }
     }
-    const baseRollupParams: Record<string, unknown> = {
+    const rollupParams: Record<string, unknown> = {
       ...params,
       start_time: start,
       end_time: end,
       ...serviceId ? { service_id: serviceId } : {},
-      ...(serviceFlags.active_log_field_ids ? { active_log_field_ids: serviceFlags.active_log_field_ids } : {}),
-      ...(typeof serviceFlags.edge_only === "boolean" ? { edge_only: serviceFlags.edge_only } : {}),
+      ...(initialServiceFlags.active_log_field_ids ? { active_log_field_ids: initialServiceFlags.active_log_field_ids } : {}),
+      ...(typeof initialServiceFlags.edge_only === "boolean" ? { edge_only: initialServiceFlags.edge_only } : {}),
     };
-    const rollupParams = route.enrichRollupParams
-      ? route.enrichRollupParams(baseRollupParams, serviceFlags)
-      : baseRollupParams;
-    const answer = await rollupAnswer(
+    const answerPromise = rollupAnswer(
       path,
       rollupParams,
       serviceId,
       request.signal,
       rawManifest ? { rawManifest } : rollupManifest ? { rollupManifest } : undefined,
     );
+    const [serviceFlags, rawAnswer] = deferServiceFlags
+      ? await Promise.all([serviceFlagsPromise, answerPromise])
+      : [initialServiceFlags, await answerPromise];
     assertAdapterEpoch(request, entryMetaEpoch);
-    if (!answer) return null;
+    if (!rawAnswer) return null;
+    const answer = route.enrichRollupAnswer
+      ? route.enrichRollupAnswer(rawAnswer, serviceFlags)
+      : rawAnswer;
     let enriched = answer;
     if (
       !deferResources &&

@@ -189,7 +189,7 @@ const TEXT_AND_NUM_COLS = [
   "v_br_sum", "v_br_n", "v_tb_sum", "v_tb_n", "v_bl_sum", "v_bl_n",
   "util_sum", "util_n", "util_all_sum", "util_all_n",
   "startup_requests", "su_bl_sum", "su_bl_n", "su_ttfb_sum", "su_ttfb_n",
-  "min_ts", "max_ts", "first_ts", "last_ts",
+  "first_ts", "last_ts",
 ] as const;
 
 const BINARY_COLS = [
@@ -238,8 +238,6 @@ type BucketAgg = {
   blHist: Histogram;
   vMtpHist: Histogram;
   mtpHist: Histogram;
-  minTs: number;
-  maxTs: number;
 };
 
 type ContentAgg = {
@@ -326,8 +324,6 @@ function newBucketAgg(): BucketAgg {
     blHist: new Histogram(),
     vMtpHist: new Histogram(),
     mtpHist: new Histogram(),
-    minTs: Infinity,
-    maxTs: -Infinity,
   };
 }
 
@@ -576,8 +572,6 @@ function mergeBucketAgg(dst: BucketAgg, src: BucketAgg): void {
   dst.blHist.merge(src.blHist);
   dst.vMtpHist.merge(src.vMtpHist);
   dst.mtpHist.merge(src.mtpHist);
-  dst.minTs = Math.min(dst.minTs, src.minTs);
-  dst.maxTs = Math.max(dst.maxTs, src.maxTs);
 }
 
 function mergePivotMaps(dst: PivotMaps, src: PivotMaps): void {
@@ -845,8 +839,6 @@ async function accumulateCmcdRawResidual(
         target.buckets.set(bucketMs, b);
       }
       b.reqs += w;
-      b.minTs = Math.min(b.minTs, tsMs);
-      b.maxTs = Math.max(b.maxTs, tsMs);
       if (sid !== null) {
         b.sidHll.add(sid);
         if (isRebuf) b.rebufferSidHll.add(sid);
@@ -1479,8 +1471,6 @@ async function cmcdFromFiles(
     const blHistCol = c.get("bl_hist");
     const vMtpHistCol = c.get("v_mtp_hist");
     const mtpHistCol = c.get("mtp_hist");
-    const minTsCol = c.get("min_ts");
-    const maxTsCol = c.get("max_ts");
     const firstTsCol = c.get("first_ts");
     const lastTsCol = c.get("last_ts");
 
@@ -1569,8 +1559,6 @@ async function cmcdFromFiles(
         mergeHist(agg.blHist, blHistCol?.[i]);
         mergeHist(agg.vMtpHist, vMtpHistCol?.[i]);
         mergeHist(agg.mtpHist, mtpHistCol?.[i]);
-        if (minTsCol?.[i] != null) agg.minTs = Math.min(agg.minTs, Number(minTsCol[i]));
-        if (maxTsCol?.[i] != null) agg.maxTs = Math.max(agg.maxTs, Number(maxTsCol[i]));
       } else if (kind === "session" && key) {
         const firstTs = num(firstTsCol, i);
         const lastTs = num(lastTsCol, i);
