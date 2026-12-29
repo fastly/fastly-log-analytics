@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS request_facts_v2
     `_cf_lat` Nullable(Float64) CODEC(ZSTD(1)),
     `_cf_lon` Nullable(Float64) CODEC(ZSTD(1)),
     `_cf_method` LowCardinality(String) DEFAULT '',
-    `_cf_metro` Nullable(UInt16) CODEC(ZSTD(1)),
+    `_cf_metro` Nullable(UInt32) CODEC(ZSTD(1)),
     `_cf_ngwaf_bot` LowCardinality(String) DEFAULT '',
     `_cf_ngwaf_bot_category` LowCardinality(String) DEFAULT '',
     `_cf_ngwaf_wellknown_bot` LowCardinality(String) DEFAULT '',

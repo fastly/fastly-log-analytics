@@ -4619,7 +4619,7 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         )
         assert merged_io[0]["max_bytes"] == 900.0 and merged_io[0]["rs_b_p95"] == 100.0
 
-    # 6. batch_network_asn 2-phase: mdd median in Phase 1, native UInt32/UInt16 v2, exact (asn, metro) zip, split nah.
+    # 6. batch_network_asn 2-phase: mdd median in Phase 1, native UInt32/UInt32 v2, exact (asn, metro) zip, split nah.
     win_nasn = [
         {
             "kind": "nah_asn",
@@ -4674,7 +4674,7 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         assert "event_timestamp < {window_start:DateTime64(3)}" in comb_sql
         if flag == "true":
             assert "toString(" not in comb_sql
-            assert "'Array(UInt32)'" in comb_sql and ":UInt16}" in comb_sql
+            assert "'Array(UInt32)'" in comb_sql and ":UInt32}" in comb_sql and ":UInt16}" not in comb_sql
         else:
             comb_pre, comb_where = comb_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
             assert "tcp_rtt" not in comb_pre and "delivery_rate" not in comb_pre
@@ -5450,7 +5450,7 @@ def test_network_asn_baseline_vectorized_lookup_chdb_parity(monkeypatch: pytest.
         amp_rows = [(a, m, t) for (a, m), t in amp_map.items()]
         mdd_rows = [(m, t) for m, t in mdd_map.items()]
         if active == {"asn_metro_performance"}:
-            at = ("UInt32", "UInt16") if is_v2 else ("String", "String")
+            at = ("UInt32", "UInt32") if is_v2 else ("String", "String")
             pz = _chunked_json_zip_sql([(a, m) for a, m, _ in amp_rows], "l_ap", params, ch_types=at)
             tz = _chunked_json_zip_sql(amp_rows, "l_at", params, ch_types=(*at, "Float64"))
             if is_v2:
@@ -5476,7 +5476,7 @@ def test_network_asn_baseline_vectorized_lookup_chdb_parity(monkeypatch: pytest.
             )
             return sql, params
         if active == {"metro_delivery_degradation"}:
-            mt = "UInt16" if is_v2 else "String"
+            mt = "UInt32" if is_v2 else "String"
             params["l_mm"] = _json.dumps([m for m, _ in mdd_rows])
             tz = _chunked_json_zip_sql(mdd_rows, "l_mt", params, ch_types=(mt, "Float64"))
             if is_v2:
@@ -5496,14 +5496,14 @@ def test_network_asn_baseline_vectorized_lookup_chdb_parity(monkeypatch: pytest.
                 "ON b.metro = t.metro GROUP BY b.metro HAVING mdd_b_total >= 50"
             )
             return sql, params
-        at = ("UInt32", "UInt16") if is_v2 else ("String", "String")
-        mt = "UInt16" if is_v2 else "String"
+        at = ("UInt32", "UInt32") if is_v2 else ("String", "String")
+        mt = "UInt32" if is_v2 else "String"
         params["l_nah"] = _json.dumps(nah_asns)
         params["l_mm"] = _json.dumps([m for m, _ in mdd_rows])
         pz = _chunked_json_zip_sql([(a, m) for a, m, _ in amp_rows], "l_ap", params, ch_types=at)
         atz = _chunked_json_zip_sql(amp_rows, "l_at", params, ch_types=(*at, "Float64"))
         mtz = _chunked_json_zip_sql(mdd_rows, "l_mt", params, ch_types=(mt, "Float64"))
-        za, zm = ("toUInt32(0)", "toUInt16(0)") if is_v2 else ("''", "''")
+        za, zm = ("toUInt32(0)", "toUInt32(0)") if is_v2 else ("''", "''")
         if is_v2:
             nah_p = (
                 "((isNotNull(`_cf_asn`) AND assumeNotNull(`_cf_asn`) IN "
@@ -5515,10 +5515,10 @@ def test_network_asn_baseline_vectorized_lookup_chdb_parity(monkeypatch: pytest.
             )
             mdd_p = (
                 "((isNotNull(`_cf_metro`) AND assumeNotNull(`_cf_metro`) IN "
-                "JSONExtract({l_mm:String}, 'Array(UInt16)')) AS _mdd_match)"
+                "JSONExtract({l_mm:String}, 'Array(UInt32)')) AS _mdd_match)"
             )
             rc = (
-                "ifNull(`_cf_asn`, toUInt32(0)) AS asn_raw, ifNull(`_cf_metro`, toUInt16(0)) AS metro_raw, is_nah, "
+                "ifNull(`_cf_asn`, toUInt32(0)) AS asn_raw, ifNull(`_cf_metro`, toUInt32(0)) AS metro_raw, is_nah, "
                 "if(is_nah, `_cf_ploss`, NULL) AS ploss, "
                 "if(_amp_match, toFloat64(`_cf_tcp_rtt`), NULL) AS tcp_rtt, toUInt8(ifNull(tcp_rtt > 0, 0)) AS is_amp, "
                 "if(_mdd_match, toFloat64(`_cf_delivery_rate`), NULL) AS delivery_rate, toUInt8(ifNull(delivery_rate > 0, 0)) AS is_mdd, "
@@ -5592,7 +5592,7 @@ def test_network_asn_baseline_vectorized_lookup_chdb_parity(monkeypatch: pytest.
             "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
             "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
             "custom_fields Map(String, String), "
-            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt16), `_cf_ploss` Nullable(Float64), "
+            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt32), `_cf_ploss` Nullable(Float64), "
             "`_cf_rtt_var` Nullable(Float64), `_cf_retrans` Nullable(Float64), "
             "`_cf_tcp_rtt` Nullable(UInt32), `_cf_delivery_rate` Nullable(UInt32)"
             ") ENGINE = MergeTree() ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
@@ -5774,7 +5774,7 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
     assert not v2_ov and set(v2_specs) == {"combined"}
     v2_sql, v2_params = v2_specs["combined"]
     assert "arrayZip(" not in v2_sql
-    assert "bitOr(bitShiftLeft(toUInt64(assumeNotNull(`_cf_asn`)), 16), toUInt64(assumeNotNull(`_cf_metro`)))" in v2_sql
+    assert "bitOr(bitShiftLeft(toUInt64(assumeNotNull(`_cf_asn`)), 32), toUInt64(assumeNotNull(`_cf_metro`)))" in v2_sql
     assert "'Array(UInt64)'" in v2_sql
     assert "amp_b_p_" not in v2_sql
     assert "toFloat64(`_cf_tcp_rtt`)" not in v2_sql
@@ -5856,7 +5856,7 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
             "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
             "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
             "custom_fields Map(String, String), "
-            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt16), `_cf_ploss` Nullable(Float64), "
+            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt32), `_cf_ploss` Nullable(Float64), "
             "`_cf_rtt_var` Nullable(UInt32), `_cf_retrans` Nullable(UInt64), "
             "`_cf_tcp_rtt` Nullable(UInt32), `_cf_delivery_rate` Nullable(UInt64)"
             ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
@@ -5891,16 +5891,15 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
                 cf["delivery_rate"] = str(drate)
             cf_sql = "map(" + ", ".join(f"'{k}', '{v}'" for k, v in cf.items()) + ")"
             v1_vals.append(f"('svc1', '{b_ts}', '{b_vis}', 'visible', 'US', {cf_sql})")
-            if metro is None or metro <= 65535:
-                pl_sql = "NULL" if ploss is None or ploss == "bad" else ploss
-                dr_sql = "NULL" if drate is None or isinstance(drate, str) else str(drate)
-                v2_vals.append(
-                    f"('svc1', '{b_ts}', '{b_vis}', 'visible', 'US', {cf_sql}, "
-                    f"{'NULL' if asn is None else asn}, {'NULL' if metro is None else metro}, "
-                    f"{pl_sql}, {'NULL' if rtt_var is None else rtt_var}, "
-                    f"{'NULL' if retrans is None else retrans}, "
-                    f"{'NULL' if tcp_rtt is None else tcp_rtt}, {dr_sql})"
-                )
+            pl_sql = "NULL" if ploss is None or ploss == "bad" else ploss
+            dr_sql = "NULL" if drate is None or isinstance(drate, str) else str(drate)
+            v2_vals.append(
+                f"('svc1', '{b_ts}', '{b_vis}', 'visible', 'US', {cf_sql}, "
+                f"{'NULL' if asn is None else asn}, {'NULL' if metro is None else metro}, "
+                f"{pl_sql}, {'NULL' if rtt_var is None else rtt_var}, "
+                f"{'NULL' if retrans is None else retrans}, "
+                f"{'NULL' if tcp_rtt is None else tcp_rtt}, {dr_sql})"
+            )
 
         # nah 15169 (100 rows: 50 valid ploss/rtt_var/retrans + 50 with invalid ploss string on v1).
         for i in range(50):
@@ -5910,7 +5909,7 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
         # amp (7922, 501) with sub-microsecond threshold (0.5us -> floor+1=1, all tcp_rtt>0 fail <= 0.5, count stays 50).
         for _ in range(50):
             _ins(7922, 501, None, None, None, 1, None)
-        # v1-only metro 826047 (> 65535) with 50 rows straddling 20000 * (1 - 1e-6) = 19999.98.
+        # Metro 826047 (> 65535) with 50 rows straddling 20000 * (1 - 1e-6) = 19999.98.
         for i in range(50):
             _ins(None, 826047, None, None, None, None, 19999 if i < 12 else 20000)
 
@@ -5950,13 +5949,58 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
                 str(db.query(f"{v2_sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=v2_bound))
             )["data"]
             by_key_v2 = {(int(r["d"]), str(r["asn_str"]), str(r["metro"])): r for r in v2_out}
-            assert set(by_key_v2) == {(0, "15169", "0"), (1, "15169", "502"), (1, "7922", "501"), (2, "0", "502")}
+            assert set(by_key_v2) == {
+                (0, "15169", "0"),
+                (1, "15169", "502"),
+                (1, "7922", "501"),
+                (2, "0", "502"),
+                (2, "0", "826047"),
+            }
             assert by_key_v2[(0, "15169", "0")]["b_ploss"] == pytest.approx(0.02)
             assert by_key_v2[(0, "15169", "0")]["b_retrans"] == pytest.approx(1.0)
             assert int(by_key_v2[(1, "15169", "502")]["amp_b_le"]) == 20
             assert int(by_key_v2[(1, "7922", "501")]["amp_b_le"]) == 0
             assert int(by_key_v2[(1, "7922", "501")]["b_total"]) == 50
             assert int(by_key_v2[(2, "0", "502")]["mdd_b_ge"]) == 35
+            assert int(by_key_v2[(2, "0", "826047")]["mdd_b_ge"]) == 38
+
+    assert batches._pack_asn_metro_u64(0xFFFFFFFF, 826047) == (0xFFFFFFFF << 32) | 826047
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    fin_res = batches._build_network_asn_finalists(
+        [("15169", "826047")],
+        ["826047"],
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert fin_res is not None
+    fin_sql, fin_params = fin_res
+    assert "UInt16" not in fin_sql
+    assert "toUInt32(0)" in fin_sql
+    assert "'Array(UInt32)'" in fin_sql
+    assert "826047" in fin_params["amp_f_p_c1_0"]
+    assert "826047" in fin_params["mdd_f_metro_0"]
+    amp_one_specs, _ = batches._build_network_asn_phase2_specs(
+        {"asn_metro_performance"},
+        [{"kind": "amp", "k": "15169", "k2": "826047", "w_total": 30, "amp_w_med": 60.0}],
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    amp_one_sql, amp_one_params = amp_one_specs["asn_metro_performance"]
+    assert "{amp_b_p_m_0:UInt32}" in amp_one_sql and amp_one_params["amp_b_p_m_0"] == 826047
+    mdd_one_specs, _ = batches._build_network_asn_phase2_specs(
+        {"metro_delivery_degradation"},
+        [{"kind": "mdd_metro", "k": "826047", "w_total": 30, "mdd_w_med": 10000.0}],
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    mdd_one_sql, mdd_one_params = mdd_one_specs["metro_delivery_degradation"]
+    assert "{mdd_b_metro_0:UInt32}" in mdd_one_sql and mdd_one_params["mdd_b_metro_0"] == 826047
 
 
 def test_r28_fingerprint_spread_baseline_raw_ip_hash_and_u16_keys_chdb_parity(

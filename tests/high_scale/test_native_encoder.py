@@ -1244,7 +1244,10 @@ def test_clickhouse_adapter_v2_dual_write_fail_closed_and_retry(monkeypatch: pyt
     if not native_available():
         pytest.skip("libhs_fast not built")
 
-    from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
+    from backend.high_scale.request_facts_v2_migration import (
+        REQUEST_FACTS_V2_COLUMN_TYPES,
+        REQUEST_FACTS_V2_COLUMNS,
+    )
 
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
     ts = (datetime.now(UTC) - timedelta(hours=3)).replace(minute=0, second=0, microsecond=0).isoformat()
@@ -1281,7 +1284,7 @@ def test_clickhouse_adapter_v2_dual_write_fail_closed_and_retry(monkeypatch: pyt
         if "table = 'request_facts'" in sql:
             return [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS]
         if "table = 'request_facts_v2'" in sql:
-            return [{"name": col} for col in REQUEST_FACTS_V2_COLUMNS]
+            return [{"name": col, "type": REQUEST_FACTS_V2_COLUMN_TYPES[col]} for col in REQUEST_FACTS_V2_COLUMNS]
         if "high_scale_batch_publications" in sql:
             return [
                 {

@@ -66,6 +66,7 @@ from backend.high_scale.request_facts_v2_migration import (
     _CF_NULLABLE_UINT32,
     _CF_NULLABLE_UINT64,
     _CF_UINT32_DEFAULT_ZERO,
+    REQUEST_FACTS_V2_COLUMN_TYPES,
     REQUEST_FACTS_V2_COLUMNS,
 )
 from backend.high_scale.sampling import canonical_sample_prob
@@ -2837,12 +2838,19 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         try:
             rows = (
                 execute(
-                    "SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 'request_facts_v2'"
+                    "SELECT name, type FROM system.columns "
+                    "WHERE database = currentDatabase() AND table = 'request_facts_v2'"
                 )
                 or []
             )
-            present = {str(r["name"]) for r in rows if isinstance(r, Mapping) and r.get("name")}
-            ready = all(col in present for col in REQUEST_FACTS_V2_COLUMNS)
+            present = {
+                str(r["name"]): str(r["type"])
+                for r in rows
+                if isinstance(r, Mapping) and r.get("name") and r.get("type")
+            }
+            ready = all(
+                present.get(col) == expected_type for col, expected_type in REQUEST_FACTS_V2_COLUMN_TYPES.items()
+            )
         except Exception:
             ready = False
         with self._request_facts_v2_lock:

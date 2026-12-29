@@ -3807,7 +3807,7 @@ def _build_network_asn_candidates(
 
 
 def _pack_asn_metro_u64(asn: int, metro: int) -> int:
-    return (asn << 16) | metro
+    return (asn << 32) | metro
 
 
 def _id_ch_type(count: int) -> str:
@@ -3947,7 +3947,7 @@ def _build_network_asn_phase2_specs(
                 if is_v2:
                     ai = _parse_int(r.get("k"))
                     mi = _parse_int(r.get("k2"))
-                    if ai is not None and mi is not None and 0 <= ai <= 0xFFFFFFFF and 0 <= mi <= 65535:
+                    if ai is not None and mi is not None and 0 <= ai <= 0xFFFFFFFF and 0 <= mi <= 0xFFFFFFFF:
                         pair_k: tuple[Any, Any] = (ai, mi)
                         if pair_k not in amp_thresh_by_pair or thresh_us > amp_thresh_by_pair[pair_k]:
                             amp_thresh_by_pair[pair_k] = thresh_us
@@ -3969,7 +3969,7 @@ def _build_network_asn_phase2_specs(
                     metro_pre_col = "custom_fields['metro']"
                 if len(amp_zip_rows) == 1:
                     a0, m0, t0 = amp_zip_rows[0]
-                    asn_ch_type, metro_ch_type = ("UInt32", "UInt16") if is_v2 else ("String", "String")
+                    asn_ch_type, metro_ch_type = ("UInt32", "UInt32") if is_v2 else ("String", "String")
                     amp_params["amp_b_p_a_0"] = a0
                     amp_params["amp_b_p_m_0"] = m0
                     amp_pred = (
@@ -3986,7 +3986,7 @@ def _build_network_asn_phase2_specs(
                     packed_keys = [_pack_asn_metro_u64(a, m) for a, m, _ in amp_zip_rows]
                     int_vals = [_int_le_threshold_exclusive_int64(t) for _, _, t in amp_zip_rows]
                     packed_col = (
-                        "bitOr(bitShiftLeft(toUInt64(assumeNotNull(`_cf_asn`)), 16), "
+                        "bitOr(bitShiftLeft(toUInt64(assumeNotNull(`_cf_asn`)), 32), "
                         "toUInt64(assumeNotNull(`_cf_metro`)))"
                     )
                     thresh_keys_sql = _chunked_json_array_sql(packed_keys, "amp_b_tk", amp_params, ch_type="UInt64")
@@ -4048,7 +4048,7 @@ def _build_network_asn_phase2_specs(
                     continue
                 if is_v2:
                     mi = _parse_int(r.get("k"))
-                    if mi is not None and 0 <= mi <= 65535:
+                    if mi is not None and 0 <= mi <= 0xFFFFFFFF:
                         if mi not in mdd_thresh_by_metro or thresh < mdd_thresh_by_metro[mi]:
                             mdd_thresh_by_metro[mi] = thresh
                 else:
@@ -4062,7 +4062,7 @@ def _build_network_asn_phase2_specs(
                     m0, t0 = mdd_zip_rows[0]
                     if is_v2:
                         mdd_params["mdd_b_metro_0"] = m0
-                        mdd_pred = "isNotNull(`_cf_metro`) AND assumeNotNull(`_cf_metro`) = {mdd_b_metro_0:UInt16}"
+                        mdd_pred = "isNotNull(`_cf_metro`) AND assumeNotNull(`_cf_metro`) = {mdd_b_metro_0:UInt32}"
                     else:
                         mdd_params["mdd_b_metro_0"] = m0
                         mdd_pred = "(custom_fields['metro'] = {mdd_b_metro_0:String})"
@@ -4076,7 +4076,7 @@ def _build_network_asn_phase2_specs(
                 elif is_v2:
                     int_vals = [_int_ge_threshold_int64(t) for _, t in mdd_zip_rows]
                     mdd_keys_sql = _chunked_json_array_sql(
-                        [m for m, _ in mdd_zip_rows], "mdd_b_tk", mdd_params, ch_type="UInt16"
+                        [m for m, _ in mdd_zip_rows], "mdd_b_tk", mdd_params, ch_type="UInt32"
                     )
                     if all(v is not None for v in int_vals):
                         mdd_vals_sql = _chunked_json_array_sql(
@@ -4312,7 +4312,7 @@ def _build_network_asn_phase2_specs(
         raw_cols.append("ifNull(`_cf_asn`, toUInt32(0)) AS asn_raw" if is_v2 else "custom_fields['asn'] AS asn_raw")
     if (has_amp and amp_single_pair is None) or (has_mdd and not use_v1_mdd_ids):
         raw_cols.append(
-            "ifNull(`_cf_metro`, toUInt16(0)) AS metro_raw" if is_v2 else "custom_fields['metro'] AS metro_raw"
+            "ifNull(`_cf_metro`, toUInt32(0)) AS metro_raw" if is_v2 else "custom_fields['metro'] AS metro_raw"
         )
 
     d_entries: list[tuple[int, str]] = []
@@ -4434,7 +4434,7 @@ def _build_network_asn_phase2_specs(
         d_entries.append((2, "is_mdd"))
 
     zero_asn = "toUInt32(0)" if is_v2 else "''"
-    zero_metro = "toUInt16(0)" if is_v2 else "''"
+    zero_metro = "toUInt32(0)" if is_v2 else "''"
     sets: list[str] = []
     if has_nah:
         if use_v1_nah_ids:
@@ -4469,7 +4469,7 @@ def _build_network_asn_phase2_specs(
     if amp_single_pair is not None:
         a0, m0 = amp_single_pair
         amp_asn_val = f"toUInt32({a0})" if is_v2 else clickhouse_string_literal(str(a0))
-        amp_metro_val = f"toUInt16({m0})" if is_v2 else clickhouse_string_literal(str(m0))
+        amp_metro_val = f"toUInt32({m0})" if is_v2 else clickhouse_string_literal(str(m0))
     else:
         amp_asn_val = "amp_asn"
         amp_metro_val = "amp_metro"
@@ -4604,10 +4604,10 @@ def _build_network_asn_finalists(
             pairs: list[tuple[Any, ...]] = []
             for asn_s, metro_s in amp_finalists:
                 ai, mi = _parse_int(asn_s), _parse_int(metro_s)
-                if ai is not None and mi is not None and 0 <= ai <= 0xFFFFFFFF and 0 <= mi <= 65535:
+                if ai is not None and mi is not None and 0 <= ai <= 0xFFFFFFFF and 0 <= mi <= 0xFFFFFFFF:
                     pairs.append((ai, mi))
             if pairs:
-                zip_sql = _chunked_json_zip_sql(pairs, "amp_f_p", params, ch_types=("UInt32", "UInt16"))
+                zip_sql = _chunked_json_zip_sql(pairs, "amp_f_p", params, ch_types=("UInt32", "UInt32"))
                 amp_pred = (
                     f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
                     f"AND (assumeNotNull(`_cf_asn`), assumeNotNull(`_cf_metro`)) IN {zip_sql}"
@@ -4622,7 +4622,7 @@ def _build_network_asn_finalists(
     if mdd_finalists:
         if is_v2:
             metro_in = _uint_candidate_in_clause(
-                "assumeNotNull(`_cf_metro`)", mdd_finalists, "mdd_f_metro", params, ch_type="UInt16", max_val=65535
+                "assumeNotNull(`_cf_metro`)", mdd_finalists, "mdd_f_metro", params, ch_type="UInt32", max_val=0xFFFFFFFF
             )
             if metro_in != "0 = 1":
                 mdd_pred = f"isNotNull(`_cf_metro`) AND ({metro_in})"
@@ -4673,10 +4673,10 @@ def _build_network_asn_finalists(
         return sql, params
 
     zero_asn = "toUInt32(0)" if is_v2 else "''"
-    zero_metro = "toUInt16(0)" if is_v2 else "''"
+    zero_metro = "toUInt32(0)" if is_v2 else "''"
     raw_cols = [
         "ifNull(`_cf_asn`, toUInt32(0)) AS asn_raw" if is_v2 else "custom_fields['asn'] AS asn_raw",
-        "ifNull(`_cf_metro`, toUInt16(0)) AS metro_raw" if is_v2 else "custom_fields['metro'] AS metro_raw",
+        "ifNull(`_cf_metro`, toUInt32(0)) AS metro_raw" if is_v2 else "custom_fields['metro'] AS metro_raw",
         "if(_amp_match, toFloat64(`_cf_tcp_rtt`), NULL) AS tcp_rtt"
         if is_v2
         else f"if(_amp_match AND custom_fields['tcp_rtt'] != '', {COLUMNS['tcp_rtt']}, NULL) AS tcp_rtt",
