@@ -91,6 +91,16 @@ export const summaryProjectionLimits = {
   wholeAboveShare: 0.6,
 };
 
+/** Caps `hour_bundle=` footer probes at `FOOTER_PROBE_BYTES` and small loose `summary=` files at `SMALL_FOOTER_PROBE_BYTES`. */
+export function summaryFooterProbeBytes(fileKey: string, size: number): number {
+  const isLooseSummary = fileKey.includes("/summary=") || fileKey.startsWith("summary=");
+  if (isLooseSummary && size < 1024 * 1024) return SMALL_FOOTER_PROBE_BYTES;
+  const isHourBundle = fileKey.includes("/hour_bundle=") || fileKey.startsWith("hour_bundle=");
+  return isHourBundle
+    ? Math.min(defaultFooterProbeBytes(size), FOOTER_PROBE_BYTES)
+    : defaultFooterProbeBytes(size);
+}
+
 const SUMMARY_TARGET_RANGES = 1;
 // Keep at 128 KiB: with targetRanges = 1, 256 KiB bridges unrelated bundle sections into multi-MB reads.
 const SUMMARY_SOFT_MERGE_MAX_GAP = 128 * 1024;
@@ -641,14 +651,7 @@ export async function readSummaryProjection(
     }
     return out.buffer;
   };
-  const isLooseSummary = file.key.includes("/summary=") || file.key.startsWith("summary=");
-  const isHourBundle = file.key.includes("/hour_bundle=") || file.key.startsWith("hour_bundle=");
-  const footerProbeBytes =
-    isLooseSummary && file.size < 1024 * 1024
-      ? SMALL_FOOTER_PROBE_BYTES
-      : isHourBundle
-        ? Math.min(defaultFooterProbeBytes(file.size), FOOTER_PROBE_BYTES)
-        : defaultFooterProbeBytes(file.size);
+  const footerProbeBytes = summaryFooterProbeBytes(file.key, file.size);
   const { footer } = await readSharedParquetFooter({
     fileKey: file.key,
     size: file.size,

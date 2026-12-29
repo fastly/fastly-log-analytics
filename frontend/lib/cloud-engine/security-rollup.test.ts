@@ -9,6 +9,7 @@ import * as manifestModule from "./dashboard/manifest";
 import type { ManifestFile } from "./dashboard/manifest";
 import { FIXTURE_START, fixturePage, loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import { MissingCloudFileError } from "./dashboard/file-errors";
+import { FOOTER_PROBE_BYTES, LARGE_FOOTER_PROBE_BYTES } from "./dashboard/parquet-projection";
 import { resetSharedFooterCache, wholeFileIdentity } from "./dashboard/projected-read";
 import { editSummaryRows, withSummaryLayout } from "./dashboard/summary-layout-fixture";
 import { defineSummarySpec, readSummaryProjection, summaryProjectionLimits, type SummarySpec } from "./dashboard/summary-projection";
@@ -2772,6 +2773,67 @@ describe("security +status:<val> filtered_sec rollups", () => {
       expect(await securityFromRollup(PATH, body, tracked.source)).toBeNull();
       expect(tracked.net.ranges).toHaveLength(footerReadsAfterFirst);
     }
+  });
+
+  it("caps hour_bundle= preflight footer probes at FOOTER_PROBE_BYTES while keeping LARGE_FOOTER_PROBE_BYTES for day_bundle=", async () => {
+    const h0 = Date.UTC(2027, 0, 18, 0, 0, 0);
+    const h1 = h0 + HOUR;
+    const d1 = h0 + 24 * HOUR;
+    const preR4 = buildLargeLayoutSummary(["overview", "dims", "pivot_totals", "dim_totals"]);
+    const fakeSize = 5 * 1024 * 1024;
+    const probeFor = async (label: "hour" | "day", key: string, endMs: number) => {
+      clearSecurityRollupCache();
+      resetSharedFooterCache();
+      const rawFiles: ManifestFile[] = [
+        { key: `raw/probe-${label}.parquet`, start: new Date(h0).toISOString(), end: new Date(endMs).toISOString(), size: 100, rows: 1 },
+      ];
+      const sumFile: ManifestFile = {
+        key,
+        start: new Date(h0).toISOString(),
+        end: new Date(endMs).toISOString(),
+        size: fakeSize,
+        rows: 4,
+        kind: label,
+        sources: 1,
+        etag: `"probe-cap-${label}"`,
+      };
+      const rangeSizes: number[] = [];
+      const source = {
+        cacheScope: `sec-probe-cap-${label}`,
+        async fetchJson(url: string) {
+          const params = new URL(url, "http://x").searchParams;
+          if (params.get("view") === "summary") return fixturePage([sumFile]);
+          const page = fixturePage(rawFiles);
+          return params.get("summaries") === "1" ? { ...page, summary_files: [sumFile] } : page;
+        },
+        async fetchFile() {
+          return { bytes: preR4.slice(0), cached: false };
+        },
+        async hasFile() {
+          return false;
+        },
+        async fetchRange(_file: ManifestFile, start: number, end: number) {
+          rangeSizes.push(end - start);
+          return preR4.slice(preR4.byteLength - (end - start));
+        },
+        async readDerivedFile() {
+          return null;
+        },
+        async writeDerivedFile() {},
+      };
+      await securityFromRollup(PATH, {
+        start_time: new Date(h0).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        filters: STATUS_200,
+        sections: ["req_size_dist"] as SecuritySectionName[],
+      }, source);
+      return rangeSizes[0];
+    };
+
+    const hourKey = "processed/summary_bundle/request/year=2027/month=01/day=18/hour_bundle=00-c1-n1-h9.parquet";
+    const dayKey = "processed/summary_day_bundle/request/year=2027/month=01/day=18/day_bundle=18-c1-n1-d9.parquet";
+    expect(await probeFor("hour", hourKey, h1)).toBe(FOOTER_PROBE_BYTES);
+    expect(await probeFor("day", dayKey, d1)).toBe(LARGE_FOOTER_PROBE_BYTES);
   });
 
   it("intersects requiredGroups in mergeSummarySpecs so filtered + unfiltered batches never reject unfiltered callers", async () => {
