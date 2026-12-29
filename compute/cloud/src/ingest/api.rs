@@ -1459,42 +1459,110 @@ fn push_day_summary_files(
                 let name = bundle::parse_name(key).expect("an hour bundle");
                 // An open bundle ends with the last window it covers.
                 let end = open_bundle_end(start, &name);
-                files.push(summary_entry(
-                    "hour", object, start, end, name.rows, name.count,
-                ));
-                let uncovered: std::collections::BTreeSet<&str> =
-                    view.windows.iter().map(String::as_str).collect();
-                for object in ws.iter().filter(|o| uncovered.contains(o.key.as_str())) {
-                    let (a, b, rows) =
-                        summary_window_marked(marker, &object.key).expect("retained");
-                    if a < to && b > from {
-                        files.push(summary_entry("window", object, a, b, rows, 1));
+                if name.kind == bundle::NameKind::Open {
+                    let uncovered: std::collections::BTreeSet<&str> =
+                        view.windows.iter().map(String::as_str).collect();
+                    let remaining_ws: Vec<Object> = ws
+                        .iter()
+                        .filter(|o| uncovered.contains(o.key.as_str()))
+                        .cloned()
+                        .collect();
+                    // Guard disjointness against both the encoded end and every covered window.
+                    let covered_max_end = ws
+                        .iter()
+                        .filter(|o| !uncovered.contains(o.key.as_str()))
+                        .map(|o| summary_window_marked(marker, &o.key).expect("retained").1)
+                        .max()
+                        .unwrap_or(start);
+                    let open_sub_from = from.max(end).max(covered_max_end);
+                    let mut open_entries = vec![summary_entry(
+                        "hour", object, start, end, name.rows, name.count,
+                    )];
+                    let open_sub = bundle::sub_views_marked(
+                        marker,
+                        *hour,
+                        &remaining_ws,
+                        bundles,
+                        at,
+                        open_sub_from,
+                        to,
+                    );
+                    push_sub_view_entries(
+                        &mut open_entries,
+                        &open_sub,
+                        &remaining_ws,
+                        bundles,
+                        marker,
+                        from,
+                        to,
+                    );
+                    let sub_only =
+                        bundle::sub_views_marked(marker, *hour, ws, bundles, at, from, to);
+                    let mut sub_entries = Vec::new();
+                    push_sub_view_entries(
+                        &mut sub_entries,
+                        &sub_only,
+                        ws,
+                        bundles,
+                        marker,
+                        from,
+                        to,
+                    );
+                    if sub_entries.len() < open_entries.len() {
+                        files.extend(sub_entries);
+                    } else {
+                        files.extend(open_entries);
+                    }
+                } else {
+                    files.push(summary_entry(
+                        "hour", object, start, end, name.rows, name.count,
+                    ));
+                    let uncovered: std::collections::BTreeSet<&str> =
+                        view.windows.iter().map(String::as_str).collect();
+                    for object in ws.iter().filter(|o| uncovered.contains(o.key.as_str())) {
+                        let (a, b, rows) =
+                            summary_window_marked(marker, &object.key).expect("retained");
+                        if a < to && b > from {
+                            files.push(summary_entry("window", object, a, b, rows, 1));
+                        }
                     }
                 }
             } else {
                 let sub_view = bundle::sub_views_marked(marker, *hour, ws, bundles, at, from, to);
-                for (q_start, key) in &sub_view.bundles {
-                    let object = bundles.iter().find(|o| &o.key == key).expect("listed");
-                    let name = bundle::parse_name(key).expect("a sub bundle");
-                    files.push(summary_entry(
-                        "hour",
-                        object,
-                        *q_start,
-                        *q_start + bundle::QUARTER_S,
-                        name.rows,
-                        name.count,
-                    ));
-                }
-                let uncovered: std::collections::BTreeSet<&str> =
-                    sub_view.windows.iter().map(String::as_str).collect();
-                for object in ws.iter().filter(|o| uncovered.contains(o.key.as_str())) {
-                    let (a, b, rows) =
-                        summary_window_marked(marker, &object.key).expect("retained");
-                    if a < to && b > from {
-                        files.push(summary_entry("window", object, a, b, rows, 1));
-                    }
-                }
+                push_sub_view_entries(files, &sub_view, ws, bundles, marker, from, to);
             }
+        }
+    }
+}
+
+fn push_sub_view_entries(
+    files: &mut Vec<Value>,
+    sub_view: &super::bundle::SubView,
+    ws: &[Object],
+    bundles: &[Object],
+    marker: &str,
+    from: i64,
+    to: i64,
+) {
+    use super::bundle;
+    for (q_start, key) in &sub_view.bundles {
+        let object = bundles.iter().find(|o| &o.key == key).expect("listed");
+        let name = bundle::parse_name(key).expect("a sub bundle");
+        files.push(summary_entry(
+            "hour",
+            object,
+            *q_start,
+            *q_start + bundle::QUARTER_S,
+            name.rows,
+            name.count,
+        ));
+    }
+    let uncovered: std::collections::BTreeSet<&str> =
+        sub_view.windows.iter().map(String::as_str).collect();
+    for object in ws.iter().filter(|o| uncovered.contains(o.key.as_str())) {
+        let (a, b, rows) = summary_window_marked(marker, &object.key).expect("retained");
+        if a < to && b > from {
+            files.push(summary_entry("window", object, a, b, rows, 1));
         }
     }
 }
@@ -4142,6 +4210,226 @@ mod tests {
             assert!(!keys2.contains(&future_open.key.as_str()));
             assert!(keys2.contains(&h1_wins[34].key.as_str()));
             assert!(keys2.iter().all(|k| !k.contains("sub_bundle=11-")));
+        }
+    }
+
+    #[test]
+    fn push_day_summary_files_combines_open_bundle_with_disjoint_sub_bundles_and_raw_windows() {
+        use super::super::bundle;
+
+        let day = day_start(1_800_000_000);
+        let h = day + 10 * 3600;
+        let from = h;
+        let to = h + 50 * 60;
+        let svc = test_service();
+        let prefix = scope(&svc);
+
+        let assert_exact_minute_coverage = |out: &[Value], straddler: Option<&str>, label: &str| {
+            let mut covered = std::collections::BTreeMap::<i64, usize>::new();
+            for entry in out {
+                let s = time::OffsetDateTime::parse(
+                    entry["start"].as_str().unwrap(),
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap()
+                .unix_timestamp();
+                let e = time::OffsetDateTime::parse(
+                    entry["end"].as_str().unwrap(),
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .unwrap()
+                .unix_timestamp();
+                let key = entry["key"].as_str().unwrap();
+                if straddler == Some(key) {
+                    assert!(s < to && e > from, "{label}: straddler out of range");
+                    continue;
+                }
+                assert!(
+                    s >= from && e <= to,
+                    "{label}: out of window {key} [{s}, {e})"
+                );
+                let mut t = s;
+                while t < e {
+                    *covered.entry(t).or_default() += 1;
+                    t += 60;
+                }
+            }
+            let expected_minutes = ((to - from) / 60) as usize;
+            assert_eq!(covered.len(), expected_minutes, "{label}");
+            assert!(
+                covered.values().all(|&c| c == 1),
+                "{label}: double-count or gap: {covered:?}"
+            );
+        };
+
+        for (dataset, marker, windows_root) in [
+            (
+                "cmcd_summary",
+                "window=",
+                super::super::cmcd_summary::cmcd_summary_prefix(&prefix, "request"),
+            ),
+            (
+                "rum",
+                "summary=",
+                super::super::rum_summary::prefix(&prefix),
+            ),
+        ] {
+            let bundles_root = bundle::bundle_prefix(&prefix, dataset);
+            let make_win = |start: i64, end: i64, lm: &str| Object {
+                key: format!(
+                    "{windows_root}{}{marker}{start}-{end}-r1-n1.parquet",
+                    hour_dir(h)
+                ),
+                size: 100,
+                last_modified: Some(lm.into()),
+            };
+            let wins: Vec<Object> = (0..50)
+                .map(|m| make_win(h + m * 60, h + (m + 1) * 60, "2027-01-15T10:55:00Z"))
+                .collect();
+            let sub_key = |q: i64| {
+                let q_start = h + q * bundle::QUARTER_S;
+                let q_keys: Vec<String> = wins[(q * 15) as usize..((q + 1) * 15) as usize]
+                    .iter()
+                    .map(|o| o.key.clone())
+                    .collect();
+                Object {
+                    key: bundle::quarter_bundle_key(&bundles_root, q_start, &q_keys),
+                    size: 200,
+                    last_modified: Some("2027-01-15T10:56:00Z".into()),
+                }
+            };
+            let sub0 = sub_key(0);
+            let sub1 = sub_key(1);
+            let sub2 = sub_key(2);
+
+            // Case A: open_bundle covers [10:00, 10:15) + sub_bundle=10-15 + sub_bundle=10-30 +
+            // raw [10:45, 10:50), plus a late window inside [10:00, 10:15) and a straddler across 10:30.
+            let open_15_keys: Vec<String> = wins[..15].iter().map(|o| o.key.clone()).collect();
+            let open_15 = Object {
+                key: bundle::open_bundle_key(&bundles_root, h, (h + 15 * 60) * 1000, &open_15_keys),
+                size: 220,
+                last_modified: Some("2027-01-15T10:55:30Z".into()),
+            };
+            let late = Object {
+                key: format!(
+                    "{windows_root}{}{marker}{}-{}-r2-n1.parquet",
+                    hour_dir(h),
+                    h + 5 * 60,
+                    h + 6 * 60
+                ),
+                size: 100,
+                last_modified: Some("2027-01-15T10:57:00Z".into()),
+            };
+            let straddle = make_win(h + 29 * 60 + 30, h + 30 * 60 + 30, "2027-01-15T10:55:00Z");
+            let mut ws_a = wins.clone();
+            ws_a.push(late.clone());
+            ws_a.push(straddle.clone());
+            let bundles_a = vec![open_15.clone(), sub0.clone(), sub1.clone(), sub2.clone()];
+            let mut hours_a = std::collections::BTreeMap::new();
+            hours_a.insert(10, ws_a);
+
+            let mut out_a = Vec::new();
+            push_day_summary_files(
+                &mut out_a,
+                day,
+                (from, to),
+                false,
+                &hours_a,
+                &bundles_a,
+                marker,
+            );
+            let keys_a: Vec<&str> = out_a.iter().map(|f| f["key"].as_str().unwrap()).collect();
+            assert!(
+                keys_a.contains(&open_15.key.as_str()),
+                "{dataset} case A: {keys_a:?}"
+            );
+            assert!(
+                keys_a.contains(&sub1.key.as_str()),
+                "{dataset} case A: missing sub_bundle=10-15: {keys_a:?}"
+            );
+            assert!(
+                keys_a.contains(&sub2.key.as_str()),
+                "{dataset} case A: missing sub_bundle=10-30: {keys_a:?}"
+            );
+            assert!(
+                !keys_a.contains(&sub0.key.as_str()),
+                "{dataset} case A: overlapping sub_bundle=10-00 emitted: {keys_a:?}"
+            );
+            assert!(keys_a.contains(&late.key.as_str()), "{dataset} case A");
+            assert!(keys_a.contains(&straddle.key.as_str()), "{dataset} case A");
+            assert!(keys_a.contains(&wins[45].key.as_str()), "{dataset} case A");
+            assert_eq!(out_a.len(), 10, "{dataset} case A: {keys_a:?}");
+            // Confirm late window is emitted separately without double-counting regular minutes.
+            let regular_a: Vec<Value> = out_a
+                .iter()
+                .filter(|e| e["key"].as_str() != Some(late.key.as_str()))
+                .cloned()
+                .collect();
+            assert_exact_minute_coverage(&regular_a, Some(&straddle.key), &format!("{dataset}:A"));
+
+            // Case B: tiny open_bundle [10:00, 10:02) loses to sub_only (8 files vs 21 files).
+            let open_2_keys: Vec<String> = wins[..2].iter().map(|o| o.key.clone()).collect();
+            let open_2 = Object {
+                key: bundle::open_bundle_key(&bundles_root, h, (h + 2 * 60) * 1000, &open_2_keys),
+                size: 120,
+                last_modified: Some("2027-01-15T10:55:30Z".into()),
+            };
+            let bundles_b = vec![open_2.clone(), sub0.clone(), sub1.clone(), sub2.clone()];
+            let mut hours_b = std::collections::BTreeMap::new();
+            hours_b.insert(10, wins.clone());
+            let mut out_b = Vec::new();
+            push_day_summary_files(
+                &mut out_b,
+                day,
+                (from, to),
+                false,
+                &hours_b,
+                &bundles_b,
+                marker,
+            );
+            let keys_b: Vec<&str> = out_b.iter().map(|f| f["key"].as_str().unwrap()).collect();
+            assert!(
+                !keys_b.contains(&open_2.key.as_str()),
+                "{dataset} case B: expected sub_only to beat tiny open_bundle: {keys_b:?}"
+            );
+            assert!(keys_b.contains(&sub0.key.as_str()), "{dataset} case B");
+            assert!(keys_b.contains(&sub1.key.as_str()), "{dataset} case B");
+            assert!(keys_b.contains(&sub2.key.as_str()), "{dataset} case B");
+            assert_eq!(out_b.len(), 8, "{dataset} case B: {keys_b:?}");
+            assert_exact_minute_coverage(&out_b, None, &format!("{dataset}:B"));
+
+            // Case C: open_bundle covers [10:00, 10:16), so sub_bundle=10-15 must be skipped while
+            // sub_bundle=10-30 is emitted and [10:16, 10:30) stays raw.
+            let open_16_keys: Vec<String> = wins[..16].iter().map(|o| o.key.clone()).collect();
+            let open_16 = Object {
+                key: bundle::open_bundle_key(&bundles_root, h, (h + 16 * 60) * 1000, &open_16_keys),
+                size: 225,
+                last_modified: Some("2027-01-15T10:55:30Z".into()),
+            };
+            let bundles_c = vec![open_16.clone(), sub1.clone(), sub2.clone()];
+            let mut out_c = Vec::new();
+            push_day_summary_files(
+                &mut out_c,
+                day,
+                (from, to),
+                false,
+                &hours_b,
+                &bundles_c,
+                marker,
+            );
+            let keys_c: Vec<&str> = out_c.iter().map(|f| f["key"].as_str().unwrap()).collect();
+            assert!(keys_c.contains(&open_16.key.as_str()), "{dataset} case C");
+            assert!(
+                !keys_c.contains(&sub1.key.as_str()),
+                "{dataset} case C: overlapping sub_bundle=10-15 emitted: {keys_c:?}"
+            );
+            assert!(
+                keys_c.contains(&sub2.key.as_str()),
+                "{dataset} case C: missing disjoint sub_bundle=10-30: {keys_c:?}"
+            );
+            assert!(keys_c.contains(&wins[16].key.as_str()), "{dataset} case C");
+            assert_eq!(out_c.len(), 21, "{dataset} case C: {keys_c:?}");
+            assert_exact_minute_coverage(&out_c, None, &format!("{dataset}:C"));
         }
     }
 }
