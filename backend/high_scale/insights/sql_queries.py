@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates
 from backend.core.clickhouse.client import rewrite_materialized_cf_sql
@@ -2481,6 +2481,7 @@ def crawler_disparity_referrals_sql(
     row_sample_exact: bool = False,
     table: str | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    phase: Literal["both", "window", "baseline"] = "both",
 ) -> str:
     """Phase 2b: unique referral IPs only for ``ref_stem`` values matching candidate bots."""
     target = request_facts_read_table() if table is None else table
@@ -2489,7 +2490,7 @@ def crawler_disparity_referrals_sql(
     ip_col = _column_expr("ip", target)
     ip_non_empty = "isNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else "client_ip != ''"
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
-    _, _, _, time_sample = _crawler_sample_params(
+    _, _, w_only_sample, time_sample = _crawler_sample_params(
         baseline_hours=baseline_hours,
         window_hours=window_hours,
         baseline_start=baseline_start,
@@ -2499,6 +2500,48 @@ def crawler_disparity_referrals_sql(
         row_sample_exact=row_sample_exact,
         baseline_sample_plan=baseline_sample_plan,
     )
+    if phase == "window":
+        marker = "/* insight:crawler_disparity_referrals */"
+        time_bounds = (
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+        )
+        outer_aggs = "uniqCombinedMerge(ip_state) AS w_referrals, toUInt64(0) AS b_referrals "
+        inner_is_w = ""
+        inner_group = "GROUP BY ref_stem"
+    elif phase == "baseline":
+        marker = "/* insight:crawler_disparity_referrals_baseline */"
+        if baseline_sample_plan is not None:
+            b_plan_windows = list(baseline_sample_plan[0])
+            b_only_sample = f" AND {_pk_range_or_expr(b_plan_windows)}" if b_plan_windows else ""
+        else:
+            b_stride = baseline_sample_stride(baseline_hours)
+            if b_stride <= 1:
+                b_only_sample = ""
+            elif baseline_start is not None and window_start is not None:
+                b_windows = _pk_range_windows(to_utc_epoch_s(baseline_start), to_utc_epoch_s(window_start), b_stride)
+                b_only_sample = f" AND {_pk_range_or_expr(b_windows)}" if b_windows else ""
+            else:
+                b_only_sample = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_stride} = 0"
+        time_bounds = (
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_only_sample} "
+        )
+        outer_aggs = "toUInt64(0) AS w_referrals, uniqCombinedMerge(ip_state) AS b_referrals "
+        inner_is_w = ""
+        inner_group = "GROUP BY ref_stem"
+    else:
+        marker = "/* insight:crawler_disparity_referrals */"
+        time_bounds = (
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
+        )
+        outer_aggs = (
+            "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals, "
+            "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals "
+        )
+        inner_is_w = "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
+        inner_group = "GROUP BY ref_stem, is_w"
     match_clauses = [f"has({cand_bots_arr}, _ref_stem)"]
     if cand_doms_non_empty_arr:
         match_clauses.append(f"has({cand_doms_non_empty_arr}, _ref_stem)")
@@ -2531,28 +2574,29 @@ def crawler_disparity_referrals_sql(
         f"(positionCaseInsensitive({ua_col}, '-user') > 0 OR positionCaseInsensitive({ua_col}, '-externalfetcher') > 0)"
     )
     ref_dom_expr = f"if({ref_has_expr}, substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1), '')"
-    ua_ref_expr = f"if({ua_ref_cond_expr}, lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
+    ua_ref_expr = f"if(_ua_ref_cond, lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
     ref_stem_expr = f"if(({ua_ref_expr} AS _ua_stem) != '', _ua_stem, {ref_dom_expr})"
-    ref_where = f"{ip_non_empty} AND {batch_fence}" if batch_fence else ip_non_empty
+    crawler_neg = f"NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
+    where_parts = [ip_non_empty]
+    if batch_fence:
+        where_parts.append(batch_fence)
+    where_parts.append(crawler_neg)
+    ref_where = " AND ".join(where_parts)
     sql = (
-        "/* insight:crawler_disparity_referrals */ "
+        f"{marker} "
         "SELECT b.1 AS bot_stem, "
-        "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals, "
-        "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals "
+        f"{outer_aggs}"
         "FROM ("
-        "SELECT _ref_stem AS ref_stem, "
-        "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
+        f"SELECT _ref_stem AS ref_stem, {inner_is_w}"
         f"uniqCombinedState({ip_col}) AS ip_state "
         f"FROM {target} PREWHERE {pk_scope} "
-        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
+        f"{time_bounds}"
         f"AND {ua_col} != '' "
-        f"AND ({ref_has_expr} OR {ua_ref_cond_expr}) "
-        f"AND NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}) "
+        f"AND ({ref_has_expr} OR ({ua_ref_cond_expr} AS _ua_ref_cond)) "
         f"AND ({ref_stem_expr} AS _ref_stem) != '' "
         f"AND ({match_expr}) "
         f"WHERE {ref_where} "
-        "GROUP BY ref_stem, is_w) "
+        f"{inner_group}) "
         f"ARRAY JOIN arrayZip({cand_bots_arr}, {cand_cons_arr}, {cand_doms_arr}) AS b "
         "WHERE b.1 = ref_stem "
         "OR (length(b.2) >= 3 AND b.2 = translate(ref_stem, 'aeiou', '')) "

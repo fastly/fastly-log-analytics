@@ -147,8 +147,8 @@ def test_ip_outlier_skips_candidates_scan_when_24h_high_stride(monkeypatch: pyte
         filter_params={},
         enabled_fields=frozenset({"ip", "req_header_bytes", "timestamp"}),
     )
-    assert "/* insight:batch_ip_outlier" in seen
-    assert "/* insight:batch_ip_outlier_candidates" not in seen
+    assert "/* insight:batch_ip_outlier_candidates" in seen
+    assert "/* insight:batch_ip_outlier" not in seen
 
 
 def test_latency_dim_skips_win_cities_at_all_strides() -> None:

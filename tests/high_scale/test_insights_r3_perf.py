@@ -134,11 +134,13 @@ def test_batch_fingerprint_spread_puts_candidate_prewhere_first() -> None:
         window_end=now,
     )
     pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "service_id={service_id:String}" in pre
+    assert "event_timestamp >=" in pre
     assert "IN JSONExtract({cand_fp_0:String}, 'Array(String)')" in pre
     assert "IN JSONExtract({cand_cipher_0:String}, 'Array(String)')" in pre
+    assert "AS _in_fp" in pre and "AS _in_cipher" in pre
     assert "batch_id" not in pre
-    assert "event_timestamp" not in pre
-    assert "service_id={service_id:String}" in where
+    assert "batch_id" in where or "high_scale_batch_publications" in where
 
 
 def test_batch_latency_dim_keeps_exact_quantile_and_splits_batch_fence() -> None:

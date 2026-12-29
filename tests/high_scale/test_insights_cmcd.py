@@ -45,7 +45,13 @@ def _stub_config_and_clear_caches(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
-    assert evaluator._MULTIPLEX_GROUPS == ()
+    assert {name for name, _ in evaluator._MULTIPLEX_GROUPS} == {
+        "group_fact_window",
+        "group_fact_baseline",
+        "group_candidates",
+    }
+    mux_keys = {k for _, members in evaluator._MULTIPLEX_GROUPS for k in members}
+    assert "compression_snapshot" not in mux_keys
 
     def _hours(start: datetime, end: datetime) -> list[int]:
         hour = int(start.timestamp()) // 3600 * 3600
@@ -78,22 +84,25 @@ def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
     resp = evaluator.insights_endpoint(service, req, None, None)  # type: ignore[arg-type]
 
     sqls = [sql for sql, _, _ in client.calls]
-    assert not any("/* insight:group_" in s for s in sqls)
+    assert not any("/* insight:group_rollup_" in s for s in sqls)
     insight_sqls = [s for s in sqls if "/* hs_network:window_rows */" not in s]
     markers = {re.search(r"/\* insight:(\w+) \*/", s).group(1) for s in insight_sqls}  # type: ignore[union-attr]
     assert {
+        "group_fact_window",
+        "group_candidates",
         "batch_misc",
         "batch_geo",
         "batch_asn",
         "batch_url_cache",
-        "batch_window_url",
-        "batch_beaconing",
-        "error_spikes",
-        "new_probe_urls",
+        "error_spikes_window",
+        "new_probe_urls_window",
         "ua_monoculture",
         "referer_monoculture",
         "waf_signal_spikes",
     } <= markers
+    combined_sql = "\n".join(insight_sqls)
+    assert "'batch_window_url' AS _q" in combined_sql
+    assert "'batch_beaconing' AS _q" in combined_sql
     assert len(resp.insights) > 0
 
 
@@ -200,6 +209,10 @@ def test_crawler_disparity_single_scan_grouping_sets_and_sampled_guard() -> None
             ]
         if "/* insight:fields */" in q:
             return [{"fields": ALL_FIELDS}]
+        if "/* insight:group_candidates */" in q and "crawler_disparity_candidates" in q:
+            import json
+
+            return [{"_q": "crawler_disparity_candidates", "_r": json.dumps({"bot_stem": "gpt", "w_crawls": 5000})}]
         if "/* insight:crawler_disparity_candidates */" in q:
             return [{"bot_stem": "gpt", "w_crawls": 5000}]
         if "/* insight:crawler_disparity_bots */" in q:
@@ -277,6 +290,32 @@ def test_impossible_distance_uses_join_free_transform_and_early_filter() -> None
     def _handler(q: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* insight:history */" in q:
             return [complete_insight_history()]
+        if "/* insight:group_fact_window */" in q and "impossible_distance" in q:
+            import json
+
+            return [
+                {
+                    "_q": "impossible_distance",
+                    "_r": json.dumps(
+                        {
+                            "fp": "t13d_spoof",
+                            "hits": 4,
+                            "worst_excess_km": 6000.0,
+                            "max_dist_km": 7500.0,
+                            "min_allowed_km": 1500.0,
+                            "pop": "SJC",
+                            "sample_ip": "198.51.100.42",
+                            "client_lat": 51.5,
+                            "client_lon": -0.1,
+                            "pop_lat": 37.36,
+                            "pop_lon": -121.93,
+                            "tcp_rtt": 7500.0,
+                            "country": "GB",
+                            "city": "London",
+                        }
+                    ),
+                }
+            ]
         if "/* insight:impossible_distance */" in q:
             return [
                 {
