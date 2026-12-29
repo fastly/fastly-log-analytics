@@ -1344,6 +1344,7 @@ async function standaloneShielding(
       spec && !filtered && spec === NETWORK_SUMMARY_SPEC && !hasCachedSummaryRollup(source, file, spec)
         ? SHIELDING_PREFLIGHT_SUMMARY_SPEC
         : spec;
+    const confirmedShieldBundles = new Map<string, TimeInterval>();
     const read = async (plan: ReturnType<typeof planRollupParts>) => {
       const parts = await Promise.all(plan.summaries.map(async ({ file }) => {
         const part = await decodeCached(source, file, partSpec(file), signal, epoch, telemetry).catch((error: unknown) => {
@@ -1361,6 +1362,20 @@ async function standaloneShielding(
           (part?.present?.has("series5/origin") && !part.truncated.has("series5/origin")
             && !sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests);
         if (noShieldRows && !part?.groups?.get("shield_routes")?.get("route")?.size) return "empty" as const;
+        if (
+          part &&
+          (part.groups?.get("shield_routes")?.get("route")?.size ||
+            (!part.present?.has("ins_source/!prid:none_v1") &&
+              part.present?.has("series5/origin") &&
+              !part.truncated.has("series5/origin") &&
+              sumAggs(part.series.get("origin")?.get("false")?.values() ?? []).requests > 0))
+        ) {
+          const s = Date.parse(file.start);
+          const e = Date.parse(file.end);
+          if (Number.isFinite(s) && Number.isFinite(e) && e > s) {
+            confirmedShieldBundles.set(file.key, { startMs: s, endMs: e });
+          }
+        }
         if (filtered) {
           return part?.groups?.get("shield_routes")?.get("route")?.size ? "nonempty" as const : null;
         }
@@ -1416,6 +1431,9 @@ async function standaloneShielding(
     if (filtered && parts.includes("nonempty")) return null;
     const rejectedBundles = new Set(plan.summaries.flatMap(({ file }, i) =>
       !parts[i] && isShieldingBundleKey(file.key) ? [file.key] : []));
+    const rejectedShieldSpans = [...rejectedBundles]
+      .map((key) => confirmedShieldBundles.get(key))
+      .filter((span): span is TimeInterval => span !== undefined);
     if (rejectedBundles.size) {
       if (telemetry) {
         telemetry.replanCount += 1;
@@ -1461,6 +1479,20 @@ async function standaloneShielding(
     }
     if (spans.length === plan.raw.length) {
       if (filtered && plan.raw.some(f => !(Date.parse(f.end) > fromMs && Date.parse(f.start) < toMs))) return null;
+      if (
+        rejectedShieldSpans.some(
+          (rej) =>
+            rej.startMs >= checkFromMs &&
+            rej.endMs <= checkToMs &&
+            plan.raw.some((rf) => {
+              const s = Date.parse(rf.start);
+              const e = Date.parse(rf.end);
+              return Number.isFinite(s) && Number.isFinite(e) && e > rej.startMs && s < rej.endMs;
+            }),
+        )
+      ) {
+        return null;
+      }
       const querySpec =
         spec && !filtered && spec === NETWORK_SUMMARY_SPEC &&
         plan.summaries.length > 0 &&
