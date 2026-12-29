@@ -141,7 +141,12 @@ fn a_large_window_is_written_as_multipart_parts() {
     assert!(completed[0].1 >= 2);
     let body = fake.bucket.borrow()[&key].clone();
     assert!(body.len() > ingest::compaction::PART_BYTES);
-    assert_eq!(output["md5"], hex::encode(Md5::digest(&body)));
+    let mut part_md5s = Md5::new();
+    for chunk in body.chunks(ingest::compaction::PART_BYTES) {
+        part_md5s.update(Md5::digest(chunk));
+    }
+    let expected_etag = format!("{}-{}", hex::encode(part_md5s.finalize()), completed[0].1);
+    assert_eq!(output["md5"], expected_etag);
     assert_eq!(output["bytes"], body.len() as u64);
     assert!(fake.uploads.borrow().is_empty());
     let mut got = processed_ips(&fake);

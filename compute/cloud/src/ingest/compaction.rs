@@ -478,6 +478,8 @@ pub struct Queued {
     pub sizes: Vec<u64>,
     #[serde(default)]
     pub compact_bytes: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub etag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<super::file_metadata::Metadata>,
 }
@@ -610,6 +612,8 @@ pub struct Job {
     checkpoint: Option<String>,
     complete: bool,
     bytes: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    etag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<super::file_metadata::Metadata>,
     #[serde(default)]
@@ -1634,8 +1638,8 @@ fn commit_watermark<R: Runtime>(
                     key: queued.compact.clone(),
                     rows: name.map_or(0, |name| name.rows),
                     bytes: queued.output_bytes(),
+                    md5: queued.etag.clone(),
                     metadata: queued.metadata.clone(),
-                    ..Default::default()
                 }
             })
             .collect::<Vec<_>>();
@@ -2054,6 +2058,11 @@ impl<R: Runtime> Run<'_, '_, R> {
                     bytes,
                     sizes,
                     compact_bytes: if job.bytes > 0 { job.bytes } else { file.bytes },
+                    etag: if !job.etag.is_empty() {
+                        job.etag
+                    } else {
+                        file.md5.clone()
+                    },
                     metadata: job.metadata,
                 }
             } else {
@@ -2064,6 +2073,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     bytes: 0,
                     sizes: Vec::new(),
                     compact_bytes: file.bytes,
+                    etag: file.md5.clone(),
                     metadata: None,
                 }
             };
@@ -3089,6 +3099,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             checkpoint: None,
             complete: false,
             bytes: 0,
+            etag: String::new(),
             metadata: None,
             aborting: false,
             copying: None,
@@ -3247,7 +3258,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                 let metadata = super::file_metadata::from_metadata(writer.metadata());
                 let bloom_hashes = std::mem::take(&mut writer.bloom_hashes);
                 writer.buffer.extend_from_slice(&footer);
-                self.store.put_verified(&key, writer.buffer)?;
+                let etag = self.store.put_verified(&key, writer.buffer)?;
                 let job = Job {
                     version: 1,
                     sources: group.to_vec(),
@@ -3260,6 +3271,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     checkpoint: None,
                     complete: true,
                     bytes: total_out,
+                    etag,
                     metadata,
                     aborting: false,
                     copying: None,
@@ -3338,6 +3350,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             checkpoint: None,
             complete: false,
             bytes: 0,
+            etag: String::new(),
             metadata: None,
             aborting: false,
             copying: None,
@@ -3418,6 +3431,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             bytes: job.sources.iter().map(|c| c.size).sum(),
             sizes: job.sources.iter().map(|c| c.size).collect(),
             compact_bytes: job.bytes,
+            etag: job.etag.clone(),
             metadata: job.metadata.clone(),
         });
         self.state.job = Some(job.clone());
@@ -3861,7 +3875,15 @@ impl<R: Runtime> Run<'_, '_, R> {
         let footer = writer.footer()?;
         job.bytes = writer.flushed + writer.buffer.len() as u64 + footer.len() as u64;
         job.metadata = super::file_metadata::from_metadata(writer.metadata());
-        if initial_next != job.sources.len() || !self.store.exists(&job.upload.key)? {
+        let existing_etag = if initial_next == job.sources.len() {
+            let (exists, etag) = self.store.head_etag(&job.upload.key)?;
+            exists.then(|| etag.unwrap_or_default())
+        } else {
+            None
+        };
+        if let Some(etag) = existing_etag {
+            job.etag = etag;
+        } else {
             writer.buffer.extend_from_slice(&footer);
             job.etags.push(self.store.multipart_part(
                 &job.upload.key,
@@ -3869,8 +3891,10 @@ impl<R: Runtime> Run<'_, '_, R> {
                 job.etags.len() as u32 + 1,
                 writer.buffer,
             )?);
-            self.store
-                .multipart_complete(&job.upload.key, &job.upload.id, &job.etags)?;
+            job.etag = self
+                .store
+                .multipart_complete(&job.upload.key, &job.upload.id, &job.etags)?
+                .unwrap_or_default();
         }
         job.complete = true;
         self.completed_job(&job, pending);
@@ -5047,6 +5071,7 @@ mod tests {
                 checkpoint: Some(cp_key),
                 complete: false,
                 bytes: 0,
+                etag: String::new(),
                 metadata: None,
                 aborting: false,
                 copying: None,
@@ -5139,6 +5164,7 @@ mod tests {
                 checkpoint: Some(cp_key),
                 complete: false,
                 bytes: 0,
+                etag: String::new(),
                 metadata: None,
                 aborting: false,
                 copying: None,
@@ -5236,6 +5262,7 @@ mod tests {
                 checkpoint: Some(cp_key),
                 complete: false,
                 bytes: 0,
+                etag: String::new(),
                 metadata: None,
                 aborting: false,
                 copying: None,
@@ -6166,6 +6193,23 @@ mod tests {
         assert_eq!(saved.queue.len(), 1);
         assert_eq!(saved.last_compaction_gen, 2);
         assert!(saved.last_compaction_id.is_some());
+        let wm_after = rt.kv.borrow()[WATERMARK_KEY].1.clone();
+        let compact_key = wm_after["catalog"]["last_compaction"]["files"][0]["key"]
+            .as_str()
+            .unwrap();
+        let expected_md5 = {
+            use md5::{Digest, Md5};
+            hex::encode(Md5::digest(&rt.fos.borrow()[compact_key]))
+        };
+        assert_eq!(saved.queue[0].etag, expected_md5);
+        assert_eq!(
+            wm_after["catalog"]["last_compaction"]["files"][0]["md5"],
+            expected_md5
+        );
+        let manifest_key = wm_after["catalog"]["manifest"].as_str().unwrap();
+        let manifest: super::super::catalog::Manifest =
+            serde_json::from_slice(&rt.fos.borrow()[manifest_key]).unwrap();
+        assert_eq!(manifest.files[0].md5, expected_md5);
     }
 
     #[test]
@@ -6244,6 +6288,14 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let expected_md5 = {
+            use md5::{Digest, Md5};
+            hex::encode(Md5::digest(&rt.fos.borrow()[&compact_key]))
+        };
+        assert_eq!(
+            wm_after["catalog"]["last_compaction"]["files"][0]["md5"],
+            expected_md5
+        );
         assert_eq!(wm_after["catalog"]["last_compaction"]["at"], first_now);
 
         // Next pass after lease expiry recovers queue entry from catalog.last_compaction without a lease.
@@ -6258,6 +6310,7 @@ mod tests {
         let saved: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
         assert_eq!(saved.queue.len(), 1);
         assert_eq!(saved.queue[0].compact, compact_key);
+        assert_eq!(saved.queue[0].etag, expected_md5);
         assert_eq!(saved.queue[0].at, first_now);
         assert!(saved.queue[0].sizes.is_empty());
         assert_eq!(
@@ -7104,5 +7157,342 @@ mod tests {
         assert!(at_trigger.errors.is_empty(), "{:?}", at_trigger.errors);
         assert_eq!(at_trigger.compacts, 1);
         assert_eq!(at_trigger.sources, FILE_TRIGGER as u64);
+    }
+
+    #[test]
+    fn request_multipart_compaction_records_returned_strong_etag_or_empty() {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch};
+        use md5::{Digest, Md5};
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::reader::{FileReader, SerializedFileReader};
+        use std::sync::Arc;
+
+        struct MultipartCompactRt {
+            base: TestRt,
+            complete_body: RefCell<String>,
+            head_exists: Cell<bool>,
+            head_etag: RefCell<Option<String>>,
+            part_puts: Cell<u32>,
+            completes: Cell<u32>,
+        }
+        impl crate::setup::SetupStores for MultipartCompactRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.base.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.base.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for MultipartCompactRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                self.base.now()
+            }
+            fn checks(&self, detail: bool) -> Result<Value, String> {
+                self.base.checks(detail)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.base.admin_get(key)
+            }
+            fn admin_get_fresh(
+                &self,
+                key: &str,
+                token: &str,
+            ) -> Result<Option<crate::admin::Record>, String> {
+                self.base.admin_get_fresh(key, token)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.base.admin_cas(key, generation, value)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.base.admin_remaining_calls()
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                if request.method == "POST" && request.query.starts_with("uploadId=") {
+                    self.completes.set(self.completes.get() + 1);
+                    return Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body: self.complete_body.borrow().as_bytes().to_vec(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                self.base.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<(crate::admin::FosResponse, Option<String>), String> {
+                if request.method == "HEAD" {
+                    return Ok((
+                        crate::admin::FosResponse {
+                            status: if self.head_exists.get() { 200 } else { 404 },
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        self.head_etag.borrow().clone(),
+                    ));
+                }
+                if request.method == "PUT" && request.query.contains("partNumber=") {
+                    self.part_puts.set(self.part_puts.get() + 1);
+                    let etag = format!("\"{}\"", hex::encode(Md5::digest(&request.body)));
+                    return Ok((
+                        crate::admin::FosResponse {
+                            status: 200,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        Some(etag),
+                    ));
+                }
+                self.base.admin_fos_etag(request)
+            }
+            fn admin_cdn_get(
+                &self,
+                service_id: &str,
+                key: &str,
+                cdn_key: &str,
+                max_bytes: usize,
+                timeout: std::time::Duration,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.base
+                    .admin_cdn_get(service_id, key, cdn_key, max_bytes, timeout)
+            }
+        }
+
+        let hour = 1_699_999_200i64;
+        let now = (hour + 7200) as u64;
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let batch = RecordBatch::try_from_iter([(
+            "v",
+            Arc::new(Int64Array::from(vec![1i64, 2])) as ArrayRef,
+        )])
+        .unwrap();
+        let mut pw = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        pw.write(&batch).unwrap();
+        let pq = pw.into_inner().unwrap();
+        let meta = SerializedFileReader::new(Bytes::from(pq.clone()))
+            .unwrap()
+            .metadata()
+            .clone();
+        let w0 = super::super::processed_key(&root, hour, hour + 60, "abcdef012345s0", 2);
+        let w1 = super::super::processed_key(&root, hour + 60, hour + 120, "abcdef012345s0", 2);
+        let compact_key = format!(
+            "{root}year=2023/month=11/day=14/hour=22/compact={}-{}-c2-n4.parquet",
+            hour,
+            hour + 120
+        );
+        let mp_hex = "0123456789abcdef0123456789abcdef";
+        let mp_etag = format!("{mp_hex}-2");
+
+        for (label, next, head_exists, head_etag, complete_body, expected_etag, expect_upload) in [
+            (
+                "complete_upper_quoted",
+                1usize,
+                false,
+                None,
+                format!(
+                    "<CompleteMultipartUploadResult><ETag>&quot;{}-2&quot;</ETag></CompleteMultipartUploadResult>",
+                    mp_hex.to_ascii_uppercase()
+                ),
+                mp_etag.as_str(),
+                true,
+            ),
+            (
+                "complete_weak",
+                1usize,
+                false,
+                None,
+                format!(
+                    "<CompleteMultipartUploadResult><ETag>W/\"{mp_etag}\"</ETag></CompleteMultipartUploadResult>"
+                ),
+                "",
+                true,
+            ),
+            (
+                "complete_absent",
+                1usize,
+                false,
+                None,
+                "<CompleteMultipartUploadResult/>".to_owned(),
+                "",
+                true,
+            ),
+            (
+                "head_recovery_strong",
+                2usize,
+                true,
+                Some(format!("\"{}-2\"", mp_hex.to_ascii_uppercase())),
+                String::new(),
+                mp_etag.as_str(),
+                false,
+            ),
+            (
+                "head_recovery_weak",
+                2usize,
+                true,
+                Some(format!("W/\"{mp_etag}\"")),
+                String::new(),
+                "",
+                false,
+            ),
+        ] {
+            let rt = MultipartCompactRt {
+                base: TestRt::new(now),
+                complete_body: RefCell::new(complete_body),
+                head_exists: Cell::new(head_exists),
+                head_etag: RefCell::new(head_etag),
+                part_puts: Cell::new(0),
+                completes: Cell::new(0),
+            };
+            let cp = checkpoint::Writer::new(&meta).checkpoint().unwrap();
+            let cp_key = format!("processed/_compact_work/cp-{label}.bin");
+            rt.base.fos.borrow_mut().insert(cp_key.clone(), cp);
+            rt.base.fos.borrow_mut().insert(w0.clone(), pq.clone());
+            rt.base.fos.borrow_mut().insert(w1.clone(), pq.clone());
+            let store = Store {
+                runtime: &rt,
+                service: &svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: std::time::Instant::now(),
+                vcpu_start: 0,
+            };
+            let wm_value = super::super::catalog::prepare_reserving(
+                &store,
+                &Value::Object(Default::default()),
+                "ingest",
+                "",
+                &[
+                    super::super::worker::Output {
+                        key: w0.clone(),
+                        rows: 2,
+                        bytes: pq.len() as u64,
+                        ..Default::default()
+                    },
+                    super::super::worker::Output {
+                        key: w1.clone(),
+                        rows: 2,
+                        bytes: pq.len() as u64,
+                        ..Default::default()
+                    },
+                ],
+                &[],
+                &[],
+                &[],
+                0,
+            )
+            .unwrap();
+            rt.base
+                .kv
+                .borrow_mut()
+                .insert(WATERMARK_KEY.into(), (1, wm_value));
+            let state = State {
+                state_epoch: STATE_EPOCH,
+                job: Some(Job {
+                    version: 1,
+                    sources: vec![
+                        Candidate {
+                            key: w0.clone(),
+                            start: hour,
+                            end: hour + 60,
+                            rows: 2,
+                            size: pq.len() as u64,
+                        },
+                        Candidate {
+                            key: w1.clone(),
+                            start: hour + 60,
+                            end: hour + 120,
+                            rows: 2,
+                            size: pq.len() as u64,
+                        },
+                    ],
+                    upload: Upload {
+                        key: compact_key.clone(),
+                        id: "up-mp".into(),
+                    },
+                    next,
+                    etags: if next == 2 {
+                        vec!["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    checkpoint: Some(cp_key),
+                    complete: false,
+                    bytes: 0,
+                    etag: String::new(),
+                    metadata: None,
+                    aborting: false,
+                    copying: None,
+                }),
+                ..State::default()
+            };
+            rt.base.kv.borrow_mut().insert(
+                Dataset::Request.state_key().into(),
+                (1, serde_json::to_value(&state).unwrap()),
+            );
+
+            let report =
+                compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+            assert!(report.errors.is_empty(), "{label}: {:?}", report.errors);
+            assert_eq!(report.compacts, 1, "{label}");
+            assert_eq!(
+                rt.completes.get(),
+                u32::from(expect_upload),
+                "completes mismatch on {label}"
+            );
+            assert_eq!(
+                rt.part_puts.get(),
+                u32::from(expect_upload),
+                "part_puts mismatch on {label}"
+            );
+            let saved: State =
+                serde_json::from_value(rt.base.kv.borrow()[Dataset::Request.state_key()].1.clone())
+                    .unwrap();
+            assert_eq!(saved.queue[0].etag, expected_etag, "queue etag on {label}");
+            let wm_after = rt.base.kv.borrow()[WATERMARK_KEY].1.clone();
+            assert_eq!(
+                wm_after["catalog"]["last_compaction"]["files"][0]["md5"], expected_etag,
+                "receipt md5 on {label}"
+            );
+            let manifest_key = wm_after["catalog"]["manifest"].as_str().unwrap();
+            let manifest: super::super::catalog::Manifest =
+                serde_json::from_slice(&rt.base.fos.borrow()[manifest_key]).unwrap();
+            assert_eq!(
+                manifest.files[0].md5, expected_etag,
+                "manifest md5 on {label}"
+            );
+        }
     }
 }

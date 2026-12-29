@@ -284,13 +284,17 @@ impl Fake {
                 Self::reply(200, "")
             }
             "POST" => {
+                use md5::{Digest, Md5};
                 let xml = String::from_utf8(request.body.clone()).unwrap();
                 let mut body = Vec::new();
                 let mut sizes = Vec::new();
+                let mut combined = Md5::new();
                 for part in xml.split("<PartNumber>").skip(1) {
                     let number: u32 = part.split("</PartNumber>").next().unwrap().parse().unwrap();
-                    sizes.push(parts[&number].len());
-                    body.extend_from_slice(&parts[&number]);
+                    let bytes = &parts[&number];
+                    sizes.push(bytes.len());
+                    combined.update(Md5::digest(bytes));
+                    body.extend_from_slice(bytes);
                 }
                 if sizes[..sizes.len() - 1]
                     .iter()
@@ -298,11 +302,17 @@ impl Fake {
                 {
                     return Self::reply(400, "<Error><Code>EntityTooSmall</Code></Error>");
                 }
+                let etag = format!("{}-{}", hex::encode(combined.finalize()), sizes.len());
                 let key = key.clone();
                 uploads.remove(id);
                 self.completed.borrow_mut().push((key.clone(), sizes.len()));
                 self.bucket.borrow_mut().insert(key, body);
-                Self::reply(200, "<CompleteMultipartUploadResult/>")
+                Self::reply(
+                    200,
+                    format!(
+                        "<CompleteMultipartUploadResult><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>"
+                    ),
+                )
             }
             "DELETE" => {
                 uploads.remove(id);

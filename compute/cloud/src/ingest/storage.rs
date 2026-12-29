@@ -156,6 +156,34 @@ pub fn normalize_etag(etag: &str) -> Option<String> {
     (tag.len() == 32 && tag.bytes().all(|b| b.is_ascii_hexdigit())).then_some(tag)
 }
 
+/// Normalized strong `ETag` (unquoted, lowercase) for a single-part 32-hex MD5 or an S3
+/// multipart `<32-hex>-<1..=10000>` tag; `None` for weak (`W/`), malformed, or out-of-range tags.
+pub fn normalize_strong_etag(etag: &str) -> Option<String> {
+    let raw = etag.trim();
+    if raw.starts_with("W/") || raw.starts_with("w/") {
+        return None;
+    }
+    let tag = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw)
+        .to_ascii_lowercase();
+    let hex_part = match tag.split_once('-') {
+        Some((h, n))
+            if !n.is_empty()
+                && !n.starts_with('0')
+                && n.len() <= 5
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && n.parse::<u32>().is_ok_and(|c| (1..=10_000).contains(&c)) =>
+        {
+            h
+        }
+        Some(_) => return None,
+        None => tag.as_str(),
+    };
+    (hex_part.len() == 32 && hex_part.bytes().all(|b| b.is_ascii_hexdigit())).then_some(tag)
+}
+
 /// Bucket access for one provisioned service. LIST, PUT and DELETE go straight to object
 /// storage; object reads go through the front's `/fos/<service>/<key>` path.
 pub struct Store<'a, R: Runtime> {
@@ -630,13 +658,14 @@ impl<R: Runtime> Store<'_, R> {
     }
 
     /// Completes the upload from `etags`, part 1 first. Object storage can answer 200 with an
-    /// error document, so the body is checked too.
+    /// error document, so the body is checked too. Returns the normalized strong `ETag` from the
+    /// XML response body, or `None` when absent or weak.
     pub fn multipart_complete(
         &self,
         key: &str,
         upload_id: &str,
         etags: &[String],
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let mut body = String::from("<CompleteMultipartUpload>");
         for (index, etag) in etags.iter().enumerate() {
             body.push_str(&format!(
@@ -650,7 +679,9 @@ impl<R: Runtime> Store<'_, R> {
         if response.status != 200 || xml_text(&response.body, "Code").is_some() {
             return Err(format!("multipart_complete_http_{}", response.status));
         }
-        Ok(())
+        Ok(xml_text(&response.body, "ETag")
+            .as_deref()
+            .and_then(normalize_strong_etag))
     }
 
     pub fn multipart_abort(&self, key: &str, upload_id: &str) -> Result<(), String> {
@@ -815,6 +846,19 @@ impl<R: Runtime> Store<'_, R> {
         match response.status {
             200 => Ok(true),
             404 => Ok(false),
+            status => Err(format!("head_http_{status}")),
+        }
+    }
+
+    /// HEADs `key` and returns `(exists, normalized_strong_etag)`.
+    pub fn head_etag(&self, key: &str) -> Result<(bool, Option<String>), String> {
+        let (response, etag) = self.runtime.admin_fos_etag(FosRequest {
+            timeout: request_timeout(FOS_TIMEOUT, self.runtime.admin_elapsed(self.started)),
+            ..self.request("HEAD", key)
+        })?;
+        match response.status {
+            200 => Ok((true, etag.as_deref().and_then(normalize_strong_etag))),
+            404 => Ok((false, None)),
             status => Err(format!("head_http_{status}")),
         }
     }
@@ -1721,5 +1765,37 @@ mod tests {
         );
         assert!(rt_hard.single_calls.borrow().is_empty());
         assert_eq!(retry_hard.used(), 0);
+    }
+
+    #[test]
+    fn normalize_strong_etag_handles_single_multipart_quotes_and_rejects_weak_or_bad() {
+        let md5 = "0123456789abcdef0123456789abcdef";
+        let upper = "0123456789ABCDEF0123456789ABCDEF";
+        assert_eq!(normalize_strong_etag(md5), Some(md5.into()));
+        assert_eq!(
+            normalize_strong_etag(&format!("\"{upper}\"")),
+            Some(md5.into())
+        );
+        assert_eq!(
+            normalize_strong_etag(&format!(" \"{upper}-12\" ")),
+            Some(format!("{md5}-12"))
+        );
+        assert_eq!(
+            normalize_strong_etag(&format!("{md5}-10000")),
+            Some(format!("{md5}-10000"))
+        );
+        for bad in [
+            "",
+            &format!("W/\"{md5}\""),
+            &format!("w/\"{md5}-2\""),
+            &format!("\"{md5}"),
+            &format!("{md5}-0"),
+            &format!("{md5}-02"),
+            &format!("{md5}-10001"),
+            &format!("{md5}-abc"),
+            "not-hex",
+        ] {
+            assert_eq!(normalize_strong_etag(bad), None, "expected None for {bad}");
+        }
     }
 }
