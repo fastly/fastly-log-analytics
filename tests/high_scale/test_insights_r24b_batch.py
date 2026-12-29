@@ -126,7 +126,7 @@ def test_ip_outlier_3phase_high_stride_and_overflow_prewhere(monkeypatch: pytest
                 ]
             if tag == "batch_ip_outlier_baseline":
                 return [{"ip": "198.51.100.9", "rs_b_total": 20, "rs_b_hi": 1}]
-            if tag == "batch_ip_outlier":
+            if tag == "batch_ip_outlier_finalists":
                 return [{"ip": "198.51.100.9", "rs_b_p95": 100.0, "rs_b_total": 20}]
             return []
 
@@ -135,9 +135,9 @@ def test_ip_outlier_3phase_high_stride_and_overflow_prewhere(monkeypatch: pytest
     assert not has_err
     assert "group_candidates" in seen
     assert "batch_ip_outlier_baseline" in seen
-    assert "batch_ip_outlier" in seen
-    assert "quantileExactIf(0.95)" in seen["batch_ip_outlier"]
-    assert "quantileTDigestIf(0.95)" not in seen["batch_ip_outlier"]
+    assert "batch_ip_outlier_finalists" in seen
+    assert "quantileExactIf(0.95)" in seen["batch_ip_outlier_finalists"]
+    assert "quantileTDigestIf(0.95)" not in seen["batch_ip_outlier_finalists"]
 
     expected_w_plan = build_baseline_sample_plan(
         w_start, now, 4, hour_counts=hour_counts, max_rows=INSIGHTS_BASELINE_MAX_ROWS
@@ -214,11 +214,13 @@ def test_crawler_disparity_referrals_split_and_prewhere_chdb_parity(
     base_sql = sql_queries.crawler_disparity_referrals_sql(**common_kw, phase="baseline")
 
     for s in (both_sql, win_sql, base_sql):
+        assert "WITH ref_vals AS (" in s
+        assert "ua_vals AS (" in s
+        assert "INNER JOIN ua_vals AS u ON" in s
+        assert "LEFT JOIN ref_vals AS r ON" in s
         pre, where = s.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert "AS _ref_stem" in pre
-        assert "AS _ua_ref_cond" in pre
         assert "multiSearchAnyCaseInsensitive" not in pre
-        assert "multiSearchAnyCaseInsensitive" in where
+        assert "multiSearchAnyCaseInsensitive" in s
         assert "batch_id" not in pre
         assert "batch_id" in where or "high_scale_batch_publications" in where
         assert s.count("positionCaseInsensitive(") == 2

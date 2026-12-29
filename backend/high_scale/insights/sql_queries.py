@@ -2126,6 +2126,18 @@ def _base_sql(
             else f"countIf(event_timestamp < {{window_start:DateTime64(3)}}){b_scale}"
         )
         fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+        win_cv_guard = f"count(){w_scale}" if constant_sample_weight else f"sum({sw_expr}){w_scale}"
+        win_cv_in = (
+            f"SELECT extract({ua_col}, 'Chrome/([0-9]+)\\.') FROM {target} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} AND ({prewhere_sql})"
+            f"{fence_where} GROUP BY 1 HAVING {win_cv_guard} >= 500"
+        )
+        by_ua_where = (
+            f" WHERE {batch_fence} AND _chrome_ver IN ({win_cv_in})"
+            if batch_fence
+            else f" WHERE _chrome_ver IN ({win_cv_in})"
+        )
         sql = (
             "/* insight:stale_browser_version */ WITH by_ua AS ("
             f"SELECT {ua_col} AS ua, {w_reqs_expr} AS w_reqs, {guard_select}"
@@ -2133,7 +2145,7 @@ def _base_sql(
             f"{b_reqs_expr} AS b_reqs "
             f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND ({prewhere_sql})"
-            f"{fence_where} GROUP BY ua), "
+            f"{by_ua_where} GROUP BY ua), "
             "by_cv AS ("
             r"SELECT extract(ua, 'Chrome/([0-9]+)\.') AS cv, "
             "sum(w_reqs) AS w_reqs, uniqCombinedMerge(w_ip_state) AS w_ips, sum(b_reqs) AS b_reqs "
@@ -2542,60 +2554,77 @@ def crawler_disparity_referrals_sql(
         )
         inner_is_w = "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
         inner_group = "GROUP BY ref_stem, is_w"
-    match_clauses = [f"has({cand_bots_arr}, _ref_stem)"]
-    if cand_doms_non_empty_arr:
-        match_clauses.append(f"has({cand_doms_non_empty_arr}, _ref_stem)")
-    ge3_clauses: list[str] = []
-    if cand_cons_ge3_arr and cand_cons_ge3_arr.strip() != "[]":
-        ge3_clauses.append(f"has({cand_cons_ge3_arr}, translate(_ref_stem, 'aeiou', ''))")
-    if cand_bots_ge3_arr and cand_bots_ge3_arr.strip() != "[]":
-        max_len_expr = (
-            cand_bots_ge3_max_len_sql
-            if cand_bots_ge3_max_len_sql is not None
-            else f"arrayMax(arrayMap(bs -> length(bs), {cand_bots_ge3_arr}))"
-        )
-        concat_expr = (
-            cand_bots_ge3_concat_sql
-            if cand_bots_ge3_concat_sql is not None
-            else f"arrayStringConcat({cand_bots_ge3_arr}, char(0))"
-        )
-        ge3_clauses.append(
-            f"(multiSearchAny(_ref_stem, {cand_bots_ge3_arr}) "
-            f"OR (length(_ref_stem) <= {max_len_expr} "
-            f"AND if(position(_ref_stem, char(0)) = 0, "
-            f"position({concat_expr}, _ref_stem) > 0, "
-            f"arrayExists(bs -> position(bs, _ref_stem) > 0, {cand_bots_ge3_arr}))))"
-        )
-    if ge3_clauses:
-        match_clauses.append(f"(length(_ref_stem) >= 3 AND ({' OR '.join(ge3_clauses)}))")
-    match_expr = " OR ".join(match_clauses)
+
+    def _stem_match_expr(stem_expr: str) -> str:
+        clauses = [f"has({cand_bots_arr}, {stem_expr})"]
+        if cand_doms_non_empty_arr:
+            clauses.append(f"has({cand_doms_non_empty_arr}, {stem_expr})")
+        ge3: list[str] = []
+        if cand_cons_ge3_arr and cand_cons_ge3_arr.strip() != "[]":
+            ge3.append(f"has({cand_cons_ge3_arr}, translate({stem_expr}, 'aeiou', ''))")
+        if cand_bots_ge3_arr and cand_bots_ge3_arr.strip() != "[]":
+            max_len_expr = (
+                cand_bots_ge3_max_len_sql
+                if cand_bots_ge3_max_len_sql is not None
+                else f"arrayMax(arrayMap(bs -> length(bs), {cand_bots_ge3_arr}))"
+            )
+            concat_expr = (
+                cand_bots_ge3_concat_sql
+                if cand_bots_ge3_concat_sql is not None
+                else f"arrayStringConcat({cand_bots_ge3_arr}, char(0))"
+            )
+            ge3.append(
+                f"(multiSearchAny({stem_expr}, {cand_bots_ge3_arr}) "
+                f"OR (length({stem_expr}) <= {max_len_expr} "
+                f"AND if(position({stem_expr}, char(0)) = 0, "
+                f"position({concat_expr}, {stem_expr}) > 0, "
+                f"arrayExists(bs -> position(bs, {stem_expr}) > 0, {cand_bots_ge3_arr}))))"
+            )
+        if ge3:
+            clauses.append(f"(length({stem_expr}) >= 3 AND ({' OR '.join(ge3)}))")
+        return " OR ".join(clauses)
+
     ref_has_expr = f"({ref_col} != '' AND {ref_col} != '-')"
-    ua_ref_cond_expr = (
-        f"(positionCaseInsensitive({ua_col}, '-user') > 0 OR positionCaseInsensitive({ua_col}, '-externalfetcher') > 0)"
-    )
-    ref_dom_expr = f"if({ref_has_expr}, substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1), '')"
-    ua_ref_expr = f"if(_ua_ref_cond, lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
-    ref_stem_expr = f"if(({ua_ref_expr} AS _ua_stem) != '', _ua_stem, {ref_dom_expr})"
-    crawler_neg = f"NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
-    where_parts = [ip_non_empty]
+    match_ref = _stem_match_expr("_ref_dom")
+    match_ua = _stem_match_expr("_ua_stem")
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+    main_where_parts = [ip_non_empty]
     if batch_fence:
-        where_parts.append(batch_fence)
-    where_parts.append(crawler_neg)
-    ref_where = " AND ".join(where_parts)
+        main_where_parts.append(batch_fence)
+    main_where = " AND ".join(main_where_parts)
+    inner_is_w_b = "event_timestamp >= {window_start:DateTime64(3)} AS _is_w" if phase == "both" else ""
+    inner_is_w_sel = "b._is_w AS is_w, " if phase == "both" else ""
+    b_select_cols = f"{ref_col} AS _ref, {ua_col} AS _ua, {ip_col} AS _ip"
+    if inner_is_w_b:
+        b_select_cols = f"{b_select_cols}, {inner_is_w_b}"
     sql = (
         f"{marker} "
+        "WITH ref_vals AS ("
+        "SELECT _ref_k, _ref_dom FROM ("
+        "SELECT _ref_k, substringIndex(domainWithoutWWW(lower(domain(_ref_k))), '.', 1) AS _ref_dom "
+        f"FROM (SELECT DISTINCT {ref_col} AS _ref_k FROM {target} PREWHERE {pk_scope} "
+        f"{time_bounds}AND {ref_has_expr}{fence_where})"
+        f") WHERE _ref_dom != '' AND ({match_ref})), "
+        "ua_vals AS ("
+        "SELECT _ua_k, _ua_stem FROM ("
+        "SELECT _ua_k, "
+        "if(positionCaseInsensitive(_ua_k, '-user') > 0 OR positionCaseInsensitive(_ua_k, '-externalfetcher') > 0, "
+        "lower(extract(_ua_k, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS _ua_stem "
+        f"FROM (SELECT DISTINCT {ua_col} AS _ua_k FROM {target} PREWHERE {pk_scope} "
+        f"{time_bounds}AND {ua_col} != ''{fence_where}) "
+        f"WHERE NOT multiSearchAnyCaseInsensitive(_ua_k, {_CRAWLER_UA_NEEDLES})"
+        f") WHERE _ua_stem = '' OR ({match_ua})) "
         "SELECT b.1 AS bot_stem, "
         f"{outer_aggs}"
         "FROM ("
-        f"SELECT _ref_stem AS ref_stem, {inner_is_w}"
-        f"uniqCombinedState({ip_col}) AS ip_state "
-        f"FROM {target} PREWHERE {pk_scope} "
-        f"{time_bounds}"
-        f"AND {ua_col} != '' "
-        f"AND ({ref_has_expr} OR ({ua_ref_cond_expr} AS _ua_ref_cond)) "
-        f"AND ({ref_stem_expr} AS _ref_stem) != '' "
-        f"AND ({match_expr}) "
-        f"WHERE {ref_where} "
+        "SELECT if(u._ua_stem != '', u._ua_stem, ifNull(r._ref_dom, '')) AS ref_stem, "
+        f"{inner_is_w_sel}"
+        "uniqCombinedState(b._ip) AS ip_state "
+        f"FROM (SELECT {b_select_cols} FROM {target} PREWHERE {pk_scope} "
+        f"{time_bounds}AND {ua_col} != '' WHERE {main_where}) AS b "
+        "INNER JOIN ua_vals AS u ON b._ua = u._ua_k "
+        "LEFT JOIN ref_vals AS r ON b._ref = r._ref_k "
+        "WHERE (u._ua_stem != '' OR ifNull(r._ref_dom, '') != '') "
         f"{inner_group}) "
         f"ARRAY JOIN arrayZip({cand_bots_arr}, {cand_cons_arr}, {cand_doms_arr}) AS b "
         "WHERE b.1 = ref_stem "

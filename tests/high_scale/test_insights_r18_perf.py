@@ -265,6 +265,38 @@ def test_network_asn_baseline_combined_chdb_parity(monkeypatch: pytest.MonkeyPat
             {"asn_metro_performance", "metro_delivery_degradation"},
         ]
 
+        def _run_nasn_phase2(
+            sql_map: dict[str, tuple[str, dict[str, Any]]],
+            *,
+            analyzer: int,
+        ) -> dict[str, list[dict[str, Any]]]:
+            out: dict[str, list[dict[str, Any]]] = {}
+            for k, (q_sql, q_params) in sql_map.items():
+                _assert_batch_fence_in_where_only(q_sql)
+                out[k] = _run_chdb(db, q_sql, {**base_params, **q_params}, analyzer=analyzer)
+            amp_fin, mdd_fin = batches._network_asn_finalists(out)
+            if amp_fin or mdd_fin:
+                fin_spec = batches._build_network_asn_finalists(
+                    amp_fin,
+                    mdd_fin,
+                    filter_clause="",
+                    baseline_hours=2.0,
+                    baseline_start=b_start,
+                    window_start=w_start,
+                )
+                assert fin_spec is not None
+                f_sql, f_params = fin_spec
+                _assert_batch_fence_in_where_only(f_sql)
+                fin_rows = _run_chdb(db, f_sql, {**base_params, **f_params}, analyzer=analyzer)
+                out = {
+                    "network_asn_health": (
+                        [r for r in out.get("combined", []) if int(r.get("d") or 0) == 0]
+                        + out.get("network_asn_health", [])
+                    ),
+                    "combined": fin_rows,
+                }
+            return out
+
         for v2_flag in ("false", "true"):
             monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", v2_flag)
             for wr in (win_rows_all_metrics, win_rows_ploss_only):
@@ -279,9 +311,11 @@ def test_network_asn_baseline_combined_chdb_parity(monkeypatch: pytest.MonkeyPat
                         window_start=w_start,
                     )
                     assert not s_ov and set(s_specs) == {det_id}
-                    s_sql, s_params = s_specs[det_id]
-                    _assert_batch_fence_in_where_only(s_sql)
-                    single_res[det_id] = _run_chdb(db, s_sql, {**base_params, **s_params}, analyzer=1)
+                    single_out = _run_nasn_phase2(s_specs, analyzer=1)
+                    if det_id == "network_asn_health":
+                        single_res[det_id] = single_out[det_id]
+                    else:
+                        single_res[det_id] = single_out["combined"]
 
                 for active_set in subsets:
                     c_specs, c_ov = batches._build_network_asn_phase2_specs(
@@ -293,15 +327,24 @@ def test_network_asn_baseline_combined_chdb_parity(monkeypatch: pytest.MonkeyPat
                         window_start=w_start,
                     )
                     assert not c_ov and set(c_specs) == {"combined"}
-                    c_sql, c_params = c_specs["combined"]
+                    c_sql, _ = c_specs["combined"]
                     _assert_batch_fence_in_where_only(c_sql)
                     if wr is win_rows_ploss_only:
                         assert "custom_fields['rtt_var']" not in c_sql and "`_cf_rtt_var`" not in c_sql
                         assert "custom_fields['retrans']" not in c_sql and "`_cf_retrans`" not in c_sql
-                    expected_merged = batches._merge_network_asn_phase2(wr, {d: single_res[d] for d in active_set})
+                    expected_by_det: dict[str, list[dict[str, Any]]] = {}
+                    if "network_asn_health" in active_set:
+                        expected_by_det["network_asn_health"] = single_res["network_asn_health"]
+                    expected_by_det["combined"] = [
+                        r
+                        for d_id in ("asn_metro_performance", "metro_delivery_degradation")
+                        if d_id in active_set
+                        for r in single_res[d_id]
+                    ]
+                    expected_merged = batches._merge_network_asn_phase2(wr, expected_by_det)
                     for analyzer in (0, 1):
-                        c_rows = _run_chdb(db, c_sql, {**base_params, **c_params}, analyzer=analyzer)
-                        got_merged = batches._merge_network_asn_phase2(wr, {"combined": c_rows})
+                        got_out = _run_nasn_phase2(c_specs, analyzer=analyzer)
+                        got_merged = batches._merge_network_asn_phase2(wr, got_out)
                         assert got_merged == expected_merged
                         if active_set == set(det_ids):
                             assert len(got_merged) == 5

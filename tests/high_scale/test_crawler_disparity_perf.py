@@ -358,28 +358,20 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "replaceRegexpAll(" not in sql_min
     assert "GROUP BY bot_stem" in sql_min
     assert "ref_grp AS (" not in sql_min
-    assert "SELECT _ref_stem AS ref_stem," in sql_min
+    assert "WITH ref_vals AS (" in sql_min
+    assert "ua_vals AS (" in sql_min
+    assert "INNER JOIN ua_vals AS u ON" in sql_min
+    assert "LEFT JOIN ref_vals AS r ON" in sql_min
     assert "GROUP BY ref_stem, is_w" in sql_min
-    assert "uniqCombinedState(client_ip) AS ip_state" in sql_min
+    assert "uniqCombinedState(b._ip) AS ip_state" in sql_min
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_min
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_min
-    assert "AS _ref_stem) != ''" in sql_min
-    pre_min, where_min = sql_min.split("AND event_timestamp >= {baseline_start:DateTime64(3)}", 1)[1].split(
-        " WHERE ", 1
-    )
-    assert (
-        "((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
-        "OR ((positionCaseInsensitive(custom_fields['ua'], '-user') > 0 "
-        "OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0) AS _ua_ref_cond))" in pre_min
-    )
-    assert "multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher'])" not in pre_min
-    assert "AS _ref_stem" in pre_min
-    assert "AND (has(['google'], _ref_stem))" in pre_min
-    assert "client_ip != ''" not in pre_min
-    assert "batch_id" not in pre_min
-    assert where_min.startswith("client_ip != ''")
-    assert "batch_id" in where_min or "high_scale_batch_publications" in where_min
-    assert "multiSearchAny(ref_stem," not in sql_min
+    assert "has(['google'], _ref_dom)" in sql_min
+    assert "has(['google'], _ua_stem)" in sql_min
+    assert "multiSearchAnyCaseInsensitive(_ua_k," in sql_min
+    assert "client_ip != ''" in sql_min.split("AS b ", 1)[0].split(" WHERE ", 1)[-1]
+    assert "batch_id" not in sql_min.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert "multiSearchAny(_ref_dom," not in sql_min
     assert "arrayStringConcat(" not in sql_min
 
     sql_full = crawler_disparity_referrals_sql(
@@ -394,54 +386,30 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     )
     assert "replaceRegexpAll(" not in sql_full
     assert "GROUP BY bot_stem" in sql_full
-    assert "ref_grp AS (" not in sql_full
-    assert "SELECT _ref_stem AS ref_stem," in sql_full
+    assert "WITH ref_vals AS (" in sql_full
+    assert "ua_vals AS (" in sql_full
+    assert "INNER JOIN ua_vals AS u ON" in sql_full
+    assert "LEFT JOIN ref_vals AS r ON" in sql_full
     assert "GROUP BY ref_stem, is_w" in sql_full
-    assert "uniqCombinedState(replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in sql_full
-    assert "AS ip_state" in sql_full
+    assert "replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in sql_full
+    assert "uniqCombinedState(b._ip) AS ip_state" in sql_full
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_full
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_full
-    assert "AS _ref_stem) != ''" in sql_full
-    pre_full, where_full = sql_full.split("AND event_timestamp >= {baseline_start:DateTime64(3)}", 1)[1].split(
-        " WHERE ", 1
-    )
-    assert (
-        "((`_cf_referer` != '' AND `_cf_referer` != '-') "
-        "OR ((positionCaseInsensitive(`_cf_ua`, '-user') > 0 "
-        "OR positionCaseInsensitive(`_cf_ua`, '-externalfetcher') > 0) AS _ua_ref_cond))" in pre_full
-    )
-    assert "multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher'])" not in pre_full
-    assert "AS _ref_stem" in pre_full
-    assert "isNotNull(client_ip)" not in pre_full
-    assert "batch_id" not in pre_full
-    assert where_full.startswith("isNotNull(client_ip)")
-    assert "batch_id" in where_full or "high_scale_batch_publications" in where_full
-    assert "multiSearchAny(_ref_stem, JSONExtract({cb3:String}, 'Array(String)'))" in pre_full
-    assert "arrayMax(arrayMap(bs -> length(bs), JSONExtract({cb3:String}, 'Array(String)')))" in pre_full
-    assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in pre_full
-    assert "(`_cf_referer` != '' AND `_cf_referer` != '-')" in pre_full
-    assert "has(JSONExtract({cc3:String}, 'Array(String)'), translate(_ref_stem, 'aeiou', ''))" in pre_full
+    assert "multiSearchAny(_ref_dom, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
+    assert "multiSearchAny(_ua_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
+    assert "arrayMax(arrayMap(bs -> length(bs), JSONExtract({cb3:String}, 'Array(String)')))" in sql_full
+    assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in sql_full
+    assert "(`_cf_referer` != '' AND `_cf_referer` != '-')" in sql_full
+    assert "has(JSONExtract({cc3:String}, 'Array(String)'), translate(_ref_dom, 'aeiou', ''))" in sql_full
     assert "translate(ref_stem, 'aeiou', '')" in sql_full
     assert "cutWWW(" not in sql_min
     assert "cutWWW(" not in sql_full
     assert "splitByChar(" not in sql_min
     assert "splitByChar(" not in sql_full
-    assert (
-        "if((custom_fields['referer'] != '' AND custom_fields['referer'] != '-'), "
-        "substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1), '')"
-    ) in pre_min
-    assert (
-        "if((`_cf_referer` != '' AND `_cf_referer` != '-'), "
-        "substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1), '')"
-    ) in pre_full
-    assert pre_min.count("substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1)") == 1
-    assert pre_full.count("substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1)") == 1
-    assert pre_min.count("extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
-    assert pre_full.count("extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
-    assert (
-        "if(_ua_ref_cond, lower(extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')"
-    ) in pre_min
-    assert "if(_ua_ref_cond, lower(extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')" in pre_full
+    assert sql_min.count("substringIndex(domainWithoutWWW(lower(domain(_ref_k))), '.', 1)") == 1
+    assert sql_full.count("substringIndex(domainWithoutWWW(lower(domain(_ref_k))), '.', 1)") == 1
+    assert sql_min.count("extract(_ua_k, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
+    assert sql_full.count("extract(_ua_k, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
 
     sql_precomputed = crawler_disparity_referrals_sql(
         cand_bots_arr="JSONExtract({cb:String}, 'Array(String)')",
@@ -455,16 +423,11 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
         use_cf=True,
         table="request_facts_v2",
     )
-    pre_pc, where_pc = sql_precomputed.split("AND event_timestamp >= {baseline_start:DateTime64(3)}", 1)[1].split(
-        " WHERE ", 1
-    )
-    assert "arrayMax(" not in pre_pc
-    assert "arrayStringConcat(" not in pre_pc
-    assert "length(_ref_stem) <= {max_bot_len:UInt32}" in pre_pc
-    assert "position({concat_bots:String}, _ref_stem) > 0" in pre_pc
-    assert where_pc.startswith("isNotNull(client_ip)")
-    assert "batch_id" not in pre_pc
-    assert "batch_id" in where_pc or "high_scale_batch_publications" in where_pc
+    assert "arrayMax(" not in sql_precomputed
+    assert "arrayStringConcat(" not in sql_precomputed
+    assert "length(_ref_dom) <= {max_bot_len:UInt32}" in sql_precomputed
+    assert "position({concat_bots:String}, _ref_dom) > 0" in sql_precomputed
+    assert "isNotNull(client_ip)" in sql_precomputed.split("AS b ", 1)[0]
 
 
 @pytest.mark.parametrize("bot_stems,expect_ge3", [(["ai", "byte\x00spider", "日本語テスト"], True), (["ai"], False)])

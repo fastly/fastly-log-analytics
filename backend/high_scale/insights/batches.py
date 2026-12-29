@@ -82,7 +82,8 @@ def _parse_int(value: Any) -> int | None:
 _CANDIDATE_LIMIT = 500
 _URL_PERF_CANDIDATE_LIMIT = 2000
 _LATENCY_DIM_CANDIDATE_LIMIT = 2000
-_IP_OUTLIER_CANDIDATE_LIMIT = 2000
+_IP_OUTLIER_CANDIDATE_LIMIT = 20000
+_IP_OUTLIER_PREWHERE_IP_CAP = 500
 _IP_ABUSE_CANDIDATE_LIMIT = 2000
 _FP_SPREAD_CANDIDATE_LIMIT = 2000
 _CANDIDATE_JSON_MAX_WIRE_BYTES = 65536
@@ -1761,17 +1762,18 @@ def _build_latency_dim_baseline(
     cities: list[tuple[str, str, str]] = []
     for r in win_rows:
         w_tot = _int(r.get("w_total"))
+        w_p95 = _opt_float(r.get("w_p95"))
         if _int(r.get("g_pop")) == 0 and "pop_latency_regression" in active:
             pop = str(r.get("pop") or "")
-            if pop and w_tot >= 20:
+            if pop and w_tot >= 20 and w_p95 is not None and w_p95 >= 100.0:
                 pops.append(pop)
         elif _int(r.get("g_reg")) == 0 and "region_latency" in active:
             reg = str(r.get("server_region") or "")
-            if reg and w_tot >= 20:
+            if reg and w_tot >= 20 and w_p95 is not None and w_p95 >= 100.0:
                 regs.append(reg)
         elif _int(r.get("g_city")) == 0 and "city_latency_regressions" in active:
             city = str(r.get("city") or "")
-            if city and w_tot >= 10:
+            if city and w_tot >= 10 and w_p95 is not None and w_p95 >= 500.0:
                 cities.append((city, str(r.get("region") or ""), str(r.get("country") or "")))
 
     pops = list(dict.fromkeys(pops))
@@ -1799,6 +1801,7 @@ def _build_latency_dim_baseline(
         baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
     )
     params: dict[str, Any] = {}
+    pre_flags: list[str] = []
     raw_cols = [f"{elapsed_expr} AS elapsed"]
     match_flags: list[tuple[int, str]] = []
     where_parts: list[str] = []
@@ -1808,36 +1811,45 @@ def _build_latency_dim_baseline(
         where_parts.append(f"({filter_clause})")
     where_parts.append("elapsed IS NOT NULL")
 
+    single_pred = ""
     if pops:
         pop_in = _candidate_in_clause(COLUMNS["pop"], pops, "lat_b_pop", params)
-        raw_cols.append(f"{COLUMNS['pop']} AS pop")
-        raw_cols.append(f"({pop_in}) AS in_pop")
+        single_pred = f"({pop_in})"
+        pre_flags.append(f"(({pop_in}) AS in_pop)")
         match_flags.append((0, "in_pop"))
     if regs:
         reg_in = _candidate_in_clause(COLUMNS["server_region"], regs, "lat_b_reg", params)
-        raw_cols.append(f"{COLUMNS['server_region']} AS server_region")
-        raw_cols.append(f"({reg_in}) AS in_reg")
+        single_pred = f"({reg_in})"
+        pre_flags.append(f"(({reg_in}) AS in_reg)")
         match_flags.append((1, "in_reg"))
     if cities:
         city_zip = _chunked_json_zip_sql(cities, "lat_b_city", params, ch_types=("String", "String", "String"))
         city_in = f"({COLUMNS['city']}, {COLUMNS['region']}, {COLUMNS['country']}) IN {city_zip}"
-        raw_cols.append(f"{COLUMNS['city']} AS city")
-        raw_cols.append(f"{COLUMNS['region']} AS region")
-        raw_cols.append(f"{COLUMNS['country']} AS country")
-        raw_cols.append(f"({city_in}) AS in_city")
+        single_pred = f"({city_in})"
+        pre_flags.append(f"(({city_in}) AS in_city)")
         match_flags.append((2, "in_city"))
 
-    flag_expr = " OR ".join(name for _, name in match_flags)
-    where_parts.append(f"({flag_expr})")
-    base_sql = (
-        f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
-        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
-        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
-        f"AND {elapsed_non_empty} "
-        f"WHERE {' AND '.join(where_parts)}"
-    )
     if len(match_flags) == 1:
         dim_code = match_flags[0][0]
+        if dim_code == 0:
+            raw_cols.append(f"{COLUMNS['pop']} AS pop")
+        elif dim_code == 1:
+            raw_cols.append(f"{COLUMNS['server_region']} AS server_region")
+        else:
+            raw_cols.extend(
+                [
+                    f"{COLUMNS['city']} AS city",
+                    f"{COLUMNS['region']} AS region",
+                    f"{COLUMNS['country']} AS country",
+                ]
+            )
+        base_sql = (
+            f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
+            f"AND {single_pred} AND {elapsed_non_empty} "
+            f"WHERE {' AND '.join(where_parts)}"
+        )
         g_pop = "toUInt8(0)" if dim_code == 0 else "toUInt8(1)"
         g_reg = "toUInt8(0)" if dim_code == 1 else "toUInt8(1)"
         g_city = "toUInt8(0)" if dim_code == 2 else "toUInt8(1)"
@@ -1854,19 +1866,43 @@ def _build_latency_dim_baseline(
         )
         return (sql, params), overflow
 
-    dim_codes = ", ".join(f"toUInt8({code})" for code, _ in match_flags)
-    if len(match_flags) == 2:
-        (c0, f0), (_, f1) = match_flags
-        dim_filter = f"if(_d = {c0}, {f0}, {f1})"
-    else:
-        dim_filter = "multiIf(_d = 0, in_pop, _d = 1, in_reg, in_city)"
-    g_pop = "if(d = 0, toUInt8(0), toUInt8(1))" if pops else "toUInt8(1)"
-    g_reg = "if(d = 1, toUInt8(0), toUInt8(1))" if regs else "toUInt8(1)"
-    g_city = "if(d = 2, toUInt8(0), toUInt8(1))" if cities else "toUInt8(1)"
-    pop_col = "if(d = 0, pop, '') AS pop" if pops else "'' AS pop"
-    reg_col = "if(d = 1, server_region, '') AS server_region" if regs else "'' AS server_region"
+    sets: list[str] = []
+    having_parts: list[str] = []
+    if pops:
+        raw_cols.append(f"if(in_pop, {COLUMNS['pop']}, '') AS pop_k")
+        sets.append("(pop_k)")
+        having_parts.append("(grouping(pop_k) = 0 AND pop_k != '' AND b_total >= 50)")
+    if regs:
+        raw_cols.append(f"if(in_reg, {COLUMNS['server_region']}, '') AS reg_k")
+        sets.append("(reg_k)")
+        having_parts.append("(grouping(reg_k) = 0 AND reg_k != '' AND b_total >= 50)")
+    if cities:
+        raw_cols.extend(
+            [
+                f"if(in_city, {COLUMNS['city']}, '') AS city_k",
+                f"if(in_city, {COLUMNS['region']}, '') AS region_k",
+                f"if(in_city, {COLUMNS['country']}, '') AS country_k",
+            ]
+        )
+        sets.append("(city_k, region_k, country_k)")
+        having_parts.append("(grouping(city_k) = 0 AND city_k != '' AND b_total >= 50)")
+
+    base_sql = (
+        f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
+        f"AND ({' OR '.join(pre_flags)}) AND {elapsed_non_empty} "
+        f"WHERE {' AND '.join(where_parts)}"
+    )
+    g_pop = "grouping(pop_k)" if pops else "toUInt8(1)"
+    g_reg = "grouping(reg_k)" if regs else "toUInt8(1)"
+    g_city = "grouping(city_k)" if cities else "toUInt8(1)"
+    pop_col = "if(grouping(pop_k) = 0, pop_k, '') AS pop" if pops else "'' AS pop"
+    reg_col = "if(grouping(reg_k) = 0, reg_k, '') AS server_region" if regs else "'' AS server_region"
     city_cols = (
-        "if(d = 2, city, '') AS city, if(d = 2, region, '') AS region, if(d = 2, country, '') AS country"
+        "if(grouping(city_k) = 0, city_k, '') AS city, "
+        "if(grouping(city_k) = 0, region_k, '') AS region, "
+        "if(grouping(city_k) = 0, country_k, '') AS country"
         if cities
         else "'' AS city, '' AS region, '' AS country"
     )
@@ -1876,9 +1912,8 @@ def _build_latency_dim_baseline(
         "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS b_p95, "
         f"count(){b_scale} AS b_total "
         f"FROM ({base_sql}) "
-        f"ARRAY JOIN arrayFilter(_d -> {dim_filter}, [{dim_codes}]) AS d "
-        "GROUP BY g_pop, g_reg, g_city, pop, server_region, city, region, country "
-        "HAVING b_total >= 50"
+        f"GROUP BY GROUPING SETS ({', '.join(sets)}) "
+        f"HAVING {' OR '.join(having_parts)}"
     )
     return (sql, params), overflow
 
@@ -2044,10 +2079,82 @@ def _build_url_perf_candidates(
     if not having_parts:
         having_parts.append(f"countIf({elapsed_non_empty}){w_scale} >= 5")
     return (
-        f"/* insight:batch_url_perf_candidates */ SELECT url AS k {url_win_from} "
+        f"/* insight:batch_url_perf_candidates */ SELECT url AS k, "
+        f"{_P95}({elapsed_expr}, {elapsed_non_empty}) / 1000.0 AS l_w_p95, "
+        f"countIf({elapsed_non_empty}){w_scale} AS l_w_total {url_win_from} "
         f"GROUP BY url HAVING {' OR '.join(having_parts)} "
         f"LIMIT {_URL_PERF_CANDIDATE_LIMIT + 1}"
     )
+
+
+def _build_url_perf_baseline(
+    active: set[str],
+    candidates: dict[str, list[str] | None],
+    *,
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    if baseline_hours <= 0 or "latency_regression" not in active:
+        return None
+    raw_urls = candidates.get("url")
+    if not isinstance(raw_urls, list) or not raw_urls:
+        return None
+    urls = list(dict.fromkeys(u for u in raw_urls if u))
+    if not urls:
+        return None
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
+    elapsed_expr = _column_expr("elapsed", table)
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    _, b_scale, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
+    params: dict[str, Any] = {}
+    url_in = _candidate_in_clause(COLUMNS["url"], urls, "cand_url", params)
+    where_parts = (
+        ([batch_fence] if batch_fence else [])
+        + ([f"({filter_clause})"] if filter_clause else [])
+        + ["elapsed IS NOT NULL"]
+    )
+    sql = (
+        "/* insight:batch_url_perf_baseline */ SELECT url, "
+        f"{_P95}(elapsed, elapsed IS NOT NULL) / 1000.0 AS l_b_p95, "
+        f"count(){b_scale} AS l_b_total "
+        f"FROM (SELECT {COLUMNS['url']} AS url, {elapsed_expr} AS elapsed FROM {table} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} "
+        f"AND ({url_in}) AND {elapsed_non_empty} "
+        f"WHERE {' AND '.join(where_parts)}) "
+        "GROUP BY url HAVING l_b_total >= 20"
+    )
+    return sql, params
+
+
+def _merge_url_perf_phase2(
+    win_rows: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    base_by_url = {str(r.get("url") or ""): r for r in base_rows if r.get("url")}
+    merged: list[dict[str, Any]] = []
+    for w in win_rows:
+        url = str(w.get("k") or "")
+        b = base_by_url.get(url)
+        if not url or b is None:
+            continue
+        merged.append(
+            {
+                "url": url,
+                "l_w_p95": w.get("l_w_p95"),
+                "l_w_total": w.get("l_w_total"),
+                "l_b_p95": b.get("l_b_p95"),
+                "l_b_total": b.get("l_b_total"),
+            }
+        )
+    return merged
 
 
 def _parse_single_key_candidates(
@@ -2301,7 +2408,11 @@ def _build_ip_outlier_baseline(
     )
     all_ips = sorted(set(rs_by_ip) | set(ca_by_ip))
     params: dict[str, Any] = {}
-    ip_pre = _ip_candidate_in_clause(all_ips, "io_b_ip", params, is_v2=is_v2)
+    if len(all_ips) <= _IP_OUTLIER_PREWHERE_IP_CAP:
+        ip_pre = _ip_candidate_in_clause(all_ips, "io_b_ip", params, is_v2=is_v2)
+        pre_filter = f"({ip_pre})"
+    else:
+        pre_filter = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
 
     zip_rows: list[tuple[Any, ...]] = []
     ch_types: list[str] = ["String"]
@@ -2351,7 +2462,7 @@ def _build_ip_outlier_baseline(
         f"/* insight:batch_ip_outlier_baseline */ SELECT {', '.join(sel_cols)} "
         f"FROM (SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {fact_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
-        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} AND ({ip_pre}) "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} AND {pre_filter} "
         f"WHERE {' AND '.join(where_parts)}) AS b "
         f"INNER JOIN (SELECT {', '.join(join_cols)} FROM (SELECT arrayJoin({zip_sql}) AS p)) AS t "
         "ON b.ip = t.ip GROUP BY b.ip"
@@ -2437,7 +2548,7 @@ def _build_ip_outlier_finalists(
     non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
     where_parts = ([f"({filter_clause})"] if filter_clause else []) + [non_empty]
     sql = (
-        f"/* insight:batch_ip_outlier */ SELECT {', '.join(sel_cols)} "
+        f"/* insight:batch_ip_outlier_finalists */ SELECT {', '.join(sel_cols)} "
         f"FROM (SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {fact_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause} AND ({ip_pre}) "
@@ -3306,7 +3417,6 @@ def _build_origin_perf(
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     proj = [
         ("ottfb", _column_expr("ottfb", table)),
-        ("url", COLUMNS["url"]),
         ("oconnect_ms", _column_expr("oconnect_ms", table)),
     ]
     b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
@@ -3330,25 +3440,54 @@ def _build_origin_perf(
     read_ms = "greatest(ottfb / 1000.0 - oconnect_ms, 0)"
     has_conn = "oconnect_ms IS NOT NULL"
     sql = (
-        f"{cte} SELECT * FROM ("
-        f"SELECT toUInt8(1) AS g_url, '' AS w_url, "
+        f"{cte} SELECT toUInt8(1) AS g_url, '' AS w_url, "
         f"{_P95}(ottfb, is_w) / 1000.0 AS w_p95, {_P95}(ottfb, is_b) / 1000.0 AS b_p95, "
         f"countIf(is_w){w_scale} AS w_reqs, round(w_p95, 1) AS url_p95_ms, "
         f"{_P95}(oconnect_ms, is_w AND {has_conn}) AS w_conn, {_P95}(oconnect_ms, is_b AND {has_conn}) AS b_conn, "
         f"{_P95}({read_ms}, is_w AND {has_conn}) AS w_read, {_P95}({read_ms}, is_b AND {has_conn}) AS b_read, "
         f"countIf(is_w AND {has_conn}){w_scale} AS ts_w_total, countIf(is_b AND {has_conn}){b_scale} AS ts_b_total "
-        f"FROM base "
-        f"UNION ALL "
-        f"SELECT * FROM ("
-        f"SELECT toUInt8(0) AS g_url, url AS w_url, "
-        f"quantileTDigest(0.95)(ottfb) / 1000.0 AS w_p95, CAST(NULL AS Nullable(Float64)) AS b_p95, "
+        "FROM base"
+    )
+    return sql, source
+
+
+def _build_origin_perf_urls(
+    *,
+    filter_clause: str,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    proj = [
+        ("ottfb", _column_expr("ottfb", table)),
+        ("url", COLUMNS["url"]),
+    ]
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    cte, source = _base_cte(
+        "origin_perf_urls",
+        proj,
+        window_only=True,
+        row_filter="ottfb IS NOT NULL",
+        prewhere_clause="isNotNull(`_cf_ottfb`)" if is_v2 else "custom_fields['ottfb'] != ''",
+        filter_clause=filter_clause,
+        window_sample_stride=w_stride,
+        window_start=window_start,
+        window_end=window_end,
+        table=table,
+        split_batch_fence=True,
+    )
+    sql = (
+        f"{cte} SELECT toUInt8(0) AS g_url, url AS w_url, "
+        "quantileTDigest(0.95)(ottfb) / 1000.0 AS w_p95, CAST(NULL AS Nullable(Float64)) AS b_p95, "
         f"count(){w_scale} AS w_reqs, round(w_p95, 1) AS url_p95_ms, "
-        f"CAST(NULL AS Nullable(Float64)) AS w_conn, CAST(NULL AS Nullable(Float64)) AS b_conn, "
-        f"CAST(NULL AS Nullable(Float64)) AS w_read, CAST(NULL AS Nullable(Float64)) AS b_read, "
-        f"CAST(0 AS UInt64) AS ts_w_total, CAST(0 AS UInt64) AS ts_b_total "
-        f"FROM base WHERE is_w GROUP BY url HAVING w_reqs >= 10 ORDER BY url_p95_ms DESC LIMIT 10"
-        f")"
-        f") ORDER BY g_url DESC, url_p95_ms DESC LIMIT 11"
+        "CAST(NULL AS Nullable(Float64)) AS w_conn, CAST(NULL AS Nullable(Float64)) AS b_conn, "
+        "CAST(NULL AS Nullable(Float64)) AS w_read, CAST(NULL AS Nullable(Float64)) AS b_read, "
+        "CAST(0 AS UInt64) AS ts_w_total, CAST(0 AS UInt64) AS ts_b_total "
+        "FROM base WHERE is_w GROUP BY url HAVING w_reqs >= 10 ORDER BY url_p95_ms DESC LIMIT 10"
     )
     return sql, source
 
@@ -3665,9 +3804,15 @@ def _build_network_asn_phase2_specs(
             overflow.add("network_asn_health")
         else:
             nah_asns = list(dict.fromkeys(str(r["k"]) for r in nah_rows))
-            need_ploss = any((_opt_float(r.get("w_ploss")) or 0.0) >= 0.02 for r in nah_rows)
-            need_jitter = any((_opt_float(r.get("w_jitter")) or 0.0) >= 20000 for r in nah_rows)
-            need_retrans = any((_opt_float(r.get("w_retrans")) or 0.0) >= 0.5 for r in nah_rows)
+            ploss_asns = list(
+                dict.fromkeys(str(r["k"]) for r in nah_rows if (_opt_float(r.get("w_ploss")) or 0.0) >= 0.02)
+            )
+            jitter_asns = list(
+                dict.fromkeys(str(r["k"]) for r in nah_rows if (_opt_float(r.get("w_jitter")) or 0.0) >= 20000)
+            )
+            retrans_asns = list(
+                dict.fromkeys(str(r["k"]) for r in nah_rows if (_opt_float(r.get("w_retrans")) or 0.0) >= 0.5)
+            )
             nah_params: dict[str, Any] = {}
             if is_v2:
                 asn_key = "assumeNotNull(`_cf_asn`)"
@@ -3679,6 +3824,24 @@ def _build_network_asn_phase2_specs(
                 asn_key = "custom_fields['asn']"
                 asn_in = _candidate_in_clause(asn_key, nah_asns, "nah_b_asn", nah_params)
                 nah_pred = f"({asn_in})"
+
+            def _metric_gate(subset: list[str], prefix: str) -> tuple[bool, str]:
+                if not subset:
+                    return False, ""
+                if len(subset) == len(nah_asns):
+                    return True, ""
+                gate_key = "ifNull(`_cf_asn`, toUInt32(0))" if is_v2 else "custom_fields['asn']"
+                if is_v2:
+                    expr = _uint_candidate_in_clause(
+                        gate_key, subset, prefix, nah_params, ch_type="UInt32", max_val=0xFFFFFFFF
+                    )
+                else:
+                    expr = _candidate_in_clause(gate_key, subset, prefix, nah_params)
+                return (expr != "0 = 1"), (expr if expr != "0 = 1" else "")
+
+            need_ploss, ploss_gate = _metric_gate(ploss_asns, "nah_b_ploss_asn")
+            need_jitter, jitter_gate = _metric_gate(jitter_asns, "nah_b_jitter_asn")
+            need_retrans, retrans_gate = _metric_gate(retrans_asns, "nah_b_retrans_asn")
             if asn_in != "0 = 1":
                 enabled["network_asn_health"] = {
                     "pred": nah_pred,
@@ -3686,6 +3849,9 @@ def _build_network_asn_phase2_specs(
                     "need_ploss": need_ploss,
                     "need_jitter": need_jitter,
                     "need_retrans": need_retrans,
+                    "ploss_gate": ploss_gate,
+                    "jitter_gate": jitter_gate,
+                    "retrans_gate": retrans_gate,
                 }
 
     if "asn_metro_performance" in active and amp_rows:
@@ -3693,53 +3859,104 @@ def _build_network_asn_phase2_specs(
             overflow.add("asn_metro_performance")
         else:
             amp_params: dict[str, Any] = {}
-            if is_v2:
-                pair_rows: list[tuple[Any, ...]] = []
-                seen_pairs: set[tuple[int, int]] = set()
-                for r in amp_rows:
+            amp_thresh_by_pair: dict[tuple[Any, Any], float] = {}
+            for r in amp_rows:
+                w_med = _opt_float(r.get("amp_w_med"))
+                if w_med is None or w_med <= 20.0:
+                    continue
+                thresh_us = min(w_med / 1.5, w_med - 20.0) * 1000.0 * (1.0 + 1e-6)
+                if is_v2:
                     ai = _parse_int(r.get("k"))
                     mi = _parse_int(r.get("k2"))
                     if ai is not None and mi is not None and 0 <= ai <= 0xFFFFFFFF and 0 <= mi <= 65535:
-                        pair = (ai, mi)
-                        if pair not in seen_pairs:
-                            seen_pairs.add(pair)
-                            pair_rows.append(pair)
-                if pair_rows:
-                    zip_sql = _chunked_json_zip_sql(pair_rows, "amp_b_p", amp_params, ch_types=("UInt32", "UInt16"))
+                        pair_k: tuple[Any, Any] = (ai, mi)
+                        if pair_k not in amp_thresh_by_pair or thresh_us > amp_thresh_by_pair[pair_k]:
+                            amp_thresh_by_pair[pair_k] = thresh_us
+                else:
+                    pair_s: tuple[Any, Any] = (str(r["k"]), str(r["k2"]))
+                    if pair_s not in amp_thresh_by_pair or thresh_us > amp_thresh_by_pair[pair_s]:
+                        amp_thresh_by_pair[pair_s] = thresh_us
+            if amp_thresh_by_pair:
+                amp_zip_rows = [(a, m, t) for (a, m), t in amp_thresh_by_pair.items()]
+                if is_v2:
+                    pair_zip_sql = _chunked_json_zip_sql(
+                        [(a, m) for a, m, _ in amp_zip_rows], "amp_b_p", amp_params, ch_types=("UInt32", "UInt16")
+                    )
+                    thresh_zip_sql = _chunked_json_zip_sql(
+                        amp_zip_rows, "amp_b_t", amp_params, ch_types=("UInt32", "UInt16", "Float64")
+                    )
                     amp_pred = (
                         f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
-                        f"AND (assumeNotNull(`_cf_asn`), assumeNotNull(`_cf_metro`)) IN {zip_sql}"
+                        f"AND (assumeNotNull(`_cf_asn`), assumeNotNull(`_cf_metro`)) IN {pair_zip_sql}"
                     )
                 else:
-                    amp_pred = ""
-            else:
-                str_pairs = list(dict.fromkeys((str(r["k"]), str(r["k2"])) for r in amp_rows))
-                zip_sql = _chunked_json_zip_sql(str_pairs, "amp_b_p", amp_params, ch_types=("String", "String"))
-                amp_pred = (
-                    f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND custom_fields['metro'] != '' "
-                    f"AND (custom_fields['asn'], custom_fields['metro']) IN {zip_sql}"
-                )
-            if amp_pred:
-                enabled["asn_metro_performance"] = {"pred": amp_pred, "params": amp_params}
+                    pair_zip_sql = _chunked_json_zip_sql(
+                        [(a, m) for a, m, _ in amp_zip_rows], "amp_b_p", amp_params, ch_types=("String", "String")
+                    )
+                    thresh_zip_sql = _chunked_json_zip_sql(
+                        amp_zip_rows, "amp_b_t", amp_params, ch_types=("String", "String", "Float64")
+                    )
+                    amp_pred = (
+                        f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND custom_fields['metro'] != '' "
+                        f"AND (custom_fields['asn'], custom_fields['metro']) IN {pair_zip_sql}"
+                    )
+                enabled["asn_metro_performance"] = {
+                    "pred": amp_pred,
+                    "params": amp_params,
+                    "thresh_zip_sql": thresh_zip_sql,
+                }
 
     if "metro_delivery_degradation" in active and mdd_rows:
         if len(mdd_rows) > _CANDIDATE_LIMIT:
             overflow.add("metro_delivery_degradation")
         else:
-            mdd_metros = list(dict.fromkeys(str(r["k"]) for r in mdd_rows))
             mdd_params: dict[str, Any] = {}
-            if is_v2:
-                metro_key = "assumeNotNull(`_cf_metro`)"
-                metro_in = _uint_candidate_in_clause(
-                    metro_key, mdd_metros, "mdd_b_metro", mdd_params, ch_type="UInt16", max_val=65535
-                )
-                mdd_pred = f"isNotNull(`_cf_metro`) AND ({metro_in})"
-            else:
-                metro_key = "custom_fields['metro']"
-                metro_in = _candidate_in_clause(metro_key, mdd_metros, "mdd_b_metro", mdd_params)
-                mdd_pred = f"({metro_in})"
-            if metro_in != "0 = 1":
-                enabled["metro_delivery_degradation"] = {"pred": mdd_pred, "params": mdd_params}
+            mdd_thresh_by_metro: dict[Any, float] = {}
+            for r in mdd_rows:
+                w_med = _opt_float(r.get("mdd_w_med"))
+                if w_med is None or w_med <= 0.0:
+                    continue
+                thresh = 2.0 * w_med * (1.0 - 1e-6)
+                if is_v2:
+                    mi = _parse_int(r.get("k"))
+                    if mi is not None and 0 <= mi <= 65535:
+                        if mi not in mdd_thresh_by_metro or thresh < mdd_thresh_by_metro[mi]:
+                            mdd_thresh_by_metro[mi] = thresh
+                else:
+                    ms = str(r["k"])
+                    if ms not in mdd_thresh_by_metro or thresh < mdd_thresh_by_metro[ms]:
+                        mdd_thresh_by_metro[ms] = thresh
+            if mdd_thresh_by_metro:
+                mdd_zip_rows = [(m, t) for m, t in mdd_thresh_by_metro.items()]
+                if is_v2:
+                    metro_key = "assumeNotNull(`_cf_metro`)"
+                    metro_in = _uint_candidate_in_clause(
+                        metro_key,
+                        [str(m) for m, _ in mdd_zip_rows],
+                        "mdd_b_metro",
+                        mdd_params,
+                        ch_type="UInt16",
+                        max_val=65535,
+                    )
+                    thresh_zip_sql = _chunked_json_zip_sql(
+                        mdd_zip_rows, "mdd_b_t", mdd_params, ch_types=("UInt16", "Float64")
+                    )
+                    mdd_pred = f"isNotNull(`_cf_metro`) AND ({metro_in})"
+                else:
+                    metro_key = "custom_fields['metro']"
+                    metro_in = _candidate_in_clause(
+                        metro_key, [str(m) for m, _ in mdd_zip_rows], "mdd_b_metro", mdd_params
+                    )
+                    thresh_zip_sql = _chunked_json_zip_sql(
+                        mdd_zip_rows, "mdd_b_t", mdd_params, ch_types=("String", "Float64")
+                    )
+                    mdd_pred = f"({metro_in})"
+                if metro_in != "0 = 1":
+                    enabled["metro_delivery_degradation"] = {
+                        "pred": mdd_pred,
+                        "params": mdd_params,
+                        "thresh_zip_sql": thresh_zip_sql,
+                    }
 
     if not enabled:
         return specs, overflow
@@ -3751,22 +3968,47 @@ def _build_network_asn_phase2_specs(
             need_ploss = info["need_ploss"]
             need_jitter = info["need_jitter"]
             need_retrans = info["need_retrans"]
+            ploss_gate = info["ploss_gate"]
+            jitter_gate = info["jitter_gate"]
+            retrans_gate = info["retrans_gate"]
             if is_v2:
                 raw_cols = ["assumeNotNull(`_cf_asn`) AS asn_str"]
                 if need_ploss:
-                    raw_cols.append("`_cf_ploss` AS ploss")
+                    raw_cols.append(
+                        f"if({ploss_gate}, `_cf_ploss`, NULL) AS ploss" if ploss_gate else "`_cf_ploss` AS ploss"
+                    )
                 if need_jitter:
-                    raw_cols.append("toFloat64(`_cf_rtt_var`) AS rtt_var")
+                    raw_cols.append(
+                        f"if({jitter_gate}, toFloat64(`_cf_rtt_var`), NULL) AS rtt_var"
+                        if jitter_gate
+                        else "toFloat64(`_cf_rtt_var`) AS rtt_var"
+                    )
                 if need_retrans:
-                    raw_cols.append("toFloat64(`_cf_retrans`) AS retrans")
+                    raw_cols.append(
+                        f"if({retrans_gate}, toFloat64(`_cf_retrans`), NULL) AS retrans"
+                        if retrans_gate
+                        else "toFloat64(`_cf_retrans`) AS retrans"
+                    )
             else:
                 raw_cols = ["custom_fields['asn'] AS asn_str"]
                 if need_ploss:
-                    raw_cols.append(f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss")
+                    raw_cols.append(
+                        f"if(({ploss_gate}) AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss"
+                        if ploss_gate
+                        else f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss"
+                    )
                 if need_jitter:
-                    raw_cols.append(f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var")
+                    raw_cols.append(
+                        f"if(({jitter_gate}) AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var"
+                        if jitter_gate
+                        else f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var"
+                    )
                 if need_retrans:
-                    raw_cols.append(f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans")
+                    raw_cols.append(
+                        f"if(({retrans_gate}) AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans"
+                        if retrans_gate
+                        else f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans"
+                    )
             sel = [
                 "asn_str",
                 "avg(ploss) AS b_ploss" if need_ploss else "CAST(NULL AS Nullable(Float64)) AS b_ploss",
@@ -3799,11 +4041,15 @@ def _build_network_asn_phase2_specs(
                 ]
             sql = (
                 "/* insight:batch_network_asn_amp_baseline */ "
-                "SELECT asn_str, metro, quantile(0.50)(tcp_rtt) / 1000.0 AS amp_b_med, "
+                "SELECT b.asn_str AS asn_str, b.metro AS metro, "
+                "countIf(b.tcp_rtt <= t.amp_t) AS amp_b_le, "
                 f"count(){b_scale} AS amp_b_total "
                 f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND {info['pred']} "
-                f"WHERE {' AND '.join(amp_where)}) "
-                "GROUP BY asn_str, metro HAVING amp_b_total >= 50"
+                f"WHERE {' AND '.join(amp_where)}) AS b "
+                f"INNER JOIN (SELECT p.1 AS asn_str, p.2 AS metro, p.3 AS amp_t "
+                f"FROM (SELECT arrayJoin({info['thresh_zip_sql']}) AS p)) AS t "
+                "ON b.asn_str = t.asn_str AND b.metro = t.metro "
+                "GROUP BY b.asn_str, b.metro HAVING amp_b_total >= 50"
             )
             specs[det_id] = (sql, info["params"])
         else:
@@ -3815,11 +4061,15 @@ def _build_network_asn_phase2_specs(
                 raw_cols = ["custom_fields['metro'] AS metro", f"{COLUMNS['delivery_rate']} AS delivery_rate"]
             sql = (
                 "/* insight:batch_network_asn_mdd_baseline */ "
-                "SELECT metro, quantile(0.50)(delivery_rate) AS mdd_b_med, "
+                "SELECT b.metro AS metro, "
+                "countIf(b.delivery_rate >= t.mdd_t) AS mdd_b_ge, "
                 f"count(){b_scale} AS mdd_b_total "
                 f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND {info['pred']} "
-                f"WHERE {' AND '.join(mdd_where)}) "
-                "GROUP BY metro HAVING mdd_b_total >= 50"
+                f"WHERE {' AND '.join(mdd_where)}) AS b "
+                f"INNER JOIN (SELECT p.1 AS metro, p.2 AS mdd_t "
+                f"FROM (SELECT arrayJoin({info['thresh_zip_sql']}) AS p)) AS t "
+                "ON b.metro = t.metro "
+                "GROUP BY b.metro HAVING mdd_b_total >= 50"
             )
             specs[det_id] = (sql, info["params"])
         return specs, overflow
@@ -3850,23 +4100,29 @@ def _build_network_asn_phase2_specs(
         need_ploss = nah_info["need_ploss"]
         need_jitter = nah_info["need_jitter"]
         need_retrans = nah_info["need_retrans"]
+        ploss_gate = nah_info["ploss_gate"]
+        jitter_gate = nah_info["jitter_gate"]
+        retrans_gate = nah_info["retrans_gate"]
         if need_ploss:
+            cond = f"is_nah AND ({ploss_gate})" if ploss_gate else "is_nah"
             raw_cols.append(
-                "if(is_nah, `_cf_ploss`, NULL) AS ploss"
+                f"if({cond}, `_cf_ploss`, NULL) AS ploss"
                 if is_v2
-                else f"if(is_nah AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss"
+                else f"if({cond} AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss"
             )
         if need_jitter:
+            cond = f"is_nah AND ({jitter_gate})" if jitter_gate else "is_nah"
             raw_cols.append(
-                "if(is_nah, toFloat64(`_cf_rtt_var`), NULL) AS rtt_var"
+                f"if({cond}, toFloat64(`_cf_rtt_var`), NULL) AS rtt_var"
                 if is_v2
-                else f"if(is_nah AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var"
+                else f"if({cond} AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var"
             )
         if need_retrans:
+            cond = f"is_nah AND ({retrans_gate})" if retrans_gate else "is_nah"
             raw_cols.append(
-                "if(is_nah, toFloat64(`_cf_retrans`), NULL) AS retrans"
+                f"if({cond}, toFloat64(`_cf_retrans`), NULL) AS retrans"
                 if is_v2
-                else f"if(is_nah AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans"
+                else f"if({cond} AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans"
             )
     if has_amp:
         amp_info = enabled["asn_metro_performance"]
@@ -3940,6 +4196,20 @@ def _build_network_asn_phase2_specs(
     if has_mdd:
         having_parts.append(f"(grouping(mdd_m) = 0 AND mdd_m != {zero_metro} AND b_total >= 50)")
 
+    joins: list[str] = []
+    if has_amp:
+        joins.append(
+            "LEFT JOIN (SELECT p.1 AS _ja, p.2 AS _jm, p.3 AS _amp_t "
+            f"FROM (SELECT arrayJoin({enabled['asn_metro_performance']['thresh_zip_sql']}) AS p)) AS _at "
+            "ON b.asn_raw = _at._ja AND b.metro_raw = _at._jm"
+        )
+    if has_mdd:
+        joins.append(
+            "LEFT JOIN (SELECT p.1 AS _mm, p.2 AS _mdd_t "
+            f"FROM (SELECT arrayJoin({enabled['metro_delivery_degradation']['thresh_zip_sql']}) AS p)) AS _mt "
+            "ON b.metro_raw = _mt._mm"
+        )
+
     sel = [
         f"{d_expr} AS d",
         f"{asn_out} AS asn_str",
@@ -3953,22 +4223,193 @@ def _build_network_asn_phase2_specs(
         "if(d = 0, avgIf(retrans, is_nah), NULL) AS b_retrans"
         if (has_nah and need_retrans)
         else "CAST(NULL AS Nullable(Float64)) AS b_retrans",
-        "if(d = 1, quantileIf(0.50)(tcp_rtt, is_amp) / 1000.0, NULL) AS amp_b_med"
+        "if(d = 1, countIf(is_amp AND ifNull(tcp_rtt <= _at._amp_t, 0)), toUInt64(0)) AS amp_b_le"
         if has_amp
-        else "CAST(NULL AS Nullable(Float64)) AS amp_b_med",
-        "if(d = 2, quantileIf(0.50)(delivery_rate, is_mdd), NULL) AS mdd_b_med"
+        else "toUInt64(0) AS amp_b_le",
+        "if(d = 2, countIf(is_mdd AND ifNull(delivery_rate >= _mt._mdd_t, 0)), toUInt64(0)) AS mdd_b_ge"
         if has_mdd
-        else "CAST(NULL AS Nullable(Float64)) AS mdd_b_med",
+        else "toUInt64(0) AS mdd_b_ge",
         f"{b_total_expr} AS b_total",
     ]
     where_sql = f" WHERE {' AND '.join(where_base)}" if where_base else ""
+    join_sql = f" {' '.join(joins)}" if joins else ""
     sql = (
         f"/* insight:batch_network_asn_baseline */ SELECT {', '.join(sel)} "
-        f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND ({' OR '.join(pre_preds)}){where_sql}) "
+        f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND ({' OR '.join(pre_preds)}){where_sql}) AS b"
+        f"{join_sql} "
         f"GROUP BY GROUPING SETS ({', '.join(sets)}) HAVING {' OR '.join(having_parts)}"
     )
     specs["combined"] = (sql, combined_params)
     return specs, overflow
+
+
+def _network_asn_finalists(
+    base_by_detector: dict[str, list[dict[str, Any]]],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    amp_rows: list[dict[str, Any]] = []
+    mdd_rows: list[dict[str, Any]] = []
+    if "combined" in base_by_detector:
+        for r in base_by_detector["combined"]:
+            d = _int(r.get("d"))
+            if d == 1:
+                amp_rows.append(r)
+            elif d == 2:
+                mdd_rows.append(r)
+    amp_rows.extend(base_by_detector.get("asn_metro_performance", []))
+    mdd_rows.extend(base_by_detector.get("metro_delivery_degradation", []))
+    amp_finalists: list[tuple[str, str]] = []
+    for r in amp_rows:
+        if "amp_b_le" not in r:
+            continue
+        asn, metro = str(r.get("asn_str") or ""), str(r.get("metro") or "")
+        b_tot = _int(r.get("amp_b_total") if "amp_b_total" in r else r.get("b_total"))
+        b_le = _int(r.get("amp_b_le"))
+        if asn and metro and b_tot >= 50 and b_le * 2 >= b_tot:
+            amp_finalists.append((asn, metro))
+    mdd_finalists: list[str] = []
+    for r in mdd_rows:
+        if "mdd_b_ge" not in r:
+            continue
+        metro = str(r.get("metro") or "")
+        b_tot = _int(r.get("mdd_b_total") if "mdd_b_total" in r else r.get("b_total"))
+        b_ge = _int(r.get("mdd_b_ge"))
+        if metro and b_tot >= 50 and b_ge * 2 >= b_tot:
+            mdd_finalists.append(metro)
+    return list(dict.fromkeys(amp_finalists)), list(dict.fromkeys(mdd_finalists))
+
+
+def _build_network_asn_finalists(
+    amp_finalists: list[tuple[str, str]],
+    mdd_finalists: list[str],
+    *,
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[str, dict[str, Any]] | None:
+    if (not amp_finalists and not mdd_finalists) or baseline_hours <= 0:
+        return None
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    fence_parts = [batch_fence] if batch_fence else []
+    where_base = [*fence_parts, *([f"({filter_clause})"] if filter_clause else [])]
+    _, b_scale, sample_clause = _baseline_pk_sample_clause(
+        baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
+    )
+    base_range = (
+        f"PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause}"
+    )
+    params: dict[str, Any] = {}
+    amp_pred = ""
+    if amp_finalists:
+        if is_v2:
+            pairs: list[tuple[Any, ...]] = []
+            for asn_s, metro_s in amp_finalists:
+                ai, mi = _parse_int(asn_s), _parse_int(metro_s)
+                if ai is not None and mi is not None and 0 <= ai <= 0xFFFFFFFF and 0 <= mi <= 65535:
+                    pairs.append((ai, mi))
+            if pairs:
+                zip_sql = _chunked_json_zip_sql(pairs, "amp_f_p", params, ch_types=("UInt32", "UInt16"))
+                amp_pred = (
+                    f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
+                    f"AND (assumeNotNull(`_cf_asn`), assumeNotNull(`_cf_metro`)) IN {zip_sql}"
+                )
+        else:
+            zip_sql = _chunked_json_zip_sql(amp_finalists, "amp_f_p", params, ch_types=("String", "String"))
+            amp_pred = (
+                f"{COLUMNS['country']} = 'US' AND custom_fields['asn'] != '' AND custom_fields['metro'] != '' "
+                f"AND (custom_fields['asn'], custom_fields['metro']) IN {zip_sql}"
+            )
+    mdd_pred = ""
+    if mdd_finalists:
+        if is_v2:
+            metro_in = _uint_candidate_in_clause(
+                "assumeNotNull(`_cf_metro`)", mdd_finalists, "mdd_f_metro", params, ch_type="UInt16", max_val=65535
+            )
+            if metro_in != "0 = 1":
+                mdd_pred = f"isNotNull(`_cf_metro`) AND ({metro_in})"
+        else:
+            metro_in = _candidate_in_clause("custom_fields['metro']", mdd_finalists, "mdd_f_metro", params)
+            if metro_in != "0 = 1":
+                mdd_pred = f"({metro_in})"
+
+    if not amp_pred and not mdd_pred:
+        return None
+    if amp_pred and not mdd_pred:
+        if is_v2:
+            amp_where = [*where_base, "isNotNull(`_cf_tcp_rtt`)", "`_cf_tcp_rtt` > 0"]
+            raw_cols = [
+                "assumeNotNull(`_cf_asn`) AS asn_str",
+                "assumeNotNull(`_cf_metro`) AS metro",
+                "toFloat64(`_cf_tcp_rtt`) AS tcp_rtt",
+            ]
+        else:
+            amp_where = [*where_base, "custom_fields['tcp_rtt'] != ''", f"{COLUMNS['tcp_rtt']} > 0"]
+            raw_cols = [
+                "custom_fields['asn'] AS asn_str",
+                "custom_fields['metro'] AS metro",
+                f"{COLUMNS['tcp_rtt']} AS tcp_rtt",
+            ]
+        sql = (
+            "/* insight:batch_network_asn_finalists */ "
+            "SELECT toUInt8(1) AS d, asn_str, metro, quantile(0.50)(tcp_rtt) / 1000.0 AS amp_b_med, "
+            f"CAST(NULL AS Nullable(Float64)) AS mdd_b_med, count(){b_scale} AS b_total "
+            f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND {amp_pred} "
+            f"WHERE {' AND '.join(amp_where)}) GROUP BY asn_str, metro HAVING b_total >= 50"
+        )
+        return sql, params
+    if mdd_pred and not amp_pred:
+        if is_v2:
+            mdd_where = [*where_base, "isNotNull(`_cf_delivery_rate`)", "`_cf_delivery_rate` > 0"]
+            raw_cols = ["assumeNotNull(`_cf_metro`) AS metro", "toFloat64(`_cf_delivery_rate`) AS delivery_rate"]
+        else:
+            mdd_where = [*where_base, "custom_fields['delivery_rate'] != ''", f"{COLUMNS['delivery_rate']} > 0"]
+            raw_cols = ["custom_fields['metro'] AS metro", f"{COLUMNS['delivery_rate']} AS delivery_rate"]
+        sql = (
+            "/* insight:batch_network_asn_finalists */ "
+            "SELECT toUInt8(2) AS d, '' AS asn_str, metro, CAST(NULL AS Nullable(Float64)) AS amp_b_med, "
+            f"quantile(0.50)(delivery_rate) AS mdd_b_med, count(){b_scale} AS b_total "
+            f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} AND {mdd_pred} "
+            f"WHERE {' AND '.join(mdd_where)}) GROUP BY metro HAVING b_total >= 50"
+        )
+        return sql, params
+
+    zero_asn = "toUInt32(0)" if is_v2 else "''"
+    zero_metro = "toUInt16(0)" if is_v2 else "''"
+    raw_cols = [
+        "ifNull(`_cf_asn`, toUInt32(0)) AS asn_raw" if is_v2 else "custom_fields['asn'] AS asn_raw",
+        "ifNull(`_cf_metro`, toUInt16(0)) AS metro_raw" if is_v2 else "custom_fields['metro'] AS metro_raw",
+        "if(_amp_match, toFloat64(`_cf_tcp_rtt`), NULL) AS tcp_rtt"
+        if is_v2
+        else f"if(_amp_match AND custom_fields['tcp_rtt'] != '', {COLUMNS['tcp_rtt']}, NULL) AS tcp_rtt",
+        "toUInt8(ifNull(tcp_rtt > 0, 0)) AS is_amp",
+        "if(_mdd_match, toFloat64(`_cf_delivery_rate`), NULL) AS delivery_rate"
+        if is_v2
+        else f"if(_mdd_match AND custom_fields['delivery_rate'] != '', {COLUMNS['delivery_rate']}, NULL) AS delivery_rate",
+        "toUInt8(ifNull(delivery_rate > 0, 0)) AS is_mdd",
+        f"if(is_amp, asn_raw, {zero_asn}) AS amp_asn",
+        f"if(is_amp, metro_raw, {zero_metro}) AS amp_metro",
+        f"if(is_mdd, metro_raw, {zero_metro}) AS mdd_m",
+    ]
+    where_sql = f" WHERE {' AND '.join(where_base)}" if where_base else ""
+    sql = (
+        "/* insight:batch_network_asn_finalists */ "
+        "SELECT if(grouping(amp_asn) = 0, toUInt8(1), toUInt8(2)) AS d, "
+        f"if(grouping(amp_asn) = 0, amp_asn, {zero_asn}) AS asn_str, "
+        "if(grouping(amp_asn) = 0, amp_metro, mdd_m) AS metro, "
+        "if(grouping(amp_asn) = 0, quantileIf(0.50)(tcp_rtt, is_amp) / 1000.0, NULL) AS amp_b_med, "
+        "if(grouping(mdd_m) = 0, quantileIf(0.50)(delivery_rate, is_mdd), NULL) AS mdd_b_med, "
+        f"if(grouping(amp_asn) = 0, countIf(is_amp), countIf(is_mdd)){b_scale} AS b_total "
+        f"FROM (SELECT {', '.join(raw_cols)} FROM {table} {base_range} "
+        f"AND ((({amp_pred}) AS _amp_match) OR (({mdd_pred}) AS _mdd_match)){where_sql}) "
+        "GROUP BY GROUPING SETS ((amp_asn, amp_metro), (mdd_m)) "
+        f"HAVING (grouping(amp_asn) = 0 AND amp_asn != {zero_asn} AND amp_metro != {zero_metro} AND b_total >= 50) "
+        f"OR (grouping(mdd_m) = 0 AND mdd_m != {zero_metro} AND b_total >= 50)"
+    )
+    return sql, params
 
 
 def _merge_network_asn_phase2(
@@ -4006,7 +4447,10 @@ def _merge_network_asn_phase2(
             b = b_nah.get(asn)
             if not b:
                 continue
-            w_tot, b_tot = _int(w.get("w_total")), _int(b.get("nah_b_total"))
+            w_tot, b_tot = (
+                _int(w.get("w_total")),
+                _int(b.get("nah_b_total") if "nah_b_total" in b else b.get("b_total")),
+            )
             if w_tot < 50 or b_tot < 100:
                 continue
             w_ploss, b_ploss = _opt_float(w.get("w_ploss")), _opt_float(b.get("b_ploss"))
@@ -5141,14 +5585,10 @@ def _build_fingerprint_spread_baseline(
             )
         return sql, params
 
-    res_inner_sel = (
-        f", uniqCombinedIfState(ip_h, {res_guard}) AS res_ip_st, uniqCombinedIfState({asn_expr}, {res_guard}) AS res_asn_st"
-        if use_res_cols
-        else ""
-    )
+    res_inner_cols = f", ({res_guard}) AS _is_res, {asn_expr} AS _res_asn" if use_res_cols else ""
     res_outer_sel = (
-        ", if(grouping(fp_k) = 0, uniqCombinedIfMerge(res_ip_st), toUInt64(0)) AS res_b_ips"
-        ", if(grouping(fp_k) = 0, uniqCombinedIfMerge(res_asn_st), toUInt64(0)) AS res_b_asns"
+        ", if(grouping(fp_k) = 0, uniqCombinedIf(ip_h, _is_res), toUInt64(0)) AS res_b_ips"
+        ", if(grouping(fp_k) = 0, uniqCombinedIf(_res_asn, _is_res), toUInt64(0)) AS res_b_asns"
         if use_res_cols
         else ""
     )
@@ -5157,11 +5597,11 @@ def _build_fingerprint_spread_baseline(
         "SELECT grouping(fp_k) AS g_fp, grouping(c_k) AS g_cipher, "
         "if(grouping(fp_k) = 0, fp_k, '') AS fp_val, "
         "if(grouping(c_k) = 0, c_k, '') AS tls_ciphers_sha, "
-        f"uniqCombinedMerge(ip_st) AS b_ips{res_outer_sel} "
+        f"uniqCombined(ip_h) AS b_ips{res_outer_sel} "
         "FROM ("
         f"SELECT if(_in_fp, {fp_col}, '') AS fp_k, if(_in_cipher, {cipher_col}, '') AS c_k, "
-        f"uniqCombinedState(cityHash64({ip_expr}) AS ip_h) AS ip_st{res_inner_sel} "
-        f"{base_from} GROUP BY fp_k, c_k"
+        f"cityHash64({ip_expr}) AS ip_h{res_inner_cols} "
+        f"{base_from}"
         ") GROUP BY GROUPING SETS ((fp_k), (c_k)) "
         "HAVING (grouping(fp_k) = 0 AND fp_k != '') OR (grouping(c_k) = 0 AND c_k != '')"
     )
