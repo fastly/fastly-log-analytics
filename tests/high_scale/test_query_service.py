@@ -4261,16 +4261,16 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
             table=table,
         )
         if table == "request_facts_v2":
-            assert "replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in refs_sql
+            assert "uniqCombinedState(replaceRegexpOne(ifNull(IPv6NumToString(client_ip), '')," in refs_sql
         else:
-            assert "client_ip AS _ip" in refs_sql
-        assert "uniqCombinedState(b._ip) AS ip_state" in refs_sql
+            assert "uniqCombinedState(client_ip) AS ip_state" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, is_w)" in refs_sql
         assert "uniqCombinedMergeIf(ip_state, NOT is_w)" in refs_sql
         assert "replaceRegexpAll(" not in refs_sql
         assert "ref_grp AS (" not in refs_sql
-        assert "WITH ref_vals AS (" in refs_sql
-        assert "ua_vals AS (" in refs_sql
+        assert "ref_vals" not in refs_sql
+        assert "ua_vals" not in refs_sql
+        assert refs_sql.count(f"FROM {table} ") == 1
         assert "GROUP BY ref_stem, is_w" in refs_sql
         assert "GROUP BY bot_stem" in refs_sql
         assert "translate(ref_stem, 'aeiou', '')" in refs_sql

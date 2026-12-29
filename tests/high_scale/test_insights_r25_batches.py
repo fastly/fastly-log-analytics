@@ -545,10 +545,12 @@ def test_crawler_disparity_referrals_distinct_cte_chdb_parity(
         use_cf=use_v2,
         phase="both",
     )
-    assert "WITH ref_vals AS (" in ref_sql
-    assert "ua_vals AS (" in ref_sql
-    assert "INNER JOIN ua_vals AS u ON" in ref_sql
-    assert "LEFT JOIN ref_vals AS r ON" in ref_sql
+    assert "ref_vals" not in ref_sql
+    assert "ua_vals" not in ref_sql
+    assert "INNER JOIN" not in ref_sql
+    assert "LEFT JOIN" not in ref_sql
+    assert ref_sql.count(f"FROM {table} ") == 1
+    _assert_fence_in_where(ref_sql)
 
     with chdb_session.Session(path=str(tmp_path / f"r25_cd_{int(use_v2)}_{analyzer}_{join_use_nulls}")) as db:
         db.query("SET session_timezone = 'UTC'")

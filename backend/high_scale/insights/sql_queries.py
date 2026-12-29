@@ -2584,47 +2584,33 @@ def crawler_disparity_referrals_sql(
             clauses.append(f"(length({stem_expr}) >= 3 AND ({' OR '.join(ge3)}))")
         return " OR ".join(clauses)
 
-    ref_has_expr = f"({ref_col} != '' AND {ref_col} != '-')"
-    match_ref = _stem_match_expr("_ref_dom")
-    match_ua = _stem_match_expr("_ua_stem")
-    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+    match_stem = _stem_match_expr("ref_stem")
     main_where_parts = [ip_non_empty]
     if batch_fence:
         main_where_parts.append(batch_fence)
+    main_where_parts.append(f"NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})")
     main_where = " AND ".join(main_where_parts)
-    inner_is_w_b = "event_timestamp >= {window_start:DateTime64(3)} AS _is_w" if phase == "both" else ""
-    inner_is_w_sel = "b._is_w AS is_w, " if phase == "both" else ""
-    b_select_cols = f"{ref_col} AS _ref, {ua_col} AS _ua, {ip_col} AS _ip"
-    if inner_is_w_b:
-        b_select_cols = f"{b_select_cols}, {inner_is_w_b}"
+    inner_is_w_b = "event_timestamp >= {window_start:DateTime64(3)} AS is_w, " if phase == "both" else ""
+    inner_is_w_keep = "is_w, " if phase == "both" else ""
     sql = (
         f"{marker} "
-        "WITH ref_vals AS ("
-        "SELECT _ref_k, _ref_dom FROM ("
-        "SELECT _ref_k, substringIndex(domainWithoutWWW(lower(domain(_ref_k))), '.', 1) AS _ref_dom "
-        f"FROM (SELECT DISTINCT {ref_col} AS _ref_k FROM {target} PREWHERE {pk_scope} "
-        f"{time_bounds}AND {ref_has_expr}{fence_where})"
-        f") WHERE _ref_dom != '' AND ({match_ref})), "
-        "ua_vals AS ("
-        "SELECT _ua_k, _ua_stem FROM ("
-        "SELECT _ua_k, "
-        "if(positionCaseInsensitive(_ua_k, '-user') > 0 OR positionCaseInsensitive(_ua_k, '-externalfetcher') > 0, "
-        "lower(extract(_ua_k, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS _ua_stem "
-        f"FROM (SELECT DISTINCT {ua_col} AS _ua_k FROM {target} PREWHERE {pk_scope} "
-        f"{time_bounds}AND {ua_col} != ''{fence_where}) "
-        f"WHERE NOT multiSearchAnyCaseInsensitive(_ua_k, {_CRAWLER_UA_NEEDLES})"
-        f") WHERE _ua_stem = '' OR ({match_ua})) "
         "SELECT b.1 AS bot_stem, "
         f"{outer_aggs}"
         "FROM ("
-        "SELECT if(u._ua_stem != '', u._ua_stem, ifNull(r._ref_dom, '')) AS ref_stem, "
-        f"{inner_is_w_sel}"
-        "uniqCombinedState(b._ip) AS ip_state "
-        f"FROM (SELECT {b_select_cols} FROM {target} PREWHERE {pk_scope} "
-        f"{time_bounds}AND {ua_col} != '' WHERE {main_where}) AS b "
-        "INNER JOIN ua_vals AS u ON b._ua = u._ua_k "
-        "LEFT JOIN ref_vals AS r ON b._ref = r._ref_k "
-        "WHERE (u._ua_stem != '' OR ifNull(r._ref_dom, '') != '') "
+        f"SELECT ref_stem, {inner_is_w_keep}uniqCombinedState({ip_col}) AS ip_state "
+        "FROM ("
+        f"SELECT client_ip, {inner_is_w_keep}"
+        "if(_ua_stem != '', _ua_stem, "
+        "if(_ref != '' AND _ref != '-', substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1), '')) AS ref_stem "
+        "FROM ("
+        f"SELECT {ref_col} AS _ref, client_ip, {inner_is_w_b}"
+        f"if(positionCaseInsensitive({ua_col}, '-user') > 0 OR positionCaseInsensitive({ua_col}, '-externalfetcher') > 0, "
+        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS _ua_stem "
+        f"FROM {target} PREWHERE {pk_scope} "
+        f"{time_bounds}AND {ua_col} != '' "
+        f"WHERE {main_where}) "
+        "WHERE _ua_stem != '' OR (_ref != '' AND _ref != '-')) "
+        f"WHERE ref_stem != '' AND ({match_stem}) "
         f"{inner_group}) "
         f"ARRAY JOIN arrayZip({cand_bots_arr}, {cand_cons_arr}, {cand_doms_arr}) AS b "
         "WHERE b.1 = ref_stem "
