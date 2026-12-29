@@ -297,7 +297,7 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         {"request_size_anomaly", "connection_abuse"}, present=present, rollup_span=None, filter_clause=""
     )
     assert "FROM base WHERE is_w" not in ip_out_sql
-    assert "AND client_ip IN (SELECT client_ip " in ip_out_sql
+    assert "AND (client_ip IN (SELECT client_ip " in ip_out_sql
     ip_pre, ip_where = ip_out_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "batch_id" not in ip_pre
     assert "batch_id" in ip_where or "high_scale_batch_publications" in ip_where
@@ -312,7 +312,7 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
         filter_clause="",
         row_sample_stride=100,
     )
-    assert "AND client_ip IN (SELECT client_ip " in ip_out_sampled_sql
+    assert "AND (client_ip IN (SELECT client_ip " in ip_out_sampled_sql
     sampled_pre, sampled_where = ip_out_sampled_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "batch_id" not in sampled_pre
     assert "batch_id" in sampled_where or "high_scale_batch_publications" in sampled_where

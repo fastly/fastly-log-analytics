@@ -61,6 +61,13 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
     svc = _service(client, "svc-ch-edge-only")
     shield_key = (svc.service_id, client_cache_token(client))
 
+    def _has_shield_query(calls: list[tuple[str, Any, Any]]) -> bool:
+        return any(
+            "/* insight:shield_path_degradation */" in q
+            or ("/* insight:group_fact_baseline */" in q and "SELECT 'shield_path_degradation' AS _q" in q)
+            for q, _, _ in calls
+        )
+
     hs_network._SHIELD_ACTIVE_CACHE[shield_key] = False
     resp = evaluator.insights_endpoint(
         svc,
@@ -69,7 +76,7 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
         None,
         force_refresh=True,
     )
-    assert not any("/* insight:shield_path_degradation */" in q for q, _, _ in client.calls)
+    assert not _has_shield_query(client.calls)
     cards = {c["id"]: c for c in resp.model_dump()["insights"]}
     assert "shield_path_degradation" in cards
     assert cards["shield_path_degradation"]["items"] == []
@@ -84,7 +91,7 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
         None,
         force_refresh=True,
     )
-    assert any("/* insight:shield_path_degradation */" in q for q, _, _ in client.calls)
+    assert _has_shield_query(client.calls)
 
 
 def test_probe_prewhere_excludes_pcre_and_keeps_match_in_row_filter() -> None:

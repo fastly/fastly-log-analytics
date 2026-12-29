@@ -85,6 +85,13 @@ def test_crawler_disparity_tightens_row_filter_and_computes_bot_needle_once() ->
             return [{"fields": ALL_FIELDS}]
         if "/* insight:crawler_disparity_candidates */" in q:
             return [{"bot_stem": "claude", "w_crawls": 1200}]
+        if "/* insight:group_candidates */" in q and "SELECT 'crawler_disparity_candidates' AS _q" in q:
+            return [
+                {
+                    "_q": "crawler_disparity_candidates",
+                    "_r": json.dumps({"bot_stem": "claude", "w_crawls": 1200}),
+                }
+            ]
         if "/* insight:crawler_disparity_bots */" in q:
             return [
                 {

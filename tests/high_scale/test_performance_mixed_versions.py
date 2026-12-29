@@ -497,18 +497,20 @@ def test_performance_mixed_legacy_and_current_30d_scopes_facts_and_matches_pure(
         assert not any("perf:top_dims */" in sql for sql in mixed_client.calls)
         assert any("perf:hourly_plan" in sql for sql in mixed_client.calls)
         assert any("perf:legacy_precheck" in sql for sql in mixed_client.calls)
-        assert len(mixed_client.calls) == 5
+        assert any("perf:top_dims_eligible" in sql for sql in mixed_client.calls)
+        assert len(mixed_client.calls) == 6
     else:
         assert any("perf:legacy_windows" in sql for sql in mixed_client.calls)
 
     dim_wins = sorted({(int(m.timestamp()), int((m + timedelta(minutes=1)).timestamp())) for m, _ in leg_dims})
     dim_facts_sqls = [sql for sql in hybrid_sqls if "performance_minute_dimensions" in sql]
-    assert len(dim_facts_sqls) == (1 if real_ch else 2)
+    assert len(dim_facts_sqls) == 2
     for sql in dim_facts_sqls:
         assert pk_range_or_expr(dim_wins, column="event_timestamp") in sql
         assert f"NOT ({pk_range_or_expr(dim_wins, column='bucket_start')})" in sql
     if real_ch:
-        assert "/* perf:top_dims_fallback */" in dim_facts_sqls[0]
+        assert "/* perf:top_dims_eligible */" in dim_facts_sqls[0]
+        assert "/* perf:top_dims_fallback */" in dim_facts_sqls[1]
 
     sum_facts_sqls = [sql for sql in hybrid_sqls if "performance_minute_summary" in sql]
     assert len(sum_facts_sqls) == (1 if real_ch else 2)

@@ -471,7 +471,10 @@ def test_crawler_disparity_window_sampling_and_domain_without_www_referer(monkey
         None,
         force_refresh=True,
     )
-    crawler_q = next(q for q, _, _ in client.calls if "/* insight:crawler_disparity_candidates */" in q)
+    group_cand_q = next(q for q, _, _ in client.calls if "/* insight:group_candidates */" in q)
+    branch_prefix = "SELECT 'crawler_disparity_candidates' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
+    assert branch_prefix in group_cand_q
+    crawler_q = group_cand_q.split(branch_prefix, 1)[1].split(") UNION ALL SELECT '", 1)[0]
     assert "sum(_sample_weight) * 4 AS w_crawls" in crawler_q
 
 

@@ -620,6 +620,15 @@ def test_low_and_slow_skips_phase1_unless_v2_probe_column_ready(
                 return [{"ip": "198.51.100.7"}]
             if "/* insight:low_and_slow */" in sql:
                 return [{"ip": "198.51.100.7", "hits": 5, "distinct_paths": 5, "span_s": 3600, "rps": 0.00139}]
+            if "/* insight:group_fact_baseline */" in sql and "SELECT 'low_and_slow' AS _q" in sql:
+                return [
+                    {
+                        "_q": "low_and_slow",
+                        "_r": json.dumps(
+                            {"ip": "198.51.100.7", "hits": 5, "distinct_paths": 5, "span_s": 3600, "rps": 0.00139}
+                        ),
+                    }
+                ]
             return []
 
     svc = SimpleNamespace(service_id=f"svc-ls-{v2_read}-{int(probe_ready)}", client=_FakeCH())
@@ -636,7 +645,14 @@ def test_low_and_slow_skips_phase1_unless_v2_probe_column_ready(
         bypass_history_cache=True,
     )
     cand_calls = [s for s in seen if "/* insight:low_and_slow_candidates */" in s]
+    ls_prefix = "SELECT 'low_and_slow' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
     main_calls = [s for s in seen if "/* insight:low_and_slow */" in s]
+    if not main_calls:
+        main_calls = [
+            s.split(ls_prefix, 1)[1].split(") UNION ALL SELECT '", 1)[0]
+            for s in seen
+            if "/* insight:group_fact_baseline */" in s and ls_prefix in s
+        ]
     assert bool(cand_calls) is expect_two_phase
     assert len(main_calls) == 1
     assert f" WHERE ({sql_queries._PROBE_PREWHERE})" in main_calls[0]
