@@ -76,6 +76,9 @@ DEFAULT_SKIP_RECENT_BUCKETS = 4
 # Keep superseded generations briefly so a slower reader with a pinned marker cannot lose its slice.
 _STALE_GEN_GRACE_MS = 600_000
 _UINT64_MASK = (1 << 64) - 1
+_DIGEST_PREFIX_V1 = "sha256:"
+_DIGEST_PREFIX_V2 = "sha256-v2:"
+_CURRENT_DIGEST_VERSION = 2
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
@@ -157,6 +160,7 @@ class SessionBucketDigest:
     min_ms: int = 0
     max_ms: int = 0
     source_w_requests: float = 0.0
+    digest_version: int = _CURRENT_DIGEST_VERSION
 
     @property
     def digest(self) -> str:
@@ -166,7 +170,19 @@ class SessionBucketDigest:
         )
         if self.source_w_requests > 0:
             payload = f"{payload}:{self.source_w_requests:.6f}"
-        return f"sha256:{hashlib.sha256(payload.encode('ascii')).hexdigest()}"
+        prefix = _DIGEST_PREFIX_V1 if self.digest_version == 1 else _DIGEST_PREFIX_V2
+        return f"{prefix}{hashlib.sha256(payload.encode('ascii')).hexdigest()}"
+
+
+@dataclass(frozen=True)
+class _SessionBucketBatchState:
+    source_requests: int
+    raw_w_requests: float
+    resolved_w_requests: float
+    batch_checksum: int
+    batch_count: int
+    min_ms: int
+    max_ms: int
 
 
 @dataclass(frozen=True)
@@ -343,14 +359,107 @@ def get_session_bucket_dirty_at(
     return int(rows[0].get("dirty_at") or 0) if rows else 0
 
 
+def _digest_version_for_marker(
+    marker: SettledSessionBucketMarker | None,
+    dirty_at: int,
+    *,
+    force: bool = False,
+) -> int:
+    # Keep verifying clean v1 markers with the legacy hash expression so upgrades do not falsely report stale buckets.
+    if (
+        not force
+        and marker is not None
+        and dirty_at < marker.built_at
+        and marker.source_digest.startswith(_DIGEST_PREFIX_V1)
+    ):
+        return 1
+    return _CURRENT_DIGEST_VERSION
+
+
+def _batch_state_matches_digest(state: _SessionBucketBatchState, digest: SessionBucketDigest) -> bool:
+    expected_w = digest.source_w_requests
+    actual_w = state.resolved_w_requests if state.raw_w_requests > 0 else 0.0
+    w_tol = max(1e-6, 1e-9 * abs(expected_w))
+    return (
+        state.source_requests == digest.source_requests
+        and state.batch_checksum == digest.batch_checksum
+        and state.batch_count == digest.batch_count
+        and state.min_ms == digest.min_ms
+        and state.max_ms == digest.max_ms
+        and ((expected_w == 0.0 and actual_w == 0.0) or abs(actual_w - expected_w) <= w_tol)
+    )
+
+
+def _compute_session_bucket_batch_state(
+    client: _SettledSessionClient,
+    service_id: str,
+    bucket_start: datetime,
+) -> _SessionBucketBatchState:
+    b_start = _bucket_utc(bucket_start)
+    fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
+    # Group by batch_id so background AggregatingMergeTree merges cannot shift batch-level counts or sums.
+    rows = (
+        _execute_with_optional_settings(
+            client,
+            "SELECT "
+            "toUInt64(sum(batch_reqs)) AS source_requests, "
+            "toFloat64(sum(batch_raw_w_reqs)) AS raw_w_requests, "
+            "toFloat64(sum(batch_resolved_w_reqs)) AS resolved_w_requests, "
+            "sum(cityHash64(batch_id) * batch_reqs) AS batch_checksum, "
+            "count() AS batch_count, "
+            "if(count() > 0, min(batch_min_ms), toInt64(0)) AS min_ms, "
+            "if(count() > 0, max(batch_max_ms), toInt64(0)) AS max_ms "
+            "FROM ("
+            "SELECT batch_id, "
+            "toUInt64(sum(b_reqs)) AS batch_reqs, "
+            "toFloat64(sum(w_b_reqs)) AS batch_raw_w_reqs, "
+            "if(sum(w_b_reqs) > 0, sum(w_b_reqs), toFloat64(sum(b_reqs))) AS batch_resolved_w_reqs, "
+            "min(b_min_ms) AS batch_min_ms, "
+            "max(b_max_ms) AS batch_max_ms "
+            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
+            "AND publication_state='visible' "
+            f"AND {fence} "
+            "GROUP BY batch_id"
+            ")",
+            {"service_id": service_id, "b_start": b_start},
+            _rollup_query_settings(),
+        )
+        or []
+    )
+    row = rows[0] if rows else {}
+    return _SessionBucketBatchState(
+        source_requests=int(row.get("source_requests") or 0),
+        raw_w_requests=float(row.get("raw_w_requests") or 0.0),
+        resolved_w_requests=float(row.get("resolved_w_requests") or 0.0),
+        batch_checksum=int(str(row.get("batch_checksum") or 0)) & _UINT64_MASK,
+        batch_count=int(row.get("batch_count") or 0),
+        min_ms=int(row.get("min_ms") or 0),
+        max_ms=int(row.get("max_ms") or 0),
+    )
+
+
 def compute_session_bucket_digest(
     client: _SettledSessionClient,
     service_id: str,
     bucket_start: datetime,
+    *,
+    digest_version: int = _CURRENT_DIGEST_VERSION,
 ) -> SessionBucketDigest:
+    if digest_version not in (1, 2):
+        raise ValueError(f"unsupported digest_version: {digest_version!r}")
     b_start = _bucket_utc(bucket_start)
     fence = visible_rollup_publication_fence_sql(_ROLLUP_DOMAIN)
-    # Group by (batch_id, has_ip, client_ip, ja4) so background AggregatingMergeTree merges do not shift the digest.
+    xor_expr = (
+        "sipHash64("
+        "toString(batch_id), toString(has_ip), IPv6NumToString(client_ip), ja4, "
+        "toString(k_min), toString(k_max), toString(k_reqs)"
+        ")"
+        if digest_version == 1
+        else "sipHash64(batch_id, has_ip, client_ip, ja4, k_min, k_max, k_reqs)"
+    )
+    # Group in sorting-key order so optimize_aggregation_in_order streams without spilling while staying merge-invariant.
     rows = (
         _execute_with_optional_settings(
             client,
@@ -362,10 +471,7 @@ def compute_session_bucket_digest(
             "toFloat64(sum(k_w_reqs)) AS resolved_w_requests, "
             "sum(cityHash64(batch_id) * k_reqs) AS batch_checksum, "
             "uniqExact(batch_id) AS batch_count, "
-            "groupBitXor(sipHash64("
-            "toString(batch_id), toString(has_ip), IPv6NumToString(client_ip), ja4, "
-            "toString(k_min), toString(k_max), toString(k_reqs)"
-            ")) AS batch_xor, "
+            f"groupBitXor({xor_expr}) AS batch_xor, "
             "if(count() > 0, min(k_min), toInt64(0)) AS min_ms, "
             "if(count() > 0, max(k_max), toInt64(0)) AS max_ms "
             "FROM ("
@@ -378,7 +484,7 @@ def compute_session_bucket_digest(
             "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
             "AND publication_state='visible' "
             f"AND {fence} "
-            "GROUP BY batch_id, has_ip, client_ip, ja4"
+            "GROUP BY has_ip, client_ip, ja4, batch_id"
             ")",
             {"service_id": service_id, "b_start": b_start},
             {
@@ -386,6 +492,7 @@ def compute_session_bucket_digest(
                 "max_bytes_before_external_group_by": os.getenv(
                     "CLICKHOUSE_ROLLUP_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY", "1073741824"
                 ),
+                "optimize_aggregation_in_order": "1",
             },
         )
         or []
@@ -403,6 +510,7 @@ def compute_session_bucket_digest(
         min_ms=int(row.get("min_ms") or 0),
         max_ms=int(row.get("max_ms") or 0),
         source_w_requests=resolved_w if raw_w > 0 else 0.0,
+        digest_version=digest_version,
     )
 
 
@@ -814,7 +922,8 @@ def compact_settled_session_bucket(
 
     marker = get_settled_session_marker(client, service_id, b_start)
     initial_dirty_at = get_session_bucket_dirty_at(client, service_id, b_start)
-    before = compute_session_bucket_digest(client, service_id, b_start)
+    target_version = _digest_version_for_marker(marker, initial_dirty_at, force=force)
+    before = compute_session_bucket_digest(client, service_id, b_start, digest_version=target_version)
     if (
         not force
         and marker is not None
@@ -898,10 +1007,14 @@ def compact_settled_session_bucket(
         ):
             return CompactSessionBucketResult(b_start, "aborted_mismatch", generation)
 
-    after = compute_session_bucket_digest(client, service_id, b_start)
     after_dirty_at = get_session_bucket_dirty_at(client, service_id, b_start)
-    if after.digest != before.digest or after_dirty_at != initial_dirty_at:
+    if after_dirty_at != initial_dirty_at:
         return CompactSessionBucketResult(b_start, "aborted_race", generation)
+    after_batch_state = _compute_session_bucket_batch_state(client, service_id, b_start)
+    if not _batch_state_matches_digest(after_batch_state, before):
+        after = compute_session_bucket_digest(client, service_id, b_start, digest_version=before.digest_version)
+        if after.digest != before.digest:
+            return CompactSessionBucketResult(b_start, "aborted_race", generation)
 
     client.insert_rows(
         SESSION_SETTLED_MARKER_TABLE,
@@ -1206,7 +1319,8 @@ def backfill_settled_sessions(
                 continue
             marker = get_settled_session_marker(client, service_id, bucket)
             dirty_at = get_session_bucket_dirty_at(client, service_id, bucket)
-            digest = compute_session_bucket_digest(client, service_id, bucket)
+            target_version = _digest_version_for_marker(marker, dirty_at)
+            digest = compute_session_bucket_digest(client, service_id, bucket, digest_version=target_version)
             if marker is not None and dirty_at >= marker.built_at:
                 report.dirty.append(bucket)
             elif marker is None or marker.source_digest != digest.digest:
