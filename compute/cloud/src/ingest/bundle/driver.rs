@@ -285,6 +285,12 @@ pub(super) struct PartialStall {
 pub(super) struct StallState<'a> {
     pub(super) partial_stalls: &'a mut BTreeMap<String, PartialStall>,
     pub(super) tree_forced: &'a mut BTreeMap<String, i64>,
+    pub(super) day_capped: Option<&'a mut BTreeMap<i64, String>>,
+}
+
+fn day_cap_key(final_key: &str, layout: &str) -> String {
+    let layout_hash = compute_common::crypto::fnv1a64(layout.bytes());
+    format!("{final_key}#l{layout_hash:016x}")
 }
 
 fn record_partial_stall(
@@ -388,6 +394,10 @@ pub(super) struct State {
     /// forcing `build_tree` on the next pass.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) tree_forced: BTreeMap<String, i64>,
+    /// Closed days whose tree-fold partial nodes exhausted fresh-worker heap before pairing;
+    /// readers keep reading exact hour bundles until the day's sources or layout change.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) day_capped: BTreeMap<i64, String>,
     /// Coverage keys for `catalog.day_bundles` already verified to carry current
     /// `hour_window_counts`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1252,6 +1262,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         cached_partials_hit: bool,
         mut failed_partials: Option<&mut BTreeMap<String, u8>>,
         mut partial_stalls: Option<&mut BTreeMap<String, PartialStall>>,
+        mut day_capped: Option<&mut BTreeMap<i64, String>>,
         rebuilding: bool,
         edge_changed: Option<&mut bool>,
     ) -> Result<Step, String> {
@@ -1570,6 +1581,59 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                                                 }
                                             }
                                         }
+                                    }
+                                }
+                            } else if unit == Unit::Day && parse_sub_name(&head_key).is_some() {
+                                let should_cap = day_capped.is_some()
+                                    && partial_stalls
+                                        .as_deref_mut()
+                                        .map(|m| {
+                                            record_partial_stall(m, folder, &head_key, self.now)
+                                        })
+                                        .unwrap_or(0)
+                                        >= 2;
+                                if should_cap {
+                                    let gone: Vec<String> = all_sub_keys
+                                        .iter()
+                                        .filter(|k| file_name(k).starts_with("partial="))
+                                        .cloned()
+                                        .collect();
+                                    let (can_cap, deleted) = if gone.is_empty() {
+                                        (true, Vec::new())
+                                    } else if self.room(1) {
+                                        let errs_before = self.report.errors.len();
+                                        let deleted = self.delete_stale(&gone);
+                                        (
+                                            !deleted.is_empty()
+                                                || self.report.errors.len() == errs_before,
+                                            deleted,
+                                        )
+                                    } else {
+                                        (false, Vec::new())
+                                    };
+                                    if can_cap {
+                                        if let Some(m) = partial_stalls.as_deref_mut() {
+                                            m.remove(folder);
+                                        }
+                                        if let Some(capped) = day_capped.as_deref_mut() {
+                                            capped.insert(start_s, day_cap_key(final_key, layout));
+                                        }
+                                        if cache_partials && !partials_vanished {
+                                            if let Some(map) = cached_partials.as_deref_mut() {
+                                                if deleted.len() == gone.len() {
+                                                    map.remove(&start_s);
+                                                } else if let Some(cached) = map.get_mut(&start_s) {
+                                                    cached.retain(|entry| {
+                                                        !deleted.contains(&entry.key)
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        self.report.stop_detail = Some(format!(
+                                            "{}:tree_partial:L{level}:s{start}:folded={folded_nodes}:vcpu={vcpu}:prior=0:{mem}:capped=1",
+                                            unit.label()
+                                        ));
+                                        return Ok(Step::Done);
                                     }
                                 }
                             }
@@ -1978,6 +2042,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 } else {
                     None
                 };
+                let (partial_stalls, day_capped) = match stall_state.as_mut() {
+                    Some(s) => (Some(&mut *s.partial_stalls), s.day_capped.as_deref_mut()),
+                    None => (None, None),
+                };
                 let step = self.build_tree::<A>(
                     job.unit,
                     final_key,
@@ -1993,7 +2061,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     day_partials,
                     cached_partials_hit,
                     failed_partials,
-                    stall_state.as_mut().map(|s| &mut *s.partial_stalls),
+                    partial_stalls,
+                    day_capped,
                     rebuilding,
                     edge_changed.as_deref_mut(),
                 )?;
@@ -3051,6 +3120,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 Some(StallState {
                     partial_stalls: &mut state.partial_stalls,
                     tree_forced: &mut state.tree_forced,
+                    day_capped: None,
                 }),
                 false,
                 None,
@@ -3513,6 +3583,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             Some(StallState {
                 partial_stalls: &mut state.partial_stalls,
                 tree_forced: &mut state.tree_forced,
+                day_capped: None,
             }),
             rebuilding,
             Some(&mut edge_changed),
@@ -3877,6 +3948,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         if sources.is_empty() {
             self.retire(state, had, None);
             state.days.remove(&day);
+            state.day_capped.remove(&day);
             if let Some(map) = day_partials.as_deref_mut() {
                 map.remove(&day);
             }
@@ -3884,6 +3956,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let key = day_bundle_key(&self.bundles, day, &sources);
         if had.as_deref() == Some(key.as_str()) {
+            state.day_capped.remove(&day);
             if self.catalog.version == crate::ingest::catalog::VERSION
                 && !hour_window_counts.is_empty()
             {
@@ -3929,6 +4002,15 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             return Ok(Step::Done);
         }
         let folder = format!("{}{}", self.bundles, day_dir(day));
+        let cap_key = day_cap_key(&key, &A::layout());
+        if state.day_capped.get(&day).map(String::as_str) == Some(cap_key.as_str()) {
+            state.partial_stalls.remove(&folder);
+            state.tree_forced.remove(&folder);
+            if let Some(map) = day_partials.as_deref_mut() {
+                map.remove(&day);
+            }
+            return Ok(Step::Done);
+        }
         if self.vcpu() >= DAY_VCPU_STOP_MS {
             let vcpu = self.vcpu();
             self.report.stopped.get_or_insert("vcpu");
@@ -4008,7 +4090,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 sources,
                 partials,
                 final_key: Some(&key),
-                folder,
+                folder: folder.clone(),
                 start: day,
                 unit: Unit::Day,
                 coverage: (self.catalog.version == crate::ingest::catalog::VERSION).then(|| {
@@ -4033,6 +4115,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             Some(StallState {
                 partial_stalls: &mut state.partial_stalls,
                 tree_forced: &mut state.tree_forced,
+                day_capped: Some(&mut state.day_capped),
             }),
             false,
             None,
@@ -4049,6 +4132,12 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if let Some(map) = day_partials {
                 map.remove(&day);
             }
+            if state.day_capped.get(&day).map(String::as_str) == Some(cap_key.as_str()) {
+                state.partial_stalls.remove(&folder);
+                state.tree_forced.remove(&folder);
+                return Ok(Step::Done);
+            }
+            state.day_capped.remove(&day);
             self.retire(state, had, Some(&key));
             state.days.insert(day, key);
             self.report.days += 1;
@@ -6507,6 +6596,9 @@ pub(super) fn run<R: Runtime, A: Fold>(
     }
     state
         .days
+        .retain(|d, _| *d >= keep_from || dirty.contains(d));
+    state
+        .day_capped
         .retain(|d, _| *d >= keep_from || dirty.contains(d));
     if let Some(map) = day_partials {
         map.retain(|d, _| *d >= keep_from || dirty.contains(d));
@@ -12905,6 +12997,7 @@ mod tests {
                     false,
                     None,
                     None,
+                    None,
                     false,
                     None,
                 )
@@ -16613,6 +16706,7 @@ mod tests {
                 Some(StallState {
                     partial_stalls: &mut state.partial_stalls,
                     tree_forced: &mut state.tree_forced,
+                    day_capped: None,
                 }),
                 false,
                 None,
@@ -16644,6 +16738,7 @@ mod tests {
                 Some(StallState {
                     partial_stalls: &mut state.partial_stalls,
                     tree_forced: &mut state.tree_forced,
+                    day_capped: None,
                 }),
                 false,
                 None,
@@ -17043,6 +17138,7 @@ mod tests {
                 false,
                 None,
                 None,
+                None,
                 false,
                 None,
             )
@@ -17090,6 +17186,7 @@ mod tests {
                 &layout,
                 None,
                 false,
+                None,
                 None,
                 None,
                 false,
@@ -17152,6 +17249,7 @@ mod tests {
                 &layout,
                 None,
                 false,
+                None,
                 None,
                 None,
                 false,
@@ -17509,6 +17607,7 @@ mod tests {
                 false,
                 None,
                 Some(&mut partial_stalls),
+                None,
                 false,
                 None,
             )
@@ -17547,6 +17646,7 @@ mod tests {
                 false,
                 None,
                 Some(&mut partial_stalls),
+                None,
                 false,
                 None,
             )
@@ -17620,6 +17720,7 @@ mod tests {
                 Some(StallState {
                     partial_stalls: &mut state.partial_stalls,
                     tree_forced: &mut state.tree_forced,
+                    day_capped: None,
                 }),
                 false,
                 None,
@@ -17664,6 +17765,7 @@ mod tests {
                 Some(StallState {
                     partial_stalls: &mut state.partial_stalls,
                     tree_forced: &mut state.tree_forced,
+                    day_capped: None,
                 }),
                 false,
                 None,
@@ -17848,6 +17950,7 @@ mod tests {
                     Some(StallState {
                         partial_stalls: &mut state.partial_stalls,
                         tree_forced: &mut state.tree_forced,
+                        day_capped: None,
                     }),
                     false,
                     None,
@@ -17910,6 +18013,7 @@ mod tests {
                 &layout,
                 None,
                 false,
+                None,
                 None,
                 None,
                 false,
@@ -18081,5 +18185,369 @@ mod tests {
             "unexpected stop_detail: {:?}",
             report.stop_detail
         );
+    }
+
+    #[test]
+    fn day_tree_partial_l5_heap_stall_caps_on_second_strike_and_uncaps_on_change() {
+        let day_folder = format!("{BUNDLES}{}", day_dir(DAY));
+        let sources: Vec<String> = (0..24i64)
+            .map(|h| {
+                let hour = DAY + h * HOUR_S;
+                let w = format!("{WINDOWS}{}summary={hour}-n1.parquet", hour_dir(hour));
+                hour_bundle_key(BUNDLES, hour, &[w])
+            })
+            .collect();
+        let names: Vec<&str> = sources.iter().map(|k| file_name(k)).collect();
+        let layout = LivelockTreeFold::layout();
+        let make_node = |level: u8, start: usize, count: usize| {
+            let fp = partial_fp(&layout, names[start..start + count].iter().copied());
+            let key = sub_bundle_key(&day_folder, level, start, count, count as u64, fp);
+            let body = LivelockTreeFold { count, gen: 0 }
+                .encode_packed_owned(PARTIAL_PART_LIMIT)
+                .unwrap()
+                .pop()
+                .unwrap();
+            (key, body)
+        };
+        let mut nodes = Vec::new();
+        for i in 0..24 {
+            nodes.push(make_node(0, i, 1));
+        }
+        for i in 0..12 {
+            nodes.push(make_node(1, i * 2, 2));
+        }
+        for i in 0..6 {
+            nodes.push(make_node(2, i * 4, 4));
+        }
+        for i in 0..3 {
+            nodes.push(make_node(3, i * 8, 8));
+        }
+        nodes.push(make_node(4, 0, 16));
+        nodes.push(make_node(4, 16, 8));
+
+        let rt = TimedDecodeRt::new((DAY + DAY_S + 1200) as u64, 32);
+        for h in &sources {
+            rt.inner
+                .objects
+                .borrow_mut()
+                .insert(h.clone(), b"h".to_vec());
+        }
+        for (k, b) in &nodes {
+            rt.inner.objects.borrow_mut().insert(k.clone(), b.clone());
+        }
+        rt.heap_on_partial.set(Some(90));
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State::default();
+        for (i, k) in sources.iter().enumerate() {
+            state.hours.insert(DAY + i as i64 * HOUR_S, k.clone());
+        }
+        let expected_key = day_bundle_key(BUNDLES, DAY, &sources);
+        let expected_cap = day_cap_key(&expected_key, &layout);
+        let mut day_partials: BTreeMap<i64, Vec<CachedPartial>> = BTreeMap::from([(
+            DAY,
+            nodes
+                .iter()
+                .map(|(k, b)| CachedPartial::new(k.clone(), b.len() as u64))
+                .collect(),
+        )]);
+
+        // Strike 1: persists partial_stalls for the L4 head node and keeps all partials.
+        rt.heap_mib.set(Some(32));
+        rt.inner.remaining.set(32);
+        let mut ctx1 = livelock_ctx(&store, WORKER_CALL_RESERVE, DAY + DAY_S + 1200, 0);
+        let step1 = ctx1
+            .day::<LivelockTreeFold>(&mut state, DAY, Some(&mut day_partials))
+            .unwrap();
+        assert!(matches!(step1, Step::Pending));
+        assert_eq!(ctx1.report.stopped, Some("heap"));
+        assert!(ctx1.report.more_pending);
+        assert_eq!(ctx1.report.deleted, 0);
+        assert_eq!(ctx1.report.days, 0);
+        assert!(state.days.is_empty());
+        assert!(state.day_capped.is_empty());
+        assert_eq!(
+            state.partial_stalls.get(&day_folder).map(|s| s.count),
+            Some(1)
+        );
+        assert!(
+            ctx1.report.stop_detail.as_deref().is_some_and(|d| {
+                d.starts_with("day:tree_partial:L5:s0:folded=1:")
+                    && d.contains(":prior=0:heap=90:mem=")
+            }),
+            "unexpected strike1 stop_detail: {:?}",
+            ctx1.report.stop_detail
+        );
+
+        // Strike 2: deletes stale partial= objects, records day_capped, leaves state.days empty,
+        // and preserves every hour_bundle= file.
+        rt.heap_mib.set(Some(32));
+        rt.inner.remaining.set(32);
+        let mut ctx2 = livelock_ctx(&store, WORKER_CALL_RESERVE, DAY + DAY_S + 1200, 0);
+        let step2 = ctx2
+            .day::<LivelockTreeFold>(&mut state, DAY, Some(&mut day_partials))
+            .unwrap();
+        assert!(matches!(step2, Step::Done));
+        assert_eq!(ctx2.report.stopped, Some("heap"));
+        assert!(!ctx2.report.more_pending);
+        assert_eq!(ctx2.report.days, 0);
+        assert_eq!(ctx2.report.deleted, nodes.len() as u64);
+        assert!(state.days.is_empty());
+        assert!(state.partial_stalls.is_empty());
+        assert_eq!(state.day_capped.get(&DAY), Some(&expected_cap));
+        assert!(!day_partials.contains_key(&DAY));
+        assert!(
+            ctx2.report.stop_detail.as_deref().is_some_and(|d| {
+                d.starts_with("day:tree_partial:L5:s0:folded=1:") && d.ends_with(":capped=1")
+            }),
+            "unexpected strike2 stop_detail: {:?}",
+            ctx2.report.stop_detail
+        );
+        for (k, _) in &nodes {
+            assert!(!rt.inner.objects.borrow().contains_key(k));
+        }
+        for h in &sources {
+            assert!(rt.inner.objects.borrow().contains_key(h));
+        }
+
+        // Run 3: capped day skips cleanly with zero backend calls even when retried.
+        rt.heap_mib.set(Some(32));
+        rt.inner.remaining.set(32);
+        let mut ctx3 = livelock_ctx(&store, WORKER_CALL_RESERVE, DAY + DAY_S + 1200, 0);
+        let step3 = ctx3
+            .day::<LivelockTreeFold>(&mut state, DAY, Some(&mut day_partials))
+            .unwrap();
+        assert!(matches!(step3, Step::Done));
+        assert_eq!(rt.inner.remaining.get(), 32);
+        assert_eq!(ctx3.report.bytes_written, 0);
+        assert_eq!(ctx3.report.deleted, 0);
+
+        // Changing the layout hash un-caps the day.
+        let different_cap = day_cap_key(&expected_key, "other-layout");
+        assert_ne!(different_cap, expected_cap);
+        state.day_capped.insert(DAY, different_cap);
+        rt.heap_on_partial.set(None);
+        rt.heap_mib.set(Some(32));
+        rt.inner.remaining.set(32);
+        let mut ctx4 = livelock_ctx(&store, WORKER_CALL_RESERVE, DAY + DAY_S + 1200, 0);
+        let step4 = ctx4
+            .day::<LivelockTreeFold>(&mut state, DAY, Some(&mut day_partials))
+            .unwrap();
+        assert!(matches!(step4, Step::Pending));
+        assert!(rt.inner.remaining.get() < 32);
+    }
+
+    #[test]
+    fn day_tree_partial_l5_delete_error_does_not_cap_prematurely() {
+        struct FailDeleteRt {
+            inner: TimedDecodeRt,
+        }
+        impl SetupStores for FailDeleteRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for FailDeleteRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, r: bool) -> Result<serde_json::Value, String> {
+                self.inner.checks(r)
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.inner.vcpu_ms()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.inner.heap_mib()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_fos(&self, req: FosRequest<'_>) -> Result<FosResponse, String> {
+                if req.method == "POST" && req.query == "delete" {
+                    return Err("delete_timeout".into());
+                }
+                self.inner.admin_fos(req)
+            }
+            fn admin_fos_etag(
+                &self,
+                req: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(req)
+            }
+            fn admin_cdn_get(
+                &self,
+                cdn: &str,
+                key: &str,
+                prefix: &str,
+                limit: usize,
+                timeout: std::time::Duration,
+            ) -> Result<FosResponse, String> {
+                self.inner.admin_cdn_get(cdn, key, prefix, limit, timeout)
+            }
+        }
+
+        let day_folder = format!("{BUNDLES}{}", day_dir(DAY));
+        let sources: Vec<String> = (0..8i64)
+            .map(|h| {
+                let hour = DAY + h * HOUR_S;
+                let w = format!("{WINDOWS}{}summary={hour}-n1.parquet", hour_dir(hour));
+                hour_bundle_key(BUNDLES, hour, &[w])
+            })
+            .collect();
+        let names: Vec<&str> = sources.iter().map(|k| file_name(k)).collect();
+        let layout = LivelockTreeFold::layout();
+        let fp0 = partial_fp(&layout, names[..4].iter().copied());
+        let fp1 = partial_fp(&layout, names[4..8].iter().copied());
+        let n0 = sub_bundle_key(&day_folder, 0, 0, 4, 4, fp0);
+        let n1 = sub_bundle_key(&day_folder, 0, 4, 4, 4, fp1);
+        let body = LivelockTreeFold { count: 4, gen: 0 }
+            .encode_packed_owned(PARTIAL_PART_LIMIT)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let rt = FailDeleteRt {
+            inner: TimedDecodeRt::new((DAY + DAY_S + 1200) as u64, 32),
+        };
+        rt.inner
+            .inner
+            .objects
+            .borrow_mut()
+            .insert(n0.clone(), body.clone());
+        rt.inner.inner.objects.borrow_mut().insert(n1.clone(), body);
+        rt.inner.heap_on_partial.set(Some(90));
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State::default();
+        state.partial_stalls.insert(
+            day_folder.clone(),
+            PartialStall {
+                key: n0.clone(),
+                count: 1,
+                at: DAY + DAY_S,
+            },
+        );
+        for (i, k) in sources.iter().enumerate() {
+            state.hours.insert(DAY + i as i64 * HOUR_S, k.clone());
+        }
+        let mut ctx = livelock_ctx(&store, WORKER_CALL_RESERVE, DAY + DAY_S + 1200, 0);
+        let step = ctx.day::<LivelockTreeFold>(&mut state, DAY, None).unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert!(ctx.report.more_pending);
+        assert!(state.day_capped.is_empty());
+        assert_eq!(
+            state.partial_stalls.get(&day_folder).map(|s| s.count),
+            Some(2)
+        );
+        assert!(rt.inner.inner.objects.borrow().contains_key(&n0));
+        assert!(rt.inner.inner.objects.borrow().contains_key(&n1));
+    }
+
+    #[test]
+    fn hour_tree_partial_sub_node_heap_stall_is_not_capped() {
+        let folder = format!("{WINDOWS}{}", hour_dir(HOUR));
+        let sources: Vec<String> = (0..8i64)
+            .map(|i| format!("{folder}summary={}-n1.parquet", HOUR + i * 60))
+            .collect();
+        let names: Vec<&str> = sources.iter().map(|k| file_name(k)).collect();
+        let layout = LivelockTreeFold::layout();
+        let fp0 = partial_fp(&layout, names[..4].iter().copied());
+        let fp1 = partial_fp(&layout, names[4..8].iter().copied());
+        let n0 = sub_bundle_key(&folder, 0, 0, 4, 4, fp0);
+        let n1 = sub_bundle_key(&folder, 0, 4, 4, 4, fp1);
+        let final_key = hour_bundle_key(BUNDLES, HOUR, &sources);
+        let body = LivelockTreeFold { count: 4, gen: 0 }
+            .encode_packed_owned(PARTIAL_PART_LIMIT)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let rt = TimedDecodeRt::new((HOUR + HOUR_S + 1200) as u64, 32);
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(n0.clone(), body.clone());
+        rt.inner.objects.borrow_mut().insert(n1.clone(), body);
+        rt.heap_on_partial.set(Some(90));
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut partial_stalls = BTreeMap::new();
+        let mut day_capped = BTreeMap::new();
+        for _ in 0..2 {
+            rt.heap_mib.set(Some(32));
+            rt.inner.remaining.set(32);
+            let mut ctx = livelock_ctx(&store, WORKER_CALL_RESERVE, HOUR + HOUR_S + 1200, 0);
+            let step = ctx
+                .build_tree::<LivelockTreeFold>(
+                    Unit::Hour,
+                    &final_key,
+                    &folder,
+                    HOUR,
+                    vec![n0.clone(), n1.clone()],
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    None,
+                    &sources,
+                    &names,
+                    &layout,
+                    None,
+                    false,
+                    None,
+                    Some(&mut partial_stalls),
+                    Some(&mut day_capped),
+                    false,
+                    None,
+                )
+                .unwrap();
+            assert!(matches!(step, Step::Pending));
+            assert!(ctx.report.more_pending);
+        }
+        assert!(day_capped.is_empty());
+        assert!(rt.inner.objects.borrow().contains_key(&n0));
+        assert!(rt.inner.objects.borrow().contains_key(&n1));
     }
 }
