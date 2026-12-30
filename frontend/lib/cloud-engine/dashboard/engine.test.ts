@@ -1,7 +1,14 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
 import { parquetWriteBuffer } from "hyparquet-writer";
-import { Aggregator, DASHBOARD_SUMMARY_SPEC, clearDashboardMemo, runDashboard, searchFieldValues } from "./engine";
+import {
+  Aggregator,
+  DASHBOARD_FILTERED_SUMMARY_SPEC,
+  DASHBOARD_SUMMARY_SPEC,
+  clearDashboardMemo,
+  runDashboard,
+  searchFieldValues,
+} from "./engine";
 import { summaryProjectionLimits } from "./summary-projection";
 import { loadSummaryFixtures } from "./summary-fixtures";
 import { getDuckDBEngine } from "./duckdb";
@@ -46,45 +53,19 @@ describe("runDashboard", () => {
     );
   });
 
-  it("projects 2.5 MiB hour_bundles at the default 1 MiB threshold, reads <=1 MiB whole, and keeps 512 KiB for >8 unbundled files", async () => {
+  it("reads <=512 KiB dashboard hour_bundles whole at the 256 KiB global default, projects >512 KiB, and keeps 256 KiB for >8 unbundled files", async () => {
     clearDashboardMemo();
-    expect(DASHBOARD_SUMMARY_SPEC.wholeBelowBytes).toBeUndefined();
+    expect(DASHBOARD_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
+    expect(DASHBOARD_FILTERED_SUMMARY_SPEC.wholeBelowBytes).toBe(512 * 1024);
     const prevLimit = summaryProjectionLimits.wholeBelowBytes;
-    summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
+    expect(prevLimit).toBe(256 * 1024);
     try {
       const { files, buffers } = loadSummaryFixtures("../dashboard/__fixtures__/summaries");
       const raw08 = files("raw", (e) => e.key.includes("/hour=08/"));
       const hour08 = files("hour", (e) => e.sources === 4 && e.key.includes("hour_bundle=08"))[0];
-      const sizedHour = { ...hour08, size: 2.5 * 1024 * 1024 };
-      const fetchRange = vi.fn(async () => {
-        throw new Error("expected footer probe on 2.5 MiB dashboard hour bundle");
-      });
-      const base = fixtureSource(
-        [{ files: raw08, next_cursor: null, complete: true }],
-        buffers,
-        undefined,
-        [{ files: [sizedHour], next_cursor: null, complete: true }],
-      );
-      const ranged = {
-        ...base,
-        fetchRange,
-        readDerivedFile: async () => null,
-        writeDerivedFile: async () => {},
-      };
-      const result = await runDashboard(
-        ranged,
-        {
-          from: "2027-01-15T08:00:00Z",
-          to: "2027-01-15T09:00:00Z",
-        },
-      );
-      expect(result.totalRequests).toBe(800);
-      expect(fetchRange).toHaveBeenCalled();
-
-      clearDashboardMemo();
-      const smallHour = { ...hour08, size: 900 * 1024 };
+      const smallHour = { ...hour08, size: 400 * 1024 };
       const smallRange = vi.fn(async () => {
-        throw new Error("unexpected footer probe on 900 KiB dashboard hour bundle");
+        throw new Error("unexpected footer probe on 400 KiB dashboard hour bundle");
       });
       const smallBase = fixtureSource(
         [{ files: raw08, next_cursor: null, complete: true }],
@@ -109,6 +90,61 @@ describe("runDashboard", () => {
       expect(smallResult.totalRequests).toBe(800);
       expect(smallRange).not.toHaveBeenCalled();
       expect(smallFetchFile).toHaveBeenCalledTimes(1);
+
+      clearDashboardMemo();
+      const sizedHour = { ...hour08, size: 900 * 1024 };
+      const fetchRange = vi.fn(async () => {
+        throw new Error("expected footer probe on 900 KiB dashboard hour bundle");
+      });
+      const base = fixtureSource(
+        [{ files: raw08, next_cursor: null, complete: true }],
+        buffers,
+        undefined,
+        [{ files: [sizedHour], next_cursor: null, complete: true }],
+      );
+      const ranged = {
+        ...base,
+        fetchRange,
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      const result = await runDashboard(
+        ranged,
+        {
+          from: "2027-01-15T08:00:00Z",
+          to: "2027-01-15T09:00:00Z",
+        },
+      );
+      expect(result.totalRequests).toBe(800);
+      expect(fetchRange).toHaveBeenCalled();
+
+      summaryProjectionLimits.wholeBelowBytes = 1024 * 1024;
+      clearDashboardMemo();
+      const largeHour = { ...hour08, size: 2.5 * 1024 * 1024 };
+      const largeRange = vi.fn(async () => {
+        throw new Error("expected footer probe on 2.5 MiB dashboard hour bundle");
+      });
+      const largeBase = fixtureSource(
+        [{ files: raw08, next_cursor: null, complete: true }],
+        buffers,
+        undefined,
+        [{ files: [largeHour], next_cursor: null, complete: true }],
+      );
+      const largeRanged = {
+        ...largeBase,
+        fetchRange: largeRange,
+        readDerivedFile: async () => null,
+        writeDerivedFile: async () => {},
+      };
+      const largeResult = await runDashboard(
+        largeRanged,
+        {
+          from: "2027-01-15T08:00:00Z",
+          to: "2027-01-15T09:00:00Z",
+        },
+      );
+      expect(largeResult.totalRequests).toBe(800);
+      expect(largeRange).toHaveBeenCalled();
 
       const unbundledRaw = Array.from({ length: 9 }, (_, i) => ({
         ...raw08[0],

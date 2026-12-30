@@ -95,6 +95,7 @@ export const DASHBOARD_SUMMARY_SPEC = defineSummarySpec({
     cache_total: ["time_series"],
     resp_bytes_sum: ["time_series"],
   },
+  wholeBelowBytes: 512 * 1024,
 });
 
 /** `DASHBOARD_SUMMARY_SPEC` plus the pivot slices that answer filtered runs. */
@@ -115,6 +116,7 @@ export const DASHBOARD_FILTERED_SUMMARY_SPEC = defineSummarySpec({
     pivot: SLICE_GROUPS,
     pivot_value: SLICE_GROUPS,
   },
+  wholeBelowBytes: 512 * 1024,
 });
 
 const UNBUNDLED_SUMMARY_PROJECTION_BYTES = 512 * 1024;
