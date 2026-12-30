@@ -4281,12 +4281,15 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
         assert refs_sql.count(f"FROM {table} ") == 1
         assert "GROUP BY ref_stem, is_w" in refs_sql
         assert "GROUP BY bot_stem" in refs_sql
-        assert "translate(_ua_stem, 'aeiou', '') IN " in refs_sql
-        assert "translate(_ref_dom, 'aeiou', '') IN " in refs_sql
+        assert "WHERE ref_stem != '' GROUP BY ref_stem, is_w HAVING " in refs_sql
+        assert refs_sql.count("translate(ref_stem, 'aeiou', '') IN ") == 1
+        assert "translate(_ua_stem, 'aeiou', '')" not in refs_sql
+        assert "translate(_ref_dom, 'aeiou', '')" not in refs_sql
         assert "JSONExtract({b3:String}, 'Array(String)') AS _cd_bots3" in refs_sql
         assert refs_sql.count("JSONExtract({b3:String}, 'Array(String)')") == 1
-        assert "multiSearchAny(_ua_stem, _cd_bots3)" in refs_sql
-        assert "multiSearchAny(_ref_dom, _cd_bots3)" in refs_sql
+        assert refs_sql.count("multiSearchAny(ref_stem, _cd_bots3)") == 1
+        assert "multiSearchAny(_ua_stem," not in refs_sql
+        assert "multiSearchAny(_ref_dom," not in refs_sql
         assert "arrayStringConcat(_cd_bots3, char(0))" in refs_sql
         refs_pre, refs_where = refs_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
         assert "batch_id" not in refs_pre

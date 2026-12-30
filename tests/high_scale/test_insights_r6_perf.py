@@ -36,9 +36,14 @@ def test_ip_outlier_overflow_single_pass_respects_active_and_single_eval(monkeyp
     w_start = now - timedelta(hours=24)
     b_start = w_start - timedelta(days=7)
 
-    for flag, rs_expr, ca_expr in (
-        ("false", "toInt64OrZero(custom_fields['req_header_bytes'])", "toInt64OrNull(custom_fields['conn_requests'])"),
-        ("true", "toInt64(`_cf_req_header_bytes`)", "toInt64(`_cf_conn_requests`)"),
+    for flag, rs_expr, cand_rs_expr, ca_expr in (
+        (
+            "false",
+            "toInt64OrZero(custom_fields['req_header_bytes'])",
+            "toInt64OrZero(custom_fields['req_header_bytes'])",
+            "toInt64OrNull(custom_fields['conn_requests'])",
+        ),
+        ("true", "toInt64(`_cf_req_header_bytes`)", "`_cf_req_header_bytes`", "toInt64(`_cf_conn_requests`)"),
     ):
         monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
         rs_only_sql, src = batches._build_ip_outlier(
@@ -76,7 +81,9 @@ def test_ip_outlier_overflow_single_pass_respects_active_and_single_eval(monkeyp
             window_end=now,
             row_sample_stride=100,
         )
-        assert cand_sql.count(rs_expr) == 1
+        assert cand_sql.count(f"{cand_rs_expr} AS _rs_val") == 1
+        if flag == "true":
+            assert "toInt64(`_cf_req_header_bytes`)" not in cand_sql
         c_pre, c_where = cand_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
         assert "batch_id" not in c_pre
         assert "batch_id" in c_where or "high_scale_batch_publications" in c_where
