@@ -23,6 +23,7 @@ import {
   fetchSummaryFirstManifest,
   flushIdleWrites,
   mergeRollups,
+  overlayPartKeys,
   planRollup,
   planRollupParts,
   queryRollup,
@@ -3839,5 +3840,67 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
     expect(new Set(decodedProjMeta.present)).toEqual(new Set(decodedProjLegacy.present));
     expect(decodedProjMeta.weightsExact).toBe(decodedProjLegacy.weightsExact);
     expect(decodedProjMeta.overview).toEqual(decodedProjLegacy.overview);
+  });
+
+  it("overlays only requested keys in overlayPartKeys without mutating base, leaking fieldTotals, or weakening sampling metadata", () => {
+    const base: Rollup = {
+      dims: new Map([["proto", new Map([["HTTP/2", { ...emptyAgg(), requests: 100 }]])]]),
+      series: new Map(),
+      seriesStepMs: 300_000,
+      fields: new Map([["method", new Map([["GET", 100]])]]),
+      fieldTotals: new Map([["method", 100]]),
+      fieldIpSketches: new Map([["ja4", new Map([["old", new Hll()]])]]),
+      groups: new Map([
+        ["ins_ip", new Map([["ip", new Map([["198.51.100.1", { ...emptyAgg(), count: 3 }]])]])],
+      ]),
+      truncated: new Set(["ins_ip/ip_ca"]),
+      uncutGroups: new Set(["dims/proto"]),
+      present: new Set(["dims/proto", "ins_source/!sampling:unsampled_v2", "ins_ip/ip"]),
+      weightsExact: true,
+      minSampleProb: 1,
+    };
+    const patchHll = new Hll();
+    patchHll.add("198.51.100.9");
+    const patch: Rollup = {
+      dims: new Map(),
+      series: new Map(),
+      seriesStepMs: 300_000,
+      fields: new Map([["method", new Map([["WRONG", 999]])]]),
+      fieldIpSketches: new Map([["ja3", new Map([["j3", patchHll]])]]),
+      groups: new Map([
+        ["ins_ip", new Map([["ip_ca", new Map([["198.51.100.9", { ...emptyAgg(), requests: 5, elapsedSum: 50 }]])]])],
+      ]),
+      truncated: new Set(),
+      uncutGroups: new Set(["ins_ip/ip_ca", "all_fields_ip/ja3"]),
+      present: new Set(["ins_ip/ip_ca", "all_fields_ip/ja3"]),
+      weightsExact: false,
+      minSampleProb: 0.25,
+    };
+    const keys = new Set(["ins_ip/ip_ca", "all_fields_ip/ja3"]);
+    const merged = overlayPartKeys(base, patch, keys);
+
+    // Base is untouched.
+    expect(base.groups?.get("ins_ip")?.has("ip_ca")).toBe(false);
+    expect(base.fieldIpSketches?.has("ja3")).toBe(false);
+    expect(base.truncated.has("ins_ip/ip_ca")).toBe(true);
+    expect(base.present?.has("ins_source/!sampling:unsampled_v2")).toBe(true);
+    expect(base.weightsExact).toBe(true);
+
+    // Patched keys replaced; unpatched keys and fieldTotals preserved.
+    expect(merged.dims.get("proto")?.get("HTTP/2")?.requests).toBe(100);
+    expect(merged.fields.get("method")?.get("GET")).toBe(100);
+    expect(merged.fieldTotals?.get("method")).toBe(100);
+    expect(merged.groups?.get("ins_ip")?.get("ip")?.get("198.51.100.1")?.count).toBe(3);
+    expect(merged.groups?.get("ins_ip")?.get("ip_ca")?.get("198.51.100.9")).toMatchObject({ requests: 5, elapsedSum: 50 });
+    expect(merged.fieldIpSketches?.get("ja4")?.has("old")).toBe(true);
+    expect(merged.fieldIpSketches?.get("ja3")?.get("j3")?.count()).toBe(1);
+    expect(merged.present?.has("ins_ip/ip_ca")).toBe(true);
+    expect(merged.uncutGroups?.has("ins_ip/ip_ca")).toBe(true);
+    expect(merged.truncated.has("ins_ip/ip_ca")).toBe(false);
+
+    // Uncertified sampled patch must downgrade sampling metadata conservatively.
+    expect(merged.present?.has("ins_source/!sampling:unsampled_v2")).toBe(false);
+    expect(merged.weightsExact).toBe(false);
+    expect(merged.minSampleProb).toBe(0.25);
   });
 });

@@ -222,21 +222,227 @@ function validSampleProb(value: unknown): value is number {
   return Number.isFinite(weight) && weight <= Number.MAX_SAFE_INTEGER;
 }
 
-const SHIELD_COLUMNS = new Set(["rid", "prid", "edge", "ttfb"]);
-const EDGE_ONLY_COLUMNS = COLUMNS.filter((name) => !SHIELD_COLUMNS.has(name));
-const EDGE_ONLY_KEYS = new Set([...KEYS].filter((key) => key !== "shield_routes/route"));
-const EDGE_ONLY_PRESENT = PRESENT.filter((key) => key !== "shield_routes/route");
+export const INSIGHTS_BASE_COLUMNS = ["timestamp", "sample_prob", "_fla_source_fields_v1"] as const;
 
-function createInsightsResidual(edgeOnly: boolean): RollupResidual {
-  const columns = edgeOnly ? EDGE_ONLY_COLUMNS : COLUMNS;
-  const keys = edgeOnly ? EDGE_ONLY_KEYS : KEYS;
-  const presentKeys = edgeOnly ? EDGE_ONLY_PRESENT : PRESENT;
-  return {
-    id: edgeOnly ? "insights-residual-v15-edge-only" : "insights-residual-v15",
+const INSIGHTS_KEY_COLUMNS_MAP: Record<string, readonly string[]> = {
+  field_totals: Object.values(INSIGHT_DIMENSION_COUNTERS),
+  [UNSAMPLED_INSIGHT_COVERAGE]: [],
+  [POSITIVE_STATUS_COVERAGE]: ["status"],
+  [PROBE_URL_ERRORS_COVERAGE]: [],
+  [COMPLETE_SOURCE_COVERAGE]: [],
+  [CONNECTION_MIX_EXACT_COVERAGE]: [],
+  [STALE_BROWSER_EXACT_COVERAGE]: [],
+  "dims/city": ["status", "country", "geo_country", "city", "geo_city"],
+  "dims/proto": ["status", "protocol", "proto", "resp_bytes"],
+  "dims/oip": ["oip", "ost"],
+  "all_fields/country": ["country"],
+  "all_fields/p_type": ["p_type"],
+  "all_fields/method": ["method"],
+  "all_fields/referer": ["referer"],
+  "all_fields/ua": ["ua"],
+  "all_fields/asn": ["asn"],
+  "all_fields/cache": ["cache"],
+  "all_fields/transport": ["transport"],
+  "all_fields/ip": ["ip"],
+  "all_fields/ost": ["ost"],
+  "all_fields/waf_sig_ind": ["waf_sig"],
+  "all_fields/tls_ciphers_sha": ["tls_ciphers_sha"],
+  "all_fields/ja4": ["ja4"],
+  "all_fields/ja3": ["ja3"],
+  "all_fields/c_type": ["c_type"],
+  "all_fields/metro": ["metro"],
+  "all_fields/fastly_error": ["fastly_error"],
+  "all_fields/ddos_detected": ["ddos_detected"],
+  [`all_fields/${REF_STEM}`]: ["ip", "ua", "referer"],
+  "all_fields_ip/tls_ciphers_sha": ["ip", "tls_ciphers_sha"],
+  "all_fields_ip/ja4": ["ip", "ja4"],
+  "all_fields_ip/ja3": ["ip", "ja3"],
+  [`all_fields_ip/${REF_STEM}`]: ["ip", "ua", "referer"],
+  "ins_url/url": ["url", "status", "cache"],
+  "ins_url/pcr": ["url", "status", "resp_bytes", "resp_header_content_encoding", "content_encoding"],
+  "ins_ip/ip": ["ip", "status", "url"],
+  "ins_ip/ip_win": ["ip", "status", "url"],
+  "ins_ip/ip_rsa": ["ip", "req_header_bytes"],
+  "ins_ip/fp_cov": ["ja4", "ja3"],
+  "ins_ip/stale_browser": ["ip", "ua"],
+  "ins_ip/ip_ls": ["ip", "url"],
+  "ins_ip/ip_odc": ["ip", "url", "referer"],
+  "ins_ip/ip_ca": ["ip", "conn_requests"],
+  "ins_ip/ip_sh": ["ip", "edge_sid"],
+  "ins_ip/rfd_ja4": ["ip", "asn", "p_type", "ja4"],
+  "ins_ip/rfd_ja3": ["ip", "asn", "p_type", "ja3"],
+  "ins_lat/city": ["city", "region", "country", "elapsed"],
+  "ins_lat/pop": ["pop", "elapsed"],
+  "ins_lat/server_region": ["server_region", "elapsed"],
+  "ins_lat/ottfb": ["ottfb"],
+  "ins_lat/timeout_split": ["ottfb", "oconnect_ms"],
+  "ins_lat/metro_dr": ["metro", "delivery_rate", "tcpi_delivery_rate"],
+  "ins_lat/asn_metro": ["metro", "country", "asn", "tcp_rtt"],
+  "ins_asn/asn": ["asn", "p_type"],
+  "ins_asn/c_type_mix": ["c_type", "c_speed"],
+  "ins_asn/health": ["asn", "ploss", "rtt_var", "retrans"],
+  "crawler_ua/ua": ["ua", "resp_bytes"],
+  "urls/url": ["url", "elapsed"],
+  "shield_routes/route": ["edge", "rid", "prid", "pop", "ottfb", "ttfb"],
+};
+
+for (const field of SOURCE_FIELDS) {
+  INSIGHTS_KEY_COLUMNS_MAP[`ins_source/${field}`] =
+    field === "resp_header_content_encoding"
+      ? ["resp_header_content_encoding", "content_encoding"]
+      : [];
+}
+
+export const INSIGHTS_KEY_COLUMNS: Readonly<Record<string, readonly string[]>> = INSIGHTS_KEY_COLUMNS_MAP;
+
+const SHIELD_COLUMNS = new Set(["rid", "prid", "edge", "ttfb"]);
+const BASELINE_DROPPED_COLUMNS = new Set(["oip", "ddos_detected"]);
+const BASELINE_DROPPED_KEYS = new Set(["dims/oip", "all_fields/ddos_detected", "ins_ip/ip_win"]);
+const DIMENSION_COUNTER_FIELDS = Object.values(INSIGHT_DIMENSION_COUNTERS);
+
+export type InsightsResidualOptions = {
+  edgeOnly?: boolean;
+  baseline?: boolean;
+  keys?: Iterable<string>;
+};
+
+function allowedInsightsKeys(options?: { edgeOnly?: boolean; baseline?: boolean }): Set<string> {
+  const edgeOnly = Boolean(options?.edgeOnly);
+  const baseline = Boolean(options?.baseline);
+  return new Set(
+    [...KEYS].filter(
+      (key) => (!edgeOnly || key !== "shield_routes/route") && (!baseline || !BASELINE_DROPPED_KEYS.has(key)),
+    ),
+  );
+}
+
+function allowedInsightsColumns(options?: { edgeOnly?: boolean; baseline?: boolean }): Set<string> {
+  const edgeOnly = Boolean(options?.edgeOnly);
+  const baseline = Boolean(options?.baseline);
+  return new Set(
+    COLUMNS.filter(
+      (name) => (!edgeOnly || !SHIELD_COLUMNS.has(name)) && (!baseline || !BASELINE_DROPPED_COLUMNS.has(name)),
+    ),
+  );
+}
+
+export function insightsColumnsForKeys(
+  keys: Iterable<string>,
+  options?: { edgeOnly?: boolean; baseline?: boolean },
+): readonly string[] {
+  const allowedKeys = allowedInsightsKeys(options);
+  const allowedCols = allowedInsightsColumns(options);
+  const needed = new Set<string>(INSIGHTS_BASE_COLUMNS);
+  for (const key of keys) {
+    if (!allowedKeys.has(key)) continue;
+    for (const col of INSIGHTS_KEY_COLUMNS[key] ?? []) {
+      if (allowedCols.has(col)) needed.add(col);
+    }
+  }
+  return COLUMNS.filter((name) => needed.has(name));
+}
+
+function partialResidualId(keys: ReadonlySet<string>, edgeOnly: boolean, baseline: boolean): string {
+  const sorted = [...keys].sort();
+  const suffix = `${edgeOnly ? "-edge-only" : ""}${baseline ? "-baseline" : ""}`;
+  if (sorted.length <= 6) {
+    return `insights-residual-v15-partial${suffix}:${sorted.join(",")}`;
+  }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  const token = sorted.join("\0");
+  for (let i = 0; i < token.length; i++) {
+    const code = token.charCodeAt(i);
+    h1 = Math.imul(h1 ^ code, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (code + i), 0x85ebca6b) >>> 0;
+  }
+  return `insights-residual-v15-partial${suffix}:${sorted.length}-${h1.toString(16)}-${h2.toString(16)}`;
+}
+
+function createInsightsResidual(options: InsightsResidualOptions = {}): RollupResidual {
+  const edgeOnly = Boolean(options.edgeOnly);
+  const baseline = Boolean(options.baseline);
+  const isPartial = options.keys !== undefined;
+  const allowedKeys = allowedInsightsKeys({ edgeOnly, baseline });
+  const activeKeys = isPartial
+    ? new Set([...options.keys!].filter((key) => allowedKeys.has(key)))
+    : allowedKeys;
+  const columns = isPartial
+    ? insightsColumnsForKeys(activeKeys, { edgeOnly, baseline })
+    : COLUMNS.filter(
+        (name) => (!edgeOnly || !SHIELD_COLUMNS.has(name)) && (!baseline || !BASELINE_DROPPED_COLUMNS.has(name)),
+      );
+  const presentKeys = PRESENT.filter((key) => activeKeys.has(key));
+  const wantDimsCity = activeKeys.has("dims/city");
+  const wantDimsProto = activeKeys.has("dims/proto");
+  const wantDimsOip = activeKeys.has("dims/oip");
+  const wantFieldTotals = activeKeys.has("field_totals");
+  const activeResidualFields = INSIGHTS_RESIDUAL_FIELDS.filter((field) => activeKeys.has(`all_fields/${field}`));
+  const activePhysicalFields = activeResidualFields.filter((field) => field !== "waf_sig_ind");
+  const activeDimTotalOnlyFields = wantFieldTotals
+    ? DIMENSION_COUNTER_FIELDS.filter((field) => !activePhysicalFields.includes(field as (typeof activePhysicalFields)[number]))
+    : [];
+  const wantWafSig = activeKeys.has("all_fields/waf_sig_ind");
+  const wantRefStemCount = activeKeys.has(`all_fields/${REF_STEM}`);
+  const activeSketchFields = (["tls_ciphers_sha", "ja4", "ja3"] as const).filter((field) =>
+    activeKeys.has(`all_fields_ip/${field}`),
+  );
+  const wantRefStemSketch = activeKeys.has(`all_fields_ip/${REF_STEM}`);
+  const wantInsUrl = activeKeys.has("ins_url/url");
+  const wantInsUrlPcr = activeKeys.has("ins_url/pcr");
+  const wantUrls = activeKeys.has("urls/url");
+  const wantCrawlerUa = activeKeys.has("crawler_ua/ua");
+  const wantInsIp = activeKeys.has("ins_ip/ip");
+  const wantInsIpWin = activeKeys.has("ins_ip/ip_win");
+  const wantInsIpRsa = activeKeys.has("ins_ip/ip_rsa");
+  const wantFpCov = activeKeys.has("ins_ip/fp_cov");
+  const wantStaleBrowser = activeKeys.has("ins_ip/stale_browser");
+  const wantIpLs = activeKeys.has("ins_ip/ip_ls");
+  const wantIpOdc = activeKeys.has("ins_ip/ip_odc");
+  const wantIpCa = activeKeys.has("ins_ip/ip_ca");
+  const wantIpSh = activeKeys.has("ins_ip/ip_sh");
+  const wantRfdJa4 = activeKeys.has("ins_ip/rfd_ja4");
+  const wantRfdJa3 = activeKeys.has("ins_ip/rfd_ja3");
+  const wantLatCity = activeKeys.has("ins_lat/city");
+  const wantLatPop = activeKeys.has("ins_lat/pop");
+  const wantLatServerRegion = activeKeys.has("ins_lat/server_region");
+  const wantLatOttfb = activeKeys.has("ins_lat/ottfb");
+  const wantLatTimeoutSplit = activeKeys.has("ins_lat/timeout_split");
+  const wantLatMetroDr = activeKeys.has("ins_lat/metro_dr");
+  const wantLatAsnMetro = activeKeys.has("ins_lat/asn_metro");
+  const wantInsAsn = activeKeys.has("ins_asn/asn");
+  const wantInsAsnCTypeMix = activeKeys.has("ins_asn/c_type_mix");
+  const wantInsAsnHealth = activeKeys.has("ins_asn/health");
+  const wantShieldRoutes = activeKeys.has("shield_routes/route");
+  const wantEncodingSource = wantInsUrlPcr || activeKeys.has("ins_source/resp_header_content_encoding");
+  const wantPositiveStatus = activeKeys.has(POSITIVE_STATUS_COVERAGE);
+  const wantConnectionMixExact = activeKeys.has(CONNECTION_MIX_EXACT_COVERAGE) || wantInsAsnCTypeMix;
+  const wantAnySourceField = [...activeKeys].some(
+    (key) => key.startsWith("ins_source/") && key.slice("ins_source/".length) !== "" && SOURCE_FIELDS.has(key.slice("ins_source/".length)),
+  );
+  const wantUrlGroup = wantInsUrl || wantInsUrlPcr;
+  const wantIpGroup =
+    wantInsIp || wantInsIpWin || wantInsIpRsa || wantFpCov || wantStaleBrowser
+    || wantIpLs || wantIpOdc || wantIpCa || wantIpSh || wantRfdJa4 || wantRfdJa3;
+  const wantLatGroup =
+    wantLatCity || wantLatPop || wantLatServerRegion || wantLatOttfb
+    || wantLatTimeoutSplit || wantLatMetroDr || wantLatAsnMetro;
+  const wantAsnGroup = wantInsAsn || wantInsAsnCTypeMix || wantInsAsnHealth;
+  const id = isPartial
+    ? partialResidualId(activeKeys, edgeOnly, baseline)
+    : `insights-residual-v15${baseline ? "-baseline" : ""}${edgeOnly ? "-edge-only" : ""}`;
+  const residual: RollupResidual = {
+    id,
     columns,
     maxBytes: 256 * 1024 * 1024,
     preferRanges: true,
-    keys,
+    keys: activeKeys,
+    forKeys(requested) {
+      const matched = [...requested].filter((key) => activeKeys.has(key));
+      if (!matched.length) return null;
+      if (matched.length === activeKeys.size) return residual;
+      return createInsightsPartialResidual(matched, { edgeOnly, baseline });
+    },
     accumulate(fromMs, toMs) {
     let sourceFields: Set<string> | undefined;
     let unsampled = true;
@@ -249,9 +455,13 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
     const cityPairs = new Map<string, Map<string, RollupAgg>>();
     const protos = new Map<string, RollupAgg>();
     const oips = new Map<string, RollupAgg>();
-    const fields = new Map<string, Map<string, number>>(INSIGHTS_RESIDUAL_FIELDS.map((field) => [field, new Map()]));
+    const fields = new Map<string, Map<string, number>>(activeResidualFields.map((field) => [field, new Map()]));
+    const extraDimTotals = new Map<string, number>(activeDimTotalOnlyFields.map((field) => [field, 0]));
     const refStemCounts = new Map<string, number>();
-    const fieldIpSketches = new Map<string, Map<string, Hll>>(IP_SKETCH_FIELDS.map((field) => [field, new Map()]));
+    const fieldIpSketches = new Map<string, Map<string, Hll>>([
+      ...activeSketchFields.map((field) => [field, new Map<string, Hll>()] as const),
+      ...(wantRefStemSketch ? [[REF_STEM, new Map<string, Hll>()] as const] : []),
+    ]);
     const insUrl = new Map<string, RollupAgg>();
     const insUrlPcr = new Map<string, RollupAgg>();
     const crawlerUa = new Map<string, RollupAgg>();
@@ -358,9 +568,9 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
         const encCol = str("content_encoding");
         const respEncCol = str("resp_header_content_encoding");
         // Rust's Str::new ignores all-null columns, but an empty string is a logged identity response.
-        const hasEncodingCol = ["content_encoding", "resp_header_content_encoding"].some((name) =>
+        const hasEncodingCol = wantEncodingSource && ["content_encoding", "resp_header_content_encoding"].some((name) =>
           kinds.get(name) === "s" && Array.prototype.some.call(readCols.get(name) ?? [], (value) => value != null));
-        if (!hasEncodingCol) covered.delete("resp_header_content_encoding");
+        if (wantEncodingSource && !hasEncodingCol) covered.delete("resp_header_content_encoding");
         const reqHeaderBytesCol = readCols.get("req_header_bytes") ?? empty;
         const hasReqHeaderBytesCol = kinds.has("req_header_bytes");
         const hasSourceMarkerCol = kinds.get("_fla_source_fields_v1") === "s";
@@ -383,21 +593,25 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
         const url = readCols.get("url") ?? empty;
         const asnKind = kinds.get("asn") ?? null;
         const asn = readCols.get("asn") ?? empty;
-        const physicalFields = INSIGHTS_RESIDUAL_FIELDS.filter((f) => f !== "waf_sig_ind");
-        const fieldCols = physicalFields.map((field) => ({
+        const fieldCols = activePhysicalFields.map((field) => ({
           name: field,
           counts: fields.get(field)!,
           kind: kinds.get(field) ?? null,
           values: readCols.get(field) ?? empty,
         }));
-        const sketchCols = (["tls_ciphers_sha", "ja4", "ja3"] as const).map((field) => ({
+        const extraDimTotalCols = activeDimTotalOnlyFields.map((field) => ({
+          name: field,
+          kind: kinds.get(field) ?? null,
+          values: readCols.get(field) ?? empty,
+        }));
+        const sketchCols = activeSketchFields.map((field) => ({
           sketches: fieldIpSketches.get(field)!,
           kind: kinds.get(field) ?? null,
           values: readCols.get(field) ?? empty,
         }));
-        const refStemSketches = fieldIpSketches.get(REF_STEM)!;
+        const refStemSketches = wantRefStemSketch ? fieldIpSketches.get(REF_STEM)! : null;
         const addDistinct = Hll.cachedAdder();
-        const wafCounts = fields.get("waf_sig_ind")!;
+        const wafCounts = wantWafSig ? fields.get("waf_sig_ind")! : null;
         const nonEmpty = (v: string | null | undefined) => (v ? v : null);
         const shields = new Map<string, Array<{ pop: string; us: number | null; weight: number }>>();
         const edgeRows: Array<{ rid: string; pop: string; us: number | null; weight: number }> = [];
@@ -406,7 +620,7 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
         for (let i = 0; i < rows; i++) {
           const t = toNumber(ts[i]);
           if (t === null || t < fromMs || t >= toMs) continue;
-          if (!validConnectionColumns) connectionMixExact = false;
+          if (wantConnectionMixExact && !validConnectionColumns) connectionMixExact = false;
           const prob = sampleProb[i];
           const marker = sourceMarkers[i];
           if (unsampled || weightsExact) {
@@ -436,40 +650,46 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
           if (!hasSourceMarkerCol || typeof marker !== "string" || marker === "") {
             completeSourceCoverage = false;
           }
-          if ((!sourceFields || sourceFields.size) && !seenSourceMarkers.has(marker)) {
+          if (wantAnySourceField && (!sourceFields || sourceFields.size) && !seenSourceMarkers.has(marker)) {
             if (seenSourceMarkers.size < 128) seenSourceMarkers.add(marker);
             const rowFields = sourceFieldsFromMarker(marker, covered);
             sourceFields = sourceFields ? new Set([...sourceFields].filter((field) => rowFields.has(field))) : rowFields;
           }
           const s = toNumber(status[i]);
-          if (s === null || !Number.isInteger(s) || s <= 0) positiveStatus = false;
+          if (wantPositiveStatus && (s === null || !Number.isInteger(s) || s <= 0)) positiveStatus = false;
           const elapsed = toNumber(elapsedCol[i]);
           const ost = toNumber(ostCol[i]);
           const c = cache[i] ?? null;
 
-          const city = aggPair(
-            cityPairs,
-            geoCountry[i] ?? plainCountry[i] ?? "Unknown",
-            geoCity[i] ?? plainCity[i] ?? "Unknown",
-          );
-          city.requests += weight;
-          if (s !== null && (s >= 400 || s === 0)) city.errors += weight;
-          if (s !== null && s >= 500 && s <= 599) city.status5xx += weight;
+          if (wantDimsCity) {
+            const city = aggPair(
+              cityPairs,
+              geoCountry[i] ?? plainCountry[i] ?? "Unknown",
+              geoCity[i] ?? plainCity[i] ?? "Unknown",
+            );
+            city.requests += weight;
+            if (s !== null && (s >= 400 || s === 0)) city.errors += weight;
+            if (s !== null && s >= 500 && s <= 599) city.status5xx += weight;
+          }
 
-          const proto = aggOf(protos, nonEmpty(protocol[i]) ?? nonEmpty(protoCol[i]) ?? "Other");
           const respBytes = toNumber(respBytesCol[i]) ?? 0;
-          proto.requests += weight;
-          proto.respBytes += respBytes * weight;
-          if (s !== null && (s >= 400 || s === 0)) proto.errors += weight;
-          if (s !== null && s >= 500 && s <= 599) proto.status5xx += weight;
+          if (wantDimsProto) {
+            const proto = aggOf(protos, nonEmpty(protocol[i]) ?? nonEmpty(protoCol[i]) ?? "Other");
+            proto.requests += weight;
+            proto.respBytes += respBytes * weight;
+            if (s !== null && (s >= 400 || s === 0)) proto.errors += weight;
+            if (s !== null && s >= 500 && s <= 599) proto.status5xx += weight;
+          }
 
-          const oip = nonEmpty(oipCol[i]);
-          if (oip !== null) {
-            const o = aggOf(oips, oip);
-            o.requests += weight;
-            if (ost !== null) {
-              o.ostTotal += weight;
-              if (ost >= 500 && ost < 600) o.ost5xx += weight;
+          if (wantDimsOip) {
+            const oip = nonEmpty(oipCol[i]);
+            if (oip !== null) {
+              const o = aggOf(oips, oip);
+              o.requests += weight;
+              if (ost !== null) {
+                o.ostTotal += weight;
+                if (ost >= 500 && ost < 600) o.ost5xx += weight;
+              }
             }
           }
 
@@ -477,37 +697,49 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
             const key = fieldKey(kind, values[i]);
             if (key !== null) counts.set(key, (counts.get(key) ?? 0) + weight);
           }
+          for (const { name, kind, values } of extraDimTotalCols) {
+            const key = fieldKey(kind, values[i]);
+            if (key !== null) extraDimTotals.set(name, (extraDimTotals.get(name) ?? 0) + weight);
+          }
 
-          const rawWafSig = wafSigCol[i];
-          if (typeof rawWafSig === "string") {
-            for (const part of rawWafSig.split(",")) {
-              const token = part.trim();
-              if (token) wafCounts.set(token, (wafCounts.get(token) ?? 0) + weight);
+          if (wafCounts) {
+            const rawWafSig = wafSigCol[i];
+            if (typeof rawWafSig === "string") {
+              for (const part of rawWafSig.split(",")) {
+                const token = part.trim();
+                if (token) wafCounts.set(token, (wafCounts.get(token) ?? 0) + weight);
+              }
             }
           }
 
-          const urlKey = fieldKey(urlKind, url[i]);
-          if (urlKey !== null) {
-            const u = aggOf(insUrl, urlKey);
-            u.requests += weight;
-            if (s !== null && s >= 400) u.errors += weight;
-            if (s !== null && s >= 500) u.status5xx += weight;
-            const outcome = cacheOutcome(c);
-            if (outcome === "hit") u.hitRequests += weight;
-            else if (outcome === "miss") u.missRequests += weight;
-            else if (outcome === "pass") u.passRequests += weight;
-            if (hasEncodingCol && s === 200 && respBytes >= 1024 && isCompressiblePcrUrl(urlKey)) {
-              const pcr = aggOf(insUrlPcr, urlKey);
-              pcr.requests += weight;
-              if (!isCompressedEncoding(encCol[i] || respEncCol[i] || "")) pcr.count += weight;
+          if (wantInsUrl || wantInsUrlPcr || wantUrls) {
+            const urlKey = fieldKey(urlKind, url[i]);
+            if (urlKey !== null) {
+              if (wantInsUrl) {
+                const u = aggOf(insUrl, urlKey);
+                u.requests += weight;
+                if (s !== null && s >= 400) u.errors += weight;
+                if (s !== null && s >= 500) u.status5xx += weight;
+                const outcome = cacheOutcome(c);
+                if (outcome === "hit") u.hitRequests += weight;
+                else if (outcome === "miss") u.missRequests += weight;
+                else if (outcome === "pass") u.passRequests += weight;
+              }
+              if (wantInsUrlPcr && hasEncodingCol && s === 200 && respBytes >= 1024 && isCompressiblePcrUrl(urlKey)) {
+                const pcr = aggOf(insUrlPcr, urlKey);
+                pcr.requests += weight;
+                if (!isCompressedEncoding(encCol[i] || respEncCol[i] || "")) pcr.count += weight;
+              }
+              if (wantUrls) {
+                const timed = aggOf(urls, urlKey);
+                timed.requests += weight;
+                addElapsed(timed, elapsed, weight);
+              }
             }
-            const timed = aggOf(urls, urlKey);
-            timed.requests += weight;
-            addElapsed(timed, elapsed, weight);
           }
 
           const addr = nonEmpty(ip[i]);
-          if (addr !== null && hasReqHeaderBytesCol) {
+          if (wantInsIpRsa && addr !== null && hasReqHeaderBytesCol) {
             const rsa = aggOf(insIpRsa, addr);
             rsa.requests += weight;
             const hdrBytes = toFiniteNumber(reqHeaderBytesCol[i]);
@@ -516,46 +748,54 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
               rsa.elapsedSum += hdrBytes * weight;
             }
           }
-          if (nonEmpty(ja4Col[i]) !== null) {
-            aggOf(fpCov, "ja4").requests += weight;
-          }
-          if (nonEmpty(ja3Col[i]) !== null) {
-            aggOf(fpCov, "ja3").requests += weight;
+          if (wantFpCov) {
+            if (nonEmpty(ja4Col[i]) !== null) {
+              aggOf(fpCov, "ja4").requests += weight;
+            }
+            if (nonEmpty(ja3Col[i]) !== null) {
+              aggOf(fpCov, "ja3").requests += weight;
+            }
           }
           const uaVal = nonEmpty(uaCol[i]);
-          if (uaVal !== null) {
-            if (CRAWLER_UA.test(uaVal)) {
+          if (uaVal !== null && (wantCrawlerUa || wantStaleBrowser)) {
+            if (wantCrawlerUa && CRAWLER_UA.test(uaVal)) {
               const crawler = aggOf(crawlerUa, uaVal);
               crawler.requests += weight;
               crawler.respBytes += respBytes * weight;
             }
-            const major = staleChromeMajor(uaVal);
-            if (major !== null) {
-              const sb = aggOf(staleBrowser, `Chrome ${major}`);
-              sb.requests += weight;
-              if (addr !== null) addDistinct(sb.sketches.authPath ??= new Hll(), addr);
+            if (wantStaleBrowser) {
+              const major = staleChromeMajor(uaVal);
+              if (major !== null) {
+                const sb = aggOf(staleBrowser, `Chrome ${major}`);
+                sb.requests += weight;
+                if (addr !== null) addDistinct(sb.sketches.authPath ??= new Hll(), addr);
+              }
             }
           }
 
           const proxy = nonEmpty(pType[i]);
-          if (proxy !== "hosting") {
+          if ((wantRfdJa4 || wantRfdJa3) && proxy !== "hosting") {
             const asnNum = toFiniteNumber(asn[i]);
             const rfdAsnKey = asnNum !== null && Number.isSafeInteger(asnNum)
               ? String(asnNum)
               : fieldKey(asnKind, asn[i]);
-            const fpJa4 = nonEmpty(ja4Col[i]);
-            if (fpJa4 !== null) {
-              const agg = aggOf(rfdJa4, fpJa4);
-              agg.requests += weight;
-              if (addr !== null) addDistinct(agg.sketches.authPath ??= new Hll(), addr);
-              if (rfdAsnKey !== null && rfdAsnKey !== "") addDistinct(agg.sketches.notFoundPath ??= new Hll(), rfdAsnKey);
+            if (wantRfdJa4) {
+              const fpJa4 = nonEmpty(ja4Col[i]);
+              if (fpJa4 !== null) {
+                const agg = aggOf(rfdJa4, fpJa4);
+                agg.requests += weight;
+                if (addr !== null) addDistinct(agg.sketches.authPath ??= new Hll(), addr);
+                if (rfdAsnKey !== null && rfdAsnKey !== "") addDistinct(agg.sketches.notFoundPath ??= new Hll(), rfdAsnKey);
+              }
             }
-            const fpJa3 = nonEmpty(ja3Col[i]);
-            if (fpJa3 !== null) {
-              const agg = aggOf(rfdJa3, fpJa3);
-              agg.requests += weight;
-              if (addr !== null) addDistinct(agg.sketches.authPath ??= new Hll(), addr);
-              if (rfdAsnKey !== null && rfdAsnKey !== "") addDistinct(agg.sketches.notFoundPath ??= new Hll(), rfdAsnKey);
+            if (wantRfdJa3) {
+              const fpJa3 = nonEmpty(ja3Col[i]);
+              if (fpJa3 !== null) {
+                const agg = aggOf(rfdJa3, fpJa3);
+                agg.requests += weight;
+                if (addr !== null) addDistinct(agg.sketches.authPath ??= new Hll(), addr);
+                if (rfdAsnKey !== null && rfdAsnKey !== "") addDistinct(agg.sketches.notFoundPath ??= new Hll(), rfdAsnKey);
+              }
             }
           }
 
@@ -571,212 +811,320 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
                 addDistinct(hll, addr);
               }
             }
-            const stem = refStem(addr, uaVal ?? "", refererCol[i] ?? "", asciiLower);
-            if (stem !== null) {
-              refStemCounts.set(stem, (refStemCounts.get(stem) ?? 0) + weight);
-              let hll = refStemSketches.get(stem);
-              if (!hll) {
-                hll = new Hll();
-                refStemSketches.set(stem, hll);
-              }
-              addDistinct(hll, addr);
-            }
-            const win = aggOf(insIpWin, addr);
-            win.ipTotalReqs += weight;
-            const target = nonEmpty(typeof url[i] === "string" && urlKind === "s" ? (url[i] as string) : null);
-            if (target !== null && containsAuthToken(target)) {
-              win.authAttempts += weight;
-              (win.sketches.authPath ??= new Hll()).add(target);
-              if (s === 401 || s === 403) {
-                win.errors += weight;
-                win.requests += weight;
-                const x = aggOf(insIp, addr);
-                x.errors += weight;
-                x.requests += weight;
+            if (wantRefStemCount || refStemSketches) {
+              const stem = refStem(addr, uaVal ?? "", refererCol[i] ?? "", asciiLower);
+              if (stem !== null) {
+                if (wantRefStemCount) refStemCounts.set(stem, (refStemCounts.get(stem) ?? 0) + weight);
+                if (refStemSketches) {
+                  let hll = refStemSketches.get(stem);
+                  if (!hll) {
+                    hll = new Hll();
+                    refStemSketches.set(stem, hll);
+                  }
+                  addDistinct(hll, addr);
+                }
               }
             }
-            if (s === 404) {
-              win.count += weight;
-              win.requests += weight;
-              const x = aggOf(insIp, addr);
-              x.count += weight;
-              x.requests += weight;
-              if (target !== null) (win.sketches.notFoundPath ??= new Hll()).add(target);
-            }
-            if (target !== null && isNewProbeUrl(target)) {
-              const ls = aggOf(ipLs, addr);
-              ls.requests += weight;
-              (ls.sketches.authPath ??= new Hll()).add(target);
-              (ls.hists.elapsed ??= new Histogram()).add(Math.floor(t / 1000), weight);
-            }
-            if (target !== null && isDeepUrl(target)) {
-              const ref = refererCol[i];
-              if (ref == null || ref === "" || ref === "-") {
-                const odc = aggOf(ipOdc, addr);
-                odc.requests += weight;
-                (odc.sketches.authPath ??= new Hll()).add(target);
+            if (wantInsIp || wantInsIpWin || wantIpLs || wantIpOdc) {
+              const win = wantInsIpWin ? aggOf(insIpWin, addr) : null;
+              if (win) win.ipTotalReqs += weight;
+              const target = nonEmpty(typeof url[i] === "string" && urlKind === "s" ? (url[i] as string) : null);
+              if ((wantInsIp || wantInsIpWin) && target !== null && containsAuthToken(target)) {
+                if (win) {
+                  win.authAttempts += weight;
+                  (win.sketches.authPath ??= new Hll()).add(target);
+                }
+                if (s === 401 || s === 403) {
+                  if (win) {
+                    win.errors += weight;
+                    win.requests += weight;
+                  }
+                  if (wantInsIp) {
+                    const x = aggOf(insIp, addr);
+                    x.errors += weight;
+                    x.requests += weight;
+                  }
+                }
+              }
+              if ((wantInsIp || wantInsIpWin) && s === 404) {
+                if (win) {
+                  win.count += weight;
+                  win.requests += weight;
+                  if (target !== null) (win.sketches.notFoundPath ??= new Hll()).add(target);
+                }
+                if (wantInsIp) {
+                  const x = aggOf(insIp, addr);
+                  x.count += weight;
+                  x.requests += weight;
+                }
+              }
+              if (wantIpLs && target !== null && isNewProbeUrl(target)) {
+                const ls = aggOf(ipLs, addr);
+                ls.requests += weight;
+                (ls.sketches.authPath ??= new Hll()).add(target);
+                (ls.hists.elapsed ??= new Histogram()).add(Math.floor(t / 1000), weight);
+              }
+              if (wantIpOdc && target !== null && isDeepUrl(target)) {
+                const ref = refererCol[i];
+                if (ref == null || ref === "" || ref === "-") {
+                  const odc = aggOf(ipOdc, addr);
+                  odc.requests += weight;
+                  (odc.sketches.authPath ??= new Hll()).add(target);
+                }
               }
             }
-            const cr = toFiniteNumber(connReqsCol[i]);
-            if (cr !== null && cr > 0) {
-              const ca = aggOf(ipCa, addr);
-              ca.requests += weight;
-              ca.elapsedSum += cr * weight;
-              (ca.hists.elapsed ??= new Histogram()).add(Math.round(cr), weight);
+            if (wantIpCa) {
+              const cr = toFiniteNumber(connReqsCol[i]);
+              if (cr !== null && cr > 0) {
+                const ca = aggOf(ipCa, addr);
+                ca.requests += weight;
+                ca.elapsedSum += cr * weight;
+                (ca.hists.elapsed ??= new Histogram()).add(Math.round(cr), weight);
+              }
             }
-            const sid = nonEmpty(edgeSidCol[i]);
-            if (sid !== null) {
-              const sh = aggOf(ipSh, addr);
-              sh.requests += weight;
-              (sh.sketches.authPath ??= new Hll()).add(sid);
+            if (wantIpSh) {
+              const sid = nonEmpty(edgeSidCol[i]);
+              if (sid !== null) {
+                const sh = aggOf(ipSh, addr);
+                sh.requests += weight;
+                (sh.sketches.authPath ??= new Hll()).add(sid);
+              }
             }
           }
 
-          const latCityName = nonEmpty(plainCity[i]);
-          if (latCityName !== null) {
-            const x = aggTriple(latCityTuples, latCityName, region[i] ?? null, plainCountry[i] ?? null);
-            x.requests += weight;
-            addElapsed(x, elapsed, weight);
-          }
-          const popName = nonEmpty(pop[i]);
-          if (popName !== null) {
-            const x = aggOf(latPop, popName);
-            x.requests += weight;
-            addElapsed(x, elapsed, weight);
-          }
-          const serverRegionName = nonEmpty(serverRegion[i]);
-          if (serverRegionName !== null) {
-            const x = aggOf(latServerRegion, serverRegionName);
-            x.requests += weight;
-            addElapsed(x, elapsed, weight);
-          }
-          const metroRaw = toFiniteNumber(metroCol[i]);
-          const metroInt = metroRaw !== null ? Math.trunc(metroRaw) : null;
-          if (metroInt !== null && metroInt > 0 && metroInt === metroRaw && Number.isSafeInteger(metroInt)) {
-            const dr = toFiniteNumber(deliveryRateCol[i]) ?? toFiniteNumber(tcpiDeliveryRateCol[i]);
-            if (dr !== null && dr > 0) {
-              const drI = Math.round(dr);
-              if (drI > 0) {
-                const x = aggOf(latMetroDr, String(metroInt));
-                x.requests += weight;
-                addElapsed(x, drI, weight);
-              }
-            }
-            if (plainCountry[i] === "US") {
-              const asnNum = toFiniteNumber(asn[i]);
-              const rtt = toFiniteNumber(tcpRttCol[i]);
-              if (asnNum !== null && Number.isSafeInteger(asnNum) && rtt !== null && rtt > 0) {
-                const x = aggPair(latAsnMetroPairs, asnNum, metroInt);
-                x.requests += weight;
-                addElapsed(x, Math.round(rtt), weight);
-              }
-            }
-          }
-          const asnKey = fieldKey(asnKind, asn[i]);
-          if (asnKey !== null) {
-            if (proxy !== null) {
-              const x = aggOf(insAsn, asnKey);
+          if (wantLatCity) {
+            const latCityName = nonEmpty(plainCity[i]);
+            if (latCityName !== null) {
+              const x = aggTriple(latCityTuples, latCityName, region[i] ?? null, plainCountry[i] ?? null);
               x.requests += weight;
-              if (proxy === "hosting") x.count += weight;
-            }
-            const h = aggOf(insAsnHealth, asnKey);
-            h.requests += weight;
-            const ploss = toFiniteNumber(plossCol[i]);
-            if (ploss !== null) {
-              h.plossSum += ploss * weight;
-              h.plossCount += weight;
-            }
-            const rttvar = toFiniteNumber(rttvarCol[i]);
-            if (rttvar !== null) {
-              h.rttvarSum += rttvar * weight;
-              h.rttvarCount += weight;
-            }
-            const retrans = toFiniteNumber(retransCol[i]);
-            if (retrans !== null) {
-              h.retransSum += retrans * weight;
-              h.retrans += weight;
+              addElapsed(x, elapsed, weight);
             }
           }
-          const cType = nonEmpty(cTypeCol[i]);
-          if (cType !== null) {
-            const x = aggPair(insAsnCTypePairs, cType, cSpeedCol[i] ?? null);
-            x.requests += weight;
+          if (wantLatPop) {
+            const popName = nonEmpty(pop[i]);
+            if (popName !== null) {
+              const x = aggOf(latPop, popName);
+              x.requests += weight;
+              addElapsed(x, elapsed, weight);
+            }
+          }
+          if (wantLatServerRegion) {
+            const serverRegionName = nonEmpty(serverRegion[i]);
+            if (serverRegionName !== null) {
+              const x = aggOf(latServerRegion, serverRegionName);
+              x.requests += weight;
+              addElapsed(x, elapsed, weight);
+            }
+          }
+          if (wantLatMetroDr || wantLatAsnMetro) {
+            const metroRaw = toFiniteNumber(metroCol[i]);
+            const metroInt = metroRaw !== null ? Math.trunc(metroRaw) : null;
+            if (metroInt !== null && metroInt > 0 && metroInt === metroRaw && Number.isSafeInteger(metroInt)) {
+              if (wantLatMetroDr) {
+                const dr = toFiniteNumber(deliveryRateCol[i]) ?? toFiniteNumber(tcpiDeliveryRateCol[i]);
+                if (dr !== null && dr > 0) {
+                  const drI = Math.round(dr);
+                  if (drI > 0) {
+                    const x = aggOf(latMetroDr, String(metroInt));
+                    x.requests += weight;
+                    addElapsed(x, drI, weight);
+                  }
+                }
+              }
+              if (wantLatAsnMetro && plainCountry[i] === "US") {
+                const asnNum = toFiniteNumber(asn[i]);
+                const rtt = toFiniteNumber(tcpRttCol[i]);
+                if (asnNum !== null && Number.isSafeInteger(asnNum) && rtt !== null && rtt > 0) {
+                  const x = aggPair(latAsnMetroPairs, asnNum, metroInt);
+                  x.requests += weight;
+                  addElapsed(x, Math.round(rtt), weight);
+                }
+              }
+            }
+          }
+          if (wantInsAsn || wantInsAsnHealth) {
+            const asnKey = fieldKey(asnKind, asn[i]);
+            if (asnKey !== null) {
+              if (wantInsAsn && proxy !== null) {
+                const x = aggOf(insAsn, asnKey);
+                x.requests += weight;
+                if (proxy === "hosting") x.count += weight;
+              }
+              if (wantInsAsnHealth) {
+                const h = aggOf(insAsnHealth, asnKey);
+                h.requests += weight;
+                const ploss = toFiniteNumber(plossCol[i]);
+                if (ploss !== null) {
+                  h.plossSum += ploss * weight;
+                  h.plossCount += weight;
+                }
+                const rttvar = toFiniteNumber(rttvarCol[i]);
+                if (rttvar !== null) {
+                  h.rttvarSum += rttvar * weight;
+                  h.rttvarCount += weight;
+                }
+                const retrans = toFiniteNumber(retransCol[i]);
+                if (retrans !== null) {
+                  h.retransSum += retrans * weight;
+                  h.retrans += weight;
+                }
+              }
+            }
+          }
+          if (wantInsAsnCTypeMix) {
+            const cType = nonEmpty(cTypeCol[i]);
+            if (cType !== null) {
+              const x = aggPair(insAsnCTypePairs, cType, cSpeedCol[i] ?? null);
+              x.requests += weight;
+            }
           }
 
-          const ottfbUs = toNumber(ottfbCol[i]);
-          if (ottfbUs !== null) {
+          const ottfbUs = (wantLatOttfb || wantLatTimeoutSplit || wantShieldRoutes) ? toNumber(ottfbCol[i]) : null;
+          if (wantLatOttfb && ottfbUs !== null) {
             const x = aggOf(latOttfb, "all");
             x.requests += weight;
             addElapsed(x, Math.round(ottfbUs), weight);
           }
-          const oconnectMs = toFiniteNumber(oconnectMsCol[i]);
-          if (oconnectMs !== null) {
-            const xc = aggOf(latTimeoutSplit, "connect");
-            xc.requests += weight;
-            addElapsed(xc, Math.round(oconnectMs * 1000), weight);
-            if (ottfbUs !== null) {
-              const xr = aggOf(latTimeoutSplit, "read");
-              xr.requests += weight;
-              addElapsed(xr, Math.max(0, Math.round(ottfbUs - oconnectMs * 1000)), weight);
+          if (wantLatTimeoutSplit) {
+            const oconnectMs = toFiniteNumber(oconnectMsCol[i]);
+            if (oconnectMs !== null) {
+              const xc = aggOf(latTimeoutSplit, "connect");
+              xc.requests += weight;
+              addElapsed(xc, Math.round(oconnectMs * 1000), weight);
+              if (ottfbUs !== null) {
+                const xr = aggOf(latTimeoutSplit, "read");
+                xr.requests += weight;
+                addElapsed(xr, Math.max(0, Math.round(ottfbUs - oconnectMs * 1000)), weight);
+              }
             }
           }
-          const ttfbVal = asFloat(ttfbCol[i]);
-          const us = ottfbUs !== null ? Math.round(ottfbUs) : (ttfbVal !== null ? Math.round(ttfbVal * 1e6) : null);
-          const isEdge = edgeCol[i];
-          if (isEdge === false) {
-            const prid = nonEmpty(pridCol[i]);
-            if (prid !== null) {
-              const list = shields.get(prid) ?? [];
-              list.push({ pop: pop[i] ?? "", us, weight });
-              shields.set(prid, list);
+          if (wantShieldRoutes) {
+            const ttfbVal = asFloat(ttfbCol[i]);
+            const us = ottfbUs !== null ? Math.round(ottfbUs) : (ttfbVal !== null ? Math.round(ttfbVal * 1e6) : null);
+            const isEdge = edgeCol[i];
+            if (isEdge === false) {
+              const prid = nonEmpty(pridCol[i]);
+              if (prid !== null) {
+                const list = shields.get(prid) ?? [];
+                list.push({ pop: pop[i] ?? "", us, weight });
+                shields.set(prid, list);
+              }
+            } else if (isEdge === true) {
+              const rid = nonEmpty(ridCol[i]);
+              if (rid !== null) edgeRows.push({ rid, pop: pop[i] ?? "", us, weight });
             }
-          } else if (isEdge === true) {
-            const rid = nonEmpty(ridCol[i]);
-            if (rid !== null) edgeRows.push({ rid, pop: pop[i] ?? "", us, weight });
           }
         }
 
-        for (const e of edgeRows) {
-          const matched = shields.get(e.rid);
-          if (!matched) continue;
-          for (const sh of matched) {
-            const agg = aggPair(shieldRoutePairs, e.pop, sh.pop);
-            const weight = e.weight * sh.weight;
-            agg.requests += weight;
-            if (e.us !== null && sh.us !== null) {
-              const delta = e.us - sh.us;
-              (agg.hists.overhead ??= new Histogram()).add(delta, weight);
-              if (delta < 0) agg.errors += weight;
+        if (wantShieldRoutes) {
+          for (const e of edgeRows) {
+            const matched = shields.get(e.rid);
+            if (!matched) continue;
+            for (const sh of matched) {
+              const agg = aggPair(shieldRoutePairs, e.pop, sh.pop);
+              const weight = e.weight * sh.weight;
+              agg.requests += weight;
+              if (e.us !== null && sh.us !== null) {
+                const delta = e.us - sh.us;
+                (agg.hists.overhead ??= new Histogram()).add(delta, weight);
+                if (delta < 0) agg.errors += weight;
+              }
             }
           }
         }
       },
       finish(): Rollup {
-        for (const [k1, inner] of cityPairs) {
-          for (const [k2, agg] of inner) cities.set(JSON.stringify([k1, k2]), agg);
-        }
-        for (const [k1, mid] of latCityTuples) {
-          for (const [k2, inner] of mid) {
-            for (const [k3, agg] of inner) latCity.set(JSON.stringify([k1, k2, k3]), agg);
+        if (wantDimsCity) {
+          for (const [k1, inner] of cityPairs) {
+            for (const [k2, agg] of inner) cities.set(JSON.stringify([k1, k2]), agg);
           }
         }
-        for (const [k1, inner] of latAsnMetroPairs) {
-          for (const [k2, agg] of inner) latAsnMetro.set(JSON.stringify([k1, k2]), agg);
-        }
-        for (const [k1, inner] of insAsnCTypePairs) {
-          for (const [k2, agg] of inner) insAsnCTypeMix.set(JSON.stringify([k1, k2]), agg);
-        }
-        for (const [k1, inner] of shieldRoutePairs) {
-          for (const [k2, agg] of inner) shieldRoutes.set(JSON.stringify([k1, k2]), agg);
-        }
-        for (const [ipKey, agg] of insIpWin) {
-          if (agg.errors <= 0 && agg.count <= 0) {
-            insIpWin.delete(ipKey);
+        if (wantLatCity) {
+          for (const [k1, mid] of latCityTuples) {
+            for (const [k2, inner] of mid) {
+              for (const [k3, agg] of inner) latCity.set(JSON.stringify([k1, k2, k3]), agg);
+            }
           }
         }
-        if (refStemCounts.size > 0) fields.set(REF_STEM, refStemCounts);
-        const dims = new Map<string, Map<string, RollupAgg>>([["city", cities], ["proto", protos]]);
-        if (oips.size > 0) dims.set("oip", oips);
+        if (wantLatAsnMetro) {
+          for (const [k1, inner] of latAsnMetroPairs) {
+            for (const [k2, agg] of inner) latAsnMetro.set(JSON.stringify([k1, k2]), agg);
+          }
+        }
+        if (wantInsAsnCTypeMix) {
+          for (const [k1, inner] of insAsnCTypePairs) {
+            for (const [k2, agg] of inner) insAsnCTypeMix.set(JSON.stringify([k1, k2]), agg);
+          }
+        }
+        if (wantShieldRoutes) {
+          for (const [k1, inner] of shieldRoutePairs) {
+            for (const [k2, agg] of inner) shieldRoutes.set(JSON.stringify([k1, k2]), agg);
+          }
+        }
+        if (wantInsIpWin) {
+          for (const [ipKey, agg] of insIpWin) {
+            if (agg.errors <= 0 && agg.count <= 0) {
+              insIpWin.delete(ipKey);
+            }
+          }
+        }
+        if (wantRefStemCount && refStemCounts.size > 0) fields.set(REF_STEM, refStemCounts);
+        const dims = new Map<string, Map<string, RollupAgg>>();
+        if (wantDimsCity) dims.set("city", cities);
+        if (wantDimsProto) dims.set("proto", protos);
+        if (wantDimsOip && oips.size > 0) dims.set("oip", oips);
+        const groups = new Map<string, Map<string, Map<string, RollupAgg>>>();
+        if (wantCrawlerUa) groups.set("crawler_ua", new Map([["ua", crawlerUa]]));
+        if (wantUrlGroup) {
+          const urlFields = new Map<string, Map<string, RollupAgg>>();
+          if (!isPartial || wantInsUrl) urlFields.set("url", insUrl);
+          if (!isPartial || wantInsUrlPcr) urlFields.set("pcr", insUrlPcr);
+          groups.set("ins_url", urlFields);
+        }
+        if (wantIpGroup) {
+          const ipFields = new Map<string, Map<string, RollupAgg>>();
+          if (!isPartial || wantInsIp) ipFields.set("ip", insIp);
+          if ((!isPartial && !baseline) || wantInsIpWin) ipFields.set("ip_win", insIpWin);
+          if (!isPartial || wantInsIpRsa) ipFields.set("ip_rsa", insIpRsa);
+          if (!isPartial || wantFpCov) ipFields.set("fp_cov", fpCov);
+          if (!isPartial || wantStaleBrowser) ipFields.set("stale_browser", staleBrowser);
+          if (!isPartial || wantIpLs) ipFields.set("ip_ls", ipLs);
+          if (!isPartial || wantIpOdc) ipFields.set("ip_odc", ipOdc);
+          if (!isPartial || wantIpCa) ipFields.set("ip_ca", ipCa);
+          if (!isPartial || wantIpSh) ipFields.set("ip_sh", ipSh);
+          if (!isPartial || wantRfdJa4) ipFields.set("rfd_ja4", rfdJa4);
+          if (!isPartial || wantRfdJa3) ipFields.set("rfd_ja3", rfdJa3);
+          groups.set("ins_ip", ipFields);
+        }
+        if (wantLatGroup) {
+          const latFields = new Map<string, Map<string, RollupAgg>>();
+          if (!isPartial || wantLatCity) latFields.set("city", latCity);
+          if (!isPartial || wantLatPop) latFields.set("pop", latPop);
+          if (!isPartial || wantLatServerRegion) latFields.set("server_region", latServerRegion);
+          if (!isPartial || wantLatOttfb) latFields.set("ottfb", latOttfb);
+          if (!isPartial || wantLatTimeoutSplit) latFields.set("timeout_split", latTimeoutSplit);
+          if (!isPartial || wantLatMetroDr) latFields.set("metro_dr", latMetroDr);
+          if (!isPartial || wantLatAsnMetro) latFields.set("asn_metro", latAsnMetro);
+          groups.set("ins_lat", latFields);
+        }
+        if (wantAsnGroup) {
+          const asnFields = new Map<string, Map<string, RollupAgg>>();
+          if (!isPartial || wantInsAsn) asnFields.set("asn", insAsn);
+          if (!isPartial || wantInsAsnCTypeMix) asnFields.set("c_type_mix", insAsnCTypeMix);
+          if (!isPartial || wantInsAsnHealth) asnFields.set("health", insAsnHealth);
+          groups.set("ins_asn", asnFields);
+        }
+        if (wantUrls) groups.set("urls", new Map([["url", urls]]));
+        if (wantShieldRoutes) groups.set("shield_routes", new Map([["route", shieldRoutes]]));
+        const fieldTotals = wantFieldTotals
+          ? new Map(DIMENSION_COUNTER_FIELDS.map((field) => {
+              const map = fields.get(field);
+              if (!map) return [field, extraDimTotals.get(field) ?? 0] as const;
+              let total = 0;
+              for (const count of map.values()) total += count;
+              return [field, total] as const;
+            }))
+          : undefined;
         return {
           weightsExact,
           ...(minSampleProb < 1 || weightsExact ? { minSampleProb } : {}),
@@ -784,59 +1132,46 @@ function createInsightsResidual(edgeOnly: boolean): RollupResidual {
           series: new Map(),
           seriesStepMs: SERIES_STEP_MS,
           fields,
-          fieldTotals: new Map(Object.values(INSIGHT_DIMENSION_COUNTERS).map((field) => {
-            let total = 0;
-            for (const count of fields.get(field)!.values()) total += count;
-            return [field, total];
-          })),
+          ...(fieldTotals ? { fieldTotals } : {}),
           fieldIpSketches,
           truncated: new Set(),
-          uncutGroups: new Set([...presentKeys, ...INSIGHTS_RESIDUAL_FIELDS.map((field) => `all_fields/${field}`)]),
-          groups: new Map([
-            ["crawler_ua", new Map([["ua", crawlerUa]])],
-            ["ins_url", new Map([["url", insUrl], ["pcr", insUrlPcr]])],
-            ["ins_ip", new Map([
-              ["ip", insIp],
-              ["ip_win", insIpWin],
-              ["ip_rsa", insIpRsa],
-              ["fp_cov", fpCov],
-              ["stale_browser", staleBrowser],
-              ["ip_ls", ipLs],
-              ["ip_odc", ipOdc],
-              ["ip_ca", ipCa],
-              ["ip_sh", ipSh],
-              ["rfd_ja4", rfdJa4],
-              ["rfd_ja3", rfdJa3],
-            ])],
-            ["ins_lat", new Map([
-              ["city", latCity],
-              ["pop", latPop],
-              ["server_region", latServerRegion],
-              ["ottfb", latOttfb],
-              ["timeout_split", latTimeoutSplit],
-              ["metro_dr", latMetroDr],
-              ["asn_metro", latAsnMetro],
-            ])],
-            ["ins_asn", new Map([["asn", insAsn], ["c_type_mix", insAsnCTypeMix], ["health", insAsnHealth]])],
-            ["urls", new Map([["url", urls]])],
-            ...(edgeOnly ? [] : [["shield_routes", new Map([["route", shieldRoutes]])] as const]),
+          uncutGroups: new Set([
+            ...presentKeys,
+            ...activeResidualFields.map((field) => `all_fields/${field}`),
           ]),
+          groups,
           present: new Set([
             ...presentKeys,
-            STALE_BROWSER_EXACT_COVERAGE,
-            ...[...sourceFields ?? []].map((field) => `ins_source/${field}`),
+            ...(activeKeys.has(STALE_BROWSER_EXACT_COVERAGE) || wantStaleBrowser ? [STALE_BROWSER_EXACT_COVERAGE] : []),
+            ...(wantAnySourceField
+              ? [...sourceFields ?? []]
+                  .filter((field) => activeKeys.has(`ins_source/${field}`))
+                  .map((field) => `ins_source/${field}`)
+              : []),
             ...(unsampled ? [UNSAMPLED_INSIGHT_COVERAGE] : []),
-            ...(positiveStatus ? [POSITIVE_STATUS_COVERAGE] : []),
-            PROBE_URL_ERRORS_COVERAGE,
-            ...(connectionMixExact ? [CONNECTION_MIX_EXACT_COVERAGE] : []),
-            ...(completeSourceCoverage ? [COMPLETE_SOURCE_COVERAGE] : []),
+            ...(activeKeys.has(POSITIVE_STATUS_COVERAGE) && positiveStatus ? [POSITIVE_STATUS_COVERAGE] : []),
+            ...(activeKeys.has(PROBE_URL_ERRORS_COVERAGE) || wantInsUrl ? [PROBE_URL_ERRORS_COVERAGE] : []),
+            ...((activeKeys.has(CONNECTION_MIX_EXACT_COVERAGE) || wantInsAsnCTypeMix) && connectionMixExact
+              ? [CONNECTION_MIX_EXACT_COVERAGE]
+              : []),
+            ...(activeKeys.has(COMPLETE_SOURCE_COVERAGE) && completeSourceCoverage ? [COMPLETE_SOURCE_COVERAGE] : []),
           ]),
         };
       },
     };
   },
   };
+  return residual;
 }
 
-export const INSIGHTS_RESIDUAL: RollupResidual = createInsightsResidual(false);
-export const INSIGHTS_EDGE_ONLY_RESIDUAL: RollupResidual = createInsightsResidual(true);
+export function createInsightsPartialResidual(
+  keys: Iterable<string>,
+  options?: { edgeOnly?: boolean; baseline?: boolean },
+): RollupResidual {
+  return createInsightsResidual({ ...options, keys });
+}
+
+export const INSIGHTS_RESIDUAL: RollupResidual = createInsightsResidual({ edgeOnly: false, baseline: false });
+export const INSIGHTS_EDGE_ONLY_RESIDUAL: RollupResidual = createInsightsResidual({ edgeOnly: true, baseline: false });
+export const INSIGHTS_BASELINE_RESIDUAL: RollupResidual = createInsightsResidual({ edgeOnly: false, baseline: true });
+export const INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL: RollupResidual = createInsightsResidual({ edgeOnly: true, baseline: true });

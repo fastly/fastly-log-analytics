@@ -37,7 +37,7 @@ import {
   _coalesced_scalar_aggregates,
   handleInsights,
 } from "./insights";
-import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
+import { INSIGHTS_BASELINE_RESIDUAL, INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS } from "./insights-residual";
 import {
   INSIGHTS_BASELINE_SUMMARY_SPEC,
   INSIGHTS_SUMMARY_SPEC,
@@ -4148,7 +4148,7 @@ describe("insightsFromRollup summary-first multi-day manifest handling", () => {
       expect(baselineEntries).toHaveLength(1);
       sharedDerived.clear();
       for (const [k, v] of baselineEntries) {
-        sharedDerived.set(k.replace(`|${INSIGHTS_RESIDUAL.id}-p2-5`, ""), v);
+        sharedDerived.set(k.replace(`|${INSIGHTS_BASELINE_RESIDUAL.id}-p2-5`, ""), v);
       }
       const staleSource = makeSource("warm-reload-scope");
       const refreshedBaseline = await insightsBaselineFromRollup(req, [], staleSource, signal);
@@ -7820,5 +7820,445 @@ describe("round 9 exact-weighted v4 insights sampling", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+});
+
+describe("R37 gap-targeted partial insights residual and baseline edgeOnly propagation", () => {
+  const H0 = Date.UTC(2026, 11, 21, 10, 0, 0);
+  const H1 = H0 + HOUR;
+  const H2 = H1 + HOUR;
+  const H3 = H2 + HOUR;
+
+  const makeFullSummary = (opts: {
+    startMs: number;
+    hourStr: string;
+    protoReqs: number;
+    omitGroups?: ReadonlySet<string>;
+    ipCaReqs?: number;
+    routeReqs?: number;
+    asnHealthReqs?: number;
+    certified?: boolean;
+  }) => {
+    const omit = opts.omitGroups ?? new Set<string>();
+    const certified = opts.certified ?? true;
+    const rows: Array<{
+      bundle: string; bucket: number | null; field: string; value: string | null;
+      truncated: boolean | null; requests: number | null; count: number | null;
+      elapsed_sum: number | null; elapsed_hist: Uint8Array | null; overhead_hist: Uint8Array | null;
+      ploss_sum: number | null; ploss_count: number | null;
+    }> = [
+      ...(certified ? [{ bundle: "dim_totals", bucket: null, field: "!sampling:unsampled_v2", value: "ins_source", truncated: false, requests: 0, count: null, elapsed_sum: null, elapsed_hist: null, overhead_hist: null, ploss_sum: null, ploss_count: null }] : []),
+      { bundle: "dim_totals", bucket: null, field: "proto", value: "dims", truncated: false, requests: opts.protoReqs, count: null, elapsed_sum: null, elapsed_hist: null, overhead_hist: null, ploss_sum: null, ploss_count: null },
+      { bundle: "dims", bucket: opts.startMs, field: "proto", value: "HTTP/2", truncated: null, requests: opts.protoReqs, count: opts.protoReqs, elapsed_sum: null, elapsed_hist: null, overhead_hist: null, ploss_sum: null, ploss_count: null },
+    ];
+    if (!omit.has("ins_ip/ip_ca")) {
+      const h = new Histogram();
+      h.add(10, opts.ipCaReqs ?? 1);
+      rows.push(
+        { bundle: "dim_totals", bucket: null, field: "ip_ca", value: "ins_ip", truncated: false, requests: opts.ipCaReqs ?? 0, count: null, elapsed_sum: null, elapsed_hist: null, overhead_hist: null, ploss_sum: null, ploss_count: null },
+        ...(opts.ipCaReqs ? [{ bundle: "ins_ip", bucket: opts.startMs, field: "ip_ca", value: "198.51.100.5", truncated: null, requests: opts.ipCaReqs, count: null, elapsed_sum: 10 * opts.ipCaReqs, elapsed_hist: h.toBytes(), overhead_hist: null, ploss_sum: null, ploss_count: null }] : []),
+      );
+    }
+    if (!omit.has("ins_asn/health")) {
+      rows.push(
+        { bundle: "dim_totals", bucket: null, field: "health", value: "ins_asn", truncated: false, requests: opts.asnHealthReqs ?? 0, count: null, elapsed_sum: null, elapsed_hist: null, overhead_hist: null, ploss_sum: null, ploss_count: null },
+        ...(opts.asnHealthReqs ? [{ bundle: "ins_asn", bucket: opts.startMs, field: "health", value: "64512", truncated: null, requests: opts.asnHealthReqs, count: null, elapsed_sum: null, elapsed_hist: null, overhead_hist: null, ploss_sum: 0.25, ploss_count: 1 }] : []),
+      );
+    }
+    if (!omit.has("shield_routes/route")) {
+      const oh = new Histogram();
+      oh.add(30_000, opts.routeReqs ?? 1);
+      rows.push(
+        { bundle: "dim_totals", bucket: null, field: "route", value: "shield_routes", truncated: false, requests: opts.routeReqs ?? 0, count: null, elapsed_sum: null, elapsed_hist: null, overhead_hist: null, ploss_sum: null, ploss_count: null },
+        ...(opts.routeReqs ? [{ bundle: "shield_routes", bucket: opts.startMs, field: "route", value: JSON.stringify(["EWR", "IAD"]), truncated: null, requests: opts.routeReqs, count: null, elapsed_sum: null, elapsed_hist: null, overhead_hist: oh.toBytes(), ploss_sum: null, ploss_count: null }] : []),
+      );
+    }
+    const buf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "3" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: rows.map((r) => r.bundle) },
+        { name: "bucket", type: "INT64", data: rows.map((r) => (r.bucket == null ? null : BigInt(r.bucket))) },
+        { name: "field", type: "STRING", data: rows.map((r) => r.field) },
+        { name: "value", type: "STRING", data: rows.map((r) => r.value) },
+        { name: "truncated", type: "BOOLEAN", data: rows.map((r) => r.truncated) },
+        { name: "requests", type: "INT64", data: rows.map((r) => (r.requests == null ? null : BigInt(r.requests))) },
+        { name: "count", type: "INT64", data: rows.map((r) => (r.count == null ? null : BigInt(r.count))) },
+        { name: "elapsed_sum", type: "INT64", data: rows.map((r) => (r.elapsed_sum == null ? null : BigInt(r.elapsed_sum))) },
+        { name: "elapsed_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.elapsed_hist) },
+        { name: "overhead_hist", type: "BYTE_ARRAY", data: rows.map((r) => r.overhead_hist) },
+        { name: "ploss_sum", type: "DOUBLE", data: rows.map((r) => r.ploss_sum) },
+        { name: "ploss_count", type: "INT64", data: rows.map((r) => (r.ploss_count == null ? null : BigInt(r.ploss_count))) },
+      ],
+    });
+    const file = {
+      key: `processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=${opts.hourStr}-c1-n${opts.protoReqs}-hr37.parquet`,
+      start: new Date(opts.startMs).toISOString(),
+      end: new Date(opts.startMs + HOUR).toISOString(),
+      size: buf.byteLength,
+      rows: opts.protoReqs,
+      etag: `"r37-${opts.hourStr}"`,
+      kind: "hour" as const,
+      sources: 1,
+    };
+    return { file, buf };
+  };
+
+  it("propagates edgeOnly into insightsBaselineFromRollup, drops oip/ddos_detected/shield cols, keeps ost/fastly_error, and isolates caches", async () => {
+    let seed = 7;
+    const noise = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const rawBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 50,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: 100 }, (_, i) => new Date(H0 + i * 1000)) },
+        { name: "sample_prob", type: "DOUBLE", data: Array(100).fill(1.0) },
+        { name: "proto", type: "STRING", data: Array(100).fill("HTTP/2") },
+        { name: "ost", type: "INT64", data: Array.from({ length: 100 }, (_, i) => BigInt(i % 10 === 0 ? 502 : 200)) },
+        { name: "fastly_error", type: "STRING", data: Array.from({ length: 100 }, (_, i) => (i < 5 ? "err_timeout" : "")) },
+        { name: "pop", type: "STRING", data: Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? "EWR" : "IAD")) },
+        { name: "ottfb", type: "INT64", data: Array.from({ length: 100 }, (_, i) => BigInt(i % 2 === 0 ? 50_000 : 20_000)) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array(100).fill(sourceMarker(["timestamp", "sample_prob", "proto", "ost", "oip", "fastly_error", "ddos_detected", "edge", "rid", "prid", "pop", "ottfb", "ttfb"])) },
+        { name: "resp_header_pad", type: "STRING", data: Array.from({ length: 100 }, () => noise(3000)) },
+        { name: "oip", type: "STRING", data: Array(100).fill("203.0.113.10") },
+        { name: "ddos_detected", type: "BOOLEAN", data: Array.from({ length: 100 }, (_, i) => i === 0) },
+        { name: "resp_header_pad2", type: "STRING", data: Array.from({ length: 100 }, () => noise(3000)) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: 100 }, (_, i) => i % 2 === 0) },
+        { name: "rid", type: "STRING", data: Array.from({ length: 100 }, (_, i) => (i % 2 === 0 ? `r${i}` : null)) },
+        { name: "prid", type: "STRING", data: Array.from({ length: 100 }, (_, i) => (i % 2 === 1 ? `r${i - 1}` : null)) },
+        { name: "ttfb", type: "DOUBLE", data: Array(100).fill(0.05) },
+      ],
+    });
+    expect(rawBuf.byteLength).toBeGreaterThan(256 * 1024);
+    const rawFile = {
+      key: "processed/request/year=2026/month=12/day=21/hour=10/part-r37.parquet",
+      start: new Date(H0).toISOString(),
+      end: new Date(H1).toISOString(),
+      size: rawBuf.byteLength,
+      rows: 100,
+      etag: '"r37-raw"',
+    };
+    const projectedRead = await import("./dashboard/projected-read");
+    const realProjectedReader = projectedRead.projectedReader;
+    const requestedColSets: string[][] = [];
+    const projSpy = vi.spyOn(projectedRead, "projectedReader").mockImplementation((...args) => {
+      requestedColSets.push([...args[1]]);
+      return realProjectedReader(...args);
+    });
+    const makeSrc = (scope: string, rangeCalls: { count: number }) => ({
+      cacheScope: scope,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const pool = parsed.searchParams.get("view") === "summary" ? [] : [rawFile];
+        return { files: pool, complete: true, next_cursor: null };
+      },
+      async fetchFile() {
+        return { bytes: rawBuf.slice(0), cached: false };
+      },
+      async fetchRange(_f: unknown, start: number, end: number) {
+        rangeCalls.count++;
+        return rawBuf.slice(start, end);
+      },
+    });
+
+    try {
+      const scopeShared = `r37-base-${Math.random().toString(36).slice(2)}`;
+      const edgeRanges = { count: 0 };
+      const edgeRes = await insightsBaselineFromRollup(
+        { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(H2).toISOString(), edge_only: true },
+        [],
+        makeSrc(scopeShared, edgeRanges),
+        signal,
+      );
+      expect(edgeRes).not.toBeNull();
+      expect(edgeRanges.count).toBeGreaterThan(0);
+      expect(edgeRes!.rollup.dims.has("oip")).toBe(false);
+      expect(edgeRes!.rollup.fields.has("ddos_detected")).toBe(false);
+      expect(edgeRes!.rollup.groups?.has("shield_routes")).toBe(false);
+      expect(edgeRes!.rollup.fields.get("ost")?.get("502")).toBe(10);
+      expect(edgeRes!.rollup.fields.get("ost")?.get("200")).toBe(90);
+      expect(edgeRes!.rollup.fields.get("fastly_error")?.get("err_timeout")).toBe(5);
+      expect(requestedColSets).toHaveLength(1);
+      for (const dropped of ["oip", "ddos_detected", "rid", "prid", "edge", "ttfb"]) {
+        expect(requestedColSets[0], `edgeOnly baseline must not read ${dropped}`).not.toContain(dropped);
+      }
+      expect(requestedColSets[0]).toContain("ost");
+      expect(requestedColSets[0]).toContain("fastly_error");
+
+      // Same cacheScope with edgeOnly=false must miss the edgeOnly cache and read shield columns (still skipping oip/ddos_detected).
+      const nonEdgeRanges = { count: 0 };
+      const fullBaseRes = await insightsBaselineFromRollup(
+        { service_id: "example", window_size_hrs: 1, baseline_hours: 1, clamp_end: new Date(H2).toISOString() },
+        [],
+        makeSrc(scopeShared, nonEdgeRanges),
+        signal,
+        undefined,
+        { edgeOnly: false },
+      );
+      expect(fullBaseRes).not.toBeNull();
+      expect(nonEdgeRanges.count).toBeGreaterThan(0);
+      expect(fullBaseRes!.rollup.groups?.get("shield_routes")?.get("route")?.get(JSON.stringify(["EWR", "IAD"]))?.requests).toBe(50);
+      expect(fullBaseRes!.rollup.dims.has("oip")).toBe(false);
+      expect(fullBaseRes!.rollup.fields.has("ddos_detected")).toBe(false);
+      expect(fullBaseRes!.rollup.fields.get("ost")?.get("502")).toBe(10);
+      expect(fullBaseRes!.rollup.fields.get("fastly_error")?.get("err_timeout")).toBe(5);
+      expect(requestedColSets).toHaveLength(2);
+      for (const dropped of ["oip", "ddos_detected"]) {
+        expect(requestedColSets[1], `baseline must not read ${dropped}`).not.toContain(dropped);
+      }
+      for (const kept of ["rid", "prid", "edge", "ttfb", "ost", "fastly_error"]) {
+        expect(requestedColSets[1], `non-edgeOnly baseline must read ${kept}`).toContain(kept);
+      }
+    } finally {
+      projSpy.mockRestore();
+    }
+  });
+
+  it("patches only missing summary groups via minimal projected raw columns without discarding the summary bundle", async () => {
+    const b0 = makeFullSummary({
+      startMs: H0,
+      hourStr: "10",
+      protoReqs: 111,
+      omitGroups: new Set(["ins_ip/ip_ca", "ins_asn/health"]),
+    });
+    const b1 = makeFullSummary({
+      startMs: H1,
+      hourStr: "11",
+      protoReqs: 20,
+      ipCaReqs: 3,
+      asnHealthReqs: 4,
+    });
+    const r0Buf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(H0 + 1000), new Date(H0 + 2000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0, 1.0] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.1"] },
+        { name: "conn_requests", type: "INT64", data: [BigInt(12), BigInt(20)] },
+        { name: "asn", type: "INT64", data: [BigInt(64512), BigInt(64512)] },
+        { name: "ploss", type: "DOUBLE", data: [0.5, null] },
+        { name: "rtt_var", type: "INT64", data: [BigInt(100), BigInt(200)] },
+        { name: "retrans", type: "INT64", data: [BigInt(1), BigInt(3)] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array(2).fill(sourceMarker(["timestamp", "sample_prob", "ip", "conn_requests", "asn", "ploss", "rtt_var", "retrans"])) },
+        { name: "resp_header_big", type: "STRING", data: ["y".repeat(150_000), "y".repeat(150_000)] },
+        { name: "proto", type: "STRING", data: ["RAW_SHOULD_NOT_REPLACE", "RAW_SHOULD_NOT_REPLACE"] },
+        { name: "url", type: "STRING", data: ["/should-not-read", "/should-not-read"] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0", "Mozilla/5.0"] },
+        { name: "oip", type: "STRING", data: ["203.0.113.1", "203.0.113.1"] },
+        { name: "ddos_detected", type: "BOOLEAN", data: [false, false] },
+      ],
+    });
+    expect(r0Buf.byteLength).toBeGreaterThan(256 * 1024);
+    const r0File = {
+      key: "processed/request/year=2026/month=12/day=21/hour=10/part-gap0.parquet",
+      start: new Date(H0).toISOString(),
+      end: new Date(H1).toISOString(),
+      size: r0Buf.byteLength,
+      rows: 2,
+      etag: '"gap0"',
+    };
+    const r1File = {
+      key: "processed/request/year=2026/month=12/day=21/hour=11/part-gap1.parquet",
+      start: new Date(H1).toISOString(),
+      end: new Date(H2).toISOString(),
+      size: r0Buf.byteLength,
+      rows: 2,
+      etag: '"gap1"',
+    };
+    const projectedRead = await import("./dashboard/projected-read");
+    const realProjectedReader = projectedRead.projectedReader;
+    const requestedColSets: string[][] = [];
+    const projSpy = vi.spyOn(projectedRead, "projectedReader").mockImplementation((...args) => {
+      requestedColSets.push([...args[1]]);
+      return realProjectedReader(...args);
+    });
+    const rawListings: Array<{ from: string; to: string }> = [];
+    const fetchedFiles: string[] = [];
+    let rangeCalls = 0;
+    const bufs: Record<string, ArrayBuffer> = {
+      [b0.file.key]: b0.buf,
+      [b1.file.key]: b1.buf,
+      [r0File.key]: r0Buf,
+    };
+    const src = {
+      cacheScope: `r37-gap-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const from = parsed.searchParams.get("from") ?? "";
+        const to = parsed.searchParams.get("to") ?? "";
+        const fromMs = Date.parse(from);
+        const toMs = Date.parse(to);
+        const isSummary = parsed.searchParams.get("view") === "summary";
+        if (!isSummary) rawListings.push({ from, to });
+        const pool = isSummary ? [b0.file, b1.file] : [r0File, r1File];
+        return {
+          files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+          complete: true,
+          next_cursor: null,
+        };
+      },
+      async fetchFile(key: string) {
+        fetchedFiles.push(key);
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+      async fetchRange(file: { key: string }, start: number, end: number) {
+        expect(file.key).toBe(r0File.key);
+        rangeCalls++;
+        return bufs[file.key].slice(start, end);
+      },
+    };
+
+    try {
+      const res = await insightsBaselineFromRollup(
+        { service_id: "example", window_size_hrs: 1, baseline_hours: 2, clamp_end: new Date(H3).toISOString(), edge_only: true },
+        [],
+        src,
+        signal,
+      );
+      expect(res).not.toBeNull();
+      expect(rangeCalls).toBeGreaterThan(0);
+      expect(rawListings).toEqual([{ from: new Date(H0).toISOString(), to: new Date(H1).toISOString() }]);
+      expect(fetchedFiles).not.toContain(r1File.key);
+      expect(res!.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(131);
+      expect(res!.rollup.dims.get("proto")?.has("RAW_SHOULD_NOT_REPLACE")).toBe(false);
+      expect(res!.rollup.present?.has("ins_ip/ip_ca")).toBe(true);
+      expect(res!.rollup.present?.has("ins_asn/health")).toBe(true);
+      expect(res!.rollup.present?.has("ins_source/!sampling:unsampled_v2")).toBe(true);
+      expect([...(res!.missingRanges?.keys() ?? [])]).toEqual([]);
+      expect(res!.rollup.groups?.get("ins_ip")?.get("ip_ca")?.get("198.51.100.1")).toMatchObject({
+        requests: 2,
+        elapsedSum: 32,
+      });
+      expect(res!.rollup.groups?.get("ins_ip")?.get("ip_ca")?.get("198.51.100.5")?.requests).toBe(3);
+      expect(res!.rollup.groups?.get("ins_asn")?.get("health")?.get("64512")).toMatchObject({
+        requests: 6,
+        plossSum: 0.75,
+        plossCount: 2,
+        rttvarSum: 300,
+        rttvarCount: 2,
+        retransSum: 4,
+        retrans: 2,
+      });
+      expect(requestedColSets).toHaveLength(1);
+      expect(requestedColSets[0].toSorted()).toEqual(
+        ["timestamp", "sample_prob", "_fla_source_fields_v1", "ip", "conn_requests", "asn", "ploss", "rtt_var", "retrans"].toSorted(),
+      );
+    } finally {
+      projSpy.mockRestore();
+    }
+  });
+
+  it("defers to full certification recovery instead of partial patching when a bundle lacks sampling certification", async () => {
+    const b0 = makeFullSummary({
+      startMs: H0,
+      hourStr: "10",
+      protoReqs: 999,
+      omitGroups: new Set(["ins_ip/ip_ca"]),
+      certified: false,
+    });
+    const b1 = makeFullSummary({
+      startMs: H1,
+      hourStr: "11",
+      protoReqs: 20,
+      ipCaReqs: 3,
+      certified: true,
+    });
+    const r0Buf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(H0 + 1000), new Date(H0 + 2000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0, 1.0] },
+        { name: "proto", type: "STRING", data: ["HTTP/2", "HTTP/2"] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.1"] },
+        { name: "conn_requests", type: "INT64", data: [BigInt(12), BigInt(20)] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array(2).fill(sourceMarker(["timestamp", "sample_prob", "proto", "ip", "conn_requests"])) },
+      ],
+    });
+    const r0File = {
+      key: "processed/request/year=2026/month=12/day=21/hour=10/part-uncert.parquet",
+      start: new Date(H0).toISOString(),
+      end: new Date(H1).toISOString(),
+      size: r0Buf.byteLength,
+      rows: 2,
+      etag: '"uncert0"',
+    };
+    const bufs: Record<string, ArrayBuffer> = { [b0.file.key]: b0.buf, [b1.file.key]: b1.buf, [r0File.key]: r0Buf };
+    const src = {
+      cacheScope: `r37-uncert-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const pool = parsed.searchParams.get("view") === "summary" ? [b0.file, b1.file] : [r0File];
+        return { files: pool, complete: true, next_cursor: null };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+    };
+    const res = await insightsBaselineFromRollup(
+      { service_id: "example", window_size_hrs: 1, baseline_hours: 2, clamp_end: new Date(H3).toISOString(), edge_only: true },
+      [],
+      src,
+      signal,
+    );
+    expect(res).not.toBeNull();
+    // Uncertified b0 (999) was replaced completely by raw r0 (2) + certified b1 (20) = 22.
+    expect(res!.rollup.dims.get("proto")?.get("HTTP/2")?.requests).toBe(22);
+    expect(res!.rollup.present?.has("ins_source/!sampling:unsampled_v2")).toBe(true);
+  });
+
+  it("leaves a summary part unpatched when raw files only partially cover the gap interval", async () => {
+    const b0 = makeFullSummary({
+      startMs: H0,
+      hourStr: "10",
+      protoReqs: 50,
+      omitGroups: new Set(["ins_ip/ip_ca"]),
+    });
+    const b1 = makeFullSummary({
+      startMs: H1,
+      hourStr: "11",
+      protoReqs: 20,
+      ipCaReqs: 3,
+    });
+    const partialRawBuf = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(H0 + 1000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0] },
+        { name: "ip", type: "STRING", data: ["198.51.100.1"] },
+        { name: "conn_requests", type: "INT64", data: [BigInt(12)] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [sourceMarker(["timestamp", "sample_prob", "ip", "conn_requests"])] },
+      ],
+    });
+    const halfRaw = {
+      key: "processed/request/year=2026/month=12/day=21/hour=10/half.parquet",
+      start: new Date(H0).toISOString(),
+      end: new Date(H0 + 30 * 60_000).toISOString(),
+      size: partialRawBuf.byteLength,
+      rows: 1,
+      etag: '"half"',
+    };
+    const bufs: Record<string, ArrayBuffer> = { [b0.file.key]: b0.buf, [b1.file.key]: b1.buf, [halfRaw.key]: partialRawBuf };
+    const src = {
+      cacheScope: `r37-half-${Math.random().toString(36).slice(2)}`,
+      async fetchJson(url: string) {
+        const parsed = new URL(url, "http://localhost");
+        const pool = parsed.searchParams.get("view") === "summary" ? [b0.file, b1.file] : [halfRaw];
+        return { files: pool, complete: true, next_cursor: null };
+      },
+      async fetchFile(key: string) {
+        return { bytes: bufs[key].slice(0), cached: false };
+      },
+    };
+    const res = await insightsBaselineFromRollup(
+      { service_id: "example", window_size_hrs: 1, baseline_hours: 2, clamp_end: new Date(H3).toISOString(), edge_only: true },
+      [],
+      src,
+      signal,
+    );
+    expect(res).not.toBeNull();
+    expect(res!.rollup.present?.has("ins_ip/ip_ca")).toBe(false);
+    expect(res!.missingRanges?.get("ins_ip/ip_ca")).toEqual({ startMs: H0, endMs: H1 });
+    expect(res!.rollup.groups?.get("ins_ip")?.get("ip_ca")?.has("198.51.100.1")).toBe(false);
   });
 });

@@ -2282,6 +2282,10 @@ type RollupSource = Pick<FileSource, "fetchJson"> & SummaryProjectionSource & {
  * whose edges cut through bundled hours stays exact. The merged result holds
  * only `keys`, the `group/field` keys the residual computes exactly.
  */
+export type MissingGroupGap = { intervals: TimeInterval[]; keys: string[] };
+
+export type FillMissingGroupsOption = boolean | "summary-disagreement" | ReadonlySet<string>;
+
 export type RollupResidual = {
   /** Distinguishes cached results. */
   id: string;
@@ -2292,12 +2296,167 @@ export type RollupResidual = {
   /** Skip wide whole-first escalation so footer pruning and column ranges run first. */
   preferRanges?: boolean;
   keys: ReadonlySet<string>;
+  /** Builds a narrower residual covering only the requested subset of `keys`, or null if none apply. */
+  forKeys?: (keys: ReadonlySet<string>) => RollupResidual | null;
   /** Adds decoded raw files' rows with a timestamp in [fromMs, toMs), one file at a time. */
   accumulate(fromMs: number, toMs: number): {
     add(file: ArrayBuffer): Promise<void>;
     finish(): Rollup;
   };
 };
+
+const UNSAMPLED_COVERAGE_KEY = "ins_source/!sampling:unsampled_v2";
+const COMPLETE_SOURCE_COVERAGE_KEY = "ins_source/!source_coverage:complete_v1";
+
+function serializeFillMissingGroups(option: FillMissingGroupsOption | undefined): string {
+  if (!option) return "";
+  if (option === true) return "all";
+  if (option === "summary-disagreement") return "summary";
+  return [...option].sort().join(",");
+}
+
+function patchableMissingKeys(
+  part: Rollup,
+  targetKeys: ReadonlySet<string>,
+  residual: RollupResidual,
+): string[] {
+  if (!residual.forKeys || targetKeys.size === 0) return [];
+  const hasCompleteSource = part.present?.has(COMPLETE_SOURCE_COVERAGE_KEY) === true;
+  const candidates: string[] = [];
+  for (const key of targetKeys) {
+    if (key === UNSAMPLED_COVERAGE_KEY || key === COMPLETE_SOURCE_COVERAGE_KEY) continue;
+    if (hasCompleteSource && key.startsWith("ins_source/")) continue;
+    if (part.present?.has(key)) continue;
+    candidates.push(key);
+  }
+  if (!candidates.length) return [];
+  const narrowed = residual.forKeys(new Set(candidates));
+  return narrowed && narrowed.keys.size > 0 ? [...narrowed.keys].sort() : [];
+}
+
+function rollupIsExact(rollup: Rollup): boolean {
+  return rollup.weightsExact === true
+    || (rollup.weightsExact === undefined && rollup.present?.has(UNSAMPLED_COVERAGE_KEY) === true);
+}
+
+/**
+ * Replaces only `keys` on a shallow copy of `base` with `patch`'s data and
+ * coverage flags, never mutating cached `base` or weakening sampling metadata.
+ */
+export function overlayPartKeys(base: Rollup, patch: Rollup, keys: ReadonlySet<string>): Rollup {
+  const dims = new Map(base.dims);
+  const fields = new Map(base.fields);
+  const present = new Set(base.present ?? []);
+  const uncutGroups = new Set(base.uncutGroups ?? []);
+  const truncated = new Set(base.truncated);
+  let fieldTotals = base.fieldTotals ? new Map(base.fieldTotals) : undefined;
+  let fieldIpSketches = base.fieldIpSketches
+    ? new Map([...base.fieldIpSketches].map(([field, values]) => [field, new Map(values)]))
+    : undefined;
+  let groups = base.groups ? new Map(base.groups) : undefined;
+
+  for (const key of keys) {
+    present.delete(key);
+    if (patch.present?.has(key)) present.add(key);
+    uncutGroups.delete(key);
+    if (patch.uncutGroups?.has(key)) uncutGroups.add(key);
+    truncated.delete(key);
+    if (patch.truncated.has(key)) truncated.add(key);
+
+    if (key === "field_totals") {
+      fieldTotals = patch.fieldTotals ? new Map(patch.fieldTotals) : undefined;
+      continue;
+    }
+    const slash = key.indexOf("/");
+    if (slash < 0) continue;
+    const group = key.slice(0, slash);
+    const field = key.slice(slash + 1);
+    if (group === "ins_source") continue;
+    if (group === "dims") {
+      const patched = patch.dims.get(field);
+      if (patched) dims.set(field, patched);
+      else dims.delete(field);
+      continue;
+    }
+    if (group === "all_fields") {
+      const patched = patch.fields.get(field);
+      if (patched) fields.set(field, patched);
+      else fields.delete(field);
+      continue;
+    }
+    if (group === "all_fields_ip") {
+      const patched = patch.fieldIpSketches?.get(field);
+      if (patched) {
+        fieldIpSketches ??= new Map();
+        fieldIpSketches.set(field, new Map(patched));
+      } else {
+        fieldIpSketches?.delete(field);
+      }
+      continue;
+    }
+    if (KEYED_GROUPS.has(group)) {
+      const patched = patch.groups?.get(group)?.get(field);
+      if (groups?.has(group) || patched) {
+        groups ??= new Map();
+        const nextFields = new Map(groups.get(group) ?? []);
+        if (patched) nextFields.set(field, patched);
+        else nextFields.delete(field);
+        if (nextFields.size > 0) groups.set(group, nextFields);
+        else groups.delete(group);
+      }
+    }
+  }
+
+  if (!patch.present?.has(UNSAMPLED_COVERAGE_KEY)) {
+    present.delete(UNSAMPLED_COVERAGE_KEY);
+  }
+  const hasMinSampleProb = base.minSampleProb !== undefined || patch.minSampleProb !== undefined;
+  const hasWeightsExact = base.weightsExact !== undefined || patch.weightsExact !== undefined;
+  return {
+    ...base,
+    dims,
+    fields,
+    present,
+    uncutGroups,
+    truncated,
+    ...(fieldTotals !== undefined ? { fieldTotals } : {}),
+    ...(fieldIpSketches !== undefined ? { fieldIpSketches } : {}),
+    ...(groups !== undefined ? { groups } : {}),
+    ...(hasMinSampleProb
+      ? { minSampleProb: Math.min(base.minSampleProb ?? 1, patch.minSampleProb ?? 1) }
+      : {}),
+    ...(hasWeightsExact
+      ? { weightsExact: rollupIsExact(base) && rollupIsExact(patch) }
+      : {}),
+  };
+}
+
+function spanIntervals(files: readonly ManifestFile[], fromMs: number, toMs: number): TimeInterval[] {
+  const out: TimeInterval[] = [];
+  for (const file of files) {
+    const s = Date.parse(file.start);
+    const e = Date.parse(file.end);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s) continue;
+    const startMs = Math.max(fromMs, s);
+    const endMs = Math.min(toMs, e);
+    if (endMs > startMs) out.push({ startMs, endMs });
+  }
+  return mergeTimeIntervals(out);
+}
+
+function intervalsCoveredByRaw(
+  intervals: readonly TimeInterval[],
+  rawFiles: readonly ManifestFile[],
+): boolean {
+  if (!intervals.length) return false;
+  const rawSpans: TimeInterval[] = [];
+  for (const file of rawFiles) {
+    const s = Date.parse(file.start);
+    const e = Date.parse(file.end);
+    if (Number.isFinite(s) && Number.isFinite(e) && e > s) rawSpans.push({ startMs: s, endMs: e });
+  }
+  return rawSpans.length > 0 && subtractTimeIntervals(intervals, rawSpans).length === 0;
+}
 
 const DECODED_LIMIT = 4096;
 const IDLE_WRITE_LIMIT = 8192;
@@ -2313,6 +2472,7 @@ type SharedRollup = SharedWork<RollupResult | null> & {
   rejectedReason?: RollupRejectedReason | null;
   rejectedCounts?: Partial<Record<RollupRejectedReason, number>>;
   rejectedKinds?: Partial<Record<RollupBundleKind, number>>;
+  missingGroupGaps?: MissingGroupGap[];
 };
 const decoded = new Map<string, SharedWork<Rollup | null>>();
 const mergedResults = new Map<string, RollupResult>();
@@ -3393,9 +3553,13 @@ export function queryRollup(
     describeRejection?: (part: Rollup) => RollupRejectedReason | null;
     /** Receives summary keys that caused a summary-first query to return null. */
     onSummaryRejected?: (keys: readonly string[]) => void;
+    /** Opt-in partial raw gap recovery for valid summaries missing specific groups. */
+    fillMissingGroups?: FillMissingGroupsOption;
+    /** Receives uncovered gap intervals and missing keys when raw files are not yet listed. */
+    onMissingGroupGaps?: (gaps: readonly MissingGroupGap[]) => void;
   },
 ): Promise<RollupResult | null> {
-  const { signal, onSummaryRejected } = range;
+  const { signal, onSummaryRejected, fillMissingGroups, onMissingGroupGaps } = range;
   const manifest = range.manifest && {
     ...range.manifest,
     raw: { ...range.manifest.raw, files: range.manifest.raw.files.map((file) => ({ ...file })) },
@@ -3403,9 +3567,11 @@ export function queryRollup(
   };
   signal?.throwIfAborted();
   const canRecoverSummaryFirst = Boolean(manifest?.summaryFirst && manifest?.allowRawRecovery && !onSummaryRejected);
+  const fillMissingKey = serializeFillMissingGroups(fillMissingGroups);
   const key = JSON.stringify([
     source.cacheScope ?? "default", range.fromMs, range.toMs, range.spec?.id ?? "whole",
     range.residual?.id ?? "", manifest?.summaryFirst ?? false, canRecoverSummaryFirst, range.acceptPartId ?? "",
+    fillMissingKey,
     manifest ? null : catalogReadIdentity(source.fetchJson),
     manifest && [
       manifest.raw.complete, manifest.summaries.complete,
@@ -3426,9 +3592,11 @@ export function queryRollup(
       promise: undefined as unknown as Promise<RollupResult | null>,
     };
     const rejected: string[] = [];
+    const missingGroupGaps: MissingGroupGap[] = [];
     const rejectedCounts: Partial<Record<RollupRejectedReason, number>> = {};
     const rejectedKinds: Partial<Record<RollupBundleKind, number>> = {};
     created.rejected = rejected;
+    created.missingGroupGaps = missingGroupGaps;
     created.rejectedReason = null;
     created.rejectedCounts = rejectedCounts;
     created.rejectedKinds = rejectedKinds;
@@ -3454,6 +3622,8 @@ export function queryRollup(
       },
       range.rejectWithoutReplan,
       canRecoverSummaryFirst,
+      fillMissingGroups,
+      (gaps) => missingGroupGaps.push(...gaps),
     ).finally(() => {
       created.settled = true;
       activeRollupControllers.delete(controller);
@@ -3467,10 +3637,13 @@ export function queryRollup(
   const waitStart = joinedExisting && source.onRollupTelemetry ? perfNow() : 0;
   const resultPromise = joinSharedWork(shared, signal, { abortedSignal: "leave", settleWithoutSignal: true });
   const sharedRef = shared;
-  if (!onSummaryRejected && !(joinedExisting && source.onRollupTelemetry)) return resultPromise;
+  if (!onSummaryRejected && !onMissingGroupGaps && !(joinedExisting && source.onRollupTelemetry)) return resultPromise;
   return resultPromise.then((result) => {
     if (result === null && sharedRef.rejected?.length) {
       onSummaryRejected?.(sharedRef.rejected);
+    }
+    if (result !== null && sharedRef.missingGroupGaps?.length) {
+      onMissingGroupGaps?.(sharedRef.missingGroupGaps);
     }
     if (joinedExisting && source.onRollupTelemetry && !signal?.aborted) {
       const hasRejectedCounts = result === null && Object.keys(sharedRef.rejectedCounts ?? {}).length > 0;
@@ -3508,6 +3681,8 @@ async function runRollup(
   onRejectedReason?: (reason: RollupRejectedReason | null, count: number, kind?: RollupBundleKind) => void,
   rejectWithoutReplan?: boolean | "all",
   allowRawRecovery = false,
+  fillMissingGroups?: FillMissingGroupsOption,
+  onMissingGroupGaps?: (gaps: readonly MissingGroupGap[]) => void,
 ): Promise<RollupResult | null> {
   const assertRollupActive = () => {
     signal.throwIfAborted();
@@ -3615,15 +3790,19 @@ async function runRollup(
             .map(([k, ivs]) => `${k}@${ivs.map((iv) => `${iv.startMs}-${iv.endMs}`).join("+")}`)
             .join(";")
         : "";
+      const fillMissingKey = serializeFillMissingGroups(fillMissingGroups);
+      const fillRawSig = fillMissingGroups
+        ? [...activeRaw.values()].map(summaryFileIdentity).sort()
+        : [];
       const baseMergedKey = JSON.stringify([
-        source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "",
+        source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "", fillMissingKey, fillRawSig,
         plan.dataFromMs, plan.dataThroughMs,
         plan.files.map((use) => summaryFileIdentity(use.file)),
         (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
       ]);
       const mergedKey = acceptPartId
         ? JSON.stringify([
-            source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "", acceptPartId,
+            source.cacheScope ?? "default", spec?.id ?? "whole", residual?.id ?? "", acceptPartId, fillMissingKey, fillRawSig,
             plan.dataFromMs, plan.dataThroughMs,
             plan.files.map((use) => summaryFileIdentity(use.file)),
             (plan.residual ?? []).map(summaryFileIdentity), residualWinKey,
@@ -3786,9 +3965,111 @@ async function runRollup(
         const residualPart = settledResidual.value;
         assertSharedActive();
         const mergeStart = telemetry ? perfNow() : 0;
-        const parts = [...(decodedParts as Rollup[]), ...(residualPart ? [residualPart] : [])];
+        const rawDecodedParts = decodedParts as Rollup[];
+        const summarySpans = plan.files.map((use) => (use.covers.length ? use.covers : [use.file]));
+        const patchedParts = rawDecodedParts.slice();
+        const pendingGaps: MissingGroupGap[] = [];
+        if (fillMissingGroups && residual?.forKeys && rawDecodedParts.length > 0) {
+          const targetKeys = new Set<string>();
+          if (fillMissingGroups instanceof Set) {
+            for (const key of fillMissingGroups) targetKeys.add(key);
+          } else {
+            const keySources =
+              fillMissingGroups === "summary-disagreement"
+                ? rawDecodedParts
+                : [...rawDecodedParts, ...(residualPart ? [residualPart] : [])];
+            for (const part of keySources) {
+              for (const key of part.present ?? []) {
+                if (residual.keys.has(key)) targetKeys.add(key);
+              }
+            }
+          }
+          const rawPool = [...activeRaw.values()];
+          type PatchGroup = {
+            keys: string[];
+            keySet: Set<string>;
+            targets: Array<{ index: number; intervals: TimeInterval[] }>;
+          };
+          const patchGroups = new Map<string, PatchGroup>();
+          for (let i = 0; i < rawDecodedParts.length; i++) {
+            const missingKeys = patchableMissingKeys(rawDecodedParts[i], targetKeys, residual);
+            if (!missingKeys.length) continue;
+            const partIntervals = spanIntervals(summarySpans[i], fromMs, toMs);
+            if (!partIntervals.length) continue;
+            if (!intervalsCoveredByRaw(partIntervals, rawPool)) {
+              pendingGaps.push({ intervals: partIntervals, keys: missingKeys });
+              continue;
+            }
+            const groupId = missingKeys.join("\0");
+            let group = patchGroups.get(groupId);
+            if (!group) {
+              group = { keys: missingKeys, keySet: new Set(missingKeys), targets: [] };
+              patchGroups.set(groupId, group);
+            }
+            group.targets.push({ index: i, intervals: partIntervals });
+          }
+          for (const group of patchGroups.values()) {
+            const partialResidual = residual.forKeys(group.keySet);
+            if (!partialResidual || partialResidual.keys.size === 0) continue;
+            const groupIntervals = mergeTimeIntervals(group.targets.flatMap((t) => t.intervals));
+            const rawByKey = new Map<string, ManifestFile>();
+            const windowsByKey = new Map<string, TimeInterval[]>();
+            for (const target of group.targets) {
+              for (const iv of target.intervals) {
+                for (const file of filesOverlapping(rawPool, iv.startMs, iv.endMs)) {
+                  rawByKey.set(file.key, file);
+                  const fStart = Date.parse(file.start);
+                  const fEnd = Date.parse(file.end);
+                  const startMs = Number.isFinite(fStart) ? Math.max(iv.startMs, fStart) : iv.startMs;
+                  const endMs = Number.isFinite(fEnd) ? Math.min(iv.endMs, fEnd) : iv.endMs;
+                  if (endMs <= startMs) continue;
+                  const list = windowsByKey.get(file.key) ?? [];
+                  list.push({ startMs, endMs });
+                  windowsByKey.set(file.key, list);
+                }
+              }
+            }
+            const gapRawFiles = [...rawByKey.values()];
+            const gapBytes = gapRawFiles.reduce((sum, file) => sum + (file.size >= 0 ? file.size : Infinity), 0);
+            if (!gapRawFiles.length || gapBytes > partialResidual.maxBytes) continue;
+            const residualWindows = new Map<string, readonly TimeInterval[]>();
+            for (const [fKey, list] of windowsByKey) {
+              const mergedWins = mergeTimeIntervals(list);
+              if (mergedWins.length) residualWindows.set(fKey, mergedWins);
+            }
+            const { byInterval } = await readResidualIntervals(
+              source,
+              partialResidual,
+              gapRawFiles,
+              groupIntervals[0].startMs,
+              groupIntervals[groupIntervals.length - 1].endMs,
+              sharedSignal,
+              assertSharedActive,
+              residualWindows,
+              telemetry,
+            );
+            assertSharedActive();
+            for (const target of group.targets) {
+              const ivRollups: Rollup[] = [];
+              for (const iv of target.intervals) {
+                const r = byInterval.get(`${iv.startMs}:${iv.endMs}`);
+                if (r) ivRollups.push(r);
+              }
+              const patch = ivRollups.length === 0
+                ? markCacheClassified(partialResidual.accumulate(target.intervals[0].startMs, target.intervals[0].endMs).finish())
+                : ivRollups.length === 1
+                  ? ivRollups[0]
+                  : mergeRollups(ivRollups, partialResidual.keys);
+              patchedParts[target.index] = overlayPartKeys(rawDecodedParts[target.index], patch, partialResidual.keys);
+            }
+          }
+          if (pendingGaps.length > 0) {
+            onMissingGroupGaps?.(pendingGaps);
+          }
+        }
+        const parts = [...patchedParts, ...(residualPart ? [residualPart] : [])];
         const spans = [
-          ...plan.files.map((use) => (use.covers.length ? use.covers : [use.file])),
+          ...summarySpans,
           ...(residualPart ? [plan.residual!] : []),
         ];
         const merged = mergeRollups(parts, residual?.keys);
@@ -3820,7 +4101,7 @@ async function runRollup(
           missingRanges,
         };
         if (telemetry) telemetry.mergeMs += perfNow() - mergeStart;
-        if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted) {
+        if (callRollupEpoch === rollupEpoch && !sharedSignal.aborted && pendingGaps.length === 0) {
           mergedResults.set(baseMergedKey, result);
           if (mergedKey !== baseMergedKey) mergedResults.set(mergedKey, result);
           while (mergedResults.size > MERGED_LIMIT) {
@@ -3906,6 +4187,31 @@ async function readResidual(
   residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
   telemetry?: RollupTelemetryCollector,
 ): Promise<Rollup> {
+  const { merged } = await readResidualIntervals(
+    source,
+    residual,
+    files,
+    fromMs,
+    toMs,
+    signal,
+    assertActive,
+    residualWindows,
+    telemetry,
+  );
+  return merged;
+}
+
+async function readResidualIntervals(
+  source: RollupSource,
+  residual: RollupResidual,
+  files: readonly ManifestFile[],
+  fromMs: number,
+  toMs: number,
+  signal: AbortSignal,
+  assertActive: () => void,
+  residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
+  telemetry?: RollupTelemetryCollector,
+): Promise<{ merged: Rollup; byInterval: Map<string, Rollup> }> {
   const readerOptions = residual.preferRanges ? { preferRanges: true } : undefined;
   const wholeProject = !residualWindows && source.fetchRange
     ? projectedReader(source, residual.columns, signal, { fromMs, toMs }, "request", readerOptions)
@@ -3997,10 +4303,23 @@ async function readResidual(
   assertActive();
   const mergeStart = telemetry ? perfNow() : 0;
   try {
-    if (wholeInto) return markCacheClassified(wholeInto.finish());
-    if (accumulators!.size === 0) return markCacheClassified(residual.accumulate(fromMs, toMs).finish());
-    const built = [...accumulators!.values()].map((acc) => acc.finish());
-    return markCacheClassified(built.length === 1 ? built[0] : mergeRollups(built, residual.keys));
+    if (wholeInto) {
+      const merged = markCacheClassified(wholeInto.finish());
+      return { merged, byInterval: new Map([[`${fromMs}:${toMs}`, merged]]) };
+    }
+    if (accumulators!.size === 0) {
+      const merged = markCacheClassified(residual.accumulate(fromMs, toMs).finish());
+      return { merged, byInterval: new Map() };
+    }
+    const byInterval = new Map<string, Rollup>();
+    for (const [ivKey, acc] of accumulators!) {
+      byInterval.set(ivKey, markCacheClassified(acc.finish()));
+    }
+    const built = [...byInterval.values()];
+    return {
+      merged: markCacheClassified(built.length === 1 ? built[0] : mergeRollups(built, residual.keys)),
+      byInterval,
+    };
   } finally {
     if (telemetry) telemetry.mergeMs += perfNow() - mergeStart;
   }
