@@ -3282,3 +3282,698 @@ def test_reaper_zero_rows_for_batches_isolates_domain_timeouts() -> None:
     )
     assert req_uuid != cmcd_uuid
     assert empty == {"b-cmcd"}
+
+
+class _ChdbPromoterClient(_ChdbParamClient):
+    """chdb test client that also supports insert_rows on high_scale_batch_publications."""
+
+    def __init__(self, session) -> None:
+        super().__init__(session)
+        self.inserts: list[tuple[str, list[str], list[tuple]]] = []
+
+    def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> int:
+        self.inserts.append((table, list(columns), list(rows)))
+        values_sql = []
+        for row in rows:
+            parts = []
+            for val in row:
+                if hasattr(val, "strftime"):
+                    ts = val.strftime("%Y-%m-%d %H:%M:%S.") + f"{val.microsecond // 1000:03d}"
+                    parts.append(f"'{ts}'")
+                elif isinstance(val, bool):
+                    parts.append("1" if val else "0")
+                elif isinstance(val, int):
+                    parts.append(str(val))
+                else:
+                    escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
+                    parts.append(f"'{escaped}'")
+            values_sql.append("(" + ", ".join(parts) + ")")
+        col_sql = ", ".join(f"`{col}`" for col in columns)
+        self._session.query(f"INSERT INTO `{table}` ({col_sql}) VALUES " + ", ".join(values_sql))
+        return len(rows)
+
+
+def _create_receipt_table_chdb(session) -> None:
+    session.query(
+        "CREATE TABLE high_scale_batch_publications ("
+        "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
+        "generation String, batch_digest String, expected_rows UInt64, visible_rows UInt64, "
+        "quorum_acked UInt8, publication_state Enum8('pending' = 1, 'visible' = 2), "
+        "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+        ") ENGINE = ReplacingMergeTree(manifest_version) "
+        "ORDER BY (service_id, domain, generation, batch_id)"
+    )
+
+
+def _create_derived_chdb_table(session, table: str) -> None:
+    session.query(
+        f"CREATE TABLE `{table}` ("
+        "service_id LowCardinality(String), batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2)"
+        ") ENGINE = MergeTree ORDER BY (service_id, batch_id)"
+    )
+
+
+@pytest.mark.no_postgres
+def test_derived_batch_promoter_chdb_promotes_four_live_domains_and_is_idempotent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", raising=False)
+    monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", raising=False)
+    sid = "cVnu9mYB3Cvmob3lsqjQU3"
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    cases = [
+        ("b-origin", "origin_summary", "origin_minute_summary", 1, "sha256:origin", 1),
+        ("b-perf-sum", "performance_summary", "performance_minute_summary", 1, "sha256:perf-sum", 1),
+        ("b-net-dim", "network_dimensions", "network_minute_dimensions", 18, "sha256:net-dim", 1),
+        ("b-scatter", "performance_scatter", "performance_scatter_samples", 1, "sha256:scatter", 2),
+    ]
+    tables = ("high_scale_batch_publications", *(t for _, _, t, _, _, _ in cases))
+    session = chdb.Session()
+    try:
+        for table in tables:
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        _create_receipt_table_chdb(session)
+        ts = "2026-12-29 10:00:00.000"
+        pg_manifests: dict[str, BatchManifest] = {}
+        pending_rows: list[dict[str, object]] = []
+        for batch_id, domain, table, expected, digest, init_ver in cases:
+            _create_derived_chdb_table(session, table)
+            uid = publication_batch_uuid(sid, domain, "7", batch_id)
+            for ver in range(1, init_ver + 1):
+                session.query(
+                    "INSERT INTO high_scale_batch_publications VALUES "
+                    f"('{uid}', '{sid}', '{domain}', '7', '{digest}', {expected}, 0, 0, 'pending', {ver}, '{ts}')"
+                )
+            values = ", ".join(f"('{sid}', '{uid}', 'visible')" for _ in range(expected))
+            session.query(f"INSERT INTO `{table}` VALUES {values}")
+            source_keys = (f"raw/{batch_id}.gz",)
+            pg_manifests[batch_id] = BatchManifest(
+                batch_id, sid, domain, "7", digest, expected, PublicationStatus.PENDING, source_keys=source_keys
+            )
+            pending_rows.append(
+                {
+                    "batch_id": batch_id,
+                    "domain": domain,
+                    "generation": "7",
+                    "expected_rows": expected,
+                    "age_seconds": 10 * 86400.0,
+                    "updated_at": now,
+                    "source_keys": source_keys,
+                }
+            )
+
+        events: list[str] = []
+        client = _ChdbPromoterClient(session)
+        orig_insert = client.insert_rows
+
+        def _tracked_insert(table: str, columns: list[str], rows: list[tuple]) -> int:
+            events.append(f"ch_insert:{table}:{rows[0][2]}:v{rows[0][9]}")
+            return orig_insert(table, columns, rows)
+
+        client.insert_rows = _tracked_insert  # type: ignore[method-assign]
+
+        control = MagicMock()
+        control.pending_publication_domains.return_value = tuple(sorted(d for _, d, _, _, _, _ in cases))
+        control.committed_archive_manifests.return_value = []
+        control.publication_manifest_states.return_value = {}
+        control.archive_manifest_domains_for_service.return_value = []
+        control.archive_manifest_source_states.return_value = {}
+        control.archive_manifest_domains.return_value = {}
+        control.pending_publication_manifests.return_value = pending_rows
+        control.source_statuses_for_keys.return_value = {f"raw/{b}.gz": "appended" for b, *_ in cases}
+        control.publications_sharing_sources.return_value = []
+        control.get_batch_manifest.side_effect = lambda bid: pg_manifests.get(bid)
+
+        def _mark_visible(service_id: str, rows_by_batch: dict[str, int]) -> int:
+            assert service_id == sid
+            events.append(f"pg_visible:{','.join(sorted(rows_by_batch))}")
+            updated = 0
+            for bid, vis_rows in rows_by_batch.items():
+                cur = pg_manifests[bid]
+                if cur.status is PublicationStatus.PENDING:
+                    pg_manifests[bid] = BatchManifest(
+                        cur.batch_id,
+                        cur.service_id,
+                        cur.domain,
+                        cur.generation,
+                        cur.digest,
+                        cur.expected_rows,
+                        PublicationStatus.VISIBLE,
+                        visible_rows=vis_rows,
+                        source_keys=cur.source_keys,
+                    )
+                    updated += 1
+            return updated
+
+        control.mark_publications_visible.side_effect = _mark_visible
+
+        promoter = publication_reaper.clickhouse_derived_batch_promoter(client)
+        reaper = PublicationReaper(
+            control=control,
+            visible_receipts=clickhouse_visible_receipts(client),
+            zero_rows_checker=publication_reaper.clickhouse_batch_has_no_rows(client),
+            publication_receipts=publication_reaper.clickhouse_publication_receipts(client),
+            batch_promoter=promoter,
+        )
+
+        # Dry run reports would_promote without mutating CH or PG, and does not flag them for abandon.
+        dry = reaper.reap(sid, apply=False, grace_seconds=300.0, abandon_after_seconds=86400.0)
+        assert dry.promoted == tuple(sorted(b for b, *_ in cases))
+        assert dry.promoted_applied == 0
+        assert dry.promoted_by_domain == {d: 1 for _, d, _, _, _, _ in cases}
+        assert dry.abandoned == ()
+        assert dry.kept == {}
+        assert events == []
+        assert client.inserts == []
+        assert all(m.status is PublicationStatus.PENDING for m in pg_manifests.values())
+
+        # Live apply inserts CH visible receipts strictly before flipping PG to visible.
+        applied = reaper.reap(sid, apply=True, grace_seconds=300.0, abandon_after_seconds=86400.0)
+        assert applied.promoted == tuple(sorted(b for b, *_ in cases))
+        assert applied.promoted_applied == 4
+        assert applied.abandoned == ()
+        assert applied.kept == {}
+        assert events[-1].startswith("pg_visible:")
+        assert all(ev.startswith("ch_insert:high_scale_batch_publications:") for ev in events[:-1])
+        assert sorted(events[:-1]) == sorted(
+            f"ch_insert:high_scale_batch_publications:{domain}:v{init_ver + 1}"
+            for _, domain, _, _, _, init_ver in cases
+        )
+        # Verify receipt contents and untouched data tables.
+        for batch_id, domain, table, expected, digest, init_ver in cases:
+            uid = publication_batch_uuid(sid, domain, "7", batch_id)
+            rcpt = client.execute(
+                "SELECT argMax(publication_state, manifest_version) AS state, "
+                "argMax(visible_rows, manifest_version) AS vis, "
+                "argMax(quorum_acked, manifest_version) AS ack, "
+                "argMax(batch_digest, manifest_version) AS dig, "
+                "argMax(generation, manifest_version) AS gen, "
+                "max(manifest_version) AS ver "
+                "FROM high_scale_batch_publications "
+                f"WHERE service_id='{sid}' AND domain='{domain}' AND batch_id='{uid}'"
+            )
+            assert rcpt == [
+                {
+                    "state": "visible",
+                    "vis": expected,
+                    "ack": 1,
+                    "dig": digest,
+                    "gen": "7",
+                    "ver": init_ver + 1,
+                }
+            ]
+            assert client.execute(f"SELECT count() AS n FROM `{table}`") == [{"n": expected}]
+            assert pg_manifests[batch_id].status is PublicationStatus.VISIBLE
+            assert pg_manifests[batch_id].visible_rows == expected
+
+        # Simulate a concurrent sweep that had already read manifest_version=1 before the first write landed.
+        b_orig, dom_orig, _, exp_orig, dig_orig, ver_orig = cases[0]
+        uid_orig = publication_batch_uuid(sid, dom_orig, "7", b_orig)
+        stale_candidate = publication_reaper.PromotionCandidate(ver_orig, dig_orig, exp_orig)
+        promoter.promote(sid, dom_orig, "7", uid_orig, stale_candidate)
+        final_rcpt = client.execute(
+            "SELECT argMax(publication_state, manifest_version) AS state, "
+            "argMax(visible_rows, manifest_version) AS vis, "
+            "argMax(quorum_acked, manifest_version) AS ack, "
+            "max(manifest_version) AS ver "
+            "FROM high_scale_batch_publications "
+            f"WHERE service_id='{sid}' AND domain='{dom_orig}' AND batch_id='{uid_orig}'"
+        )
+        assert final_rcpt == [{"state": "visible", "vis": exp_orig, "ack": 1, "ver": ver_orig + 1}]
+
+        # A subsequent sweep sees the batches via clickhouse_visible_receipts (reconcile path), not re-promote.
+        pg_manifests["b-origin"] = BatchManifest(
+            "b-origin",
+            sid,
+            "origin_summary",
+            "7",
+            "sha256:origin",
+            1,
+            PublicationStatus.PENDING,
+            source_keys=("raw/b-origin.gz",),
+        )
+        control.pending_publication_manifests.return_value = [pending_rows[0]]
+        control.pending_publication_domains.return_value = ("origin_summary",)
+        inserts_before = len(client.inserts)
+        followup = reaper.reap(sid, apply=True, grace_seconds=300.0)
+        assert followup.reconciled == ("b-origin",)
+        assert followup.promoted == ()
+        assert len(client.inserts) == inserts_before
+        assert pg_manifests["b-origin"].status is PublicationStatus.VISIBLE
+    finally:
+        for table in tables:
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_derived_batch_promoter_chdb_fail_closed_invariants(monkeypatch: pytest.MonkeyPatch) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    sid = "svc-fail-closed"
+    ts = "2026-12-29 10:00:00.000"
+    session = chdb.Session()
+    try:
+        for table in ("high_scale_batch_publications", "origin_minute_summary"):
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        _create_receipt_table_chdb(session)
+        _create_derived_chdb_table(session, "origin_minute_summary")
+
+        def _uid(name: str) -> str:
+            return publication_batch_uuid(sid, "origin_summary", "1", name)
+
+        # Valid baseline (also used to prove fact domains and invalid UUIDs are rejected).
+        uid_ok = _uid("ok")
+        uid_no_rcpt = _uid("no-rcpt")
+        uid_already_vis = _uid("already-vis")
+        uid_ever_vis = _uid("ever-vis")
+        uid_vis_rows = _uid("vis-rows")
+        uid_quorum = _uid("quorum")
+        uid_ver0 = _uid("ver0")
+        uid_exp0 = _uid("exp0")
+        uid_exp_mismatch = _uid("exp-mismatch")
+        uid_digest_conflict = _uid("digest-conflict")
+        uid_digest_empty = _uid("digest-empty")
+        uid_exp_conflict = _uid("exp-conflict")
+        uid_data_empty = _uid("data-empty")
+        uid_data_short = _uid("data-short")
+        uid_data_dup = _uid("data-dup")
+        uid_data_pending = _uid("data-pending")
+
+        receipt_inserts = [
+            f"('{uid_ok}', '{sid}', 'origin_summary', '1', 'd-ok', 2, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_already_vis}', '{sid}', 'origin_summary', '1', 'd-1', 2, 2, 1, 'visible', 1, '{ts}')",
+            f"('{uid_ever_vis}', '{sid}', 'origin_summary', '1', 'd-1', 2, 2, 1, 'visible', 1, '{ts}')",
+            f"('{uid_vis_rows}', '{sid}', 'origin_summary', '1', 'd-1', 2, 1, 0, 'pending', 1, '{ts}')",
+            f"('{uid_quorum}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 1, 'pending', 1, '{ts}')",
+            f"('{uid_ver0}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 0, '{ts}')",
+            f"('{uid_exp0}', '{sid}', 'origin_summary', '1', 'd-1', 0, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_exp_mismatch}', '{sid}', 'origin_summary', '1', 'd-1', 3, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_digest_conflict}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_digest_empty}', '{sid}', 'origin_summary', '1', '', 2, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_exp_conflict}', '{sid}', 'origin_summary', '1', 'd-1', 1, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_data_empty}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_data_short}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_data_dup}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 1, '{ts}')",
+            f"('{uid_data_pending}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 1, '{ts}')",
+        ]
+        session.query("INSERT INTO high_scale_batch_publications VALUES " + ", ".join(receipt_inserts))
+        # Second unmerged part for multi-version conflict/ever-visible tests.
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{uid_ever_vis}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 2, '{ts}'), "
+            f"('{uid_digest_conflict}', '{sid}', 'origin_summary', '1', 'd-2', 2, 0, 0, 'pending', 2, '{ts}'), "
+            f"('{uid_exp_conflict}', '{sid}', 'origin_summary', '1', 'd-1', 2, 0, 0, 'pending', 2, '{ts}')"
+        )
+        data_rows: list[str] = []
+        for uid in (
+            uid_ok,
+            uid_no_rcpt,
+            uid_already_vis,
+            uid_ever_vis,
+            uid_vis_rows,
+            uid_quorum,
+            uid_ver0,
+            uid_exp_mismatch,
+            uid_digest_conflict,
+            uid_digest_empty,
+            uid_exp_conflict,
+        ):
+            data_rows.extend([f"('{sid}', '{uid}', 'visible')", f"('{sid}', '{uid}', 'visible')"])
+        data_rows.append(f"('{sid}', '{uid_data_short}', 'visible')")
+        data_rows.extend([f"('{sid}', '{uid_data_dup}', 'visible')"] * 3)
+        data_rows.extend([f"('{sid}', '{uid_data_pending}', 'visible')", f"('{sid}', '{uid_data_pending}', 'pending')"])
+        session.query("INSERT INTO origin_minute_summary VALUES " + ", ".join(data_rows))
+
+        client = _ChdbPromoterClient(session)
+        promoter = publication_reaper.clickhouse_derived_batch_promoter(client)
+        assert promoter.check(sid, "origin_summary", "1", uid_ok, 2) == publication_reaper.PromotionCandidate(
+            manifest_version=1, batch_digest="d-ok", expected_rows=2
+        )
+        assert promoter.check(sid, "origin_summary", "1", uid_exp0, 0) is None
+        for bad_uid in (
+            uid_no_rcpt,
+            uid_already_vis,
+            uid_ever_vis,
+            uid_vis_rows,
+            uid_quorum,
+            uid_ver0,
+            uid_exp_mismatch,
+            uid_digest_conflict,
+            uid_digest_empty,
+            uid_exp_conflict,
+            uid_data_empty,
+            uid_data_short,
+            uid_data_dup,
+            uid_data_pending,
+        ):
+            assert promoter.check(sid, "origin_summary", "1", bad_uid, 2) is None, bad_uid
+
+        # Wrong generation fails closed.
+        assert promoter.check(sid, "origin_summary", "2", uid_ok, 2) is None
+        # Non-derived fact domains are refused without querying ClickHouse.
+        spy = MagicMock()
+        spy_promoter = publication_reaper.clickhouse_derived_batch_promoter(spy)
+        for fact_domain in ("request", "cmcd", "rum_vitals", "rum_errors"):
+            assert spy_promoter.check(sid, fact_domain, "1", uid_ok, 2) is None
+            with pytest.raises(ValueError, match="Invalid derived batch promotion candidate"):
+                spy_promoter.promote(
+                    sid,
+                    fact_domain,
+                    "1",
+                    uid_ok,
+                    publication_reaper.PromotionCandidate(1, "d-ok", 2),
+                )
+        spy.execute.assert_not_called()
+        spy.insert_rows.assert_not_called()
+        # Invalid UUID rejected.
+        with pytest.raises(ValueError):
+            promoter.check(sid, "origin_summary", "1", "x') OR 1=1 --", 2)
+    finally:
+        for table in ("high_scale_batch_publications", "origin_minute_summary"):
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        session.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("domain", "env_var", "v1_table", "v2_table"),
+    [
+        ("request_aggregate", "HIGH_SCALE_AGG_V2_DUAL_WRITE", "request_aggregates", "request_aggregates_v2"),
+        (
+            "performance_dimensions",
+            "HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE",
+            "performance_minute_dimensions",
+            "performance_minute_dimensions_v2",
+        ),
+    ],
+)
+def test_derived_batch_promoter_chdb_dual_write_requires_both_v1_and_v2(
+    monkeypatch: pytest.MonkeyPatch,
+    domain: str,
+    env_var: str,
+    v1_table: str,
+    v2_table: str,
+) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.setenv(env_var, "1")
+    sid = "svc-dual"
+    ts = "2026-12-29 10:00:00.000"
+    session = chdb.Session()
+    try:
+        for table in ("high_scale_batch_publications", v1_table, v2_table):
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        _create_receipt_table_chdb(session)
+        _create_derived_chdb_table(session, v1_table)
+        _create_derived_chdb_table(session, v2_table)
+
+        def _uid(name: str) -> str:
+            return publication_batch_uuid(sid, domain, "1", name)
+
+        cases = {
+            "both_ok": (["visible", "visible"], ["visible", "visible"], True),
+            "v2_empty": (["visible", "visible"], [], False),
+            "v2_short": (["visible", "visible"], ["visible"], False),
+            "v2_dup": (["visible", "visible"], ["visible", "visible", "visible"], False),
+            "v2_pending": (["visible", "visible"], ["visible", "pending"], False),
+            "v1_pending": (["visible", "pending"], ["visible", "visible"], False),
+        }
+        rcpt_vals: list[str] = []
+        v1_vals: list[str] = []
+        v2_vals: list[str] = []
+        for name, (v1_states, v2_states, _) in cases.items():
+            uid = _uid(name)
+            rcpt_vals.append(f"('{uid}', '{sid}', '{domain}', '1', 'd-{name}', 2, 0, 0, 'pending', 1, '{ts}')")
+            v1_vals.extend(f"('{sid}', '{uid}', '{st}')" for st in v1_states)
+            v2_vals.extend(f"('{sid}', '{uid}', '{st}')" for st in v2_states)
+        session.query("INSERT INTO high_scale_batch_publications VALUES " + ", ".join(rcpt_vals))
+        session.query(f"INSERT INTO `{v1_table}` VALUES " + ", ".join(v1_vals))
+        session.query(f"INSERT INTO `{v2_table}` VALUES " + ", ".join(v2_vals))
+
+        promoter = publication_reaper.clickhouse_derived_batch_promoter(_ChdbPromoterClient(session))
+        for name, (_, _, should_promote) in cases.items():
+            result = promoter.check(sid, domain, "1", _uid(name), 2)
+            assert (result is not None) is should_promote, (domain, name, result)
+    finally:
+        for table in ("high_scale_batch_publications", v1_table, v2_table):
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_reaper_promotion_guards_pg_manifest_siblings_errors_and_ordering() -> None:
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    sid = "svc-guard"
+    orphan_mid = "arch-orphan"
+    b_arch_req = publication_batch_id(orphan_mid, "request", "request")
+    b_arch_derived = publication_batch_id(orphan_mid, "request", "origin_summary")
+    cases = [
+        ("b-sup-req", "origin_summary", "1", 1, ("raw/sup.gz",), "appended"),
+        (b_arch_derived, "origin_summary", "1", 1, ("raw/arch.gz",), "appended"),
+        ("b-no-keys", "origin_summary", "1", 1, None, "appended"),
+        ("b-missing-src", "origin_summary", "1", 1, ("raw/miss.gz",), "source_missing"),
+        ("b-digest-bad", "origin_summary", "1", 1, ("raw/dig.gz",), "appended"),
+        ("b-status-bad", "origin_summary", "1", 1, ("raw/st.gz",), "appended"),
+        ("b-none-pg", "origin_summary", "1", 1, ("raw/none.gz",), "appended"),
+        ("b-promote-err", "origin_summary", "1", 1, ("raw/perr.gz",), "appended"),
+        ("b-ok", "origin_summary", "1", 1, ("raw/ok.gz",), "appended"),
+    ]
+    manifests: dict[str, BatchManifest | None] = {
+        "b-sup-req": BatchManifest("b-sup-req", sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING),
+        b_arch_derived: BatchManifest(b_arch_derived, sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING),
+        "b-no-keys": BatchManifest("b-no-keys", sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING),
+        "b-missing-src": BatchManifest("b-missing-src", sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING),
+        "b-digest-bad": BatchManifest(
+            "b-digest-bad", sid, "origin_summary", "1", "other", 1, PublicationStatus.PENDING
+        ),
+        "b-status-bad": BatchManifest("b-status-bad", sid, "origin_summary", "1", "d", 1, PublicationStatus.VISIBLE),
+        "b-none-pg": None,
+        "b-promote-err": BatchManifest("b-promote-err", sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING),
+        "b-ok": BatchManifest("b-ok", sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING),
+    }
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ("origin_summary", "request")
+    control.committed_archive_manifests.return_value = [(orphan_mid, "request", now)]
+    control.publication_manifest_states.return_value = {
+        b_arch_req: {
+            "status": "pending",
+            "domain": "request",
+            "generation": "1",
+            "age_seconds": 7200.0,
+            "expected_rows": 5,
+        },
+        b_arch_derived: {
+            "status": "pending",
+            "domain": "origin_summary",
+            "generation": "1",
+            "age_seconds": 7200.0,
+            "expected_rows": 1,
+        },
+    }
+    control.archive_manifest_source_states.return_value = {}
+    control.archive_manifest_domains_for_service.return_value = []
+    control.archive_manifest_domains.return_value = {}
+    control.pending_publication_manifests.return_value = [
+        {
+            "batch_id": bid,
+            "domain": dom,
+            "generation": gen,
+            "expected_rows": exp,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": keys,
+        }
+        for bid, dom, gen, exp, keys, _ in cases
+    ]
+    control.source_statuses_for_keys.return_value = {keys[0]: st for _, _, _, _, keys, st in cases if keys is not None}
+    control.has_settled_durable_sources_before.return_value = True
+    control.publications_sharing_sources.return_value = [
+        {
+            "batch_id": "req-sup-1",
+            "domain": "request",
+            "generation": "1",
+            "status": "superseded",
+            "expected_rows": 5,
+            "visible_rows": 0,
+            "source_keys": ("raw/sup.gz",),
+        }
+    ]
+    control.get_batch_manifest.side_effect = lambda bid: manifests.get(bid)
+    control.mark_publications_visible.return_value = 1
+
+    promoter = MagicMock()
+    promoter.check.return_value = publication_reaper.PromotionCandidate(1, "d", 1)
+
+    def _promote(_sid: str, _dom: str, _gen: str, uid: str, _cand) -> None:
+        if uid == publication_batch_uuid(sid, "origin_summary", "1", "b-promote-err"):
+            raise RuntimeError("ch write failed")
+
+    promoter.promote.side_effect = _promote
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: False,
+        batch_promoter=promoter,
+    )
+    result = reaper.reap(sid, apply=True, grace_seconds=300.0)
+    assert result.promoted == ("b-ok",)
+    assert result.promoted_applied == 1
+    assert result.kept == {"clickhouse_rows_present": len(cases) - 1, "sources_not_republished": 1}
+    control.mark_publications_visible.assert_called_once_with(sid, {"b-ok": 1})
+
+    # If publications_sharing_sources fails, fail closed without promoting anything.
+    control.mark_publications_visible.reset_mock()
+    control.publications_sharing_sources.side_effect = RuntimeError("pg blip")
+    fail_res = reaper.reap(sid, apply=True, grace_seconds=300.0)
+    assert fail_res.promoted == ()
+    assert fail_res.promoted_applied == 0
+    control.mark_publications_visible.assert_not_called()
+
+    # If get_batch_manifest fails, fail closed without calling promote().
+    promoter.promote.reset_mock()
+    control.publications_sharing_sources.side_effect = None
+    control.publications_sharing_sources.return_value = []
+    control.get_batch_manifest.side_effect = RuntimeError("pg lookup failed")
+    manifest_err_res = reaper.reap(sid, apply=True, grace_seconds=300.0)
+    assert manifest_err_res.promoted == ()
+    promoter.promote.assert_not_called()
+
+    # reaper_from_environment wires batch_promoter.
+    env_reaper = publication_reaper.reaper_from_environment(control, MagicMock())
+    assert env_reaper is not None and env_reaper._batch_promoter is not None
+
+
+@pytest.mark.no_postgres
+def test_cli_reports_would_promote_on_dry_run_and_promotes_on_apply(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    from datetime import UTC, datetime
+
+    chdb = pytest.importorskip("chdb.session")
+    sid = "svc-cli-promote"
+    bid = "b-cli-origin"
+    uid = publication_batch_uuid(sid, "origin_summary", "1", bid)
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    session = chdb.Session()
+    try:
+        for table in ("high_scale_batch_publications", "origin_minute_summary"):
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        _create_receipt_table_chdb(session)
+        _create_derived_chdb_table(session, "origin_minute_summary")
+        ts = "2026-12-29 10:00:00.000"
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{uid}', '{sid}', 'origin_summary', '1', 'sha256:cli', 1, 0, 0, 'pending', 1, '{ts}')"
+        )
+        session.query(f"INSERT INTO origin_minute_summary VALUES ('{sid}', '{uid}', 'visible')")
+        client = _ChdbPromoterClient(session)
+        client.close = lambda: None  # type: ignore[attr-defined]
+
+        manifest = BatchManifest(
+            bid, sid, "origin_summary", "1", "sha256:cli", 1, PublicationStatus.PENDING, source_keys=("raw/c.gz",)
+        )
+        control = MagicMock()
+        control.pending_publication_domains.return_value = ("origin_summary",)
+        control.committed_archive_manifests.return_value = []
+        control.publication_manifest_states.return_value = {}
+        control.archive_manifest_domains_for_service.return_value = []
+        control.archive_manifest_source_states.return_value = {}
+        control.archive_manifest_domains.return_value = {}
+        control.pending_publication_manifests.return_value = [
+            {
+                "batch_id": bid,
+                "domain": "origin_summary",
+                "generation": "1",
+                "expected_rows": 1,
+                "age_seconds": 7200.0,
+                "updated_at": now,
+                "source_keys": ("raw/c.gz",),
+            }
+        ]
+        control.source_statuses_for_keys.return_value = {"raw/c.gz": "appended"}
+        control.publications_sharing_sources.return_value = []
+        control.get_batch_manifest.return_value = manifest
+        control.mark_publications_visible.return_value = 1
+
+        def _from_env(factory):
+            helper = factory(client)
+            helper._clickhouse_client = client
+            return lambda: helper
+
+        monkeypatch.setattr(
+            publication_reaper,
+            "_visible_receipts_from_environment",
+            _from_env(publication_reaper.clickhouse_visible_receipts),
+        )
+        monkeypatch.setattr(
+            publication_reaper,
+            "_zero_rows_checker_from_environment",
+            _from_env(publication_reaper.clickhouse_batch_has_no_rows),
+        )
+        monkeypatch.setattr("backend.high_scale.postgres_control.PostgresControlPlane", lambda: control)
+
+        install_fake_pg_pool(monkeypatch)
+        assert publication_reaper.main(["--service-id", sid, "--grace-seconds", "300"]) == 0
+        dry_report = json.loads(capsys.readouterr().out)
+        assert dry_report["would_promote"] == {"origin_summary": 1}
+        assert dry_report["promoted"] == 0
+        assert dry_report["kept"] == {}
+        assert client.inserts == []
+        control.mark_publications_visible.assert_not_called()
+
+        assert publication_reaper.main(["--service-id", sid, "--grace-seconds", "300", "--apply"]) == 0
+        apply_report = json.loads(capsys.readouterr().out)
+        assert apply_report["would_promote"] == {"origin_summary": 1}
+        assert apply_report["promoted"] == 1
+        assert apply_report["kept"] == {}
+        assert len(client.inserts) == 1
+        control.mark_publications_visible.assert_called_once_with(sid, {bid: 1})
+    finally:
+        for table in ("high_scale_batch_publications", "origin_minute_summary"):
+            session.query(f"DROP TABLE IF EXISTS `{table}`")
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_drain_bounded_aggregates_promoted_counts() -> None:
+    from datetime import UTC, datetime
+
+    ts = datetime(2026, 12, 29, tzinfo=UTC)
+    reaper = PublicationReaper(control=MagicMock(), visible_receipts=_no_receipts, interval_seconds=60.0)
+    pages = iter(
+        [
+            publication_reaper.ReapResult(
+                (),
+                {},
+                0,
+                1,
+                None,
+                pending_cursor=(ts, "p1"),
+                promoted=("b1",),
+                promoted_applied=1,
+                promoted_by_domain={"origin_summary": 1},
+            ),
+            publication_reaper.ReapResult(
+                (),
+                {},
+                0,
+                1,
+                None,
+                pending_cursor=None,
+                promoted=("b2",),
+                promoted_applied=1,
+                promoted_by_domain={"network_dimensions": 1},
+            ),
+        ]
+    )
+    reaper.reap = MagicMock(side_effect=lambda *_a, **_kw: next(pages))  # type: ignore[method-assign]
+    combined = reaper.drain_bounded("svc-drain", max_pages=3)
+    assert combined is not None
+    assert combined.promoted == ("b1", "b2")
+    assert combined.promoted_applied == 2
+    assert combined.promoted_by_domain == {"network_dimensions": 1, "origin_summary": 1}
+    assert reaper._next_interval["svc-drain"] == 5.0
