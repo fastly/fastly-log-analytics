@@ -3139,7 +3139,7 @@ mod summary_bundles {
         let (details, workers) = bundle_tick(&fake);
         assert_eq!(
             (details["passes"].as_u64(), workers.len()),
-            (Some(16), 15),
+            (Some(17), 16),
             "{details}"
         );
     }

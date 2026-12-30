@@ -933,7 +933,8 @@ def test_network_quality_mean_rtt_country_labels_and_hash_scatter(monkeypatch: p
     assert "request_facts" not in rollup_sql
     sc_sql = client.matching("cache_state")[0][0]
     assert "line_ordinal" not in sc_sql and "toUnixTimestamp64Milli" not in sc_sql
-    assert "UNION ALL" in sc_sql and "event_timestamp >= toDateTime(" in sc_sql
+    assert "UNION ALL" not in sc_sql
+    assert "multiIf(" in sc_sql and "LIMIT 125 BY _sl" in sc_sql and "event_timestamp >= toDateTime(" in sc_sql
     assert resp.by_country[0].label == "United States" and resp.by_country[0].value == "US"
     assert len(client.calls) == 5
 
