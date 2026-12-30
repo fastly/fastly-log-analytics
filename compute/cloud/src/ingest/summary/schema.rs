@@ -904,18 +904,20 @@ impl Out {
         self.rows
     }
 
-    pub(in crate::ingest) fn finish(mut self) -> Result<RecordBatch, String> {
+    pub(in crate::ingest) fn finish_batch(&mut self) -> Result<RecordBatch, String> {
+        let rows = std::mem::take(&mut self.rows);
+        let lens = std::mem::replace(&mut self.lens, [0; NCOLS]);
         let schema = schema();
         let arrays: Vec<ArrayRef> = self
             .cols
             .iter_mut()
-            .zip(self.lens)
+            .zip(lens)
             .zip(schema.fields())
             .map(|((col, len), field)| {
                 if len == 0 {
-                    return arrow_array::new_null_array(field.data_type(), self.rows);
+                    return arrow_array::new_null_array(field.data_type(), rows);
                 }
-                let owed = self.rows - len;
+                let owed = rows - len;
                 if owed > 0 {
                     col.append_nulls(owed);
                 }
@@ -1141,7 +1143,7 @@ mod tests {
                 rg.push(row);
             }
             let batch = append_shield_join(
-                rg.finish().unwrap(),
+                rg.finish_batch().unwrap(),
                 (rg_idx == 0).then_some(legs.as_slice()),
             );
             ref_writer.write_row_group(&batch).unwrap();
@@ -1242,6 +1244,70 @@ mod tests {
     }
 
     #[test]
+    fn out_finish_batch_reuses_builders_across_row_groups_byte_identically() {
+        let chunks: [&[&[(C, V<'_>)]]; 2] = [
+            &[
+                &[
+                    (C::Bundle, V::S("overview")),
+                    (C::Bucket, V::I(1_700_000_000_000)),
+                    (C::Requests, V::F(10.0)),
+                ],
+                &[
+                    (C::Bundle, V::S("time_series")),
+                    (C::Requests, V::F(20.0)),
+                    (C::Truncated, V::B(true)),
+                ],
+            ],
+            &[&[
+                (C::Bundle, V::S("all_fields")),
+                (C::FieldName, V::S("status")),
+                (C::Value, V::S("200")),
+                (C::Count, V::F(5.0)),
+                (C::IpSketch, V::Bin(b"sk")),
+            ]],
+        ];
+
+        let mut reused_writer =
+            crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
+                schema(),
+                vec![],
+                false,
+                -1,
+            )
+            .unwrap();
+        let mut reused = Out::new();
+        for chunk in chunks {
+            for row in chunk {
+                reused.push(row);
+            }
+            let batch = reused.finish_batch().unwrap();
+            reused_writer.write_row_group(&batch).unwrap();
+            assert!(reused.is_empty());
+        }
+        let reused_bytes = reused_writer.finish().unwrap();
+
+        let mut fresh_writer = crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
+            schema(),
+            vec![],
+            false,
+            -1,
+        )
+        .unwrap();
+        for chunk in chunks {
+            let mut fresh = Out::new();
+            for row in chunk {
+                fresh.push(row);
+            }
+            fresh_writer
+                .write_row_group(&fresh.finish_batch().unwrap())
+                .unwrap();
+        }
+        let fresh_bytes = fresh_writer.finish().unwrap();
+
+        assert_eq!(reused_bytes, fresh_bytes);
+    }
+
+    #[test]
     fn row_buf_and_push_hist_slices_match_vec_push_hists() {
         let blobs: [Option<Vec<u8>>; 5] = [
             Some(vec![1, 2, 3]),
@@ -1282,7 +1348,7 @@ mod tests {
         out.push(&vec_row);
         out.push(stack_row.as_slice());
         out.push(buf_row.as_slice());
-        let batch = out.finish().unwrap();
+        let batch = out.finish_batch().unwrap();
         assert_eq!(batch.num_rows(), 3);
         for col in batch.columns() {
             assert_eq!(col.slice(0, 1).as_ref(), col.slice(1, 1).as_ref());

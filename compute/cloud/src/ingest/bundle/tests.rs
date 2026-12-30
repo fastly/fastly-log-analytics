@@ -845,7 +845,7 @@ fn historical_source_claims_need_proof_through_partial_hour_and_day() {
     }
     let legacy = convert::write_with_metadata(
         summary::schema(),
-        &[&old.finish().unwrap()],
+        &[&old.finish_batch().unwrap()],
         vec![KeyValue::new("flp_summary".into(), "3".to_owned())],
     )
     .unwrap();
@@ -8405,6 +8405,14 @@ fn day_defer_hist_repack_keeps_cell_h_until_memory_pressure_and_matches_packed_o
     let mut pressured = Acc::decode_packed_partial(packed, Unit::Day).unwrap();
     pressured.set_hist_repack_mode(false, true);
     pressured.fold(h1.clone(), 1).unwrap();
+    assert!(
+        pressured.groups[dims_idx]
+            .values()
+            .flat_map(|g| g.values.untimed().values())
+            .flatten()
+            .any(|cell| matches!(cell, Cell::H(_))),
+        "fold must keep merged histograms unpacked until prune repacks once"
+    );
     pressured.prune();
     assert!(!pressured.groups[dims_idx]
         .values()
@@ -8523,7 +8531,7 @@ fn dirty_tracked_prune_matches_full_prune_and_skips_untouched_collections() {
     fn write_source(build: impl FnOnce(&mut Out)) -> Vec<u8> {
         let mut out = Out::new();
         build(&mut out);
-        let batch = out.finish().unwrap();
+        let batch = out.finish_batch().unwrap();
         let writer = crate::ingest::convert::SummaryBatchWriter::try_new_with_zstd_level(
             summary::schema(),
             vec![KeyValue::new("flp_summary".into(), "4".to_string())],
