@@ -839,3 +839,184 @@ def test_pigeonhole_probe_race_and_error_fail_closed(monkeypatch: pytest.MonkeyP
                 watermark=_wm(),
                 limit=2,
             )
+
+
+def test_pigeonhole_uses_filtered_and_totals_projections_with_exact_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from chdb.session import Session
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    ddl = _standalone_ddl(
+        "request_schema.sql",
+        (
+            "request_aggregates_v2",
+            "request_aggregates_1h_v2",
+            "request_aggregates_1h_v2_marker",
+            "request_aggregates_1h_v2_dirty",
+        ),
+    ).replace(
+        "TTL bucket_start + INTERVAL 90 DAY;",
+        "TTL bucket_start + INTERVAL 90 DAY SETTINGS index_granularity = 1024;",
+        1,
+    )
+    with Session() as db:
+        db.query(f"""
+            SET max_threads=1;
+            SET session_timezone='UTC';
+            SET date_time_input_format='best_effort';
+            SET enable_analyzer=1;
+            {ddl}
+            CREATE TABLE high_scale_batch_publications (
+                service_id String, domain String, generation String, batch_id UUID,
+                publication_state Enum8('pending' = 1, 'visible' = 2), manifest_version UInt64
+            ) ENGINE = ReplacingMergeTree(manifest_version)
+              ORDER BY (service_id, domain, generation, batch_id);
+        """)
+        # 55 hours (> 48 inline limit -> exercises WITH _clean_pairs CTE) with low-hit tail + heavy hitters in one part.
+        heavy_rows: list[tuple[int, str, str, int, float, int]] = []
+        for h in range(55):
+            # Boundary weights: zero-w rc=100 (in), frac 99.5 (out of Pass 1), frac 100.0 (in), plus 10 top IPs > 100.
+            heavy_rows.append((h, "client_ip", "198.51.100.200", 100, 0.0, 100))
+            heavy_rows.append((h, "client_ip", "198.51.100.201", 100, 99.5, 100))
+            heavy_rows.append((h, "client_ip", "198.51.100.202", 50, 100.0, 100))
+            heavy_rows.append((h, "client_ip", "198.51.100.250", 9999, 9999.0, 50))
+            for idx in range(10):
+                w = 120.0 + idx * 15.0
+                heavy_rows.append((h, "client_ip", f"203.0.113.{idx + 1}", int(w), w, 100))
+        heavy_selects = " UNION ALL ".join(
+            f"SELECT '{_SVC}', toDateTime('{(_BASE + timedelta(hours=h)).strftime('%Y-%m-%d %H:%M:%S')}', 'UTC'), "
+            f"'{dim}', '{val}', {rc}, {gen}, {wc}"
+            for h, dim, val, rc, wc, gen in heavy_rows
+        )
+        db.query(f"""
+            INSERT INTO request_aggregates_1h_v2
+                (service_id, bucket_start, dimension, value, request_count, generation, w_request_count)
+            SELECT
+                '{_SVC}',
+                toDateTime('{_BASE.strftime("%Y-%m-%d %H:%M:%S")}', 'UTC') + toIntervalHour(number % 55),
+                if(number % 50 = 1, 'url', 'client_ip'),
+                concat('10.', toString(intDiv(number, 65536) % 256), '.', toString(intDiv(number, 256) % 256), '.', toString(number % 256)),
+                1 + (number % 99),
+                100,
+                if(number % 2 = 0, 0.0, toFloat64(1 + (number % 99)))
+            FROM numbers(120000)
+            UNION ALL
+            {heavy_selects};
+        """)
+        _insert_clean_hours(db, [], {h: 100 for h in range(55)})
+        db.query("OPTIMIZE TABLE request_aggregates_1h_v2 FINAL;")
+
+        proj_stats = json.loads(
+            str(
+                db.query(
+                    "SELECT name, sum(rows) AS r FROM system.projection_parts "
+                    "WHERE table = 'request_aggregates_1h_v2' AND active GROUP BY name ORDER BY name",
+                    "JSON",
+                )
+            )
+        )["data"]
+        assert {row["name"]: int(row["r"]) for row in proj_stats}["proj_client_ip_ge_100"] == 55 * 13
+
+        def _explain(sql: str, params: dict[str, Any]) -> str:
+            bound = {
+                k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v)
+                for k, v in params.items()
+            }
+            return str(db.query(f"EXPLAIN projections=1 {sql}", "TabSeparated", params=bound))
+
+        wm_55 = ServingWatermark(
+            service_id=_SVC,
+            domain="request",
+            owner_epoch=1,
+            coverage_start=_BASE,
+            coverage_end=_BASE + timedelta(hours=55),
+            last_accepted_cursor=None,
+            last_archived_event_id=None,
+            last_visible_event_id=None,
+            exact=True,
+        )
+
+        # Inline predicate (24h <= 48 hours) and CTE predicate (55h > 48 hours) both hit both projections.
+        for hours in (24, 55):
+            end_dt = _BASE + timedelta(hours=hours)
+            client_on = _ChdbClient(db)
+            resp_on = aq.query_clickhouse_aggregate(
+                client_on,
+                aq.AggregateRequest(service_id=_SVC, domain="request", start=_BASE, end=end_dt, dimension="client_ip"),
+                watermark=wm_55,
+                limit=10,
+            )
+            pass1_call = next((sql, p) for sql, p in client_on.calls if "ph_seed" in p)
+            tot_call = next((sql, p) for sql, p in client_on.calls if "AS total_count" in sql)
+            assert "ReadFromMergeTree (proj_client_ip_ge_100)" in _explain(*pass1_call)
+            assert "ReadFromMergeTree (proj_hour_totals)" in _explain(*tot_call)
+            explain_99 = _explain(pass1_call[0], {**pass1_call[1], "ph_seed": 99.0})
+            assert "ReadFromMergeTree (proj_client_ip_ge_100)" not in explain_99
+            assert re.search(r"ReadFromMergeTree \([^)]*request_aggregates_1h_v2\)", explain_99)
+
+            # Exact parity with projections disabled (same result as older installs without projections).
+            pass1_on = json.loads(
+                str(
+                    db.query(
+                        f"{pass1_call[0]} SETTINGS optimize_use_projections=1",
+                        "JSON",
+                        params={
+                            k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v)
+                            for k, v in pass1_call[1].items()
+                        },
+                    )
+                )
+            )["data"]
+            pass1_off = json.loads(
+                str(
+                    db.query(
+                        f"{pass1_call[0]} SETTINGS optimize_use_projections=0",
+                        "JSON",
+                        params={
+                            k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v)
+                            for k, v in pass1_call[1].items()
+                        },
+                    )
+                )
+            )["data"]
+            assert pass1_on == pass1_off
+            seen_pass1 = {row["value"] for row in pass1_on}
+            assert "198.51.100.200" in seen_pass1
+            assert "198.51.100.202" in seen_pass1
+            assert "198.51.100.201" not in seen_pass1
+            assert "198.51.100.250" not in seen_pass1
+
+            exp_tot, exp_top = _exact_full_rollup_reference(db, _BASE, end_dt, 10)
+            assert resp_on.request_count == exp_tot
+            assert resp_on.top_values == exp_top
+
+        # Stale-generation DELETE mutation succeeds and keeps projections consistent.
+        db.query(
+            f"ALTER TABLE request_aggregates_1h_v2 DELETE WHERE service_id = '{_SVC}' AND generation = 50 "
+            "SETTINGS mutations_sync = 1"
+        )
+        proj_after = json.loads(
+            str(
+                db.query(
+                    "SELECT name, sum(rows) AS r FROM system.projection_parts "
+                    "WHERE table = 'request_aggregates_1h_v2' AND active GROUP BY name ORDER BY name",
+                    "JSON",
+                )
+            )
+        )["data"]
+        assert {row["name"]: int(row["r"]) for row in proj_after}["proj_client_ip_ge_100"] == 55 * 12
+
+        # Dropping projections falls back seamlessly with identical exact results.
+        db.query("ALTER TABLE request_aggregates_1h_v2 DROP PROJECTION proj_client_ip_ge_100")
+        db.query("ALTER TABLE request_aggregates_1h_v2 DROP PROJECTION proj_hour_totals")
+        end_55 = _BASE + timedelta(hours=55)
+        exp_tot_fb, exp_top_fb = _exact_full_rollup_reference(db, _BASE, end_55, 10)
+        resp_fb = aq.query_clickhouse_aggregate(
+            _ChdbClient(db),
+            aq.AggregateRequest(service_id=_SVC, domain="request", start=_BASE, end=end_55, dimension="client_ip"),
+            watermark=wm_55,
+            limit=10,
+        )
+        assert resp_fb.request_count == exp_tot_fb
+        assert resp_fb.top_values == exp_top_fb

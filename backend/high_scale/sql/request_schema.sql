@@ -192,9 +192,10 @@ SETTINGS ttl_only_drop_parts = 1,
          merge_selector_base = 8;
 
 -- Batch-free hourly rollup populated by rebuilding settled hours from visible request_aggregates rows.
--- No batch_id and no duplicate projection: generation isolates concurrent/repeated rebuilds atomically
+-- No batch_id and no full-table projection copy: generation isolates concurrent/repeated rebuilds atomically
 -- via request_aggregates_1h_v2_marker, while request_aggregates_1h_v2_dirty routes modified hours back
--- to request_aggregates until rebuilt.
+-- to request_aggregates until rebuilt. Compact projections serve client_ip pigeonhole Pass 1 (>= 100)
+-- and per-(dimension, hour, generation) totals without scanning single-hit tail IPs.
 CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2
 (
     service_id LowCardinality(String),
@@ -203,7 +204,35 @@ CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2
     value String CODEC(ZSTD(1)),
     request_count UInt64,
     generation UInt64 CODEC(ZSTD(1)),
-    w_request_count Float64 DEFAULT 0
+    w_request_count Float64 DEFAULT 0,
+    PROJECTION proj_client_ip_ge_100
+    (
+        SELECT
+            service_id,
+            dimension,
+            bucket_start,
+            generation,
+            value,
+            request_count,
+            w_request_count
+        WHERE dimension = 'client_ip'
+          AND if(w_request_count > 0, w_request_count, toFloat64(request_count)) >= 100.0
+        ORDER BY (service_id, bucket_start, generation, value)
+    ),
+    PROJECTION proj_hour_totals
+    (
+        SELECT
+            service_id,
+            dimension,
+            bucket_start,
+            generation,
+            sum(if(w_request_count > 0, w_request_count, toFloat64(request_count)))
+        GROUP BY
+            service_id,
+            dimension,
+            bucket_start,
+            generation
+    )
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h_v2', '{replica}')
 PARTITION BY toYYYYMM(bucket_start)

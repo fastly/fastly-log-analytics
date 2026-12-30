@@ -2821,7 +2821,12 @@ def test_request_schema_defines_batch_free_hourly_rollup_v2_tables() -> None:
 
     v2 = _stmt("request_aggregates_1h_v2")
     assert "batch_id" not in v2
-    assert "PROJECTION" not in v2
+    assert "proj_by_dimension" not in v2
+    assert "PROJECTION proj_client_ip_ge_100" in v2
+    assert "WHERE dimension = 'client_ip'" in v2
+    assert "if(w_request_count > 0, w_request_count, toFloat64(request_count)) >= 100.0" in v2
+    assert "PROJECTION proj_hour_totals" in v2
+    assert "GROUP BY service_id, dimension, bucket_start, generation" in v2
     assert "ORDER BY (service_id, dimension, bucket_start, generation, value)" in v2
     assert "TTL bucket_start + INTERVAL 90 DAY" in v2
     assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h_v2', '{replica}')" in v2
@@ -2839,6 +2844,100 @@ def test_request_schema_defines_batch_free_hourly_rollup_v2_tables() -> None:
     assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_1h_v2'" not in rewritten
     assert "ReplacingMergeTree(generation)" in rewritten
     assert "ReplacingMergeTree(dirty_at)" in rewritten
+
+
+@pytest.mark.no_postgres
+def test_ensure_request_aggregates_1h_v2_projections_idempotent_and_safe(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    from backend.high_scale.archive.clickhouse_batch import (
+        _REQUEST_AGGREGATES_1H_V2_PROJECTIONS,
+        _ensure_request_aggregates_1h_v2_projections,
+    )
+
+    request_sql = (SQL_ROOT / "request_schema.sql").read_text()
+    v2_body = _create_body(request_sql, "request_aggregates_1h_v2")
+    for proj_name, proj_body in _REQUEST_AGGREGATES_1H_V2_PROJECTIONS:
+        assert f"PROJECTION {proj_name}" in v2_body
+        norm_schema = " ".join(v2_body.split())
+        assert " ".join(proj_body.split()) in norm_schema
+
+    log = logging.getLogger("test.1h_v2_proj")
+    caplog.set_level(logging.WARNING, logger="test.1h_v2_proj")
+
+    class _FakeClient:
+        def __init__(
+            self,
+            *,
+            table_exists: bool = True,
+            existing: tuple[str, ...] = (),
+            fail_inspect: bool = False,
+            fail_add: str | None = None,
+        ) -> None:
+            self.table_exists = table_exists
+            self.existing = existing
+            self.fail_inspect = fail_inspect
+            self.fail_add = fail_add
+            self.executed: list[str] = []
+
+        def execute(self, sql: str) -> list[dict[str, str]]:
+            self.executed.append(sql)
+            if "FROM system.tables" in sql:
+                return [{"name": "request_aggregates_1h_v2"}] if self.table_exists else []
+            if "FROM system.projections" in sql:
+                if self.fail_inspect:
+                    raise RuntimeError("inspect failed")
+                return [{"name": name} for name in self.existing]
+            if self.fail_add and f"ADD PROJECTION IF NOT EXISTS {self.fail_add}" in sql:
+                raise RuntimeError("unsupported projection syntax")
+            return []
+
+    # Table absent: no ALTER.
+    c_absent = _FakeClient(table_exists=False)
+    _ensure_request_aggregates_1h_v2_projections(c_absent, log)  # type: ignore[arg-type]
+    assert not any(s.startswith("ALTER") for s in c_absent.executed)
+
+    # Inspect failure: warns and skips ALTER.
+    c_inspect_err = _FakeClient(fail_inspect=True)
+    _ensure_request_aggregates_1h_v2_projections(c_inspect_err, log)  # type: ignore[arg-type]
+    assert not any(s.startswith("ALTER") for s in c_inspect_err.executed)
+    assert any("inspect failed" in r.getMessage() for r in caplog.records)
+
+    # Fresh upgrade: adds and schedules materialization for both projections.
+    c_add_both = _FakeClient(existing=())
+    _ensure_request_aggregates_1h_v2_projections(c_add_both, log)  # type: ignore[arg-type]
+    alters_both = [s for s in c_add_both.executed if s.startswith("ALTER")]
+    assert len(alters_both) == 4
+    assert "ADD PROJECTION IF NOT EXISTS proj_client_ip_ge_100" in alters_both[0]
+    assert alters_both[1] == (
+        "ALTER TABLE request_aggregates_1h_v2 MATERIALIZE PROJECTION proj_client_ip_ge_100 SETTINGS mutations_sync = 0"
+    )
+    assert "ADD PROJECTION IF NOT EXISTS proj_hour_totals" in alters_both[2]
+    assert alters_both[3] == (
+        "ALTER TABLE request_aggregates_1h_v2 MATERIALIZE PROJECTION proj_hour_totals SETTINGS mutations_sync = 0"
+    )
+
+    # Partial prior upgrade: adds only the missing projection.
+    c_partial = _FakeClient(existing=("proj_client_ip_ge_100",))
+    _ensure_request_aggregates_1h_v2_projections(c_partial, log)  # type: ignore[arg-type]
+    alters_partial = [s for s in c_partial.executed if s.startswith("ALTER")]
+    assert len(alters_partial) == 2
+    assert "proj_hour_totals" in alters_partial[0]
+    assert "proj_hour_totals" in alters_partial[1]
+
+    # Already present: idempotent no-op.
+    c_noop = _FakeClient(existing=("proj_client_ip_ge_100", "proj_hour_totals"))
+    _ensure_request_aggregates_1h_v2_projections(c_noop, log)  # type: ignore[arg-type]
+    assert not any(s.startswith("ALTER") for s in c_noop.executed)
+
+    # Failure on filtered projection warns and still adds proj_hour_totals.
+    c_fallback = _FakeClient(existing=(), fail_add="proj_client_ip_ge_100")
+    _ensure_request_aggregates_1h_v2_projections(c_fallback, log)  # type: ignore[arg-type]
+    alters_fb = [s for s in c_fallback.executed if s.startswith("ALTER")]
+    assert "ADD PROJECTION IF NOT EXISTS proj_hour_totals" in alters_fb[1]
+    assert any("unsupported projection syntax" in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.no_postgres
