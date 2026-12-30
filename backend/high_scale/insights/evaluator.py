@@ -133,6 +133,7 @@ from .sql_queries import (
     orphaned_deep_crawl_window_sql,
     rewrite_materialized_cf,
     shield_has_rows_sql,
+    split_visible_fact_clauses,
     stale_browser_version_ips_sql,
     trailing_subwindow_seconds,
     window_sample_stride,
@@ -1666,9 +1667,9 @@ def _evaluate(
             ),
         )
 
-    def _compression_sample_clause() -> tuple[str, int]:
+    def _compression_sample_plan(*, force_sample: bool = False) -> tuple[list[tuple[int, int]], str, int]:
         """Choose PK range windows bounded by populated hour counts so bursts stay under scan limits."""
-        target_rows = max(1, int(COMPRESSION_SCAN_MAX_ROWS * 0.6))
+        target_rows = max(1, int(COMPRESSION_SCAN_MAX_ROWS * 0.4))
         raw_hours = proof.get("hours") or []
         raw_hour_rows = proof.get("hour_rows") or []
         if raw_hours and raw_hour_rows:
@@ -1681,56 +1682,61 @@ def _evaluate(
                 if int(r) > 0 and max(int(h), b_ts) < min(int(h) + 3600, e_ts)
             ]
             total_rows = sum(r for _, r in populated)
-            if total_rows <= COMPRESSION_SCAN_MAX_ROWS:
-                return "", 1
-            baseline_hrs = [(h, r) for h, r in populated if h < w_ts]
-            window_hrs = [(h, r) for h, r in populated if h + 3600 > w_ts]
+            if not force_sample and total_rows <= COMPRESSION_SCAN_MAX_ROWS:
+                return [], "", 1
+            if populated:
+                baseline_hrs = [(h, r) for h, r in populated if h < w_ts]
+                window_hrs = [(h, r) for h, r in populated if h + 3600 > w_ts]
 
-            def _pick_up_to(items: list[tuple[int, int]], limit: int) -> list[tuple[int, int]]:
-                if len(items) <= limit or limit <= 0:
-                    return items
-                if limit == 1:
-                    return [items[-1]]
-                return [items[round(i * (len(items) - 1) / (limit - 1))] for i in range(limit)]
+                def _pick_up_to(items: list[tuple[int, int]], limit: int) -> list[tuple[int, int]]:
+                    if len(items) <= limit or limit <= 0:
+                        return items
+                    if limit == 1:
+                        return [items[-1]]
+                    return [items[round(i * (len(items) - 1) / (limit - 1))] for i in range(limit)]
 
-            # Keep both periods represented within the 16-range PK filter cap.
-            max_slices = 16
-            if baseline_hrs and window_hrs:
-                w_quota = min(len(window_hrs), max(1, round(max_slices * len(window_hrs) / len(populated))))
-                b_quota = min(len(baseline_hrs), max(1, max_slices - w_quota))
-                selected = sorted(
-                    {*_pick_up_to(baseline_hrs, b_quota), *_pick_up_to(window_hrs, w_quota)},
-                    key=lambda item: item[0],
-                )
-            else:
-                selected = _pick_up_to(populated, max_slices)
-            selected_rows = sum(r for _, r in selected)
-            per_slice_budget = max(1, target_rows // len(selected))
-            slices: list[tuple[int, int]] = []
-            for idx, (h, r) in enumerate(selected):
-                lo = max(h, b_ts)
-                hi = min(h + 3600, e_ts)
-                span_s = hi - lo
-                if span_s <= 0:
-                    continue
-                if r <= per_slice_budget:
-                    slices.append((lo, hi))
-                else:
-                    # Shrink slices proportionally inside dense hours so bursts stay below LIMIT and max_rows_to_read.
-                    dur_s = max(1, int(span_s * (per_slice_budget / r)))
-                    slack = span_s - dur_s
-                    # Pin the latest populated hour's slice to its end so the live trailing edge stays covered.
-                    offset = (
-                        slack if idx == len(selected) - 1 else (((idx * 13) % 24) * slack // 24) if slack > 0 else 0
+                # Keep both periods represented within the 16-range PK filter cap.
+                max_slices = 16
+                if baseline_hrs and window_hrs:
+                    w_quota = min(len(window_hrs), max(1, round(max_slices * len(window_hrs) / len(populated))))
+                    b_quota = min(len(baseline_hrs), max(1, max_slices - w_quota))
+                    selected = sorted(
+                        {*_pick_up_to(baseline_hrs, b_quota), *_pick_up_to(window_hrs, w_quota)},
+                        key=lambda item: item[0],
                     )
-                    slices.append((lo + offset, lo + offset + dur_s))
-            if slices:
-                eff_stride = max(2, math.ceil(total_rows / target_rows))
-                return f" AND {_pk_range_or_expr(slices)}", eff_stride if selected_rows > 0 else 1
+                else:
+                    selected = _pick_up_to(populated, max_slices)
+                selected_rows = sum(r for _, r in selected)
+                per_slice_budget = max(1, target_rows // len(selected))
+                slices: list[tuple[int, int]] = []
+                for idx, (h, r) in enumerate(selected):
+                    lo = max(h, b_ts)
+                    hi = min(h + 3600, e_ts)
+                    span_s = hi - lo
+                    if span_s <= 0:
+                        continue
+                    if r <= per_slice_budget:
+                        slices.append((lo, hi))
+                    else:
+                        # Shrink slices proportionally inside dense hours so bursts stay below LIMIT and max_rows_to_read.
+                        dur_s = max(1, int(span_s * (per_slice_budget / r)))
+                        slack = span_s - dur_s
+                        # Pin the latest populated hour's slice to its end so the live trailing edge stays covered.
+                        offset = (
+                            slack if idx == len(selected) - 1 else (((idx * 13) % 24) * slack // 24) if slack > 0 else 0
+                        )
+                        slices.append((lo + offset, lo + offset + dur_s))
+                if slices:
+                    eff_stride = max(2, math.ceil(total_rows / target_rows))
+                    return slices, f" AND {_pk_range_or_expr(slices)}", eff_stride if selected_rows > 0 else 1
         eff_baseline_hours = min(baseline_hours, history_hours) if history_hours > 0 else 0.0
         est_span_factor = (window_hours + eff_baseline_hours) / window_hours if window_hours > 0 else 1.0
         total_est_rows = sum(int(r) for r in raw_hour_rows) or max(round(window_total * est_span_factor), 0)
-        stride = max(2, math.ceil(total_est_rows / target_rows)) if total_est_rows > COMPRESSION_SCAN_MAX_ROWS else 1
+        stride = (
+            max(2, math.ceil(total_est_rows / target_rows))
+            if (force_sample or total_est_rows > COMPRESSION_SCAN_MAX_ROWS)
+            else 1
+        )
         clause = (
             build_pk_time_sample_clause(
                 b_stride=stride,
@@ -1742,7 +1748,7 @@ def _evaluate(
             if stride > 1
             else ""
         )
-        return clause, stride
+        return [], clause, stride
 
     url_is_probe_ready_val: bool | None = None
 
@@ -1782,7 +1788,7 @@ def _evaluate(
 
     def _prepare_standalone(definition: InsightDefinition, detection: Detection) -> _QueryUnit:
         if definition.id == "payload_compression_regression":
-            compression_sample_clause, compression_stride = _compression_sample_clause()
+            comp_slices, compression_sample_clause, compression_stride = _compression_sample_plan()
 
             def _compression_not_evaluated(
                 summary: str, reason: str = "source_coverage"
@@ -1798,8 +1804,19 @@ def _evaluate(
                 ) | {"not_evaluated": {"reason": reason}}
                 return [(definition.id, card)]
 
+            def _compression_approx_note(stride: int, *, forced: bool) -> str:
+                reason_text = (
+                    "physical scan exceeds the bounded fact-scan budget"
+                    if forced
+                    else f"range exceeds {COMPRESSION_SCAN_MAX_ROWS:,} requests"
+                )
+                return f"Compression rates estimated from a ~1/{stride} time-block sample ({reason_text})."
+
             def _finish_compression(
                 raw_rows: list[dict[str, Any]],
+                *,
+                stride: int = compression_stride,
+                forced: bool = False,
             ) -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
                 proof_row = next((row for row in raw_rows if row.get("proof") == 1), None)
                 reason = "source_coverage"
@@ -1818,22 +1835,20 @@ def _evaluate(
                 else:
                     minimum = float(proof_row.get("min_sample_prob") or 1.0)
                     unit_sampling: dict[str, Any] | None = None
-                    if minimum < 1 or compression_stride > 1:
+                    sample_note = _compression_approx_note(stride, forced=forced) if stride > 1 else ""
+                    if minimum < 1 or stride > 1:
                         notes: list[str] = []
                         if minimum < 1:
                             notes.append("Request counts are inverse-probability estimates from sample_prob.")
-                        if compression_stride > 1:
-                            notes.append(
-                                f"Compression rates estimated from a ~1/{compression_stride} time-block sample "
-                                f"(range exceeds {COMPRESSION_SCAN_MAX_ROWS:,} requests)."
-                            )
+                        if sample_note:
+                            notes.append(sample_note)
                         unit_sampling = {
                             "_approx": True,
                             "_approx_note": " ".join(notes),
                             "sampling": {
                                 "weighted": minimum < 1,
                                 "min_sample_prob": minimum,
-                                **({"time_sample_stride": compression_stride} if compression_stride > 1 else {}),
+                                **({"time_sample_stride": stride} if stride > 1 else {}),
                             },
                         }
                     rows = [
@@ -1842,12 +1857,9 @@ def _evaluate(
                         if row.get("proof") == 0
                     ]
                     card = _shape(definition, rows)
-                    if compression_stride > 1:
+                    if sample_note:
                         card["_approx"] = True
-                        card["_approx_note"] = (
-                            f"Compression rates estimated from a ~1/{compression_stride} time-block sample "
-                            f"(range exceeds {COMPRESSION_SCAN_MAX_ROWS:,} requests)."
-                        )
+                        card["_approx_note"] = sample_note
                     return [(definition.id, card)], unit_sampling
                 return _compression_not_evaluated(summary, reason), None
 
@@ -1861,24 +1873,142 @@ def _evaluate(
             read_limit = int((query_settings or {}).get("max_rows_to_read", "0"))
             if read_limit <= 0:
                 read_limit = COMPRESSION_SCAN_MAX_ROWS * 2
-            return _QueryUnit(
-                key="compression_snapshot",
-                sql=rewrite_materialized_cf(
-                    compression_snapshot_sql(scope, sample_clause=compression_sample_clause, table=table),
+            effective_read_limit = min(read_limit, COMPRESSION_SCAN_MAX_ROWS * 2)
+            comp_settings = {
+                "max_rows_to_read": str(effective_read_limit),
+                "read_overflow_mode": "throw",
+                "result_overflow_mode": "throw",
+            }
+            initial_sql = rewrite_materialized_cf(
+                compression_snapshot_sql(scope, sample_clause=compression_sample_clause, table=table),
+                params,
+                use_cf=use_cf,
+                table=table,
+            )
+
+            def _shrink_slices(current: list[tuple[int, int]], scale: float) -> list[tuple[int, int]]:
+                out: list[tuple[int, int]] = []
+                last_idx = len(current) - 1
+                for idx, (lo, hi) in enumerate(current):
+                    span_s = hi - lo
+                    if span_s <= 1:
+                        out.append((lo, hi))
+                        continue
+                    new_dur = max(1, min(span_s - 1, int(span_s * scale)))
+                    if idx == last_idx:
+                        out.append((hi - new_dur, hi))
+                    else:
+                        mid = (lo + hi) // 2
+                        new_lo = max(lo, mid - new_dur // 2)
+                        out.append((new_lo, min(hi, new_lo + new_dur)))
+                return out
+
+            def _explain_estimate_rows(est_sql: str) -> int | None:
+                try:
+                    est_rows = trace.run(
+                        "compression_estimate",
+                        lambda: _exec(f"/* insight:compression_estimate */ EXPLAIN ESTIMATE {est_sql}", params),
+                        source="fact",
+                    )
+                except ClickHouseError as exc:
+                    logger.warning("compression EXPLAIN ESTIMATE unavailable for %s: %s", service.service_id, exc)
+                    return None
+                if not est_rows or not any("rows" in r for r in est_rows):
+                    return None
+                return sum(int(r.get("rows") or 0) for r in est_rows)
+
+            def _run_compression() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
+                # Visible hour_rows omit pending batches and publication-fence scans; size slices from MergeTree estimates.
+                pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+                hbp_est = 0
+                hbp_match = re.search(r"batch_id\s+IN\s*\((SELECT\b.*)\)\s*$", batch_fence)
+                if hbp_match and "high_scale_batch_publications" in batch_fence:
+                    hbp_est_opt = _explain_estimate_rows(hbp_match.group(1))
+                    if hbp_est_opt is not None:
+                        hbp_est = hbp_est_opt
+                        if hbp_est >= effective_read_limit:
+                            return (
+                                _compression_not_evaluated(
+                                    "Not evaluated: complete compression coverage exceeds the bounded fact-scan budget."
+                                ),
+                                None,
+                            )
+                safe_total_limit = max(1, int(effective_read_limit * 0.85))
+                safe_rf_limit = max(0, safe_total_limit - hbp_est)
+                target_rf_rows = max(1, min(int(COMPRESSION_SCAN_MAX_ROWS * 0.4), int(safe_rf_limit * 0.6)))
+                cur_slices = list(comp_slices)
+                cur_clause = compression_sample_clause
+                cur_stride = compression_stride
+                cur_forced = False
+                rf_est: int | None = None
+                for attempt in range(5):
+                    rf_est = _explain_estimate_rows(
+                        f"SELECT 1 FROM {table} PREWHERE {pk_scope} "
+                        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+                        f"AND event_timestamp < {{window_end:DateTime64(3)}}{cur_clause}"
+                    )
+                    if rf_est is None or rf_est + hbp_est <= safe_total_limit or attempt == 4:
+                        break
+                    if cur_stride <= 1:
+                        cur_slices, cur_clause, cur_stride = _compression_sample_plan(force_sample=True)
+                        cur_forced = True
+                        continue
+                    scale = min(0.75, target_rf_rows / rf_est)
+                    if cur_slices:
+                        if all(hi - lo <= 1 for lo, hi in cur_slices):
+                            break
+                        prev_span = sum(hi - lo for lo, hi in cur_slices)
+                        cur_slices = _shrink_slices(cur_slices, scale)
+                        new_span = sum(hi - lo for lo, hi in cur_slices)
+                        cur_clause = f" AND {_pk_range_or_expr(cur_slices)}"
+                        if new_span > 0 and prev_span > new_span:
+                            cur_stride = max(cur_stride + 1, math.ceil(cur_stride * (prev_span / new_span)))
+                    else:
+                        next_stride = max(cur_stride + 1, math.ceil(cur_stride / max(scale, 0.1)))
+                        next_clause = build_pk_time_sample_clause(
+                            b_stride=next_stride,
+                            w_stride=next_stride,
+                            baseline_start=baseline_start,
+                            window_start=window_start,
+                            window_end=now,
+                        )
+                        if next_clause == cur_clause:
+                            break
+                        cur_stride = next_stride
+                        cur_clause = next_clause
+                if rf_est is not None and rf_est + hbp_est >= effective_read_limit:
+                    return (
+                        _compression_not_evaluated(
+                            "Not evaluated: complete compression coverage exceeds the bounded fact-scan budget."
+                        ),
+                        None,
+                    )
+                final_sql = rewrite_materialized_cf(
+                    compression_snapshot_sql(scope, sample_clause=cur_clause, table=table),
                     params,
                     use_cf=use_cf,
                     table=table,
-                ),
+                )
+                try:
+                    raw_rows = trace.run(
+                        "compression_snapshot",
+                        lambda: _exec(final_sql, params, comp_settings),
+                        source="fact",
+                    )
+                except Exception as exc:
+                    return _on_compression_error(exc), None
+                return _finish_compression(raw_rows, stride=cur_stride, forced=cur_forced)
+
+            return _QueryUnit(
+                key="compression_snapshot",
+                sql=initial_sql,
                 query_params=params,
                 source="fact",
                 finish=lambda raw_rows: _finish_compression(raw_rows)[0],
                 finish_with_meta=_finish_compression,
+                run_fn_with_meta=_run_compression if is_real_ch else None,
                 on_error=_on_compression_error,
-                settings={
-                    "max_rows_to_read": str(min(read_limit, COMPRESSION_SCAN_MAX_ROWS * 2)),
-                    "read_overflow_mode": "throw",
-                    "result_overflow_mode": "throw",
-                },
+                settings=comp_settings,
             )
         shape = ROLLUP_DETECTIONS.get(definition.id)
         b_spans = rollup_multi_spans.get(shape, []) if shape else []
