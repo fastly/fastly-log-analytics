@@ -549,7 +549,6 @@ fn files_inner<R: Runtime>(
         let uncommitted = publication
             .as_ref()
             .and_then(super::RumPublication::uncommitted);
-        let mut combined = Vec::new();
         let mut remaining_calls = runtime
             .admin_remaining_calls()
             .saturating_sub(2)
@@ -557,6 +556,22 @@ fn files_inner<R: Runtime>(
         if publication.is_some() && remaining_calls == 0 {
             return Err((503, "Backend call budget exhausted; retry"));
         }
+        if dataset == "rum" {
+            let (page, pending_cache) = rum_raw_files(
+                &store,
+                &root,
+                (from, to),
+                (table.unwrap_or(RUM_TABLES[0]), day, after.take()),
+                secret.as_bytes(),
+                remaining_calls,
+                publication.as_ref(),
+                uncommitted.as_deref(),
+            )?;
+            verify_rum_publication(&store, publication)?;
+            flush_hour_cache(runtime, pending_cache);
+            return Ok(page);
+        }
+        let mut combined = Vec::new();
         let page = loop {
             let table_root = match table {
                 Some(table) => format!("{root}{table}/"),
@@ -819,9 +834,661 @@ const BUNDLE_LIST_CACHE_TTL: Duration = Duration::from_secs(480);
 /// Strictly below `compaction::DELETE_GRACE_S` (660 s) so a cached closed RUM hour list never
 /// outlives a source file replaced by RUM compaction (which does not bump `ingest:rum:watermark`).
 const RUM_RAW_LIST_CACHE_TTL: Duration = Duration::from_secs(540);
+/// Matches `listing::RETENTION_MARGIN_S` so batched closed-hour caches share its safety margin.
+const HOUR_LIST_RETENTION_MARGIN_S: i64 = 2 * 86_400;
+/// Matches `listing::TTL` for closed-hour summary listings in `summary_files`.
+const HOUR_LIST_CACHE_TTL: Duration = Duration::from_secs(3600);
 const CACHE_OPS_RESERVE: u32 = 4;
 const _: () = assert!(BUNDLE_LIST_CACHE_TTL.as_secs() < super::bundle::RETIRE_GRACE_S as u64);
 const _: () = assert!(RUM_RAW_LIST_CACHE_TTL.as_secs() < super::compaction::DELETE_GRACE_S);
+
+struct PendingHourCache {
+    key: String,
+    surrogate: String,
+    ttl: Duration,
+    body: Vec<u8>,
+}
+
+struct HourListCache {
+    root: String,
+    generation: u64,
+    in_flight: bool,
+    /// Hours in `[from, before)` may be read from and written to Core Cache.
+    from: i64,
+    before: i64,
+    namespace: String,
+    surrogate: String,
+    ttl: Duration,
+}
+
+impl HourListCache {
+    #[allow(clippy::too_many_arguments)]
+    fn new<R: Runtime>(
+        runtime: &R,
+        service: &Service,
+        root: &str,
+        (first_hour, last_hour): (i64, i64),
+        (log_period, retention_days): (u32, u32),
+        publication: Option<&super::RumPublication>,
+        surrogate: String,
+        ttl: Duration,
+    ) -> Option<Self> {
+        let state = publication?;
+        let now = i64::try_from(runtime.now()).unwrap_or(i64::MAX);
+        let settle = i64::try_from(super::settle_s(log_period)).unwrap_or(i64::MAX);
+        let before = super::hour_floor(
+            now.saturating_sub(settle)
+                .saturating_sub(super::listing::CLOSE_MARGIN_S),
+        );
+        let oldest = now - i64::from(retention_days) * 86_400 + HOUR_LIST_RETENTION_MARGIN_S;
+        let from = super::hour_floor(oldest + 3599);
+        if !(first_hour < before
+            && last_hour >= from
+            && cache_ops_remaining(runtime) > CACHE_OPS_RESERVE)
+        {
+            return None;
+        }
+        let digest = Sha256::digest(format!("{}\n{root}", service.fos_bucket).as_bytes());
+        Some(Self {
+            root: root.to_owned(),
+            generation: state.manifest_gen,
+            in_flight: state.uncommitted().is_some(),
+            from,
+            before,
+            namespace: hex::encode(&digest[..8]),
+            surrogate,
+            ttl,
+        })
+    }
+
+    fn cache_key(&self, hour: i64) -> Option<String> {
+        (hour >= self.from && hour < self.before).then(|| {
+            format!(
+                "fla-manifest:{}:g{}:{hour}",
+                self.namespace, self.generation
+            )
+        })
+    }
+
+    fn lookup<R: Runtime>(&self, runtime: &R, hour: i64, reserved_ops: u32) -> Option<Vec<Object>> {
+        let key = self.cache_key(hour)?;
+        if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE + reserved_ops {
+            return None;
+        }
+        let (body, _) = runtime.core_cache_lookup(&key).ok()??;
+        let entries: Vec<(String, u64, Option<String>)> = serde_json::from_slice(&body).ok()?;
+        Some(
+            entries
+                .into_iter()
+                .map(|(name, size, last_modified)| Object {
+                    key: format!("{}{name}", self.root),
+                    size,
+                    last_modified,
+                })
+                .collect(),
+        )
+    }
+
+    fn pending_entry(&self, hour: i64, objects: &[Object]) -> Option<PendingHourCache> {
+        if self.in_flight {
+            return None;
+        }
+        let key = self.cache_key(hour)?;
+        let entries: Option<Vec<(&str, u64, Option<&str>)>> = objects
+            .iter()
+            .map(|o| {
+                Some((
+                    o.key.strip_prefix(&self.root)?,
+                    o.size,
+                    o.last_modified.as_deref(),
+                ))
+            })
+            .collect();
+        let body = serde_json::to_vec(&entries?).ok()?;
+        Some(PendingHourCache {
+            key,
+            surrogate: self.surrogate.clone(),
+            ttl: self.ttl,
+            body,
+        })
+    }
+}
+
+fn flush_hour_cache<R: Runtime>(runtime: &R, pending: Vec<PendingHourCache>) {
+    for entry in pending {
+        if cache_ops_remaining(runtime) <= CACHE_OPS_RESERVE {
+            break;
+        }
+        let _ = runtime.core_cache_put(
+            &entry.key,
+            &[entry.surrogate.as_str()],
+            entry.ttl,
+            entry.body,
+            Vec::new(),
+        );
+    }
+}
+
+fn key_hour_under(root: &str, key: &str) -> Option<i64> {
+    let mut parts = key.strip_prefix(root)?.split('/');
+    let mut number = |name: &str| -> Option<u32> { parts.next()?.strip_prefix(name)?.parse().ok() };
+    let (year, month, day) = (number("year=")?, number("month=")?, number("day=")?);
+    let date = time::Date::from_calendar_date(
+        i32::try_from(year).ok()?,
+        time::Month::try_from(u8::try_from(month).ok()?).ok()?,
+        u8::try_from(day).ok()?,
+    )
+    .ok()?;
+    let start = date.midnight().assume_utc().unix_timestamp();
+    let hour: i64 = parts.next()?.strip_prefix("hour=")?.parse().ok()?;
+    (0..24).contains(&hour).then_some(start + hour * 3600)
+}
+
+struct HourRun {
+    start_hour: i64,
+    end_hour: i64,
+    pos: String,
+    at_start: bool,
+}
+
+fn plan_day_prefix<R: Runtime>(
+    runtime: &R,
+    root: &str,
+    (start_hour, end_hour): (i64, i64),
+    start_after: Option<String>,
+    cache: Option<&HourListCache>,
+    reserved_ops: u32,
+) -> (Vec<Object>, Option<HourRun>) {
+    let mut cached = Vec::new();
+    let mut hour = start_hour;
+    if let Some(pos) = start_after {
+        if !pos.ends_with('/') {
+            return (
+                cached,
+                Some(HourRun {
+                    start_hour,
+                    end_hour,
+                    pos,
+                    at_start: false,
+                }),
+            );
+        }
+    }
+    while hour <= end_hour {
+        if let Some(cache) = cache {
+            if let Some(objects) = cache.lookup(runtime, hour, reserved_ops) {
+                cached.extend(objects);
+                hour += 3600;
+                continue;
+            }
+        }
+        return (
+            cached,
+            Some(HourRun {
+                start_hour: hour,
+                end_hour,
+                pos: format!("{root}{}", super::hour_dir(hour)),
+                at_start: true,
+            }),
+        );
+    }
+    (cached, None)
+}
+
+fn run_list_target<'a>(root: &str, day_at: i64, run: &'a HourRun) -> (String, Option<&'a str>) {
+    if run.start_hour == run.end_hour {
+        (
+            format!("{root}{}", super::hour_dir(run.start_hour)),
+            (!run.at_start).then_some(run.pos.as_str()),
+        )
+    } else {
+        (format!("{root}{}", day_dir(day_at)), Some(run.pos.as_str()))
+    }
+}
+
+fn process_run_page(
+    root: &str,
+    run: &HourRun,
+    page: super::storage::Page,
+    cache: Option<&HourListCache>,
+    pending_cache: &mut Vec<PendingHourCache>,
+) -> Result<(Vec<Object>, Option<String>), String> {
+    let mut objects = page.objects;
+    let last_folder = format!("{root}{}", super::hour_dir(run.end_hour));
+    let past = objects
+        .iter()
+        .position(|o| o.key > last_folder && !o.key.starts_with(&last_folder));
+    let done = page.next_token.is_none() || past.is_some();
+    objects.truncate(past.unwrap_or(objects.len()));
+    if !done && objects.is_empty() {
+        return Err("list_truncated_empty".into());
+    }
+    let hours: Vec<Option<i64>> = objects
+        .iter()
+        .map(|o| key_hour_under(root, &o.key))
+        .collect();
+    let (next, known_to) = if done {
+        (None, Some(run.end_hour + 3600))
+    } else {
+        match hours.last().copied().flatten() {
+            Some(last) => match hours.iter().position(|h| *h == Some(last)) {
+                Some(cut) if cut > 0 => {
+                    objects.truncate(cut);
+                    (Some(format!("{root}{}", super::hour_dir(last))), Some(last))
+                }
+                _ => (objects.last().map(|o| o.key.clone()), Some(last)),
+            },
+            None => (objects.last().map(|o| o.key.clone()), None),
+        }
+    };
+    let known_from = Some(if run.at_start {
+        run.start_hour
+    } else {
+        run.start_hour + 3600
+    });
+    let hours = &hours[..objects.len()];
+    if let (Some(cache), Some(mut hour), Some(to), true) = (
+        cache,
+        known_from,
+        known_to,
+        hours.iter().all(Option::is_some),
+    ) {
+        let mut index = hours.iter().take_while(|h| **h < Some(hour)).count();
+        while hour < to {
+            let begin = index;
+            while index < objects.len() && hours[index] == Some(hour) {
+                index += 1;
+            }
+            if let Some(entry) = cache.pending_entry(hour, &objects[begin..index]) {
+                pending_cache.push(entry);
+            }
+            hour += 3600;
+        }
+    }
+    Ok((objects, next))
+}
+
+fn advance_run(root: &str, run: &mut HourRun, next_pos: String) {
+    run.at_start = next_pos.ends_with('/');
+    run.start_hour = key_hour_under(root, &next_pos).unwrap_or(run.start_hour);
+    run.pos = next_pos;
+}
+
+struct RumRawUnit {
+    table_idx: usize,
+    day: usize,
+    day_at: i64,
+    start_after: Option<String>,
+    cached: Vec<Object>,
+    pending: Option<HourRun>,
+    fetched: Option<Result<super::storage::Page, String>>,
+}
+
+impl RumRawUnit {
+    fn cursor_after(&self) -> Option<String> {
+        if !self.cached.is_empty() {
+            self.start_after.clone()
+        } else {
+            self.pending.as_ref().map(|r| r.pos.clone())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_raw_objects<R: Runtime>(
+    store: &Store<'_, R>,
+    table_root: &str,
+    pos: &str,
+    objects: &[Object],
+    (from, to): (i64, i64),
+    uncommitted: Option<&str>,
+    files: &mut Vec<Value>,
+    used: &mut u32,
+) -> Result<(bool, Option<String>), Failure> {
+    let relist: Vec<String> = match pos.rsplit_once('/') {
+        Some((folder, name))
+            if !name.is_empty() && objects.iter().any(|o| parse_processed(&o.key).is_some()) =>
+        {
+            vec![format!("{folder}/compact=")]
+        }
+        _ => Vec::new(),
+    };
+    *used += relist.len() as u32;
+    let visible = visible_keys(store, objects, &relist, uncommitted)?;
+    // Where the hour being read began in `files`, if the page holds it from its start.
+    let mut hour_mark = (!pos.ends_with('/'))
+        .then(|| parse_hour(pos))
+        .flatten()
+        .map(|h| (h, None));
+    for (i, object) in objects.iter().enumerate() {
+        let hour = parse_hour(&object.key);
+        if hour_mark.is_none_or(|(h, _)| Some(h) != hour) {
+            hour_mark = hour.map(|h| (h, Some(files.len())));
+        }
+        if files.len() == FILES_PAGE {
+            let rewind = match hour_mark {
+                Some((h, Some(mark))) if mark > 0 => {
+                    files.truncate(mark);
+                    format!("{table_root}{}", super::hour_dir(h))
+                }
+                _ => i
+                    .checked_sub(1)
+                    .map(|idx| objects[idx].key.clone())
+                    .unwrap_or_else(|| pos.to_owned()),
+            };
+            return Ok((true, Some(rewind)));
+        }
+        if !visible.contains(&object.key) {
+            continue;
+        }
+        if let Some(name) = parse_processed(&object.key) {
+            if name.start < to && name.end > from {
+                files.push(json!({
+                    "key": object.key,
+                    "start": rfc3339(name.start),
+                    "end": rfc3339(name.end),
+                    "size": object.size,
+                    "rows": name.rows,
+                }));
+            }
+        } else if let Some(name) = telemetry::compact::parse_compact_name(&object.key) {
+            let (a, b) = (name.a as i64, name.b as i64);
+            if a < to && b > from {
+                files.push(json!({
+                    "key": object.key,
+                    "start": rfc3339(a),
+                    "end": rfc3339(b),
+                    "size": object.size,
+                    "rows": name.rows,
+                    "span": [rfc3339(a), rfc3339(b)],
+                    "sources": name.sources,
+                }));
+            }
+        }
+    }
+    Ok((files.len() == FILES_PAGE, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rum_raw_files<R: Runtime>(
+    store: &Store<'_, R>,
+    root: &str,
+    (from, to): (i64, i64),
+    (start_table, start_day, mut start_after): (&str, usize, Option<String>),
+    secret: &[u8],
+    calls: u32,
+    publication: Option<&super::RumPublication>,
+    uncommitted: Option<&str>,
+) -> Result<(Value, Vec<PendingHourCache>), Failure> {
+    let runtime = store.runtime;
+    let first_day = day_start(from - 3600);
+    let first_hour = (from - 3600) - (from - 3600).rem_euclid(3600);
+    let last_hour = (to - 1) - (to - 1).rem_euclid(3600);
+    let day_count = usize::try_from((day_start(to - 1) - first_day) / 86_400 + 1).unwrap_or(0);
+    let start_table_idx = RUM_TABLES
+        .iter()
+        .position(|t| *t == start_table)
+        .unwrap_or(0);
+    let table_roots: Vec<String> = RUM_TABLES.iter().map(|t| format!("{root}{t}/")).collect();
+    let caches: Vec<Option<HourListCache>> = RUM_TABLES
+        .iter()
+        .zip(&table_roots)
+        .map(|(table, table_root)| {
+            HourListCache::new(
+                runtime,
+                store.service,
+                table_root,
+                (first_hour, last_hour),
+                (
+                    store.service.rum.log_period,
+                    store.service.rum_retention_days,
+                ),
+                publication,
+                super::compaction::rum_raw_list_surrogate(&store.service.service_id, table),
+                RUM_RAW_LIST_CACHE_TTL,
+            )
+        })
+        .collect();
+    let mut next_plan = (start_table_idx < RUM_TABLES.len() && day_count > 0).then(|| {
+        if start_day < day_count {
+            (start_table_idx, start_day)
+        } else {
+            (start_table_idx + 1, 0)
+        }
+    });
+    if next_plan.is_some_and(|(t, _)| t >= RUM_TABLES.len()) {
+        next_plan = None;
+    }
+    let advance_plan = |cursor: &mut Option<(usize, usize)>| {
+        if let Some((t, d)) = cursor.as_mut() {
+            if *d + 1 < day_count {
+                *d += 1;
+            } else if *t + 1 < RUM_TABLES.len() {
+                *t += 1;
+                *d = 0;
+            } else {
+                *cursor = None;
+            }
+        }
+    };
+    let mut units: std::collections::VecDeque<RumRawUnit> = Default::default();
+    let mut files = Vec::new();
+    let mut pending_cache = Vec::new();
+    let mut used = 0u32;
+    let mut stop_cursor: Option<(usize, usize, Option<String>)> = None;
+
+    loop {
+        while let Some(front) = units.front_mut() {
+            let table_root = &table_roots[front.table_idx];
+            if !front.cached.is_empty() {
+                let cached = std::mem::take(&mut front.cached);
+                let pos = if front.day == 0 {
+                    format!("{table_root}{}", super::hour_dir(first_hour))
+                } else {
+                    format!("{table_root}{}", day_dir(front.day_at))
+                };
+                let (full, rewind) = append_raw_objects(
+                    store,
+                    table_root,
+                    &pos,
+                    &cached,
+                    (from, to),
+                    uncommitted,
+                    &mut files,
+                    &mut used,
+                )?;
+                if full {
+                    let after = rewind.or_else(|| front.cursor_after());
+                    if after.is_some() {
+                        stop_cursor = Some((front.table_idx, front.day, after));
+                    } else {
+                        units.pop_front();
+                    }
+                    break;
+                }
+                if front.pending.is_none() {
+                    units.pop_front();
+                    continue;
+                }
+            }
+            if front.fetched.is_some() {
+                let page = front.fetched.take().expect("checked").map_err(failure)?;
+                let run = front.pending.as_ref().expect("fetched has pending");
+                let pos = run.pos.clone();
+                let (objects, next) = process_run_page(
+                    table_root,
+                    run,
+                    page,
+                    caches[front.table_idx].as_ref(),
+                    &mut pending_cache,
+                )
+                .map_err(failure)?;
+                let (full, rewind) = append_raw_objects(
+                    store,
+                    table_root,
+                    &pos,
+                    &objects,
+                    (from, to),
+                    uncommitted,
+                    &mut files,
+                    &mut used,
+                )?;
+                if full {
+                    let after = rewind.or(next);
+                    if after.is_some() {
+                        stop_cursor = Some((front.table_idx, front.day, after));
+                    } else {
+                        units.pop_front();
+                    }
+                    break;
+                }
+                match next {
+                    Some(next_pos) => {
+                        advance_run(
+                            table_root,
+                            front.pending.as_mut().expect("pending"),
+                            next_pos,
+                        );
+                        break;
+                    }
+                    None => {
+                        units.pop_front();
+                        continue;
+                    }
+                }
+            }
+            if front.pending.is_none() {
+                units.pop_front();
+                continue;
+            }
+            break;
+        }
+        if stop_cursor.is_some() || files.len() == FILES_PAGE {
+            break;
+        }
+        let avail = calls.saturating_sub(used) as usize;
+        if avail == 0 {
+            break;
+        }
+        let mid_hour_front = units
+            .front()
+            .and_then(|u| u.pending.as_ref())
+            .is_some_and(|r| !r.at_start);
+        // Reserve one call for a possible mid-hour compact relist when more than one call remains.
+        let round_cap = if mid_hour_front && avail > 1 {
+            avail - 1
+        } else {
+            avail
+        };
+        let mut unfetched = units
+            .iter()
+            .filter(|u| u.pending.is_some() && u.fetched.is_none())
+            .count();
+        while unfetched < round_cap {
+            let Some((table_idx, day)) = next_plan else {
+                break;
+            };
+            advance_plan(&mut next_plan);
+            let day_at = first_day + day as i64 * 86_400;
+            let day_first_hour = if day == 0 { first_hour } else { day_at };
+            let day_last_hour = last_hour.min(day_at + 86_400 - 3600);
+            let after = start_after.take();
+            let start_hour = after
+                .as_deref()
+                .and_then(|p| key_hour_under(&table_roots[table_idx], p))
+                .unwrap_or(day_first_hour)
+                .clamp(day_first_hour, day_last_hour);
+            let (cached, pending) = plan_day_prefix(
+                runtime,
+                &table_roots[table_idx],
+                (start_hour, day_last_hour),
+                after.clone(),
+                caches[table_idx].as_ref(),
+                pending_cache.len() as u32,
+            );
+            if pending.is_some() {
+                unfetched += 1;
+            }
+            units.push_back(RumRawUnit {
+                table_idx,
+                day,
+                day_at,
+                start_after: after,
+                cached,
+                pending,
+                fetched: None,
+            });
+        }
+        let batch_indices: Vec<usize> = units
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| u.pending.is_some() && u.fetched.is_none())
+            .take(round_cap)
+            .map(|(i, _)| i)
+            .collect();
+        if batch_indices.is_empty() {
+            if units.is_empty() && next_plan.is_none() {
+                break;
+            }
+            continue;
+        }
+        let targets: Vec<(String, Option<&str>)> = batch_indices
+            .iter()
+            .map(|&idx| {
+                let unit = &units[idx];
+                run_list_target(
+                    &table_roots[unit.table_idx],
+                    unit.day_at,
+                    unit.pending.as_ref().expect("pending"),
+                )
+            })
+            .collect();
+        let reqs: Vec<super::storage::ListRequest<'_>> = targets
+            .iter()
+            .map(|(prefix, start_after)| super::storage::ListRequest {
+                prefix: prefix.as_str(),
+                start_after: *start_after,
+                token: None,
+                max_keys: 1000,
+                delimiter: None,
+            })
+            .collect();
+        let pages = store.list_many(&reqs);
+        used += reqs.len() as u32;
+        for (idx, page) in batch_indices.into_iter().zip(pages) {
+            units[idx].fetched = Some(page);
+        }
+    }
+
+    let next_target = stop_cursor.or_else(|| {
+        if let Some(front) = units.front() {
+            Some((front.table_idx, front.day, front.cursor_after()))
+        } else {
+            next_plan.map(|(t, d)| (t, d, None))
+        }
+    });
+    let complete = next_target.is_none();
+    let next_cursor = match next_target {
+        None => Value::Null,
+        Some((table_idx, day, after)) => json!(encode_cursor(
+            secret,
+            &Cursor {
+                from,
+                to,
+                day,
+                token: None,
+                dataset: "rum".to_owned(),
+                view: None,
+                after,
+                table: Some(RUM_TABLES[table_idx].to_owned()),
+            }
+        )?),
+    };
+    Ok((
+        json!({"files": files, "next_cursor": next_cursor, "complete": complete}),
+        pending_cache,
+    ))
+}
 
 fn open_lister<'a, 's, R: Runtime>(
     store: &'s Store<'a, R>,
@@ -1723,6 +2390,33 @@ fn summary_files<R: Runtime>(
     let uncommitted = publication
         .as_ref()
         .and_then(super::RumPublication::uncommitted);
+    if kind.dataset == super::rum::STREAM {
+        let batch = rum_summary_files(
+            &store,
+            (&windows_root, &bundles_root, marker),
+            (from, to),
+            secret,
+            (day, token),
+            allow_day,
+            publication.as_ref(),
+            uncommitted.as_deref(),
+        )?;
+        verify_rum_publication(&store, publication)?;
+        flush_hour_cache(runtime, batch.pending_hours);
+        if let Some(ns) = bundle_list_ns(service, kind.dataset, &bundles_root) {
+            for (at, bundles) in batch.pending_bundles {
+                store_cached_bundle_list(
+                    runtime,
+                    service,
+                    kind.dataset,
+                    at,
+                    &bundle_list_cache_key(&ns, at),
+                    &bundles,
+                );
+            }
+        }
+        return Ok(batch.body);
+    }
     let first_day = day_start(from - 3600);
     let last_day = day_start(to - 1);
     let day_count = usize::try_from((last_day - first_day) / 86_400 + 1).unwrap_or(0);
@@ -1892,6 +2586,376 @@ fn summary_files<R: Runtime>(
         "complete": complete,
         "approximate": if kind.dataset == "request" { summary_semantics() } else { Value::Null },
     }))
+}
+
+struct RumSummaryDay {
+    day: usize,
+    at: i64,
+    whole_day: bool,
+    bundle_prefix: String,
+    bundle_objects: Vec<Object>,
+    bundle_token: Option<String>,
+    bundle_done: bool,
+    bundle_err: Option<String>,
+    windows_objects: Vec<Object>,
+    windows_run: Option<HourRun>,
+    windows_done: bool,
+    windows_err: Option<String>,
+}
+
+struct RumSummaryBatch {
+    body: Value,
+    pending_hours: Vec<PendingHourCache>,
+    pending_bundles: Vec<(i64, Vec<Object>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rum_summary_files<R: Runtime>(
+    store: &Store<'_, R>,
+    (windows_root, bundles_root, marker): (&str, &str, &str),
+    (from, to): (i64, i64),
+    secret: &str,
+    (start_day, start_token): (usize, Option<String>),
+    allow_day: bool,
+    publication: Option<&super::RumPublication>,
+    uncommitted: Option<&str>,
+) -> Result<RumSummaryBatch, Failure> {
+    let runtime = store.runtime;
+    let first_day = day_start(from - 3600);
+    let last_day = day_start(to - 1);
+    let day_count = usize::try_from((last_day - first_day) / 86_400 + 1).unwrap_or(0);
+    let calls = runtime
+        .admin_remaining_calls()
+        .saturating_sub(2)
+        .min(MAX_LIST_CALLS);
+    let first_hour = (from - 3600) - (from - 3600).rem_euclid(3600);
+    let last_hour = (to - 1) - (to - 1).rem_euclid(3600);
+    let window_cache = HourListCache::new(
+        runtime,
+        store.service,
+        windows_root,
+        (first_hour, last_hour),
+        (
+            store.service.rum.log_period,
+            store.service.rum_retention_days,
+        ),
+        publication,
+        format!("fla-manifest-{}", store.service.service_id),
+        HOUR_LIST_CACHE_TTL,
+    );
+    let bundle_ns = bundle_list_ns(store.service, super::rum::STREAM, bundles_root);
+    let mut days: std::collections::VecDeque<RumSummaryDay> = Default::default();
+    let mut next_day = start_day;
+    let (mut day, mut token) = (start_day, start_token.clone());
+    let mut used = 0u32;
+    let mut files = Vec::new();
+    let mut pending_cache = Vec::new();
+    let mut pending_bundles = Vec::new();
+
+    let emit_day = |files: &mut Vec<Value>,
+                    at: i64,
+                    whole_day: bool,
+                    mut windows: Vec<Object>,
+                    bundles: &[Object]| {
+        windows.retain(|o| {
+            summary_window_marked(marker, &o.key).is_some()
+                && !super::uncommitted_rum_output(&o.key, uncommitted)
+        });
+        let mut hours: std::collections::BTreeMap<u32, Vec<Object>> = Default::default();
+        for object in windows {
+            let (start, _, _) = summary_window_marked(marker, &object.key).expect("retained");
+            let hour = (start.rem_euclid(86_400) / 3600) as u32;
+            hours.entry(hour).or_default().push(object);
+        }
+        push_day_summary_files(files, at, (from, to), whole_day, &hours, bundles, marker);
+    };
+
+    while files.len() < FILES_PAGE {
+        while let Some(front) = days.front() {
+            if let Some(err) = front.bundle_err.clone() {
+                return Err(failure(err));
+            }
+            if let Some(err) = front.windows_err.clone() {
+                return Err(failure(err));
+            }
+            if !(front.bundle_done && front.windows_done) {
+                break;
+            }
+            let front = days.pop_front().expect("checked");
+            emit_day(
+                &mut files,
+                front.at,
+                front.whole_day && allow_day,
+                front.windows_objects,
+                &front.bundle_objects,
+            );
+            day = front.day + 1;
+            token = None;
+            if files.len() >= FILES_PAGE {
+                break;
+            }
+        }
+        if files.len() >= FILES_PAGE {
+            break;
+        }
+        let avail = calls.saturating_sub(used) as usize;
+        let mut needed: usize = days
+            .iter()
+            .map(|d| usize::from(!d.bundle_done) + usize::from(!d.windows_done))
+            .sum();
+        while next_day < day_count {
+            let at = first_day + next_day as i64 * 86_400;
+            let cached_bundles = bundle_ns
+                .as_deref()
+                .and_then(|ns| lookup_cached_bundle_list(runtime, &bundle_list_cache_key(ns, at)));
+            let bundle_cost = usize::from(cached_bundles.is_none());
+            // Stop before probing window hours if even the uncached bundle day won't fit alongside
+            // already-queued work.
+            if needed + bundle_cost > avail && (!days.is_empty() || needed > 0) {
+                break;
+            }
+            if bundle_cost > avail && needed == 0 && days.is_empty() {
+                break;
+            }
+            let day_first_hour = if next_day == 0 { first_hour } else { at };
+            let day_last_hour = last_hour.min(at + 86_400 - 3600);
+            let day_token = (next_day == start_day)
+                .then(|| start_token.clone())
+                .flatten();
+            let whole_day = day_token.is_none();
+            let start_hour = day_token
+                .as_deref()
+                .and_then(|p| key_hour_under(windows_root, p))
+                .unwrap_or(day_first_hour)
+                .clamp(day_first_hour, day_last_hour);
+            let (cached_windows, windows_run) = plan_day_prefix(
+                runtime,
+                windows_root,
+                (start_hour, day_last_hour),
+                day_token,
+                window_cache.as_ref(),
+                pending_cache.len() as u32,
+            );
+            let window_cost = usize::from(windows_run.is_some());
+            if needed + bundle_cost + window_cost > avail && !days.is_empty() {
+                // Avoid partially prefetching a later day that cannot finish in this round;
+                // keep the earlier days complete and leave this day for the next cursor.
+                break;
+            }
+            if bundle_cost + window_cost > avail && days.is_empty() {
+                break;
+            }
+            let (bundle_objects, bundle_done) = match cached_bundles {
+                Some(objs) => (objs, true),
+                None => (Vec::new(), false),
+            };
+            let windows_done = windows_run.is_none();
+            needed += bundle_cost + window_cost;
+            days.push_back(RumSummaryDay {
+                day: next_day,
+                at,
+                whole_day,
+                bundle_prefix: format!("{bundles_root}{}", day_dir(at)),
+                bundle_objects,
+                bundle_token: None,
+                bundle_done,
+                bundle_err: None,
+                windows_objects: cached_windows,
+                windows_run,
+                windows_done,
+                windows_err: None,
+            });
+            next_day += 1;
+            if bundle_cost + window_cost == 0 && days.len() == 1 {
+                break;
+            }
+        }
+        if days
+            .front()
+            .is_some_and(|d| d.bundle_done && d.windows_done)
+        {
+            continue;
+        }
+        if days.is_empty() && next_day >= day_count {
+            break;
+        }
+        let avail = calls.saturating_sub(used) as usize;
+        if avail == 0 {
+            break;
+        }
+        let mut jobs: Vec<(usize, bool)> = Vec::new();
+        for (idx, d) in days.iter().enumerate() {
+            if !d.bundle_done && d.bundle_err.is_none() && jobs.len() < avail {
+                jobs.push((idx, true));
+            }
+            if !d.windows_done && d.windows_err.is_none() && jobs.len() < avail {
+                jobs.push((idx, false));
+            }
+        }
+        if jobs.is_empty() {
+            break;
+        }
+        let targets: Vec<(String, Option<&str>)> = jobs
+            .iter()
+            .map(|&(idx, is_bundle)| {
+                let d = &days[idx];
+                if is_bundle {
+                    (d.bundle_prefix.clone(), None)
+                } else {
+                    run_list_target(
+                        windows_root,
+                        d.at,
+                        d.windows_run.as_ref().expect("windows_run"),
+                    )
+                }
+            })
+            .collect();
+        let reqs: Vec<super::storage::ListRequest<'_>> = targets
+            .iter()
+            .zip(&jobs)
+            .map(
+                |((prefix, start_after), &(idx, is_bundle))| super::storage::ListRequest {
+                    prefix: prefix.as_str(),
+                    start_after: *start_after,
+                    token: is_bundle
+                        .then(|| days[idx].bundle_token.as_deref())
+                        .flatten(),
+                    max_keys: 1000,
+                    delimiter: None,
+                },
+            )
+            .collect();
+        let pages = store.list_many(&reqs);
+        used += reqs.len() as u32;
+        for ((idx, is_bundle), page) in jobs.into_iter().zip(pages) {
+            let d = &mut days[idx];
+            if is_bundle {
+                match page {
+                    Ok(page) => {
+                        d.bundle_objects.extend(page.objects);
+                        match page.next_token {
+                            Some(next) => d.bundle_token = Some(next),
+                            None => {
+                                d.bundle_done = true;
+                                pending_bundles.push((d.at, d.bundle_objects.clone()));
+                            }
+                        }
+                    }
+                    Err(err) => d.bundle_err = Some(err),
+                }
+            } else {
+                match page {
+                    Ok(page) => {
+                        let run = d.windows_run.as_ref().expect("windows_run");
+                        match process_run_page(
+                            windows_root,
+                            run,
+                            page,
+                            window_cache.as_ref(),
+                            &mut pending_cache,
+                        ) {
+                            Ok((objects, next)) => {
+                                d.windows_objects.extend(objects);
+                                match next {
+                                    Some(next_pos) => advance_run(
+                                        windows_root,
+                                        d.windows_run.as_mut().expect("windows_run"),
+                                        next_pos,
+                                    ),
+                                    None => {
+                                        d.windows_run = None;
+                                        d.windows_done = true;
+                                    }
+                                }
+                            }
+                            Err(err) => d.windows_err = Some(err),
+                        }
+                    }
+                    Err(err) => d.windows_err = Some(err),
+                }
+            }
+        }
+    }
+
+    if files.len() < FILES_PAGE {
+        if let Some(front) = days.pop_front() {
+            if let Some(err) = front.bundle_err {
+                return Err(failure(err));
+            }
+            if let Some(err) = front.windows_err {
+                return Err(failure(err));
+            }
+            if front.bundle_done && !front.windows_done {
+                let mut windows = front.windows_objects;
+                windows.retain(|o| {
+                    summary_window_marked(marker, &o.key).is_some()
+                        && !super::uncommitted_rum_output(&o.key, uncommitted)
+                });
+                let pos = front
+                    .windows_run
+                    .as_ref()
+                    .expect("unfinished windows_run")
+                    .pos
+                    .clone();
+                let at_boundary = pos.ends_with('/') && Some(&pos) != token.as_ref();
+                let resume_hour = (!at_boundary)
+                    .then(|| {
+                        windows
+                            .last()
+                            .and_then(|o| summary_window_marked(marker, &o.key))
+                    })
+                    .flatten()
+                    .map(|(start, _, _)| start - start.rem_euclid(3600));
+                if at_boundary {
+                    token = Some(pos);
+                    emit_day(&mut files, front.at, false, windows, &front.bundle_objects);
+                } else if let Some(hour) = resume_hour.filter(|h| {
+                    windows.first().is_some_and(|o| {
+                        summary_window_marked(marker, &o.key)
+                            .is_some_and(|(s, _, _)| s - s.rem_euclid(3600) < *h)
+                    })
+                }) {
+                    windows.retain(|o| {
+                        summary_window_marked(marker, &o.key).is_some_and(|(s, _, _)| s < hour)
+                    });
+                    token = Some(format!("{windows_root}{}", super::hour_dir(hour)));
+                    emit_day(&mut files, front.at, false, windows, &front.bundle_objects);
+                }
+            }
+        }
+    }
+
+    if (day, &token) == (start_day, &start_token) {
+        return Err((503, "Backend call budget exhausted; retry"));
+    }
+    let complete = day >= day_count;
+    let next_cursor = if complete {
+        Value::Null
+    } else {
+        json!(encode_cursor(
+            secret.as_bytes(),
+            &Cursor {
+                from,
+                to,
+                day,
+                token,
+                dataset: super::rum::STREAM.to_owned(),
+                view: Some("summary".to_owned()),
+                after: None,
+                table: None,
+            }
+        )?)
+    };
+    Ok(RumSummaryBatch {
+        body: json!({
+            "files": files,
+            "next_cursor": next_cursor,
+            "complete": complete,
+            "approximate": Value::Null,
+        }),
+        pending_hours: pending_cache,
+        pending_bundles,
+    })
 }
 
 fn token_from_cursor(
@@ -2774,6 +3838,8 @@ mod tests {
         kv: RefCell<BTreeMap<String, (u64, Value)>>,
         keys: RefCell<BTreeSet<String>>,
         truncated_prefix: RefCell<Option<String>>,
+        page_cap: Cell<Option<usize>>,
+        fail_prefix: RefCell<Option<String>>,
         cache: RefCell<BTreeMap<String, CoreCacheEntry>>,
         cache_tags: RefCell<BTreeMap<String, Vec<String>>>,
         cache_ttls: RefCell<BTreeMap<String, Duration>>,
@@ -2796,6 +3862,8 @@ mod tests {
                 kv: RefCell::new(BTreeMap::new()),
                 keys: RefCell::new(BTreeSet::new()),
                 truncated_prefix: RefCell::new(None),
+                page_cap: Cell::new(None),
+                fail_prefix: RefCell::new(None),
                 cache: RefCell::new(BTreeMap::new()),
                 cache_tags: RefCell::new(BTreeMap::new()),
                 cache_ttls: RefCell::new(BTreeMap::new()),
@@ -2917,26 +3985,53 @@ mod tests {
                     .into_owned()
                     .collect();
             let prefix = params.get("prefix").cloned().unwrap_or_default();
-            let after = params.get("start-after").map(String::as_str);
+            let token = params.get("continuation-token").map(String::as_str);
+            let after = token.or_else(|| params.get("start-after").map(String::as_str));
             self.list_prefixes.borrow_mut().push(prefix.clone());
-            let truncated = self
+            if self
+                .fail_prefix
+                .borrow()
+                .as_deref()
+                .is_some_and(|p| prefix.starts_with(p))
+            {
+                return Err("list_http_500".into());
+            }
+            let mut matched: Vec<String> = self
+                .keys
+                .borrow()
+                .iter()
+                .filter(|key| key.starts_with(&prefix) && after.is_none_or(|a| key.as_str() > a))
+                .cloned()
+                .collect();
+            let forced_truncated = self
                 .truncated_prefix
                 .borrow()
                 .as_deref()
                 .is_some_and(|p| prefix.starts_with(p));
-            let mut body = if truncated {
-                String::from(
-                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>",
-                )
-            } else {
-                String::from("<ListBucketResult><IsTruncated>false</IsTruncated>")
-            };
-            for key in self.keys.borrow().iter() {
-                if key.starts_with(&prefix) && after.is_none_or(|a| key.as_str() > a) {
-                    body.push_str(&format!(
-                        "<Contents><Key>{key}</Key><Size>10</Size></Contents>"
-                    ));
+            let next_token = if let Some(cap) = self.page_cap.get() {
+                if matched.len() > cap {
+                    matched.truncate(cap);
+                    matched.last().cloned()
+                } else if forced_truncated {
+                    Some("next".to_owned())
+                } else {
+                    None
                 }
+            } else if forced_truncated {
+                Some("next".to_owned())
+            } else {
+                None
+            };
+            let mut body = match next_token {
+                Some(tok) => format!(
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>{tok}</NextContinuationToken>"
+                ),
+                None => String::from("<ListBucketResult><IsTruncated>false</IsTruncated>"),
+            };
+            for key in matched {
+                body.push_str(&format!(
+                    "<Contents><Key>{key}</Key><Size>10</Size></Contents>"
+                ));
             }
             body.push_str("</ListBucketResult>");
             Ok(FosResponse {
@@ -3305,6 +4400,581 @@ mod tests {
             rt.list_prefixes.borrow().is_empty(),
             "expected zero FOS LISTs on cached closed RUM hours, got {:?}",
             rt.list_prefixes.borrow()
+        );
+    }
+
+    #[test]
+    fn rum_raw_batches_uncached_tables_and_days_and_caches_only_closed_hours() {
+        let now = 1_800_000_000u64;
+        let cur_hour = hour_floor(now as i64);
+        let next_day = day_start(cur_hour);
+        let closed_day = next_day - 86_400;
+        let closed_h = closed_day + 22 * 3600;
+        let next_h = next_day + 3600;
+        let open_h = cur_hour;
+        let unsettled_h = open_h - 3600;
+        let from = closed_h + 3600;
+        let to = open_h + 3600;
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let err_root = format!("{prefix}processed/rum/{}/", super::super::rum::ERRORS);
+        let vit_root = format!("{prefix}processed/rum/{}/", super::super::rum::VITALS);
+
+        let err_closed = format!(
+            "{err_root}{}window={next_h}-{}-r1-n2.parquet",
+            hour_dir(next_h),
+            next_h + 60
+        );
+        let err_open = format!(
+            "{err_root}{}window={open_h}-{}-r2-n3.parquet",
+            hour_dir(open_h),
+            open_h + 60
+        );
+        let vit_closed = format!(
+            "{vit_root}{}window={next_h}-{}-r1-n4.parquet",
+            hour_dir(next_h),
+            next_h + 60
+        );
+        let vit_open = format!(
+            "{vit_root}{}window={open_h}-{}-r2-n5.parquet",
+            hour_dir(open_h),
+            open_h + 60
+        );
+
+        let rt = MockRt::new(now);
+        rt.kv
+            .borrow_mut()
+            .insert(wm_rum, (1, json!({"manifest_gen": 9, "run_id": "rum-1"})));
+        for k in [&err_closed, &err_open, &vit_closed, &vit_open] {
+            rt.keys.borrow_mut().insert(k.clone());
+        }
+
+        let query = format!(
+            "dataset=rum&view=raw&from={}&to={}",
+            url::form_urlencoded::byte_serialize(rfc3339(from).as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(rfc3339(to).as_bytes()).collect::<String>(),
+        );
+        let first = files(&rt, &svc, &query, Instant::now()).expect("first batched raw");
+        assert_eq!(first["complete"], true);
+        assert!(first.get("cache").is_none());
+        let first_keys: Vec<&str> = first["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            first_keys,
+            vec![
+                err_closed.as_str(),
+                err_open.as_str(),
+                vit_closed.as_str(),
+                vit_open.as_str()
+            ]
+        );
+        let batches = rt.fos_many_batches.borrow().clone();
+        assert_eq!(batches.len(), 1, "expected one parallel round: {batches:?}");
+        assert_eq!(
+            batches[0],
+            vec![
+                format!("{err_root}{}", day_dir(closed_day)),
+                format!("{err_root}{}", day_dir(next_day)),
+                format!("{vit_root}{}", day_dir(closed_day)),
+                format!("{vit_root}{}", day_dir(next_day)),
+            ]
+        );
+        assert!(
+            rt.cache
+                .borrow()
+                .keys()
+                .filter(|k| k.starts_with("fla-manifest:"))
+                .all(|k| !k.ends_with(&format!(":{open_h}"))
+                    && !k.ends_with(&format!(":{unsettled_h}"))),
+            "open and unsettled hours must never be cached"
+        );
+        assert!(
+            rt.cache
+                .borrow()
+                .keys()
+                .any(|k| k.starts_with("fla-manifest:") && k.ends_with(&format!(":{next_h}"))),
+            "closed hour must be cached"
+        );
+        for (key, ttl) in rt.cache_ttls.borrow().iter() {
+            if key.starts_with("fla-manifest:") {
+                assert_eq!(*ttl, Duration::from_secs(540));
+            }
+        }
+
+        // Fresh request against strictly closed hours hits Core Cache with zero FOS LISTs.
+        rt.cache_ops.set(0);
+        rt.fos_many_batches.borrow_mut().clear();
+        rt.list_prefixes.borrow_mut().clear();
+        let closed_query = format!(
+            "dataset=rum&view=raw&from={}&to={}",
+            url::form_urlencoded::byte_serialize(rfc3339(next_h).as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(rfc3339(next_h + 3600).as_bytes())
+                .collect::<String>(),
+        );
+        let cached_res = files(&rt, &svc, &closed_query, Instant::now()).expect("cached closed");
+        assert_eq!(cached_res["complete"], true);
+        assert_eq!(
+            cached_res["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![err_closed.as_str(), vit_closed.as_str()]
+        );
+        assert!(rt.fos_many_batches.borrow().is_empty());
+        assert!(rt.list_prefixes.borrow().is_empty());
+
+        // New files appearing in the unsettled hour are visible immediately, and once that hour
+        // closes, a live query batches only the single open hour across both tables.
+        let err_prev = format!(
+            "{err_root}{}window={unsettled_h}-{}-r1-n1.parquet",
+            hour_dir(unsettled_h),
+            unsettled_h + 60
+        );
+        let vit_prev = format!(
+            "{vit_root}{}window={unsettled_h}-{}-r1-n1.parquet",
+            hour_dir(unsettled_h),
+            unsettled_h + 60
+        );
+        rt.keys.borrow_mut().insert(err_prev.clone());
+        rt.keys.borrow_mut().insert(vit_prev.clone());
+        let live_query = format!(
+            "dataset=rum&view=raw&from={}&to={}",
+            url::form_urlencoded::byte_serialize(rfc3339(unsettled_h).as_bytes())
+                .collect::<String>(),
+            url::form_urlencoded::byte_serialize(rfc3339(to).as_bytes()).collect::<String>(),
+        );
+        rt.cache_ops.set(0);
+        rt.fos_many_batches.borrow_mut().clear();
+        let second = files(&rt, &svc, &live_query, Instant::now()).expect("unsettled+open live");
+        assert_eq!(second["complete"], true);
+        assert_eq!(
+            second["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![
+                err_prev.as_str(),
+                err_open.as_str(),
+                vit_prev.as_str(),
+                vit_open.as_str()
+            ]
+        );
+        assert_eq!(
+            *rt.fos_many_batches.borrow(),
+            vec![vec![
+                format!("{err_root}{}", day_dir(next_day)),
+                format!("{vit_root}{}", day_dir(next_day)),
+            ]]
+        );
+
+        // Advance clock 30 min so unsettled_h is now closed and cache it, then verify the next
+        // request batches only open_h with exact single-hour prefixes.
+        rt.now.set(now + 1800);
+        rt.cache_ops.set(0);
+        let _ = files(&rt, &svc, &live_query, Instant::now()).expect("cache newly closed hour");
+        rt.cache_ops.set(0);
+        rt.fos_many_batches.borrow_mut().clear();
+        let third = files(&rt, &svc, &live_query, Instant::now()).expect("warm single open hour");
+        assert_eq!(third["complete"], true);
+        assert_eq!(third["files"], second["files"]);
+        assert_eq!(
+            *rt.fos_many_batches.borrow(),
+            vec![vec![
+                format!("{err_root}{}", hour_dir(open_h)),
+                format!("{vit_root}{}", hour_dir(open_h)),
+            ]]
+        );
+    }
+
+    #[test]
+    fn rum_raw_preserves_pagination_truncation_uncommitted_errors_and_publication_guard() {
+        let now = 1_800_000_000u64;
+        let h0 = hour_floor(now as i64 - 5 * 3600);
+        let h1 = h0 + 3600;
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let pl_rum = super::super::plan_key(super::super::rum::STREAM);
+        let err_root = format!("{prefix}processed/rum/{}/", super::super::rum::ERRORS);
+        let vit_root = format!("{prefix}processed/rum/{}/", super::super::rum::VITALS);
+        let query = format!(
+            "dataset=rum&view=raw&from={}&to={}",
+            url::form_urlencoded::byte_serialize(rfc3339(h0).as_bytes()).collect::<String>(),
+            url::form_urlencoded::byte_serialize(rfc3339(h1 + 3600).as_bytes()).collect::<String>(),
+        );
+
+        // FILES_PAGE overflow (300 in h0 + 250 in h1 for errors, plus 5 in vitals) and S3 page
+        // truncation (page_cap = 200) must return every file in exact order with no duplicates.
+        let rt = MockRt::new(now);
+        rt.page_cap.set(Some(200));
+        rt.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 4, "run_id": "rum-1"})),
+        );
+        let mut expected = Vec::new();
+        for i in 0..300 {
+            let s = h0 + i;
+            let k = format!(
+                "{err_root}{}window={s}-{}-r1-n1.parquet",
+                hour_dir(h0),
+                s + 1
+            );
+            rt.keys.borrow_mut().insert(k.clone());
+            expected.push(k);
+        }
+        for i in 0..250 {
+            let s = h1 + i;
+            let k = format!(
+                "{err_root}{}window={s}-{}-r1-n1.parquet",
+                hour_dir(h1),
+                s + 1
+            );
+            rt.keys.borrow_mut().insert(k.clone());
+            expected.push(k);
+        }
+        for i in 0..5 {
+            let s = h0 + i;
+            let k = format!(
+                "{vit_root}{}window={s}-{}-r1-n1.parquet",
+                hour_dir(h0),
+                s + 1
+            );
+            rt.keys.borrow_mut().insert(k.clone());
+            expected.push(k);
+        }
+        let mut got = Vec::new();
+        let mut cursor = None::<String>;
+        for _ in 0..10 {
+            let q = match &cursor {
+                Some(c) => format!(
+                    "{query}&cursor={}",
+                    url::form_urlencoded::byte_serialize(c.as_bytes()).collect::<String>()
+                ),
+                None => query.clone(),
+            };
+            let res = files(&rt, &svc, &q, Instant::now()).expect("raw page");
+            got.extend(
+                res["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| f["key"].as_str().unwrap().to_owned()),
+            );
+            if res["complete"] == true {
+                cursor = None;
+                break;
+            }
+            cursor = res["next_cursor"].as_str().map(str::to_owned);
+        }
+        assert!(cursor.is_none(), "expected pagination to finish");
+        assert_eq!(got, expected);
+
+        // Error on vitals returns 502 and writes zero cache entries.
+        let failing = MockRt::new(now);
+        failing.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 4, "run_id": "rum-1"})),
+        );
+        failing.keys.borrow_mut().insert(format!(
+            "{err_root}{}window={h0}-{}-r1-n1.parquet",
+            hour_dir(h0),
+            h0 + 60
+        ));
+        *failing.fail_prefix.borrow_mut() = Some(vit_root.clone());
+        assert_eq!(
+            files(&failing, &svc, &query, Instant::now()).unwrap_err().0,
+            502
+        );
+        assert!(failing.cache.borrow().is_empty());
+
+        // Mid-LIST publication change returns 503 and writes zero cache entries.
+        let changed = MockRt::new(now);
+        changed.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 4, "run_id": "rum-1"})),
+        );
+        changed.keys.borrow_mut().insert(format!(
+            "{err_root}{}window={h0}-{}-r1-n1.parquet",
+            hour_dir(h0),
+            h0 + 60
+        ));
+        changed.flip_rum_wm_on_fresh_get.set(2);
+        assert_eq!(
+            files(&changed, &svc, &query, Instant::now()).unwrap_err().0,
+            503
+        );
+        assert!(changed.cache.borrow().is_empty());
+
+        // Uncommitted plan outputs are filtered out and nothing is written to Core Cache.
+        let in_flight = MockRt::new(now);
+        in_flight
+            .kv
+            .borrow_mut()
+            .insert(wm_rum, (1, json!({"manifest_gen": 4, "run_id": "rum-1"})));
+        in_flight
+            .kv
+            .borrow_mut()
+            .insert(pl_rum, (1, json!({"plan_id": "planx"})));
+        let committed_k = format!(
+            "{err_root}{}window={h0}-{}-rum1s1-n1.parquet",
+            hour_dir(h0),
+            h0 + 60
+        );
+        let uncommitted_k = format!(
+            "{err_root}{}window={h0}-{}-planxs1-n1.parquet",
+            hour_dir(h0),
+            h0 + 60
+        );
+        in_flight.keys.borrow_mut().insert(committed_k.clone());
+        in_flight.keys.borrow_mut().insert(uncommitted_k);
+        let res = files(&in_flight, &svc, &query, Instant::now()).expect("in-flight raw");
+        assert_eq!(
+            res["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![committed_k.as_str()]
+        );
+        assert!(in_flight.cache.borrow().is_empty());
+    }
+
+    #[test]
+    fn rum_summary_batches_uncached_bundle_days_and_window_hours_in_one_round() {
+        let now = 1_800_000_000u64;
+        let d0 = day_start(now as i64 - 5 * 86_400);
+        let d1 = d0 + 86_400;
+        let from = d0 + 3600;
+        let to = d1 + 7200;
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let windows_root = super::super::rum_summary::prefix(&prefix);
+        let bundles_root = super::super::bundle::bundle_prefix(&prefix, "rum");
+        let w0 = format!(
+            "{windows_root}{}summary={from}-{}-r1-n5.parquet",
+            hour_dir(from),
+            from + 60
+        );
+        let w1 = format!(
+            "{windows_root}{}summary={}-{}-r1-n7.parquet",
+            hour_dir(d1 + 3600),
+            d1 + 3600,
+            d1 + 3660
+        );
+        let rt = MockRt::new(now);
+        rt.kv
+            .borrow_mut()
+            .insert(wm_rum, (1, json!({"manifest_gen": 6, "run_id": "rum-1"})));
+        rt.keys.borrow_mut().insert(w0.clone());
+        rt.keys.borrow_mut().insert(w1.clone());
+
+        let query = encode_query(from, to, "rum");
+        let first = files(&rt, &svc, &query, Instant::now()).expect("rum summary batched");
+        assert_eq!(first["complete"], true);
+        let got: Vec<&str> = first["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["key"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, vec![w0.as_str(), w1.as_str()]);
+
+        let batches = rt.fos_many_batches.borrow().clone();
+        assert_eq!(batches.len(), 1, "expected one combined round: {batches:?}");
+        assert_eq!(
+            batches[0],
+            vec![
+                format!("{bundles_root}{}", day_dir(d0)),
+                format!("{windows_root}{}", day_dir(d0)),
+                format!("{bundles_root}{}", day_dir(d1)),
+                format!("{windows_root}{}", day_dir(d1)),
+            ]
+        );
+        for (key, ttl) in rt.cache_ttls.borrow().iter() {
+            if key.starts_with("fla-bundle-list:") {
+                assert_eq!(*ttl, Duration::from_secs(480));
+            } else if key.starts_with("fla-manifest:") {
+                assert_eq!(*ttl, Duration::from_secs(3600));
+            }
+        }
+
+        // Second call hits both bundle day cache and closed-hour window cache with 0 FOS LISTs.
+        rt.fos_many_batches.borrow_mut().clear();
+        rt.list_prefixes.borrow_mut().clear();
+        let second = files(&rt, &svc, &query, Instant::now()).expect("rum summary cached");
+        assert_eq!(second["files"], first["files"]);
+        assert!(rt.fos_many_batches.borrow().is_empty());
+        assert!(rt.list_prefixes.borrow().is_empty());
+    }
+
+    #[test]
+    fn rum_summary_preserves_pagination_truncation_errors_and_publication_guard() {
+        let now = 1_800_000_000u64;
+        let d0 = day_start(now as i64 - 4 * 86_400);
+        let h0 = d0 + 3600;
+        let h1 = h0 + 3600;
+        let h2 = h1 + 3600;
+        let svc = test_service();
+        let prefix = scope(&svc);
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let windows_root = super::super::rum_summary::prefix(&prefix);
+        let bundles_root = super::super::bundle::bundle_prefix(&prefix, "rum");
+        let query = encode_query(h0, h2 + 3600, "rum");
+
+        // Tight budget with truncated window page emits only completed hours before the boundary
+        // and sets cursor to the hour boundary.
+        let rt = MockRt::new(now);
+        rt.page_cap.set(Some(2));
+        rt.remaining_calls.set(4); // calls = 2 (1 bundle + 1 window page)
+        rt.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 2, "run_id": "rum-1"})),
+        );
+        let k0 = format!(
+            "{windows_root}{}summary={h0}-{}-r1-n1.parquet",
+            hour_dir(h0),
+            h0 + 60
+        );
+        let k1 = format!(
+            "{windows_root}{}summary={h1}-{}-r1-n1.parquet",
+            hour_dir(h1),
+            h1 + 60
+        );
+        let k2 = format!(
+            "{windows_root}{}summary={h2}-{}-r1-n1.parquet",
+            hour_dir(h2),
+            h2 + 60
+        );
+        for k in [&k0, &k1, &k2] {
+            rt.keys.borrow_mut().insert(k.clone());
+        }
+        let page1 = files(&rt, &svc, &query, Instant::now()).expect("partial summary page");
+        assert_eq!(page1["complete"], false);
+        assert_eq!(
+            page1["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![k0.as_str()]
+        );
+        let c1 = page1["next_cursor"].as_str().expect("next_cursor");
+        let page2_q = format!(
+            "{query}&cursor={}",
+            url::form_urlencoded::byte_serialize(c1.as_bytes()).collect::<String>()
+        );
+        rt.remaining_calls.set(10);
+        let page2 = files(&rt, &svc, &page2_q, Instant::now()).expect("page 2");
+        assert_eq!(page2["complete"], true);
+        assert_eq!(
+            page2["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![k1.as_str(), k2.as_str()]
+        );
+
+        // Truncated bundle day with insufficient budget returns 503 and does not cache bundle day.
+        let trunc = MockRt::new(now);
+        trunc.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 2, "run_id": "rum-1"})),
+        );
+        trunc.keys.borrow_mut().insert(k0.clone());
+        trunc.remaining_calls.set(4);
+        *trunc.truncated_prefix.borrow_mut() = Some(bundles_root);
+        assert_eq!(
+            files(&trunc, &svc, &query, Instant::now()).unwrap_err().0,
+            503
+        );
+        assert!(trunc.cache.borrow().is_empty());
+
+        // Window LIST failure returns 502 and writes zero cache entries.
+        let fail = MockRt::new(now);
+        fail.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 2, "run_id": "rum-1"})),
+        );
+        fail.keys.borrow_mut().insert(k0.clone());
+        *fail.fail_prefix.borrow_mut() = Some(windows_root.clone());
+        assert_eq!(
+            files(&fail, &svc, &query, Instant::now()).unwrap_err().0,
+            502
+        );
+        assert!(fail.cache.borrow().is_empty());
+
+        // Mid-LIST publication change returns 503 and writes zero cache entries (including bundles).
+        let changed = MockRt::new(now);
+        changed.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (1, json!({"manifest_gen": 2, "run_id": "rum-1"})),
+        );
+        changed.keys.borrow_mut().insert(k0);
+        changed.flip_rum_wm_on_fresh_get.set(2);
+        assert_eq!(
+            files(&changed, &svc, &query, Instant::now()).unwrap_err().0,
+            503
+        );
+        assert!(changed.cache.borrow().is_empty());
+
+        // Uncommitted plan outputs are filtered out and nothing is cached while in flight.
+        let in_flight = MockRt::new(now);
+        in_flight
+            .kv
+            .borrow_mut()
+            .insert(wm_rum, (1, json!({"manifest_gen": 2, "run_id": "rum-1"})));
+        in_flight.kv.borrow_mut().insert(
+            super::super::plan_key(super::super::rum::STREAM),
+            (1, json!({"plan_id": "planx"})),
+        );
+        let committed_s = format!(
+            "{windows_root}{}summary={h0}-{}-rum1s1-n1.parquet",
+            hour_dir(h0),
+            h0 + 60
+        );
+        let uncommitted_s = format!(
+            "{windows_root}{}summary={h0}-{}-planxs1-n1.parquet",
+            hour_dir(h0),
+            h0 + 60
+        );
+        in_flight.keys.borrow_mut().insert(committed_s.clone());
+        in_flight.keys.borrow_mut().insert(uncommitted_s);
+        let res = files(&in_flight, &svc, &query, Instant::now()).expect("in-flight summary");
+        assert_eq!(
+            res["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f["key"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec![committed_s.as_str()]
+        );
+        assert!(in_flight
+            .cache
+            .borrow()
+            .keys()
+            .all(|k| !k.starts_with("fla-manifest:")));
+
+        // Exhausted backend budget returns 503.
+        let low = MockRt::new(now);
+        low.remaining_calls.set(2);
+        assert_eq!(
+            files(&low, &svc, &query, Instant::now()).unwrap_err().0,
+            503
         );
     }
 
