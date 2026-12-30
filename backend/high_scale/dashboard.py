@@ -258,23 +258,20 @@ def _fetch_non_visible_batches(
 ) -> dict[str, dict[str, tuple[int, bool]]] | None:
     if not domains:
         return {}
+    shared_fn = getattr(client, "get_non_visible_batches", None)
+    if callable(shared_fn):
+        return shared_fn(source_id, domains)
     stale_s = max(300, int(getattr(client, "_pub_fence_stale_s", 300)))
     dom_params = {f"nv_dom_{i}": dom for i, dom in enumerate(sorted(set(domains)))}
     dom_in = ", ".join(f"{{{k}:String}}" for k in dom_params)
     try:
         rows = (
             client.execute(
-                "SELECT domain, batch_id, max(manifest_version) AS latest_version, "
-                f"toUInt8(argMax(updated_at, manifest_version) < now() - INTERVAL {stale_s} SECOND) AS is_stale "
-                "FROM high_scale_batch_publications "
-                "PREWHERE batch_id IN ("
-                "SELECT batch_id FROM high_scale_batch_publications "
-                "PREWHERE publication_state != 'visible' "
-                f"WHERE service_id={{service_id:String}} AND domain IN ({dom_in})"
-                ") "
+                "SELECT domain, batch_id, manifest_version AS latest_version, "
+                f"toUInt8(updated_at < now() - INTERVAL {stale_s} SECOND) AS is_stale "
+                "FROM high_scale_batch_publications FINAL "
                 f"WHERE service_id={{service_id:String}} AND domain IN ({dom_in}) "
-                "GROUP BY domain, generation, batch_id "
-                "HAVING argMax(publication_state, manifest_version) != 'visible'",
+                "AND publication_state != 'visible'",
                 {"service_id": source_id, **dom_params},
             )
             or []

@@ -419,6 +419,9 @@ class ClickHouseClient:
         self.default_workload = PAGE_WORKLOAD
         self._workload_refused = False
         self._pub_fence_cache: LRUCache[str, tuple[float, PendingBatchSnapshot | None]] = LRUCache(maxsize=256)
+        self._pub_fence_raw_non_visible: LRUCache[
+            str, tuple[datetime, dict[tuple[str, str, str], tuple[int, bool]]]
+        ] = LRUCache(maxsize=256)
         self._pub_fence_applied_seq: LRUCache[str, int] = LRUCache(maxsize=256)
         self._pub_fence_seq = 0
         self._pub_fence_refreshing: set[str] = set()
@@ -433,6 +436,7 @@ class ClickHouseClient:
         self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
         self._stale_probe_retry_after: dict[tuple[str, str], float] = {}
         self._stale_probe_failures: dict[tuple[str, str], int] = {}
+        self._batch_id_index_cache: tuple[float, frozenset[str]] | None = None
         self._stale_probe_exec_lock = threading.Lock()
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._cf_materialized_refreshing: bool = False
@@ -468,9 +472,46 @@ class ClickHouseClient:
     _STALE_BATCH_SLOW_BACKOFF_MIN_S = 30.0
     _STALE_BATCH_SLOW_BACKOFF_MAX_S = 300.0
     _STALE_BATCH_SLOW_BACKOFF_MULTIPLIER = 10.0
+    _BATCH_ID_INDEX_CACHE_TTL_S = 600.0
+    _BATCH_ID_INDEX_RETRY_TTL_S = 60.0
+    _NON_VISIBLE_DELTA_REUSE_GRACE_S = 0.25
 
     def _stale_probe_disabled(self) -> bool:
         return self.default_workload == INGEST_WORKLOAD
+
+    def _domain_tables_indexed(self, domain: str, *, allow_query: bool) -> bool:
+        if domain in _RAW_FACT_DOMAINS:
+            return True
+        tables = _domain_tables(domain)
+        if not tables:
+            return False
+        now = time.monotonic()
+        with self._stale_batch_lock:
+            cached = self._batch_id_index_cache
+            if cached is not None and cached[0] > now:
+                return all(tbl in cached[1] for tbl in tables)
+        if not allow_query:
+            return True
+        try:
+            rows = self._request(
+                "execute",
+                data={
+                    "query": (
+                        "SELECT table FROM system.data_skipping_indices "
+                        "WHERE database = currentDatabase() AND name = 'idx_batch_id'"
+                    )
+                },
+                settings=None,
+            )
+            indexed = frozenset(str(r["table"]) for r in rows or [] if isinstance(r, Mapping) and r.get("table"))
+            ttl = self._BATCH_ID_INDEX_CACHE_TTL_S
+        except Exception:
+            # Fail closed so unindexed derived tables keep the direct-probe threshold guard.
+            indexed = frozenset()
+            ttl = self._BATCH_ID_INDEX_RETRY_TTL_S
+        with self._stale_batch_lock:
+            self._batch_id_index_cache = (time.monotonic() + ttl, indexed)
+        return all(tbl in indexed for tbl in tables)
 
     def known_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         with self._stale_batch_lock:
@@ -510,12 +551,12 @@ class ClickHouseClient:
                     known_non_empty += 1
                     continue
                 uncached_valid += 1
-            if (
-                uncached_valid == 0
-                or non_stale_count + known_non_empty > _PUB_FENCE_MAX_IDS
-                or (domain not in _RAW_FACT_DOMAINS and uncached_valid > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD)
-            ):
+            if uncached_valid == 0 or non_stale_count + known_non_empty > _PUB_FENCE_MAX_IDS:
                 return False
+        if uncached_valid > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD and not self._domain_tables_indexed(
+            domain, allow_query=False
+        ):
+            return False
         return True
 
     @workload_scope(BACKGROUND_WORKLOAD)
@@ -567,7 +608,10 @@ class ClickHouseClient:
         if (
             backed_off
             or (max_kept is not None and non_stale_count + known_non_empty > max_kept)
-            or (domain not in _RAW_FACT_DOMAINS and len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD)
+            or (
+                len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
+                and not self._domain_tables_indexed(domain, allow_query=False)
+            )
         ):
             return _cached_empty()
         if valid_pairs and (tables := _domain_tables(domain)):
@@ -579,7 +623,10 @@ class ClickHouseClient:
                     backed_off
                     or not valid_pairs
                     or (max_kept is not None and non_stale_count + known_non_empty > max_kept)
-                    or (domain not in _RAW_FACT_DOMAINS and len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD)
+                    or (
+                        len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
+                        and not self._domain_tables_indexed(domain, allow_query=True)
+                    )
                 ):
                     return _cached_empty()
                 is_large = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
@@ -602,14 +649,16 @@ class ClickHouseClient:
                 probe_started = time.monotonic()
                 try:
                     for start in range(0, len(valid_pairs), self._STALE_BATCH_ARRAY_CHUNK_SIZE):
-                        if max_kept is not None and non_stale_count + known_non_empty > max_kept:
+                        remaining = (max_kept + 1 - non_stale_count - known_non_empty) if max_kept is not None else None
+                        if remaining is not None and remaining <= 0:
                             short_circuited = True
                             break
                         chunk = valid_pairs[start : start + self._STALE_BATCH_ARRAY_CHUNK_SIZE]
                         param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in chunk) + "]"
                         chunk_non_empty: set[str] = set()
                         # Check every domain table for this chunk before caching so a later chunk timeout keeps progress.
-                        for query in queries:
+                        for base_query in queries:
+                            query = f"{base_query} LIMIT {remaining}" if remaining is not None else base_query
                             rows = self._request(
                                 "execute",
                                 data={
@@ -619,6 +668,7 @@ class ClickHouseClient:
                                 },
                                 settings=probe_settings,
                             )
+                            hit_limit = remaining is not None and len(rows or []) >= remaining
                             for r in rows or []:
                                 if b := str(r.get("batch_id") or ""):
                                     chunk_non_empty.add(b)
@@ -628,7 +678,7 @@ class ClickHouseClient:
                                     for raw_bid, norm_bid in chunk
                                     if raw_bid in chunk_non_empty or norm_bid in chunk_non_empty
                                 ]
-                                if non_stale_count + known_non_empty + len(matched_pairs) > max_kept:
+                                if non_stale_count + known_non_empty + len(matched_pairs) > max_kept or hit_limit:
                                     # Only matched rows are proven non-empty; leave unprobed rows uncached.
                                     with self._stale_batch_lock:
                                         for raw_bid, _ in matched_pairs:
@@ -682,41 +732,235 @@ class ClickHouseClient:
                 self._stale_probe_exec_lock.release()
         return _cached_empty()
 
+    def _domain_filter_sql(self, domains: Sequence[str] | None) -> tuple[str, dict[str, str]]:
+        if domains is None:
+            return "", {}
+        sorted_doms = sorted(set(domains))
+        dom_params = {f"nv_dom_{i}": dom for i, dom in enumerate(sorted_doms)}
+        dom_cond = " AND domain IN (" + ", ".join(f"{{{k}:String}}" for k in dom_params) + ")"
+        return dom_cond, {f"param_{k}": _parameter(v) for k, v in dom_params.items()}
+
+    def query_non_visible_batches(
+        self,
+        service_id: str,
+        *,
+        domains: Sequence[str] | None = None,
+        stale_s: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch non-visible publication receipts without saturating ``idx_batch_id``."""
+        if domains is not None and not domains:
+            return []
+        effective_stale_s = max(300, int(self._pub_fence_stale_s if stale_s is None else stale_s))
+        dom_cond, param_doms = self._domain_filter_sql(domains)
+        encoded_service_id = _parameter(service_id)
+        probe_rows = (
+            self._request(
+                "execute",
+                data={
+                    "query": (
+                        "SELECT batch_id FROM high_scale_batch_publications "
+                        "PREWHERE publication_state != 'visible' "
+                        f"WHERE service_id = {{service_id:String}}{dom_cond} "
+                        f"LIMIT {_PUB_FENCE_MAX_IDS + 1}"
+                    ),
+                    "param_service_id": encoded_service_id,
+                    **param_doms,
+                },
+                settings=None,
+            )
+            or []
+        )
+        if not probe_rows:
+            return []
+        if len(probe_rows) <= _PUB_FENCE_MAX_IDS:
+            valid_bids = sorted(
+                {
+                    bid
+                    for r in probe_rows
+                    if (bid := str(r.get("batch_id") or "")) and re.fullmatch(r"[0-9a-fA-F-]+", bid)
+                }
+            )
+            if not valid_bids:
+                return []
+            param_batch_ids = "[" + ",".join(f"'{bid}'" for bid in valid_bids) + "]"
+            return (
+                self._request(
+                    "execute",
+                    data={
+                        "query": (
+                            "SELECT domain, generation, batch_id, max(manifest_version) AS latest_version, "
+                            "toUInt8(argMax(updated_at, manifest_version) < "
+                            f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
+                            "FROM high_scale_batch_publications "
+                            f"PREWHERE service_id = {{service_id:String}}{dom_cond} "
+                            "AND batch_id IN {batch_ids:Array(String)} "
+                            "GROUP BY domain, generation, batch_id "
+                            "HAVING argMax(publication_state, manifest_version) != 'visible'"
+                        ),
+                        "param_service_id": encoded_service_id,
+                        "param_batch_ids": param_batch_ids,
+                        **param_doms,
+                    },
+                    settings=None,
+                )
+                or []
+            )
+        # Past the bloom-filter sweet spot, FINAL merges sorted PK streams in one pass with no IN set.
+        return (
+            self._request(
+                "execute",
+                data={
+                    "query": (
+                        "SELECT domain, generation, batch_id, manifest_version AS latest_version, "
+                        f"toUInt8(updated_at < now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
+                        "FROM high_scale_batch_publications FINAL "
+                        f"WHERE service_id = {{service_id:String}}{dom_cond} AND publication_state != 'visible'"
+                    ),
+                    "param_service_id": encoded_service_id,
+                    **param_doms,
+                },
+                settings=None,
+            )
+            or []
+        )
+
+    def _collapse_non_visible_map(
+        self, raw_map: Mapping[tuple[str, str, str], tuple[int, bool]], domains: Sequence[str]
+    ) -> dict[str, dict[str, tuple[int, bool]]]:
+        by_domain: dict[str, dict[str, tuple[int, bool]]] = {dom: {} for dom in domains}
+        for (dom, _gen, bid), (version, is_stale) in raw_map.items():
+            if dom not in by_domain:
+                continue
+            prev = by_domain[dom].get(bid)
+            if prev is None:
+                by_domain[dom][bid] = (version, is_stale)
+            else:
+                by_domain[dom][bid] = (max(prev[0], version), prev[1] and is_stale)
+        return by_domain
+
+    def get_non_visible_batches(
+        self, service_id: str, domains: Sequence[str]
+    ) -> dict[str, dict[str, tuple[int, bool]]] | None:
+        """Share the pending-batch snapshot cache with callers that need per-batch version and staleness."""
+        if not domains:
+            return {}
+        snapshot = self._get_pending_batches(service_id)
+        if snapshot is None:
+            return None
+        with self._pub_fence_lock:
+            raw_entry = self._pub_fence_raw_non_visible.get(service_id)
+        if raw_entry is None:
+            try:
+                rows = self.query_non_visible_batches(service_id, domains=domains)
+            except Exception:
+                return None
+            raw_map: dict[tuple[str, str, str], tuple[int, bool]] = {}
+            for r in rows:
+                if not isinstance(r, Mapping):
+                    continue
+                dom = str(r.get("domain") or "")
+                gen = str(r.get("generation") or "")
+                raw_bid = str(r.get("batch_id") or "")
+                try:
+                    bid = str(UUID(raw_bid))
+                except ValueError:
+                    continue
+                ver = _safe_count(r.get("latest_version"))
+                is_stale = int(r.get("is_stale") or 0) == 1
+                key = (dom, gen, bid)
+                prev = raw_map.get(key)
+                raw_map[key] = (ver, is_stale) if prev is None else (max(prev[0], ver), prev[1] and is_stale)
+            return self._collapse_non_visible_map(raw_map, domains)
+
+        snap_taken_at, cached_raw = raw_entry
+        target_domains = set(domains)
+        merged = {k: v for k, v in cached_raw.items() if k[0] in target_domains}
+        if (datetime.now(UTC) - snap_taken_at).total_seconds() > self._NON_VISIBLE_DELTA_REUSE_GRACE_S:
+            effective_stale_s = max(300, int(self._pub_fence_stale_s))
+            cutoff = snap_taken_at.astimezone(UTC) - timedelta(seconds=_PUB_FENCE_DELTA_MARGIN_S)
+            cutoff_sql = f"toDateTime64('{cutoff:%Y-%m-%d %H:%M:%S}.{cutoff.microsecond // 1000:03d}', 3, 'UTC')"
+            dom_cond, param_doms = self._domain_filter_sql(domains)
+            try:
+                delta_rows = (
+                    self._request(
+                        "execute",
+                        data={
+                            "query": (
+                                "SELECT domain, generation, batch_id, "
+                                "argMax(publication_state, manifest_version) AS state, "
+                                "max(manifest_version) AS latest_version, "
+                                "toUInt8(argMax(updated_at, manifest_version) < "
+                                f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
+                                "FROM high_scale_batch_publications "
+                                f"PREWHERE updated_at >= {cutoff_sql} "
+                                f"WHERE service_id = {{service_id:String}}{dom_cond} "
+                                "GROUP BY domain, generation, batch_id"
+                            ),
+                            "param_service_id": _parameter(service_id),
+                            **param_doms,
+                        },
+                        settings=None,
+                    )
+                    or []
+                )
+            except Exception:
+                return None
+            for r in delta_rows:
+                if not isinstance(r, Mapping):
+                    continue
+                dom = str(r.get("domain") or "")
+                if dom not in target_domains:
+                    continue
+                gen = str(r.get("generation") or "")
+                raw_bid = str(r.get("batch_id") or "")
+                try:
+                    bid = str(UUID(raw_bid))
+                except ValueError:
+                    continue
+                ver = _safe_count(r.get("latest_version"))
+                key = (dom, gen, bid)
+                prev = merged.get(key)
+                if prev is not None and ver < prev[0]:
+                    continue
+                if str(r.get("state") or "") == "visible":
+                    merged.pop(key, None)
+                else:
+                    merged[key] = (ver, int(r.get("is_stale") or 0) == 1)
+        return self._collapse_non_visible_map(merged, domains)
+
     def _compute_pending_batches(self, service_id: str) -> PendingBatchSnapshot | None:
         taken_at = datetime.now(UTC)
         background = bool(getattr(_PENDING_BATCHES_TLS, "background", False))
         defer_stale_probe = bool(getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False))
         _PENDING_BATCHES_TLS.needs_bg_probe = False
+        _PENDING_BATCHES_TLS.raw_non_visible = None
         try:
-            check_form = {
-                "query": (
-                    "SELECT domain, batch_id, max(manifest_version) AS latest_version, "
-                    "toUInt8(argMax(updated_at, manifest_version) < "
-                    f"now() - INTERVAL {self._pub_fence_stale_s} SECOND) AS is_stale "
-                    "FROM high_scale_batch_publications "
-                    "PREWHERE batch_id IN ("
-                    "SELECT batch_id FROM high_scale_batch_publications "
-                    "PREWHERE publication_state != 'visible' "
-                    "WHERE service_id = {service_id:String}"
-                    ") "
-                    "WHERE service_id = {service_id:String} "
-                    "GROUP BY domain, generation, batch_id "
-                    "HAVING argMax(publication_state, manifest_version) != 'visible'"
-                ),
-                "param_service_id": _parameter(service_id),
-            }
             with workload_scope(BACKGROUND_WORKLOAD if background else None):
-                rows = self._request("execute", data=check_form, settings=None)
+                rows = self.query_non_visible_batches(service_id, stale_s=self._pub_fence_stale_s)
             candidates_by_dom: dict[str, list[tuple[str, bool]]] = {}
             stale_by_dom: dict[str, dict[str, int]] = {}
-            for r in rows or []:
+            raw_non_visible: dict[tuple[str, str, str], tuple[int, bool]] = {}
+            for r in rows:
                 dom = str(r.get("domain") or "")
+                gen = str(r.get("generation") or "")
                 bid = str(r.get("batch_id") or "")
                 if dom and re.fullmatch(r"[0-9a-fA-F-]+", bid):
                     is_stale = int(r.get("is_stale") or 0) == 1
+                    latest_version = _safe_count(r.get("latest_version"))
                     candidates_by_dom.setdefault(dom, []).append((bid, is_stale))
                     if is_stale:
-                        stale_by_dom.setdefault(dom, {})[bid] = _safe_count(r.get("latest_version"))
+                        stale_by_dom.setdefault(dom, {})[bid] = latest_version
+                    try:
+                        norm_bid = str(UUID(bid))
+                    except ValueError:
+                        continue
+                    key = (dom, gen, norm_bid)
+                    prev = raw_non_visible.get(key)
+                    raw_non_visible[key] = (
+                        (latest_version, is_stale)
+                        if prev is None
+                        else (max(prev[0], latest_version), prev[1] and is_stale)
+                    )
             if defer_stale_probe:
                 empty_stale_by_dom = {
                     dom: self.known_empty_stale_batches(service_id, dom, bids)
@@ -751,31 +995,41 @@ class ClickHouseClient:
                 kept = [bid for bid, is_stale in cands if not (is_stale and bid in empty_set)]
                 if kept:
                     by_dom[dom] = kept
+            _PENDING_BATCHES_TLS.raw_non_visible = raw_non_visible
             return PendingBatchSnapshot(taken_at, {k: tuple(v) for k, v in by_dom.items()})
         except Exception:
             _PENDING_BATCHES_TLS.needs_bg_probe = False
+            _PENDING_BATCHES_TLS.raw_non_visible = None
             return None
 
     def _refresh_pending_batches_bg(self, service_id: str) -> None:
         prev_bg = getattr(_PENDING_BATCHES_TLS, "background", False)
         prev_defer = getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False)
         prev_needs = getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False)
+        prev_raw = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
         _PENDING_BATCHES_TLS.background = True
         _PENDING_BATCHES_TLS.defer_stale_probe = False
         _PENDING_BATCHES_TLS.needs_bg_probe = False
+        _PENDING_BATCHES_TLS.raw_non_visible = None
         try:
             with self._pub_fence_lock:
                 self._pub_fence_seq += 1
                 seq = self._pub_fence_seq
             snapshot = self._compute_pending_batches(service_id)
+            raw_non_visible = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
             with self._pub_fence_lock:
                 if seq > self._pub_fence_applied_seq.get(service_id, -1):
                     self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+                    if snapshot is not None and raw_non_visible is not None:
+                        self._pub_fence_raw_non_visible[service_id] = (snapshot.taken_at, raw_non_visible)
+                    else:
+                        self._pub_fence_raw_non_visible.pop(service_id, None)
                     self._pub_fence_applied_seq[service_id] = seq
         finally:
             _PENDING_BATCHES_TLS.background = prev_bg
             _PENDING_BATCHES_TLS.defer_stale_probe = prev_defer
             _PENDING_BATCHES_TLS.needs_bg_probe = prev_needs
+            _PENDING_BATCHES_TLS.raw_non_visible = prev_raw
             with self._pub_fence_lock:
                 self._pub_fence_refreshing.discard(service_id)
 
@@ -808,17 +1062,24 @@ class ClickHouseClient:
         prev_bg = getattr(_PENDING_BATCHES_TLS, "background", False)
         prev_defer = getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False)
         prev_needs = getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False)
+        prev_raw = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
         _PENDING_BATCHES_TLS.background = False
         _PENDING_BATCHES_TLS.defer_stale_probe = True
         _PENDING_BATCHES_TLS.needs_bg_probe = False
+        _PENDING_BATCHES_TLS.raw_non_visible = None
         snapshot: PendingBatchSnapshot | None = None
         spawn_bg = False
         try:
             snapshot = self._compute_pending_batches(service_id)
             needs_bg_probe = bool(getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False))
+            raw_non_visible = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
             with self._pub_fence_lock:
                 if seq > self._pub_fence_applied_seq.get(service_id, -1):
                     self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
+                    if snapshot is not None and raw_non_visible is not None:
+                        self._pub_fence_raw_non_visible[service_id] = (snapshot.taken_at, raw_non_visible)
+                    else:
+                        self._pub_fence_raw_non_visible.pop(service_id, None)
                     self._pub_fence_applied_seq[service_id] = seq
                 elif (newer := self._pub_fence_cache.get(service_id)) is not None:
                     snapshot = newer[1]
@@ -829,6 +1090,7 @@ class ClickHouseClient:
             _PENDING_BATCHES_TLS.background = prev_bg
             _PENDING_BATCHES_TLS.defer_stale_probe = prev_defer
             _PENDING_BATCHES_TLS.needs_bg_probe = prev_needs
+            _PENDING_BATCHES_TLS.raw_non_visible = prev_raw
             with self._pub_fence_lock:
                 self._pub_fence_inflight.pop(service_id, None)
             flight.set()
@@ -1346,6 +1608,7 @@ class ClickHouseClient:
         if removed_any:
             with self._pub_fence_lock:
                 self._pub_fence_cache.clear()
+                self._pub_fence_raw_non_visible.clear()
 
     def insert_rowbinary(
         self,

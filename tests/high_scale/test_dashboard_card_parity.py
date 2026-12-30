@@ -2047,6 +2047,44 @@ def test_source_extents_chunks_large_stale_arrays_below_poco_form_limit() -> Non
 
 
 @pytest.mark.no_postgres
+def test_fetch_non_visible_batches_delegates_to_client_and_falls_back_to_final() -> None:
+    from uuid import UUID
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    bid = str(UUID(int=77))
+    delegated_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    class _SharedClient:
+        def get_non_visible_batches(
+            self, service_id: str, domains: list[str]
+        ) -> dict[str, dict[str, tuple[int, bool]]]:
+            delegated_calls.append((service_id, tuple(domains)))
+            return {"request": {bid: (3, True)}}
+
+    assert hs_dashboard._fetch_non_visible_batches(_SharedClient(), "svc-1", ["request"]) == {
+        "request": {bid: (3, True)}
+    }
+    assert delegated_calls == [("svc-1", ("request",))]
+
+    fallback_sqls: list[str] = []
+
+    class _LegacyClient:
+        _pub_fence_stale_s = 300
+
+        def execute(self, sql: str, params=None):  # noqa: ARG002
+            fallback_sqls.append(sql)
+            return [{"domain": "request", "batch_id": bid, "latest_version": 2, "is_stale": 1}]
+
+    assert hs_dashboard._fetch_non_visible_batches(_LegacyClient(), "svc-1", ["request"]) == {
+        "request": {bid: (2, True)}
+    }
+    assert len(fallback_sqls) == 1
+    assert "FROM high_scale_batch_publications FINAL" in fallback_sqls[0]
+    assert "PREWHERE batch_id IN" not in fallback_sqls[0]
+
+
+@pytest.mark.no_postgres
 def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatch) -> None:
     import json
     import re
