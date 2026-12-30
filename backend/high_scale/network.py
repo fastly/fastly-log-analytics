@@ -5448,11 +5448,25 @@ def network_quality(
                     slices = _scatter_time_slices(start, end)
                     if slices:
                         per_slice = max(1, (_SCATTER_SAMPLE + len(slices) - 1) // len(slices))
-                        branches = [
-                            f"({_scatter_query(_pk_range_or_clause([window]), limit=per_slice)})" for window in slices
-                        ]
+                        slice_expr = (
+                            "multiIf("
+                            + ", ".join(
+                                f"event_timestamp >= toDateTime({s}, 'UTC') "
+                                f"AND event_timestamp < toDateTime({e}, 'UTC'), {idx}"
+                                for idx, (s, e) in enumerate(slices)
+                            )
+                            + f", {len(slices)})"
+                        )
                         sliced_sql = (
-                            f"SELECT rtt_ms, ttfb_ms, cache_state FROM ({' UNION ALL '.join(branches)}) "
+                            "SELECT rtt_ms, ttfb_ms, cache_state FROM ("
+                            f"SELECT {rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
+                            "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state, "
+                            f"{slice_expr} AS _sl "
+                            f"FROM {table} PREWHERE {base_where}{filter_sql}{_pk_range_or_clause(slices)} "
+                            f"AND {rtt_prewhere_cond} "
+                            f"AND {ttfb_prewhere_cond} "
+                            f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 "
+                            f"LIMIT {per_slice} BY _sl) "
                             f"LIMIT {_SCATTER_SAMPLE}"
                         )
                         fast_rows = service.client.execute(sliced_sql, params)

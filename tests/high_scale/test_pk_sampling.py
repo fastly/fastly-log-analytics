@@ -513,10 +513,11 @@ def test_network_quality_scatter_uses_pk_time_slices_not_line_ordinal() -> None:
     hs_network.network_quality(s1, NetworkQualityRequest(), start_24h.isoformat(), end.isoformat())
     sc1 = next(sql for sql, _, _ in c1.calls if "AS ttfb_ms" in sql)
     assert "line_ordinal" not in sc1
-    assert "UNION ALL" in sc1
-    assert "LIMIT 125" in sc1
+    assert "UNION ALL" not in sc1
+    assert "LIMIT 125 BY _sl" in sc1
     assert sc1.endswith("LIMIT 2000")
-    windows = _parse_windows(sc1)
+    windows = _parse_windows(sc1.split("PREWHERE", 1)[1])
+    assert windows == _parse_windows(sc1.split("PREWHERE", 1)[0])
     assert 2 <= len(windows) <= 16
     assert all(windows[i][1] <= windows[i + 1][0] for i in range(len(windows) - 1))
 
@@ -538,7 +539,7 @@ def test_network_quality_scatter_uses_pk_time_slices_not_line_ordinal() -> None:
     sc_fb = [sql for sql, _, _ in c3.calls if "AS ttfb_ms" in sql]
     assert len(sc_fb) == 2
     assert "line_ordinal" not in sc_fb[0] and "line_ordinal" not in sc_fb[1]
-    assert "UNION ALL" in sc_fb[0] and "UNION ALL" not in sc_fb[1]
+    assert "LIMIT 125 BY _sl" in sc_fb[0] and "BY _sl" not in sc_fb[1]
     assert "LIMIT 2000" in sc_fb[1]
 
 

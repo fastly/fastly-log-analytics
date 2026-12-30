@@ -204,7 +204,7 @@ mod tests {
         assert_eq!(cityhash64(b"0123456789abcdefX"), 4_135_943_035_573_246_719);
         assert_eq!(cityhash64(&seq(33)), 5_993_172_857_800_619_014);
         assert_eq!(cityhash64(&seq(64)), 17_844_014_497_470_348_769);
-        assert_eq!(cityhash64(&vec![b'A'; 65]), 17_037_758_166_117_104_482);
+        assert_eq!(cityhash64(&[b'A'; 65]), 17_037_758_166_117_104_482);
         assert_eq!(cityhash64(&seq(129)), 4_199_893_739_697_247_884);
         assert_eq!(
             cityhash64("é'x-session-id-🚀".as_bytes()),

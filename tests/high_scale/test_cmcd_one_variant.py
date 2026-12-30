@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from backend.core.clickhouse.constants import MATERIALIZED_CMCD_COLS
+from backend.core.clickhouse.rowbinary import CMCD_DERIVED_COLUMNS, cmcd_derived_values
 from backend.high_scale import cmcd as hs_cmcd
 from backend.models.analytics import CmcdRequest
 from tests.high_scale._ch_test_helpers import make_ch_test_service
@@ -41,12 +42,20 @@ def _seed(db: Any, service_id: str, object_types: list[str]) -> None:
     rng = random.Random(service_id)
     values: list[str] = []
 
+    def _sql_cmcd_val(val: Any) -> str:
+        if val is None:
+            return "NULL"
+        if isinstance(val, str):
+            return _ch_literal(val, "String")
+        return str(val)
+
     def add(country: str, cmcd: dict[str, str], asn: int | None, batch: str = _BATCH) -> None:
         pairs = ", ".join(f"{_ch_literal(k, 'String')}, {_ch_literal(v, 'String')}" for k, v in cmcd.items())
+        derived = ", ".join(_sql_cmcd_val(v) for v in cmcd_derived_values(cmcd))
         ts = _BASE + timedelta(milliseconds=rng.randrange(0, 1_800_000))
         values.append(
             f"('{service_id}', generateUUIDv4(), generateUUIDv4(), {_ch_literal(ts, 'String')}, '{batch}', 'visible', "
-            f"map({pairs}), '{country}', {'NULL' if asn is None else asn})"
+            f"map({pairs}), '{country}', {'NULL' if asn is None else asn}, {derived})"
         )
 
     for _ in range(900):
@@ -70,9 +79,10 @@ def _seed(db: Any, service_id: str, object_types: list[str]) -> None:
         add("US", {"sid": "s1", "ot": "v", "mtp": "1", "br": "1", "bl": "1"}, 1, _HIDDEN_BATCH)
     if service_id == "typed-only-in-fr":
         add("FR", {"sid": "s1", "ot": "v", "mtp": "1", "br": "1", "bl": "1"}, 1)
+    derived_cols = ", ".join(CMCD_DERIVED_COLUMNS)
     db.query(
         "INSERT INTO cmcd_projection_facts (service_id, projection_key, request_event_id, event_timestamp, batch_id, "
-        f"publication_state, cmcd, country, asn) VALUES {', '.join(values)}"
+        f"publication_state, cmcd, country, asn, {derived_cols}) VALUES {', '.join(values)}"
     )
     _insert_publication(db, service_id, "cmcd", _BATCH)
     _insert_publication(db, service_id, "cmcd", _HIDDEN_BATCH, state="pending")
