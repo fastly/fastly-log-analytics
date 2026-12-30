@@ -60,14 +60,6 @@ def _isolated_chdb(*, drop_url_is_probe: bool = False) -> Iterator[Any]:
             _exec_ddl_text(db, (_SQL_ROOT / "publication_schema.sql").read_text("utf-8"))
             v2_sql = (_SQL_ROOT / "request_facts_v2_schema.sql").read_text("utf-8")
             if drop_url_is_probe:
-                v2_sql, proj_removed = re.subn(
-                    r",\n\s*PROJECTION proj_probes\s*\(.*?\n\s*\)",
-                    "",
-                    v2_sql,
-                    count=1,
-                    flags=re.DOTALL,
-                )
-                assert proj_removed == 1
                 lines = [
                     line
                     for line in v2_sql.splitlines()

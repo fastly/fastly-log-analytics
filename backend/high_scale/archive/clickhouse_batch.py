@@ -69,11 +69,9 @@ from backend.high_scale.request_facts_v2_migration import (
     _CF_NULLABLE_UINT32,
     _CF_NULLABLE_UINT64,
     _CF_UINT32_DEFAULT_ZERO,
-    PROJ_PROBES_NAME,
     REQUEST_FACTS_V2_COLUMN_TYPES,
     REQUEST_FACTS_V2_COLUMNS,
     URL_IS_PROBE_COLUMN,
-    ensure_proj_probes_projection,
     ensure_url_is_probe_column,
     is_url_probe,
 )
@@ -865,13 +863,26 @@ def _ensure_request_facts_v2_url_is_probe_column(client: HttpClickHouseClient, l
         log.warning("Failed to ensure request_facts_v2.%s column: %s", URL_IS_PROBE_COLUMN, exc)
 
 
-def _ensure_request_facts_v2_projections(client: HttpClickHouseClient, log: logging.Logger) -> None:
-    """Add and asynchronously materialize ``request_facts_v2.proj_probes`` once ``url_is_probe`` exists."""
+def _ensure_proj_probes_projection_dropped(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    """Drop ``proj_probes`` on ``request_facts_v2``; filtered projections hit ClickHouse 26.9.1 Code 49/388."""
     try:
-        if ensure_proj_probes_projection(client):
-            log.info("Added and scheduled materialization of %s on request_facts_v2", PROJ_PROBES_NAME)
+        rows = (
+            client.execute(
+                "SELECT name FROM system.projections "
+                "WHERE database = currentDatabase() AND table = 'request_facts_v2' AND name = 'proj_probes'"
+            )
+            or []
+        )
     except Exception as exc:
-        log.warning("Failed to add projection %s to request_facts_v2: %s", PROJ_PROBES_NAME, exc)
+        log.warning("Failed to inspect request_facts_v2 projections: %s", exc)
+        return
+    if not any(isinstance(row, Mapping) and str(row.get("name") or "") == "proj_probes" for row in rows):
+        return
+    try:
+        client.execute("ALTER TABLE request_facts_v2 DROP PROJECTION IF EXISTS proj_probes")
+        log.info("Dropped proj_probes projection from request_facts_v2")
+    except Exception as exc:
+        log.warning("Failed to drop proj_probes projection from request_facts_v2: %s", exc)
 
 
 _CMCD_DERIVED_COLUMN_SPECS: tuple[tuple[str, str], ...] = (
@@ -941,7 +952,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_r44_bloom_index_granularity(client, active_log)
     _ensure_stale_publication_state_index_dropped(client, active_log)
     _ensure_request_facts_v2_url_is_probe_column(client, active_log)
-    _ensure_request_facts_v2_projections(client, active_log)
+    _ensure_proj_probes_projection_dropped(client, active_log)
     _ensure_cmcd_default_columns(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
