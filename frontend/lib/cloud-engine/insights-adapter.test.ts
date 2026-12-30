@@ -15,7 +15,7 @@ vi.mock("./metadata-cache", () => ({
   fetchCloudMetadata: vi.fn(async () => new Response(JSON.stringify({ earliest_log_at: null }), { status: 200 })),
 }));
 
-import { emptyAgg, type RollupResult } from "./dashboard/rollup-query";
+import { emptyAgg, SHIELD_ROUTE_PROOF, type RollupResult } from "./dashboard/rollup-query";
 import { CloudBudgetError } from "./range-loader";
 import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import {
@@ -329,5 +329,225 @@ describe("insights-adapter sampled baseline guard and windowScoped failure domin
       insights: Array<{ id: string }>;
     };
     expect(body.insights.map((c) => c.id).sort()).toEqual(["cache_ttl_mismatch", "error_spikes"]);
+  });
+
+  it("splits mixed follow-up chunks so one status-deferred detector does not discard the baseline for covered detectors", async () => {
+    const baseline = makeRollupResult({
+      present: new Set([
+        UNSAMPLED_INSIGHT_COVERAGE,
+        "dims/city",
+        "ins_source/city",
+        "ins_source/country",
+        "ins_source/p_type",
+        "ins_source/asn",
+        "ins_source/url",
+        "ins_source/status",
+        "ins_url/url",
+        "urls/url",
+        "all_fields/p_type",
+        "all_fields/asn",
+      ]),
+      fields: new Map([
+        ["p_type", new Map([["residential", 100]])],
+        ["asn", new Map([["13335", 100]])],
+      ]),
+      fieldTotals: new Map([["p_type", 100]]),
+      groups: new Map([
+        ["dims", new Map([["city", new Map()]])],
+        ["ins_url", new Map([["url", new Map()]])],
+        ["urls", new Map([["url", new Map()]])],
+      ]),
+      uncutGroups: new Set(["dims/city", "all_fields/p_type", "all_fields/asn"]),
+      weightsExact: true,
+    });
+    const scanCalls: Array<{
+      detectors: string[];
+      hasBaseline: boolean;
+      windowOnly: boolean;
+    }> = [];
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: [
+          "proxy_surge",
+          "asn_concentration",
+          "city_surges",
+          "ddos_detection_events",
+          "error_spikes",
+        ],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => baseline,
+      prepareCloudScan: async (scanReq, insightBaseline) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        const windowOnly = scanReq.headers.get("x-fla-insights-window-only") === "1";
+        scanCalls.push({
+          detectors: body.detectors,
+          hasBaseline: insightBaseline !== undefined,
+          windowOnly,
+        });
+        if (!insightBaseline && !windowOnly) {
+          throw new CloudBudgetError("raw over budget", {
+            unit: "bytes",
+            needed: 24 * 1024 * 1024,
+            limit: 16 * 1024 * 1024,
+          });
+        }
+        return scanReq;
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-20T12:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-13T12:00:00.000Z",
+            baseline_end: "2026-12-20T12:00:00.000Z",
+            window_hours: 24,
+            baseline_hours: 168,
+            window_total_requests: 100,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await prepareInsightsWorkScan(req, "/api/insights", undefined, 0, deps);
+    expect("response" in out).toBe(true);
+    const body = (await (out as { response: Response }).response.json()) as {
+      insights: Array<{ id: string; not_evaluated?: { reason: string } }>;
+      unevaluated_detectors: Array<{ id: string; reason: string }>;
+    };
+    expect(scanCalls.some((c) => c.detectors.length === 5 && !c.hasBaseline && !c.windowOnly)).toBe(false);
+    expect(scanCalls).toContainEqual({
+      detectors: ["ddos_detection_events"],
+      hasBaseline: false,
+      windowOnly: true,
+    });
+    expect(scanCalls.some((c) =>
+      c.hasBaseline &&
+      ["proxy_surge", "asn_concentration", "city_surges"].every((id) => c.detectors.includes(id)) &&
+      !c.detectors.includes("error_spikes"),
+    )).toBe(true);
+    expect(scanCalls).toContainEqual({
+      detectors: ["error_spikes"],
+      hasBaseline: false,
+      windowOnly: false,
+    });
+    for (const id of ["proxy_surge", "asn_concentration", "city_surges", "ddos_detection_events"]) {
+      expect(body.insights.find((c) => c.id === id)?.not_evaluated).toBeUndefined();
+    }
+    expect(body.unevaluated_detectors).toEqual([
+      expect.objectContaining({ id: "error_spikes", reason: "scan_budget" }),
+    ]);
+  });
+
+  it("isolates shield_path_degradation from baseline-eligible siblings even when shield_routes is present", async () => {
+    const baseline = makeRollupResult({
+      present: new Set([
+        UNSAMPLED_INSIGHT_COVERAGE,
+        "shield_routes/route",
+        "series5/origin",
+        "ins_source/rid",
+        "ins_source/prid",
+        "ins_source/edge",
+        "ins_source/pop",
+        "ins_source/ottfb",
+        "ins_source/p_type",
+        "ins_source/asn",
+        "all_fields/p_type",
+        "all_fields/asn",
+      ]),
+      fields: new Map([
+        ["p_type", new Map([["residential", 100]])],
+        ["asn", new Map([["13335", 100]])],
+      ]),
+      fieldTotals: new Map([["p_type", 100]]),
+      groups: new Map([
+        ["shield_routes", new Map([["route", new Map()]])],
+      ]),
+      uncutGroups: new Set([SHIELD_ROUTE_PROOF, "all_fields/p_type", "all_fields/asn"]),
+      weightsExact: true,
+    });
+    const scanCalls: Array<{ detectors: string[]; hasBaseline: boolean }> = [];
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 24,
+        baseline_hours: 168,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: ["proxy_surge", "asn_concentration", "shield_path_degradation"],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => baseline,
+      prepareCloudScan: async (scanReq, insightBaseline) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        scanCalls.push({ detectors: body.detectors, hasBaseline: insightBaseline !== undefined });
+        if (!insightBaseline) {
+          throw new CloudBudgetError("raw over budget", {
+            unit: "bytes",
+            needed: 28 * 1024 * 1024,
+            limit: 16 * 1024 * 1024,
+          });
+        }
+        return scanReq;
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-20T12:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-13T12:00:00.000Z",
+            baseline_end: "2026-12-20T12:00:00.000Z",
+            window_hours: 24,
+            baseline_hours: 168,
+            window_total_requests: 100,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await prepareInsightsWorkScan(req, "/api/insights", undefined, 0, deps);
+    expect("response" in out).toBe(true);
+    const body = (await (out as { response: Response }).response.json()) as {
+      insights: Array<{ id: string; not_evaluated?: { reason: string } }>;
+      unevaluated_detectors: Array<{ id: string; reason: string }>;
+    };
+    expect(scanCalls.some((c) => c.detectors.length === 3 && !c.hasBaseline)).toBe(false);
+    expect(scanCalls.some((c) => c.detectors.includes("proxy_surge") && c.hasBaseline)).toBe(true);
+    expect(scanCalls.some((c) => c.detectors.includes("asn_concentration") && c.hasBaseline)).toBe(true);
+    expect(scanCalls).toContainEqual({ detectors: ["shield_path_degradation"], hasBaseline: false });
+    expect(body.insights.find((c) => c.id === "proxy_surge")?.not_evaluated).toBeUndefined();
+    expect(body.insights.find((c) => c.id === "asn_concentration")?.not_evaluated).toBeUndefined();
+    expect(body.unevaluated_detectors).toEqual([
+      expect.objectContaining({ id: "shield_path_degradation", reason: "scan_budget" }),
+    ]);
   });
 });
