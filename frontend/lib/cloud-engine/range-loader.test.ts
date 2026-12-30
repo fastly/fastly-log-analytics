@@ -791,9 +791,8 @@ describe("Cloud first-page analytical range loading", () => {
     if (overBudget) {
       expect(result.unevaluated_detectors).toEqual([{
         id: "low_and_slow", reason: "scan_budget", unit: "bytes",
-        needed: expect.any(Number), limit,
+        needed: measured[1], limit: limit - measured[0],
       }]);
-      expect(result.unevaluated_detectors[0].needed).toBe(measured[0] + measured[1]);
     } else {
       expect(result.unevaluated_detectors ?? []).toEqual([]);
       expect(result.insights.find((card: { id: string }) => card.id === "low_and_slow")).toMatchObject({
