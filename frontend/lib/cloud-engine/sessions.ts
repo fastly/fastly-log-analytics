@@ -782,58 +782,64 @@ export async function enrichSessionsPage(
       }
     } catch (error) {
       if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !ctx.streamRange) throw error;
+      const oom = isDuckDbOomError(error);
       const merged = new Map<number, { ua: string | null; urls: Set<number>; rttCounts: Map<number, number> }>();
       for (const idx of inSpan) merged.set(idx, { ua: null, urls: new Set(), rttCounts: new Map() });
-      await ctx.streamRange(span.startMs, span.endMs + 1, columns, async (read) => {
-        try {
-          const chunkCols = (await read.presentColumns?.()) ?? cols;
-          const chunkUa = ua && chunkCols.has("ua");
-          const chunkUrls = urls && chunkCols.has("url");
-          const chunkRtt = rtt && chunkCols.has("tcp_rtt");
-          if (!chunkUa && !chunkUrls && !chunkRtt) return;
-          const spanKeys = inSpan.map((i) => keys[i]);
-          const common = {
-            tableName: ctx.tableName ?? "requests",
-            keys: spanKeys,
-            hasJa4: chunkCols.has("ja4"),
-            msSql: sessionsMsSql(chunkCols),
-            filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes, body.custom_filters),
-          };
-          if (chunkUa) {
-            const foundUa = await read.runSql(buildSessionsEnrichSql({
-              ...common,
-              ua: true,
-              urls: false,
-            }));
-            for (const row of foundUa) {
-              const entry = merged.get(inSpan[Number(row.i)]);
-              if (entry && row.ua != null) {
-                const s = String(row.ua);
-                if (entry.ua == null || s < entry.ua) entry.ua = s;
+      try {
+        await ctx.streamRange(span.startMs, span.endMs + 1, columns, async (read) => {
+          try {
+            const chunkCols = (await read.presentColumns?.()) ?? cols;
+            const chunkUa = ua && chunkCols.has("ua");
+            const chunkUrls = urls && chunkCols.has("url");
+            const chunkRtt = rtt && chunkCols.has("tcp_rtt");
+            if (!chunkUa && !chunkUrls && !chunkRtt) return;
+            const spanKeys = inSpan.map((i) => keys[i]);
+            const common = {
+              tableName: ctx.tableName ?? "requests",
+              keys: spanKeys,
+              hasJa4: chunkCols.has("ja4"),
+              msSql: sessionsMsSql(chunkCols),
+              filterSql: sessionsFilterSql(body.filters, ctx.customColumnTypes, body.custom_filters),
+            };
+            if (chunkUa) {
+              const foundUa = await read.runSql(buildSessionsEnrichSql({
+                ...common,
+                ua: true,
+                urls: false,
+              }));
+              for (const row of foundUa) {
+                const entry = merged.get(inSpan[Number(row.i)]);
+                if (entry && row.ua != null) {
+                  const s = String(row.ua);
+                  if (entry.ua == null || s < entry.ua) entry.ua = s;
+                }
               }
             }
-          }
-          if (chunkUrls) {
-            const foundUrls = await read.runSql(buildSessionsEnrichUrlHashesSql(common));
-            for (const row of foundUrls) {
-              const entry = merged.get(inSpan[Number(row.i)]);
-              if (entry && row.h != null) entry.urls.add(Number(row.h));
-            }
-          }
-          if (chunkRtt) {
-            const foundRtt = await read.runSql(buildSessionsEnrichRttCountsSql(common));
-            for (const row of foundRtt) {
-              const entry = merged.get(inSpan[Number(row.i)]);
-              if (entry && row.rtt != null && row.c != null) {
-                const val = Number(row.rtt);
-                entry.rttCounts.set(val, (entry.rttCounts.get(val) ?? 0) + Number(row.c));
+            if (chunkUrls) {
+              const foundUrls = await read.runSql(buildSessionsEnrichUrlHashesSql(common));
+              for (const row of foundUrls) {
+                const entry = merged.get(inSpan[Number(row.i)]);
+                if (entry && row.h != null) entry.urls.add(Number(row.h));
               }
             }
+            if (chunkRtt) {
+              const foundRtt = await read.runSql(buildSessionsEnrichRttCountsSql(common));
+              for (const row of foundRtt) {
+                const entry = merged.get(inSpan[Number(row.i)]);
+                if (entry && row.rtt != null && row.c != null) {
+                  const val = Number(row.rtt);
+                  entry.rttCounts.set(val, (entry.rttCounts.get(val) ?? 0) + Number(row.c));
+                }
+              }
+            }
+          } finally {
+            read.release?.();
           }
-        } finally {
-          read.release?.();
-        }
-      });
+        }, oom ? { initialSplit: true } : undefined);
+      } catch (streamError) {
+        if (oom && streamError instanceof CloudBudgetError) throw error;
+        throw streamError;
+      }
       for (const [idx, entry] of merged) {
         stats.set(idx, {
           ...ua ? { ua: entry.ua } : {},
@@ -1262,7 +1268,7 @@ export async function handleSessionsListChunked(
     const filterSql = sessionsFilterSql(body.filters, read.getCustomColumnTypes?.() ?? ctx.customColumnTypes, body.custom_filters);
     const tableName = requireSafeIdent(ctx.tableName ?? "requests", "tableName");
     const ctesSql = `
-      WITH base AS (
+      WITH base AS NOT MATERIALIZED (
         SELECT ${msSql} AS t, "ip", ${hasJa4 ? '"ja4"' : 'CAST(NULL AS VARCHAR) AS "ja4"'}
           ${hasCmcd ? ', "cmcd_sid"' : ""}
           ${hasEdgeSid ? ', "edge_sid"' : ""}
