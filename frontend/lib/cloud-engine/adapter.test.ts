@@ -3949,7 +3949,7 @@ describe("adapter.ts domain route dispatching", () => {
           .toMatchObject({ severity: "warning", items: [{ label: "/retry", current_val: 2 }] });
         expect(result.unevaluated_detectors).toContainEqual({
           id: "botnet_grouping", reason: "scan_budget", unit: "bytes",
-          needed: 17 * 1024 * 1024, limit: 16 * 1024 * 1024,
+          needed: 13 * 1024 * 1024, limit: 12 * 1024 * 1024,
         });
         expect(vi.mocked(ensureCloudRange).mock.calls.at(-1)?.[4]?.projection?.maxBytes).toBe(12 * 1024 * 1024);
         return;
@@ -3988,11 +3988,11 @@ describe("adapter.ts domain route dispatching", () => {
       } else if (overBudget) {
         expect(result.unevaluated_detectors).toEqual([{
           id: "low_and_slow", reason: "scan_budget", unit: "bytes",
-          needed: (split || scenario === "overlap-aggregate-over-budget" || scenario === "window-only-over-budget" ? 17 : 31) * 1024 * 1024,
-          limit: 16 * 1024 * 1024,
+          needed: (split ? 12 : scenario === "overlap-aggregate-over-budget" || scenario === "window-only-over-budget" ? 16 : 30) * 1024 * 1024,
+          limit: (split ? 11 : 15) * 1024 * 1024,
         }, ...(next ? [{
           id: "asn_metro_performance", reason: "scan_budget", unit: "bytes",
-          needed: 17 * 1024 * 1024, limit: 16 * 1024 * 1024,
+          needed: 12 * 1024 * 1024, limit: 11 * 1024 * 1024,
         }] : [])]);
         expect(low).toMatchObject({ id: "low_and_slow", placeholder: false, items: [] });
       } else {
@@ -4001,7 +4001,7 @@ describe("adapter.ts domain route dispatching", () => {
         });
         expect(result.unevaluated_detectors ?? []).toEqual(scenario === "split-partial-next" ? [{
           id: "asn_metro_performance", reason: "scan_budget", unit: "bytes",
-          needed: 17 * 1024 * 1024, limit: 16 * 1024 * 1024,
+          needed: 5 * 1024 * 1024, limit: 4 * 1024 * 1024,
         }] : []);
       }
       if (multi) {
@@ -4496,7 +4496,7 @@ describe("adapter.ts domain route dispatching", () => {
       expect(card("low_and_slow").not_evaluated).toEqual(
         { reason: "scan_budget", unit: "bytes", needed: 34 * mib, limit: 16 * mib });
       expect(card("crawler_disparity").not_evaluated).toEqual(
-        { reason: "scan_budget", unit: "bytes", needed: 20 * mib, limit: 16 * mib });
+        { reason: "scan_budget", unit: "bytes", needed: 10 * mib, limit: 6 * mib });
       expect(budgets.at(-1)).toBe(6 * mib);
       expect(Math.max(...budgets)).toBe(16 * mib);
     } finally {
