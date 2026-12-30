@@ -167,20 +167,24 @@ def test_evaluator_24h_high_volume_uses_bounded_window_plan(monkeypatch: pytest.
     assert "cityHash64(assumeNotNull(client_ip)) % 500 = 0" in sql
     assert "cityHash64(replaceRegexpOne(" not in sql
     cand_branch = re.search(
-        r"SELECT 'batch_ip_outlier_candidates' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\) UNION ALL|SELECT 'batch_ip_outlier_candidates' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*)\)$",
+        r"SELECT if\(_tag = 1, 'batch_ip_outlier_candidates', 'batch_ip_abuse_candidates'\) AS _q, "
+        r".*?WHERE _rn <= if\(_tag = 1, \d+, \d+\)",
         sql,
         re.DOTALL,
     )
     assert cand_branch is not None
-    cand_sql = cand_branch.group(1) or cand_branch.group(2)
-    assert "countIf(_rs_val > 0) AS rs_w_total" in cand_sql
-    assert "countIf(_ca_val > 0) AS ca_w_total" in cand_sql
+    cand_sql = cand_branch.group(0)
+    assert "countIf(_in_io AND `_cf_req_header_bytes` > 0) AS rs_w_total" in cand_sql
+    assert "countIf(_in_io AND `_cf_conn_requests` > 0) AS ca_w_total" in cand_sql
     assert " * 500 AS rs_w_total" not in cand_sql and " * 4 AS rs_w_total" not in cand_sql
     assert " * 500 AS ca_w_total" not in cand_sql and " * 4 AS ca_w_total" not in cand_sql
 
+    io_mask = re.search(r"AS _ip_raw, \((.+?)\) AS _in_io,", cand_sql)
+    assert io_mask is not None
+    assert f"({io_mask.group(1)} AND (isNotNull(`_cf_req_header_bytes`) OR isNotNull(`_cf_conn_requests`)))" in cand_sql
     w_ts = int(w_start.timestamp())
     e_ts = int(now.timestamp())
-    w_windows = _parse_windows(cand_sql)
+    w_windows = _parse_windows(io_mask.group(1))
     assert 1 <= len(w_windows) <= 16
     assert all(w_ts <= lo < hi <= e_ts for lo, hi in w_windows)
     assert all(w_windows[i][1] <= w_windows[i + 1][0] for i in range(len(w_windows) - 1))
