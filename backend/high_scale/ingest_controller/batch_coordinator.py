@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 from backend.core.clickhouse.constants import (
     assets_rollup_write_enabled,
     cmcd_rollup_write_enabled,
+    effective_request_facts_v1_write_enabled,
     session_rollup_write_enabled,
     value_rollup_write_enabled,
 )
@@ -1789,7 +1790,7 @@ class HighScaleIngestController:
         if finalized.min_ts is None or finalized.max_ts is None:
             raise RuntimeError("finalized native request batch is missing timestamp bounds")
         pre_encoded = PreEncodedRequestFacts(
-            rb_zstd_chunks=finalized.rb_zstd_chunks,
+            rb_zstd_chunks=() if not effective_request_facts_v1_write_enabled() else finalized.rb_zstd_chunks,
             digest=finalized.digest,
             row_count=finalized.row_count,
             min_ts=finalized.min_ts,
