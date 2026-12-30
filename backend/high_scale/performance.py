@@ -61,9 +61,10 @@ from backend.high_scale.origin import (
     _covers_full_window,
     _gated_col_expr,
     _gated_sk_wf_expr,
-    _raw_quantized_f64_key_expr,
     _safe_float_expr,
     _sample_weight_expr,
+    _sk_slot_expr,
+    _sk_slot_keys_to_f64_keys_expr,
     _utc_minute_bound,
     _valid_utc_range,
     _watermark_epoch,
@@ -1190,13 +1191,13 @@ def _hybrid_dim_percentile_rows(
     facts_leg = (
         "SELECT value, raw_cnt AS raw_lat_cnt, cnt AS g_lat_cnt, toNullable(sum_us) AS g_lat_sum, "
         "toNullable(min_us) AS latency_min_us, toNullable(max_us) AS latency_max_us, "
-        "lat_m.1 AS latency_sk_k, lat_m.2 AS latency_sk_wf, raw_cnt AS raw_sk_w_sum "
+        f"{_sk_slot_keys_to_f64_keys_expr('lat_m.1')} AS latency_sk_k, lat_m.2 AS latency_sk_wf, raw_cnt AS raw_sk_w_sum "
         "FROM ("
         "  SELECT value, count() AS raw_cnt, sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, "
         "  min(us) AS min_us, max(us) AS max_us, "
-        "  sumMap([mid_k], [_sample_weight]) AS lat_m "
+        "  sumMap([mid_s], [_sample_weight]) AS lat_m "
         "  FROM ("
-        f"    SELECT value, _sample_weight, us, {_raw_quantized_f64_key_expr('us')} AS mid_k "
+        f"    SELECT value, _sample_weight, us, {_sk_slot_expr('us')} AS mid_s "
         "    FROM ("
         f"      SELECT value, _sample_weight, raw_us, {_safe_float_expr('raw_us')} AS us "
         "      FROM ("
@@ -1422,15 +1423,16 @@ def _hybrid_dim_percentile_batch(
         stage2_facts = (
             "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, cnt AS g_lat_cnt, "
             "toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
-            "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
+            "toNullable(max_us) AS latency_max_us, "
+            f"{_sk_slot_keys_to_f64_keys_expr('lat_m.1')} AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
             "raw_cnt AS raw_sk_w_sum "
             "FROM ("
             f"  SELECT multiIf({active_dim_arms}, '') AS out_dim, multiIf({active_val_arms}, '') AS out_val, "
             "  count() AS raw_cnt, sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, "
             "  min(us) AS min_us, max(us) AS max_us, "
-            "  sumMap([mid_k], [_sample_weight]) AS lat_m "
+            "  sumMap([mid_s], [_sample_weight]) AS lat_m "
             "  FROM ("
-            f"    SELECT {', '.join(k for k, _ in active_key_projections)}, _sample_weight, us, {_raw_quantized_f64_key_expr('us')} AS mid_k "
+            f"    SELECT {', '.join(k for k, _ in active_key_projections)}, _sample_weight, us, {_sk_slot_expr('us')} AS mid_s "
             "    FROM ("
             f"      SELECT {masked_keys}, _sample_weight, raw_us, {_safe_float_expr('raw_us')} AS us "
             "      FROM ("
@@ -1482,15 +1484,16 @@ def _hybrid_dim_percentile_batch(
         stage2_facts = (
             "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, cnt AS g_lat_cnt, "
             "toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
-            "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
+            "toNullable(max_us) AS latency_max_us, "
+            f"{_sk_slot_keys_to_f64_keys_expr('lat_m.1')} AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
             "raw_cnt AS raw_sk_w_sum "
             "FROM ("
             f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
             "  count() AS raw_cnt, sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, "
             "  min(us) AS min_us, max(us) AS max_us, "
-            "  sumMap([mid_k], [_sample_weight]) AS lat_m "
+            "  sumMap([mid_s], [_sample_weight]) AS lat_m "
             "  FROM ("
-            f"    SELECT {', '.join(k for k, _ in key_projections)}, _sample_weight, us, {_raw_quantized_f64_key_expr('us')} AS mid_k "
+            f"    SELECT {', '.join(k for k, _ in key_projections)}, _sample_weight, us, {_sk_slot_expr('us')} AS mid_s "
             "    FROM ("
             f"      SELECT {masked_keys}, _sample_weight, raw_us, {_safe_float_expr('raw_us')} AS us "
             "      FROM ("
@@ -2248,13 +2251,14 @@ def _projection_percentile_batch(
             edge_leg = (
                 "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, "
                 "cnt AS g_lat_cnt, toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
-                "toNullable(max_us) AS latency_max_us, lat_m.1 AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
+                "toNullable(max_us) AS latency_max_us, "
+                f"{_sk_slot_keys_to_f64_keys_expr('lat_m.1')} AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
                 "raw_cnt AS raw_sk_w_sum "
                 "FROM ("
                 f"  SELECT multiIf({edge_dim_arms}, '') AS out_dim, multiIf({edge_val_arms}, '') AS out_val, "
                 "  count() AS raw_cnt, sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, "
                 "  min(us) AS min_us, max(us) AS max_us, "
-                f"  sumMap([{_raw_quantized_f64_key_expr('assumeNotNull(us)')}], [_sample_weight]) AS lat_m "
+                f"  sumMap([{_sk_slot_expr('assumeNotNull(us)')}], [_sample_weight]) AS lat_m "
                 f"  FROM ({edge_inner}) "
                 "  WHERE us IS NOT NULL AND isFinite(us) "
                 f"  GROUP BY GROUPING SETS ({', '.join(edge_gsets)}) "
