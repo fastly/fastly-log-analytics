@@ -757,7 +757,9 @@ def test_multiplex_groups_parity_error_isolation_and_round_trip_reduction(monkey
                 tag = m.group(1) if m else "unknown"
                 tags.append(tag)
                 if tag.startswith("group_"):
-                    branch_tags = re.findall(r"SELECT '([^']+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r", sql)
+                    branch_tags = list(re.findall(r"SELECT '([^']+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r", sql))
+                    for left, right in re.findall(r"if\([^,]+,\s*'([^']+)',\s*'([^']+)'\) AS _q", sql):
+                        branch_tags.extend((left, right))
                     out: list[dict[str, Any]] = []
                     for bt in branch_tags:
                         for row in _rows_for(bt):

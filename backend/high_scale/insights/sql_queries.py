@@ -2853,6 +2853,190 @@ def crawler_disparity_site_total_sql(
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
+def fused_fastly_error_and_rfd_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    filter_clause: str = "",
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    table: str | None = None,
+) -> str:
+    """Single-pass fusion of ``fastly_error_spike`` and ``residential_fingerprint_dispersion``."""
+    target = request_facts_read_table() if table is None else table
+    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    weighted = weight_counts and not constant_sample_weight
+    sw_select = f"{_sample_weight_sql(target)} AS _sw, " if weighted else ""
+    fe_w_expr = "sumIf(_sw, _is_fe AND is_w)" if weighted else "countIf(_is_fe AND is_w)"
+    fe_b_expr = "sumIf(_sw, _is_fe AND is_b)" if weighted else "countIf(_is_fe AND is_b)"
+    rfd_w_reqs_expr = "sumIf(_sw, _is_rfd AND is_w)" if weighted else "countIf(_is_rfd AND is_w)"
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    fe_limit = insight_result_limit("fastly_error_spike")
+    sql = (
+        "SELECT _q, _r FROM ("
+        "SELECT "
+        "if(_g_fe = 0, 'fastly_error_spike', 'residential_fingerprint_dispersion') AS _q, "
+        "if(_g_fe = 0, "
+        "formatRow('JSONEachRow', _fe_k AS fastly_error, _fe_w AS w_cnt, _fe_b AS b_cnt), "
+        "formatRow('JSONEachRow', _rfd_k AS label, _rfd_w_ips AS w_ips, _rfd_w_asns AS w_asns, "
+        "_rfd_w_reqs AS w_requests, _rfd_b_ips AS b_ips, _rfd_ratio AS asn_expansion_ratio)"
+        ") AS _r, "
+        "row_number() OVER (PARTITION BY _g_fe ORDER BY if(_g_fe = 0, toFloat64(_fe_w), _rfd_ratio) DESC) AS _rn "
+        "FROM ("
+        "SELECT "
+        "grouping(_fe_k) AS _g_fe, _fe_k, _rfd_k, "
+        f"{fe_w_expr} AS _fe_w, {fe_b_expr} AS _fe_b, "
+        "uniqExactIf(_ip, _is_rfd AND is_w) AS _rfd_w_ips, "
+        "uniqExactIf(_asn, _is_rfd AND is_w) AS _rfd_w_asns, "
+        f"{rfd_w_reqs_expr} AS _rfd_w_reqs, "
+        "uniqExactIf(_ip, _is_rfd AND is_b) AS _rfd_b_ips, "
+        "uniqExactIf(_asn, _is_rfd AND is_w) * 1.0 / greatest(toFloat64(uniqExactIf(_asn, _is_rfd AND is_b)), 1.0) "
+        "AS _rfd_ratio "
+        "FROM ("
+        "SELECT "
+        f"{_column_expr('ip', target)} AS _ip, "
+        f"{_column_expr('asn', target)} AS _asn, "
+        f"{sw_select}"
+        "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+        "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
+        "custom_fields['fastly_error'] != '' AS _is_fe, "
+        "(custom_fields['ja4'] != '' AND custom_fields['p_type'] != 'hosting') AS _is_rfd, "
+        "if(custom_fields['fastly_error'] != '', custom_fields['fastly_error'], '') AS _fe_k, "
+        "if(custom_fields['ja4'] != '' AND custom_fields['p_type'] != 'hosting', custom_fields['ja4'], '') AS _rfd_k "
+        f"FROM {target} PREWHERE {scope} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{filter_pred} "
+        "WHERE _is_fe OR _is_rfd"
+        ") "
+        "GROUP BY GROUPING SETS ((_fe_k), (_rfd_k)) "
+        "HAVING (_g_fe = 0 AND _fe_k != '' AND _fe_w >= 5 "
+        "AND (_fe_b = 0 OR _fe_w > _fe_b / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2)) "
+        "OR (_g_fe = 1 AND _rfd_k != '' AND _rfd_w_ips >= 30 AND _rfd_w_asns >= 5)"
+        ")"
+        ") "
+        f"WHERE _rn <= if(_q = 'fastly_error_spike', {fe_limit}, 10) "
+        "ORDER BY _q, _rn"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def fused_sbv_and_shield_edge_only_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    filter_clause: str = "",
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> str:
+    """Single-pass fusion of ``stale_browser_version`` (no IPs) and edge-only ``shield_path_degradation``."""
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    if baseline_sample_plan is not None:
+        b_stride = 1
+        b_scale = format_sample_weight_scale(baseline_sample_plan[1])
+    else:
+        b_stride = baseline_sample_stride(baseline_hours)
+        b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    time_sample = build_pk_time_sample_clause(
+        b_stride=b_stride,
+        w_stride=w_stride,
+        window_only=False,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        baseline_sample_plan=baseline_sample_plan,
+    )
+    weighted = weight_counts and not constant_sample_weight
+    sw_select = f"{_sample_weight_sql(target)} AS _sw, " if weighted else ""
+    ua_w_expr = "sumIf(_sw, is_w)" if weighted else "countIf(is_w)"
+    ua_b_expr = "sumIf(_sw, is_b)" if weighted else "countIf(is_b)"
+    sp_w_cnt_expr = "sumIf(_sw, _is_sp AND is_w)" if weighted else "countIf(_is_sp AND is_w)"
+    if is_v2:
+        is_sp_expr = "(isNotNull(`_cf_ottfb`) AND `_cf_edge` = 1 AND custom_fields['rid'] != '')"
+        ottfb_ms_expr = "ifNull(toFloat64(`_cf_ottfb`), 0.0) / 1000.0"
+    else:
+        is_sp_expr = (
+            "(custom_fields['ottfb'] != '' AND toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL "
+            "AND custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') AND custom_fields['rid'] != '')"
+        )
+        ottfb_ms_expr = "ifNull(toFloat64OrNull(custom_fields['ottfb']), 0.0) / 1000.0"
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+    sql = (
+        "SELECT _q, _r FROM ("
+        "SELECT "
+        "if(_g_ua = 0, 'stale_browser_version', 'shield_path_degradation') AS _q, "
+        "if(_g_ua = 0, "
+        "formatRow('JSONEachRow', concat('Chrome ', _cv) AS label, _w_reqs AS w_reqs, "
+        "toUInt64(0) AS w_ips, _surge AS surge_ratio), "
+        "formatRow('JSONEachRow', _pop AS edge_pop, 'Direct to Origin' AS shield_pop, "
+        "_sp_w_p50 AS w_p50, _sp_b_p50 AS b_p50, _sp_w_cnt AS w_cnt)"
+        ") AS _r, "
+        "row_number() OVER (PARTITION BY _g_ua "
+        "ORDER BY if(_g_ua = 0, _surge, _sp_w_p50 / nullIf(_sp_b_p50, 0)) DESC) AS _rn "
+        "FROM ("
+        "WITH by_ua AS ("
+        "SELECT "
+        "grouping(_ua) AS _g_ua, _ua, _pop, "
+        f"{ua_w_expr} AS _ua_w_reqs, {ua_b_expr} AS _ua_b_reqs, "
+        "quantileIf(0.50)(_ottfb_ms, _is_sp AND is_w) AS _sp_w_p50_raw, "
+        "quantileIf(0.50)(_ottfb_ms, _is_sp AND is_b) AS _sp_b_p50_raw, "
+        f"{sp_w_cnt_expr} AS _sp_w_cnt_raw "
+        "FROM ("
+        "SELECT "
+        f"{_column_expr('ua', target)} AS _ua, "
+        "toLowCardinality(custom_fields['pop']) AS _pop, "
+        f"{sw_select}"
+        "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
+        "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+        f"{is_sp_expr} AS _is_sp, "
+        f"{ottfb_ms_expr} AS _ottfb_ms "
+        f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{filter_pred}"
+        f"{fence_where}"
+        ") "
+        "GROUP BY GROUPING SETS ((_ua), (_pop))"
+        ") "
+        "SELECT "
+        "_g_ua, "
+        r"if(_g_ua = 0, extract(_ua, 'Chrome/([0-9]+)\.'), '') AS _cv, "
+        "_pop, "
+        f"(sum(_ua_w_reqs){w_scale}) AS _w_reqs, "
+        f"(sum(_ua_b_reqs){b_scale}) AS _b_reqs, "
+        f"(sum(_ua_w_reqs){w_scale}) * 1.0 / "
+        f"greatest((sum(_ua_b_reqs){b_scale}) / greatest({{baseline_hours:Float64}}, 1.0) * {{window_hours:Float64}}, 1.0) "
+        "AS _surge, "
+        "any(_sp_w_p50_raw) AS _sp_w_p50, "
+        "any(_sp_b_p50_raw) AS _sp_b_p50, "
+        f"(any(_sp_w_cnt_raw){w_scale}) AS _sp_w_cnt "
+        "FROM by_ua "
+        "WHERE (_g_ua = 1) OR (_ua != '' AND positionCaseInsensitive(_ua, 'chrome') > 0 "
+        "AND NOT multiSearchAnyCaseInsensitive(_ua, ['bot', 'crawler', 'spider'])) "
+        "GROUP BY _g_ua, _cv, _pop "
+        "HAVING (_g_ua = 0 AND _cv != '' AND toInt32OrZero(_cv) < 131 AND _w_reqs >= 500 "
+        "AND _w_reqs > _b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2.5) "
+        "OR (_g_ua = 1 AND _sp_w_cnt >= 5 AND _sp_w_p50 > _sp_b_p50 * 1.5)"
+        ")"
+        ") "
+        "WHERE _rn <= if(_q = 'stale_browser_version', 10, 20) "
+        "ORDER BY _q, _rn"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
 def _detection_for(insight_id: str, enabled_fields: AbstractSet[str]) -> Detection | None:
     fingerprint = _fingerprint_column(enabled_fields)
     if insight_id == "botnet_grouping":
