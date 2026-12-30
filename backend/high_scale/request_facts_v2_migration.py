@@ -43,12 +43,7 @@ DROPPED_V1_COLUMNS: frozenset[str] = frozenset({"publication_state", "_cf_ts_ms"
 _CF_LC_TO_STRING: tuple[str, ...] = (
     "_cf_cid",
     "_cf_edge_sid",
-    "_cf_ja3",
-    "_cf_ja4",
     "_cf_prid",
-    "_cf_referer",
-    "_cf_tls_ciphers_sha",
-    "_cf_ua",
     "_cf_waf_blocked_rules",
     "_cf_waf_logged_rules",
     "_cf_waf_sig",
@@ -75,6 +70,8 @@ _CF_KEEP_LC: tuple[str, ...] = (
     "_cf_host",
     "_cf_io_input_format",
     "_cf_io_output_format",
+    "_cf_ja3",
+    "_cf_ja4",
     "_cf_method",
     "_cf_ngwaf_bot",
     "_cf_ngwaf_bot_category",
@@ -85,14 +82,17 @@ _CF_KEEP_LC: tuple[str, ...] = (
     "_cf_pop",
     "_cf_proto",
     "_cf_protocol",
+    "_cf_referer",
     "_cf_region",
     "_cf_resp_header_content_encoding",
     "_cf_resp_vary",
     "_cf_server_region",
     "_cf_tls",
     "_cf_tls_cipher",
+    "_cf_tls_ciphers_sha",
     "_cf_tls_version",
     "_cf_transport",
+    "_cf_ua",
 )
 _CF_UINT32_DEFAULT_ZERO: tuple[str, ...] = ("_cf__fla_insight_capture_v1",)
 _CF_BOOL_DEFAULT_ZERO: tuple[str, ...] = ("_cf__fla_encoding_captured_v1",)
@@ -290,6 +290,11 @@ def _column_types() -> dict[str, str]:
 
 
 REQUEST_FACTS_V2_COLUMN_TYPES: dict[str, str] = _column_types()
+# RowBinary encodes String and LowCardinality(String) identically, so dual-write may keep accepting String
+# on these five restored columns until the manual part-rewriting ALTER TABLE finishes on live installs.
+REQUEST_FACTS_V2_LEGACY_STRING_TO_LC_COLUMNS: frozenset[str] = frozenset(
+    {"_cf_ja3", "_cf_ja4", "_cf_referer", "_cf_tls_ciphers_sha", "_cf_ua"}
+)
 _TARGET_COLUMNS_SQL = ", ".join(f"`{name}`" if name.startswith("_cf_") else name for name in REQUEST_FACTS_V2_COLUMNS)
 _INSERT_SELECT_SQL = ", ".join(expr for _, expr, _ in _COLUMN_SPECS)
 

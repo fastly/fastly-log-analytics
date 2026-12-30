@@ -71,6 +71,7 @@ from backend.high_scale.request_facts_v2_migration import (
     _CF_UINT32_DEFAULT_ZERO,
     REQUEST_FACTS_V2_COLUMN_TYPES,
     REQUEST_FACTS_V2_COLUMNS,
+    REQUEST_FACTS_V2_LEGACY_STRING_TO_LC_COLUMNS,
     URL_IS_PROBE_COLUMN,
     ensure_url_is_probe_column,
     is_url_probe,
@@ -3077,7 +3078,13 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 None,
             )
             ready = all(
-                present.get(col) == expected_type for col, expected_type in REQUEST_FACTS_V2_COLUMN_TYPES.items()
+                present.get(col) == expected_type
+                or (
+                    col in REQUEST_FACTS_V2_LEGACY_STRING_TO_LC_COLUMNS
+                    and expected_type == "LowCardinality(String)"
+                    and present.get(col) == "String"
+                )
+                for col, expected_type in REQUEST_FACTS_V2_COLUMN_TYPES.items()
             ) and (probe_row is None or str(probe_row.get("default_kind") or "") != "MATERIALIZED")
         except Exception:
             ready = False
