@@ -658,12 +658,171 @@ def test_low_and_slow_skips_phase1_unless_v2_probe_column_ready(
     assert f" WHERE ({sql_queries._PROBE_PREWHERE})" in main_calls[0]
     if expect_two_phase:
         assert "url_is_probe = 1" in cand_calls[0]
-        assert "client_ip IN arrayFilter(" in main_calls[0]
-        assert "JSONExtract(" in main_calls[0]
+        assert "client_ip IN JSONExtract(" in main_calls[0]
+        assert "'Array(IPv6)'" in main_calls[0]
+        assert "arrayFilter(" not in main_calls[0]
         assert "url_is_probe = 1" in main_calls[0]
     else:
-        assert "client_ip IN arrayFilter(" not in main_calls[0]
+        assert "client_ip IN JSONExtract(" not in main_calls[0]
         assert "JSONExtract(" not in main_calls[0]
         assert "url_is_probe = 1" not in main_calls[0]
     card = next(c for c in result["insights"] if c["id"] == "low_and_slow")
     assert card["items"] and card["items"][0]["label"] == "198.51.100.7"
+
+
+@pytest.mark.parametrize("stride", [1, 3])
+def test_low_and_slow_v2_native_ip_grouping_array_ipv6_and_probe_skip_index_chdb(
+    monkeypatch: pytest.MonkeyPatch,
+    stride: int,
+) -> None:
+    """Verify native IPv6 grouping, Array(IPv6) chunking, NULL/invalid IP parity, and minmax skip pruning."""
+    from pathlib import Path
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=2)
+    b_start = w_start - timedelta(hours=2)
+    bid = "11111111-1111-4111-8111-111111111111"
+
+    sql_root = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+    client = _IsolatedChdbClient()
+    for fname in ("publication_schema.sql", "request_facts_v2_schema.sql"):
+        ddl = prepare_schema_sql((sql_root / fname).read_text("utf-8"), replicated=False)
+        for stmt in ddl.split(";"):
+            cleaned = "\n".join(line for line in stmt.splitlines() if not line.lstrip().startswith("--")).strip()
+            if cleaned:
+                client.query(cleaned)
+    client.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+        "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+        f"('{bid}', '{_SVC}', 'request', 'g1', 'd1', 1, 1, 1, 'visible', 1, toDateTime64('2026-12-29 10:00:00.000', 3, 'UTC'))"
+    )
+    # 25000 non-probe filler rows in separate granules so idx_url_is_probe prunes cleanly.
+    client.query(
+        f"""
+        INSERT INTO request_facts_v2
+            (service_id, event_id, event_timestamp, ingest_timestamp, batch_id, country, client_ip, url, url_is_probe)
+        SELECT
+            '{_SVC}', generateUUIDv4(),
+            toDateTime64('2026-12-29 10:00:00.000', 3, 'UTC') + toIntervalMillisecond(number * 200),
+            toDateTime64('2026-12-29 10:00:00.000', 3, 'UTC'),
+            toUUID('{bid}'), 'US',
+            if(number % 50 = 0, NULL, toIPv6(concat('::ffff:10.0.', toString(intDiv(number % 1000, 256)), '.', toString(number % 256)))),
+            concat('/page/', toString(number % 100)),
+            toUInt8(0)
+        FROM numbers(25000)
+        """
+    )
+    # Probe rows for IPv4-mapped IPv6, pure IPv6, and NULL IP (NULL must be excluded).
+    probe_vals: list[str] = []
+    probe_paths = ("/.env", "/wp-login.php", "/.git/config", "/admin/login", "/phpmyadmin/")
+    for i, path in enumerate(probe_paths):
+        ts = (w_start + timedelta(minutes=70 + i * 10)).strftime("%Y-%m-%d %H:%M:%S.000")
+        for ip_expr in ("toIPv6('::ffff:198.51.100.10')", "toIPv6('2001:db8::abcd')", "NULL"):
+            probe_vals.append(
+                f"('{_SVC}', generateUUIDv4(), toDateTime64('{ts}', 3, 'UTC'), "
+                f"toDateTime64('{ts}', 3, 'UTC'), toUUID('{bid}'), 'US', {ip_expr}, '{path}', 1)"
+            )
+    # Add a probe IP with <3 distinct paths to verify HAVING parity between Phase 1 and Phase 2.
+    for i in range(6):
+        ts = (w_start + timedelta(minutes=70 + i * 5)).strftime("%Y-%m-%d %H:%M:%S.000")
+        probe_vals.append(
+            f"('{_SVC}', generateUUIDv4(), toDateTime64('{ts}', 3, 'UTC'), "
+            f"toDateTime64('{ts}', 3, 'UTC'), toUUID('{bid}'), 'US', toIPv6('::ffff:198.51.100.20'), '/.env', 1)"
+        )
+    client.query(
+        "INSERT INTO request_facts_v2 "
+        "(service_id, event_id, event_timestamp, ingest_timestamp, batch_id, country, client_ip, url, url_is_probe) VALUES "
+        + ", ".join(probe_vals)
+    )
+    client.query("OPTIMIZE TABLE request_facts_v2 FINAL")
+
+    params: dict[str, Any] = {
+        "service_id": _SVC,
+        "baseline_start": b_start,
+        "window_start": w_start,
+        "window_end": now,
+    }
+    cand_sql = sql_queries.low_and_slow_candidates_sql(
+        row_sample_stride=stride,
+        table="request_facts_v2",
+        has_url_is_probe=True,
+    )
+    assert "GROUP BY _ip" in cand_sql
+    assert "replaceRegexpOne(IPv6NumToString(_ip)," in cand_sql
+    assert "replaceRegexpOne(ifNull(" not in cand_sql.split("FROM (", 1)[1]
+
+    cand_rows = client.execute(cand_sql, params)
+    cand_ips = sorted({str(r["ip"]) for r in cand_rows})
+    assert all(ip != "" for ip in cand_ips)
+
+    rendered_cand = _render_sql(cand_sql, params)
+    explain = str(client.query(f"EXPLAIN indexes = 1 {rendered_cand}", "TSV"))
+    assert "Name: idx_url_is_probe" in explain
+    # At least one non-probe granule must be skipped by minmax.
+    skip_block = explain.split("Name: idx_url_is_probe", 1)[1]
+    gran_line = next(line.strip() for line in skip_block.splitlines() if line.strip().startswith("Granules:"))
+    read_g, total_g = (int(x) for x in gran_line.split()[1].split("/"))
+    assert read_g < total_g
+
+    ip_params: dict[str, Any] = {}
+    in_sql = sql_queries.low_and_slow_ip_in_clause(
+        [*cand_ips, "not-an-ip", ""],
+        "cand_ls_ip",
+        ip_params,
+        is_v2=True,
+    )
+    if cand_ips:
+        assert "Array(IPv6)" in in_sql
+        assert "arrayFilter(" not in in_sql
+        assert "not-an-ip" not in json.dumps(ip_params)
+        p2_sql = sql_queries.low_and_slow_sql(
+            in_sql,
+            row_sample_stride=stride,
+            table="request_facts_v2",
+            has_url_is_probe=True,
+        )
+        assert "GROUP BY _ip" in p2_sql
+        p2_rows = client.execute(p2_sql, {**params, **ip_params})
+    else:
+        assert in_sql == "0 = 1"
+        p2_rows = []
+
+    fallback_sql = sql_queries._base_sql(
+        sql_queries.DETECTIONS["low_and_slow"],
+        "low_and_slow",
+        baseline_hours=2.0,
+        window_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+        row_sample_stride=stride,
+        table="request_facts_v2",
+        has_url_is_probe=True,
+    )
+    assert "assumeNotNull(client_ip) AS ip" in fallback_sql
+    fb_rows = client.execute(fallback_sql, params)
+    assert [(r["ip"], int(r["hits"]), int(r["distinct_paths"]), int(r["span_s"])) for r in p2_rows] == [
+        (r["ip"], int(r["hits"]), int(r["distinct_paths"]), int(r["span_s"])) for r in fb_rows
+    ]
+    if stride == 1:
+        assert sorted(r["ip"] for r in p2_rows) == ["198.51.100.10", "2001:db8::abcd"]
+        assert "198.51.100.20" in cand_ips
+        assert "198.51.100.20" not in {r["ip"] for r in p2_rows}
+
+    # Verify chunking >64 KiB emits arrayConcat over Array(IPv6) and returns exact results.
+    assert sql_queries.low_and_slow_ip_in_clause([], "empty", {}, is_v2=True) == "0 = 1"
+    assert sql_queries.low_and_slow_ip_in_clause(["bad-ip", ""], "bad", {}, is_v2=True) == "0 = 1"
+    big_ips = [f"2001:db8:{i // 256:04x}:1234:5678:9abc:def0:{i % 256:04x}" for i in range(2500)] + [
+        "198.51.100.10",
+        "2001:db8::abcd",
+    ]
+    big_params: dict[str, Any] = {}
+    big_in = sql_queries.low_and_slow_ip_in_clause(big_ips, "big_ls_ip", big_params, is_v2=True)
+    assert "arrayConcat(" in big_in and big_in.count("'Array(IPv6)'") >= 2
+    big_p2_sql = sql_queries.low_and_slow_sql(big_in, table="request_facts_v2", has_url_is_probe=True)
+    big_rows = client.execute(big_p2_sql, {**params, **big_params})
+    assert sorted(r["ip"] for r in big_rows) == ["198.51.100.10", "2001:db8::abcd"]

@@ -196,7 +196,9 @@ def test_schema_has_112_columns_zero_drift_and_no_comment_semicolons() -> None:
     assert set(v2_cf_cols) == set(PROMOTED_CF_COLUMNS) - {"_cf_ts_ms"}
 
     assert "idx_publication_state" not in v1_indexes
-    assert v2_indexes == v1_indexes
+    assert "idx_url_is_probe" not in v1_indexes
+    assert "idx_url_is_probe" in v2_indexes
+    assert [idx for idx in v2_indexes if idx != "idx_url_is_probe"] == v1_indexes
     assert "idx_client_ip" in v2_indexes
 
     with _isolated_chdb() as db:

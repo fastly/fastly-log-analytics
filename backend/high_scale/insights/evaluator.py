@@ -126,6 +126,7 @@ from .sql_queries import (
     fused_fastly_error_and_rfd_sql,
     fused_sbv_and_shield_edge_only_sql,
     low_and_slow_candidates_sql,
+    low_and_slow_ip_in_clause,
     low_and_slow_sql,
     new_probe_urls_prior_sql,
     new_probe_urls_window_sql,
@@ -2565,7 +2566,7 @@ def _evaluate(
                         if not cand_ips:
                             return _finish([]), None
                         ip_params: dict[str, Any] = {}
-                        ip_in_sql = _ip_candidate_in_clause(cand_ips, "cand_ls_ip", ip_params, is_v2=is_v2)
+                        ip_in_sql = low_and_slow_ip_in_clause(cand_ips, "cand_ls_ip", ip_params, is_v2=is_v2)
                         phase2_params = {**query_params, **ip_params}
                         phase2_sql = rewrite_materialized_cf(
                             _apply_filter(

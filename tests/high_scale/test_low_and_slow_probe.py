@@ -60,8 +60,12 @@ def _isolated_chdb(*, drop_url_is_probe: bool = False) -> Iterator[Any]:
             _exec_ddl_text(db, (_SQL_ROOT / "publication_schema.sql").read_text("utf-8"))
             v2_sql = (_SQL_ROOT / "request_facts_v2_schema.sql").read_text("utf-8")
             if drop_url_is_probe:
-                lines = [line for line in v2_sql.splitlines() if not line.lstrip().startswith("url_is_probe ")]
-                assert len(lines) == len(v2_sql.splitlines()) - 1
+                lines = [
+                    line
+                    for line in v2_sql.splitlines()
+                    if not line.lstrip().startswith(("url_is_probe ", "INDEX idx_url_is_probe "))
+                ]
+                assert len(lines) == len(v2_sql.splitlines()) - 2
                 v2_sql = "\n".join(lines)
             _exec_ddl_text(db, v2_sql)
             yield db
