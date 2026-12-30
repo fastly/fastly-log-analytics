@@ -2302,6 +2302,7 @@ struct PassChain {
     began: Instant,
     before: u32,
     worker_vcpu: u64,
+    worker_calls: u64,
     worker_kv_ops: u64,
     worker_kv_class_a: u64,
     worker_kv_class_b: u64,
@@ -2333,6 +2334,7 @@ impl PassChain {
             began: Instant::now(),
             before: runtime.admin_remaining_calls(),
             worker_vcpu: 0,
+            worker_calls: 0,
             worker_kv_ops: 0,
             worker_kv_class_a: 0,
             worker_kv_class_b: 0,
@@ -2363,6 +2365,7 @@ impl PassChain {
         reply: &Value,
     ) -> Result<(), String> {
         self.worker_vcpu += reply["vcpu_ms"].as_u64().unwrap_or(0);
+        self.worker_calls += reply["calls"].as_u64().unwrap_or(0);
         self.worker_kv_ops += reply["kv_ops"].as_u64().unwrap_or(0);
         self.worker_kv_class_a += reply["kv_class_a"].as_u64().unwrap_or(0);
         self.worker_kv_class_b += reply["kv_class_b"].as_u64().unwrap_or(0);
@@ -2749,6 +2752,7 @@ impl PassChain {
                 "stopped": self.stopped,
                 "lease_generation": self.lease_generation,
                 "worker_vcpu_ms": self.worker_vcpu,
+                "worker_calls": self.worker_calls,
                 "worker_kv_ops": self.worker_kv_ops,
                 "worker_kv_class_a": self.worker_kv_class_a,
                 "worker_kv_class_b": self.worker_kv_class_b,
@@ -2800,7 +2804,10 @@ impl PassChain {
             row.outcome = if row.more_pending { "partial" } else { "done" };
         } else if row.error.is_some() {
             row.outcome = "error";
-        } else if row.more_pending {
+        } else if row.more_pending
+            || (self.next_check_at.is_none()
+                && self.stopped.as_deref().is_some_and(|s| s != "data_reset"))
+        {
             row.outcome = "partial";
         }
         if row.outcome == "idle" {
@@ -5507,6 +5514,7 @@ mod tests {
             TestRt::default(),
             RefCell::new(Some(json!({
                 "status": "ok",
+                "calls": 19,
                 "vcpu_ms": 120,
                 "kv_ops": 7,
                 "kv_class_a": 3,
@@ -5568,6 +5576,7 @@ mod tests {
         );
         let row = chain.finish(&rt).unwrap();
         let details = row.details.unwrap();
+        assert_eq!(details["worker_calls"], 19);
         assert_eq!(details["worker_kv_ops"], 7);
         assert_eq!(details["worker_kv_class_a"], 3);
         assert_eq!(details["worker_kv_class_b"], 4);

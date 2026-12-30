@@ -985,6 +985,10 @@ fn build_limit_stop<R: Runtime>(store: &Store<'_, R>, vcpu_stop_ms: u64) -> Opti
     }
 }
 
+pub(super) fn build_vcpu_stop_ms() -> u64 {
+    super::compaction::VCPU_STOP_MS.saturating_sub(BUILD_VCPU_RESERVE_MS)
+}
+
 /// Non-blocking closed-hour segment builder invoked after compaction commits.
 /// Never fails ingest or compaction; deterministic over-budget hours return `Skipped`.
 pub fn maybe_build_hour<R: Runtime>(
@@ -1013,7 +1017,7 @@ pub fn maybe_build_hour<R: Runtime>(
             reason: DeferReason::Calls,
         };
     }
-    let vcpu_stop_ms = super::compaction::VCPU_STOP_MS.saturating_sub(BUILD_VCPU_RESERVE_MS);
+    let vcpu_stop_ms = build_vcpu_stop_ms();
     if let Some(reason) = build_limit_stop(store, vcpu_stop_ms) {
         return HourBuildResult::Deferred { reason };
     }
