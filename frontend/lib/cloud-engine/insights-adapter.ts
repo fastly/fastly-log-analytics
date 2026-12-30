@@ -173,13 +173,43 @@ function fingerprintBaselineNeedsRaw(
   return true;
 }
 
-function needsRawFingerprintBaseline(
-  detectors: readonly string[] | null | undefined,
-  baseline?: RollupResult | null,
+function isBaselineIneligibleDetector(
+  id: string,
+  baseline: RollupResult,
+  deferred: ReadonlySet<string>,
+  schemaUnevaluated: ReadonlySet<string>,
   enabledFields?: ReadonlySet<string>,
 ): boolean {
-  if (!baseline || !detectors) return false;
-  return detectors.some((id) => fingerprintBaselineNeedsRaw(id, baseline, enabledFields));
+  if (CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery") return false;
+  return id === "shield_path_degradation"
+    || deferred.has(id)
+    || schemaUnevaluated.has(id)
+    || fingerprintBaselineNeedsRaw(id, baseline, enabledFields);
+}
+
+function classifyBaselineDetectors(
+  detectors: readonly string[],
+  baseline: RollupResult,
+  enabledFields?: ReadonlySet<string>,
+): {
+  deferred: ReadonlySet<string>;
+  schemaUnevaluated: ReadonlySet<string>;
+  rawFingerprintBaseline: ReadonlySet<string>;
+  ineligible: string[];
+} {
+  const deferred = insightsDeferredDetectors(baseline.rollup);
+  const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
+  const rawFingerprintBaseline = new Set(
+    detectors.filter((id) => fingerprintBaselineNeedsRaw(id, baseline, enabledFields)),
+  );
+  const ineligible: string[] = [];
+  for (const id of detectors) {
+    if (CURRENT_WINDOW_INSIGHT_DETECTORS.has(id) && id !== "content_discovery") continue;
+    if (isBaselineIneligibleDetector(id, baseline, deferred, schemaUnevaluated, enabledFields)) {
+      ineligible.push(id);
+    }
+  }
+  return { deferred, schemaUnevaluated, rawFingerprintBaseline, ineligible };
 }
 
 const SAMPLED_BASELINE_UNEVALUATED = new Set([
@@ -288,20 +318,22 @@ export async function prepareInsightsScan(
   if (preloadedBaseline === undefined && followUpBudget && baseline === null) {
     const body = await request.clone().json() as Record<string, unknown>;
     const detectors = Array.isArray(body.detectors) ? body.detectors.map(String) : null;
-    if (detectors && detectors.length > 1 && detectors.some(isFingerprintBaselineDetector)) {
+    const loaded = resolvedBaseline ? (resolvedBaseline as { result: RollupResult | null }).result : null;
+    if (detectors && detectors.length > 1 && (loaded !== null || detectors.some(isFingerprintBaselineDetector))) {
       const enabledFields = Array.isArray(body.enabled_log_fields)
         ? new Set((body.enabled_log_fields as unknown[]).map(String))
         : undefined;
-      const loaded = resolvedBaseline ? (resolvedBaseline as { result: RollupResult | null }).result : null;
       const chunks = loaded
-        ? insightFollowUpChunks(detectors, {
-            deferred: insightsDeferredDetectors(loaded.rollup),
-            schemaUnevaluated: insightsSchemaUnevaluatedDetectors(loaded.rollup),
-            rawFingerprintBaseline: new Set(
-              detectors.filter((id) => fingerprintBaselineNeedsRaw(id, loaded, enabledFields)),
-            ),
-            hasBaseline: true,
-          })
+        ? (() => {
+            const { deferred, schemaUnevaluated, rawFingerprintBaseline } =
+              classifyBaselineDetectors(detectors, loaded, enabledFields);
+            return insightFollowUpChunks(detectors, {
+              deferred,
+              schemaUnevaluated,
+              rawFingerprintBaseline,
+              hasBaseline: true,
+            });
+          })()
         : insightFollowUpChunks(detectors, { hasBaseline: false });
       if (chunks.length > 1 && chunks.some((c) => c.windowOnly || c.summaryCovered)) {
         throw new CloudBudgetError("Follow-up split by detector group", {
@@ -496,10 +528,8 @@ async function cloudInsightsBaseline(
     const enabledFields = Array.isArray(body.enabled_log_fields)
       ? new Set((body.enabled_log_fields as unknown[]).map(String))
       : undefined;
-    const deferred = insightsDeferredDetectors(baseline.rollup);
-    const schemaUnevaluated = insightsSchemaUnevaluatedDetectors(baseline.rollup);
-    if (detectors.some((id) =>
-      deferred.has(id) || schemaUnevaluated.has(id) || fingerprintBaselineNeedsRaw(id, baseline, enabledFields))) {
+    const { ineligible } = classifyBaselineDetectors(detectors, baseline, enabledFields);
+    if (ineligible.length > 0) {
       return null;
     }
   }
@@ -881,11 +911,28 @@ async function insightsFollowUpOverBudget(
         skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
         continue;
       }
-      const chunkBaseline: RollupResult | null =
-        chunk.windowOnly || !activeBaseline || needsRawFingerprintBaseline(chunk.ids, activeBaseline, enabledFields) ||
-        chunk.ids.some((id) => activeDeferred?.has(id) || activeSchemaUnevaluated?.has(id))
-          ? null
-          : activeBaseline;
+      let chunkBaseline: RollupResult | null = null;
+      if (!chunk.windowOnly && activeBaseline) {
+        const deferred = activeDeferred ?? insightsDeferredDetectors(activeBaseline.rollup);
+        const schemaUnevaluated = activeSchemaUnevaluated ?? insightsSchemaUnevaluatedDetectors(activeBaseline.rollup);
+        const eligibleIds: string[] = [];
+        const ineligibleIds: string[] = [];
+        for (const id of chunk.ids) {
+          if (isBaselineIneligibleDetector(id, activeBaseline, deferred, schemaUnevaluated, enabledFields)) {
+            ineligibleIds.push(id);
+          } else {
+            eligibleIds.push(id);
+          }
+        }
+        if (eligibleIds.length > 0 && ineligibleIds.length > 0) {
+          queue.unshift(
+            { ids: eligibleIds, windowOnly: isWindowOnlyInsightsDetectors(eligibleIds) },
+            { ids: ineligibleIds, windowOnly: false },
+          );
+          continue;
+        }
+        chunkBaseline = ineligibleIds.length === 0 ? activeBaseline : null;
+      }
       if (!chunk.windowOnly && chunkBaseline === null && failedFullRangeFilesDetail) {
         skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, failedFullRangeFilesDetail));
         continue;
@@ -983,13 +1030,12 @@ async function insightsFollowUpOverBudget(
   if (!baselineOutcome.ok) throw baselineOutcome.error;
   deps.assertAdapterEpoch(request, entryMetaEpoch);
   const baselineResult = baselineOutcome.value;
-  const baselineDeferred = baselineResult ? insightsDeferredDetectors(baselineResult.rollup) : null;
-  const baselineSchemaUnevaluated = baselineResult
-    ? insightsSchemaUnevaluatedDetectors(baselineResult.rollup)
+  const baselineClassification = baselineResult
+    ? classifyBaselineDetectors(detectorIds, baselineResult, enabledFields)
     : null;
-  const rawFingerprintBaseline = baselineResult
-    ? new Set(detectorIds.filter((id) => fingerprintBaselineNeedsRaw(id, baselineResult, enabledFields)))
-    : null;
+  const baselineDeferred = baselineClassification?.deferred ?? null;
+  const baselineSchemaUnevaluated = baselineClassification?.schemaUnevaluated ?? null;
+  const rawFingerprintBaseline = baselineClassification?.rawFingerprintBaseline ?? null;
   const chunks = baselineResult
     ? insightFollowUpChunks(detectorIds, {
         deferred: baselineDeferred ?? undefined,
@@ -1023,9 +1069,7 @@ async function insightsFollowUpOverBudget(
     const sub = splitRawByColumns(chunks[0]);
     if (sub.length > 1) queue.push(...sub);
   }
-  const initialUsedBaseline = baselineResult !== null
-    && !needsRawFingerprintBaseline(detectorIds, baselineResult, enabledFields)
-    && !detectorIds.some((id) => baselineDeferred?.has(id) || baselineSchemaUnevaluated?.has(id));
+  const initialUsedBaseline = baselineClassification !== null && baselineClassification.ineligible.length === 0;
   failedFullRangeFilesDetail =
     !initialUsedBaseline && error.detail.unit === "files" ? error.detail : null;
   await runQueue(queue, baselineResult, baselineDeferred, baselineSchemaUnevaluated);

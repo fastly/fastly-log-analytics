@@ -3701,7 +3701,7 @@ describe("adapter.ts domain route dispatching", () => {
       const calls = vi.mocked(ensureCloudRange).mock.calls;
       const rawCalls = calls.filter(([from]) => Date.parse(from) < end - 24 * hour);
       expect(rawCalls).toHaveLength(
-        scenario === "disjoint" || scenario === "overlap-sampled" ? 0 : next ? 5 : 1,
+        scenario === "disjoint" || scenario === "overlap-sampled" ? 0 : next ? 3 : 1,
       );
       if (split) {
         const lowRaw = rawCalls.filter(([, , , , options]) => options?.projection?.columns.includes("ip"));
