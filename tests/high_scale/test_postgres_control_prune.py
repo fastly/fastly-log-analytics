@@ -180,9 +180,15 @@ def test_publication_manifests_autovacuum_ddl_catalog_guarded() -> None:
         ),
         (
             [("request",)],
-            {"request"},
+            {d for d, p in cp_mod._PUBLICATION_PARENT_DOMAINS.items() if p == "request"},
             ("request",),
             ["rum_errors", "rum_vitals"],
+        ),
+        (
+            [("rum_vitals",)],
+            {d for d, p in cp_mod._PUBLICATION_PARENT_DOMAINS.items() if p in {"rum_errors", "rum_vitals"}},
+            ("rum_errors", "rum_vitals"),
+            ["request"],
         ),
     ],
 )

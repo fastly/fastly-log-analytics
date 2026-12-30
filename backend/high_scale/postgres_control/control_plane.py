@@ -3423,9 +3423,10 @@ class PostgresControlPlane:
                 yield connection
 
         # Fail closed: a stale pending publication protects its base parent domain(s) for manifest
-        # sources and source rollups (RUM shares both RUM source domains). Early visible publication
-        # pruning only pauses the stale domain itself, plus "request" when a derived request domain
-        # is stuck so _prove_republished_siblings still sees visible request attempts.
+        # sources and source rollups (RUM shares both RUM source domains). For early visible
+        # publication pruning, a stale base domain pauses its full parent family (both RUM families
+        # for RUM bases); a stale derived domain pauses only itself, plus "request" when a derived
+        # request domain is stuck so _prove_republished_siblings still sees visible request attempts.
         stale_pending_days = min(
             ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS,
             SETTLED_PUBLICATION_RETENTION_DAYS,
@@ -3447,11 +3448,14 @@ class PostgresControlPlane:
                 stale_domains.add(dom)
                 blocked_pub_domains.add(dom)
                 parent = _PUBLICATION_PARENT_DOMAINS.get(dom, dom)
-                if parent == "request" and dom != "request":
+                blocked_parents = set(RUM_SOURCE_DOMAINS) if parent in RUM_SOURCE_DOMAINS else {parent}
+                parents.update(blocked_parents)
+                if dom == parent:
+                    blocked_pub_domains.update(
+                        d for d, p in _PUBLICATION_PARENT_DOMAINS.items() if p in blocked_parents
+                    )
+                elif parent == "request":
                     blocked_pub_domains.add("request")
-                parents.add(parent)
-                if parent in RUM_SOURCE_DOMAINS:
-                    parents.update(RUM_SOURCE_DOMAINS)
             observed_stale_domains.update(stale_domains)
             observed_stale_parents.update(parents)
             return stale_domains, blocked_pub_domains, parents
