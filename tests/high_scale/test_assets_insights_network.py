@@ -676,7 +676,9 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     sc_calls_50 = [sql for sql, _, _ in q_client_50.calls if "AS ttfb_ms" in sql]
     assert len(sc_calls_50) == 1
     assert "line_ordinal" not in sc_calls_50[0]
-    assert "UNION ALL" in sc_calls_50[0] and "event_timestamp >= toDateTime(" in sc_calls_50[0]
+    assert "UNION ALL" not in sc_calls_50[0]
+    assert "multiIf(" in sc_calls_50[0] and "LIMIT 125 BY _sl" in sc_calls_50[0]
+    assert "event_timestamp >= toDateTime(" in sc_calls_50[0]
     assert len(res_q50.scatter) == 50
 
     q_client_49 = _FakeRealClickHouseClient(
@@ -690,8 +692,10 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     hs_network.network_quality(q_svc_49, NetworkQualityRequest(), start_24h.isoformat(), end.isoformat())
     sc_calls_49 = [sql for sql, _, _ in q_client_49.calls if "AS ttfb_ms" in sql]
     assert len(sc_calls_49) == 2
-    assert "UNION ALL" in sc_calls_49[0] and "line_ordinal" not in sc_calls_49[0]
-    assert "UNION ALL" not in sc_calls_49[1] and "line_ordinal" not in sc_calls_49[1]
+    assert "UNION ALL" not in sc_calls_49[0] and "multiIf(" in sc_calls_49[0]
+    assert "LIMIT 125 BY _sl" in sc_calls_49[0] and "line_ordinal" not in sc_calls_49[0]
+    assert "UNION ALL" not in sc_calls_49[1] and "LIMIT 125 BY _sl" not in sc_calls_49[1]
+    assert "line_ordinal" not in sc_calls_49[1]
 
     q_client_7d = _FakeRealClickHouseClient(
         lambda sql, _p: (
@@ -705,4 +709,6 @@ def test_shield_active_cache_and_network_quality_scatter_stride(monkeypatch: pyt
     sc_calls_7d = [sql for sql, _, _ in q_client_7d.calls if "AS ttfb_ms" in sql]
     assert len(sc_calls_7d) == 1
     assert "line_ordinal" not in sc_calls_7d[0]
-    assert "UNION ALL" in sc_calls_7d[0] and "event_timestamp >= toDateTime(" in sc_calls_7d[0]
+    assert "UNION ALL" not in sc_calls_7d[0]
+    assert "multiIf(" in sc_calls_7d[0] and "LIMIT 125 BY _sl" in sc_calls_7d[0]
+    assert "event_timestamp >= toDateTime(" in sc_calls_7d[0]
