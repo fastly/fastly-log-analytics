@@ -735,14 +735,15 @@ function exactMedianFromCounts(counts: Map<number, number>): number | null {
  * median RTT (unless that ranked it), read from only the files its span overlaps, one merged span
  * at a time.
  */
-async function enrichSessionsPage(
+export async function enrichSessionsPage(
   rows: Record<string, unknown>[],
   body: SessionsListRequest,
   cols: ReadonlySet<string>,
   ctx: CloudSessionsContext,
   loadRange: SessionsRangeLoader,
+  options?: { skipUa?: boolean },
 ): Promise<Record<string, unknown>[]> {
-  const ua = cols.has("ua");
+  const ua = !options?.skipUa && cols.has("ua");
   const urls = cols.has("url") && body.sort_by !== "unique_urls";
   const rtt = cols.has("tcp_rtt") && body.sort_by !== "median_rtt_ms";
   if (!rows.length || (!ua && !urls && !rtt)) return rows;

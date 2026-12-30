@@ -176,6 +176,7 @@ import {
   sessionsInitialFrom,
   sessionsProjectionExtras,
   sessionsScanColumns,
+  shouldUseSessionSegments,
   validateSessionsDetailToken,
   type SessionsAdapterDeps,
 } from "./sessions-adapter";
@@ -1944,7 +1945,12 @@ async function prepareCloudScan(
         options: fallbackOptions,
       }
     : null;
-  const read = preparedQuery ? await preparedQuery.loadQuery(preparedQuery.firstQueryWindow ?? scanStart) : await loadRange(widenFollowUp).catch((error: unknown) => {
+  const deferSessionRawInitial = shouldUseSessionSegments(url.pathname, params);
+  const read = preparedQuery
+    ? await preparedQuery.loadQuery(preparedQuery.firstQueryWindow ?? scanStart)
+    : deferSessionRawInitial
+      ? createEmptyReadContext(request.signal)
+      : await loadRange(widenFollowUp).catch((error: unknown) => {
     // When no earlier pass loaded the window wide, its every-column read can outgrow the budget alone;
     // file-count overflows apply to the whole range regardless of column projection, so don't retry them.
     if (widenFollowUp && error instanceof CloudBudgetError && error.detail?.unit !== "files") return loadRange(false);
@@ -1999,6 +2005,8 @@ async function prepareCloudScan(
           customFields,
           rowGroupFilters,
           entryMetaEpoch,
+          deferRawInitial: deferSessionRawInitial,
+          initialColumns: scanColumns,
         },
         sessionsAdapterDeps,
       );

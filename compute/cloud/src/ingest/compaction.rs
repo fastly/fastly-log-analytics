@@ -600,6 +600,9 @@ pub struct State {
     pub last_compaction_gen: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_compaction_id: Option<String>,
+    /// Request compaction: closed hours with a matching or deterministically skipped `session_segments` digest16.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_seg_built: BTreeMap<i64, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -673,6 +676,8 @@ struct Run<'s, 'a, R: Runtime> {
     watermark_days: BTreeSet<i64>,
     /// Request: earliest timestamp at which open-hour files seen during scanning may become eligible.
     request_recheck_at: Option<u64>,
+    /// Transient closed-hour candidates gathered during `scan()` for non-blocking `session_segments` builds.
+    session_seg_candidates: Vec<(i64, Vec<Object>)>,
     lease_held: bool,
     lease_secs: u64,
 }
@@ -1063,6 +1068,7 @@ fn compact_dataset_pass<R: Runtime>(
         watermark_gen,
         watermark_days,
         request_recheck_at: None,
+        session_seg_candidates: Vec::new(),
         lease_held: false,
         lease_secs: if turn.is_some() { 35 } else { 70 },
     };
@@ -1344,10 +1350,14 @@ fn execute_compact_run<R: Runtime>(
                         let day = day_start(start);
                         run.state.catalog_day_keys.remove(&day);
                         run.state.clean_days.remove(&day);
+                        run.state
+                            .session_seg_built
+                            .retain(|h, _| day_start(*h) != day);
                     }
                 } else if let Some(hour) = file_hour(&queued.compact) {
                     run.state.catalog_completed_hours.remove(&hour);
                     run.state.clean_hours.remove(&hour);
+                    run.state.session_seg_built.remove(&hour);
                     let day = day_start(hour);
                     run.state.catalog_day_keys.remove(&day);
                     run.state.clean_days.remove(&day);
@@ -1383,6 +1393,41 @@ fn execute_compact_run<R: Runtime>(
             run.finish_job();
         }
         run.changed = true;
+    }
+    if !rum
+        && run.state.job.is_none()
+        && run.report.errors.is_empty()
+        && !run.session_seg_candidates.is_empty()
+        && run.within_limits()
+        && run.remaining() > run.tail + 8
+    {
+        let mut candidates = std::mem::take(&mut run.session_seg_candidates);
+        candidates.sort_unstable_by_key(|(h, _)| std::cmp::Reverse(*h));
+        if let Some((hour_s, hour_objs)) = candidates.into_iter().next() {
+            match super::session_segments::maybe_build_hour(
+                store,
+                run.cdn_key,
+                hour_s,
+                &hour_objs,
+                run.tail + 2,
+            ) {
+                super::session_segments::HourBuildResult::Built { digest16 }
+                | super::session_segments::HourBuildResult::AlreadyBuilt { digest16 } => {
+                    run.state.session_seg_built.insert(hour_s, digest16);
+                    run.changed = true;
+                }
+                super::session_segments::HourBuildResult::Skipped { digest16 } => {
+                    run.state
+                        .session_seg_built
+                        .insert(hour_s, format!("skip:{digest16}"));
+                    run.changed = true;
+                }
+                super::session_segments::HourBuildResult::Deferred => {}
+            }
+            while run.state.session_seg_built.len() > super::session_segments::MAX_BUILT_HOURS {
+                run.state.session_seg_built.pop_first();
+            }
+        }
     }
     run.state.lease_until = 0;
     run.state.lease_id = None;
@@ -2407,6 +2452,25 @@ impl<R: Runtime> Run<'_, '_, R> {
                         && self.state.split_sources_once == 0
                         && self.state.catalog_open_hour != Some(hour)
                     {
+                        if (hour + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
+                            <= self.now as i64
+                            && self.state.catalog_cursor.is_none()
+                        {
+                            let hour_objs =
+                                super::session_segments::hour_objects(&day_objects, hour);
+                            if !hour_objs.is_empty() {
+                                let full_digest =
+                                    super::session_segments::source_digest(&hour_objs);
+                                let d16 = super::session_segments::digest16(&full_digest);
+                                let skip_tag = format!("skip:{d16}");
+                                if !matches!(
+                                    self.state.session_seg_built.get(&hour).map(String::as_str),
+                                    Some(existing) if existing == d16 || existing == skip_tag
+                                ) {
+                                    self.session_seg_candidates.push((hour, hour_objs));
+                                }
+                            }
+                        }
                         if let Some(generation) = self.state.catalog_completed_hours.remove(&hour) {
                             if !closed_day
                                 && (hour + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
@@ -2474,6 +2538,38 @@ impl<R: Runtime> Run<'_, '_, R> {
                             && self.state.heap_byte_limit == 0
                             && self.state.split_sources_once == 0
                         {
+                            if self.state.catalog_cursor.is_none() {
+                                for h_idx in 0..24i64 {
+                                    let hr = day + h_idx * 3600;
+                                    if (hr + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
+                                        > self.now as i64
+                                        || self
+                                            .session_seg_candidates
+                                            .iter()
+                                            .any(|(seen, _)| *seen == hr)
+                                    {
+                                        continue;
+                                    }
+                                    let hour_objs =
+                                        super::session_segments::hour_objects(&day_objects, hr);
+                                    if !hour_objs.is_empty() {
+                                        let full_digest =
+                                            super::session_segments::source_digest(&hour_objs);
+                                        let d16 = super::session_segments::digest16(&full_digest);
+                                        let skip_tag = format!("skip:{d16}");
+                                        if !matches!(
+                                            self.state
+                                                .session_seg_built
+                                                .get(&hr)
+                                                .map(String::as_str),
+                                            Some(existing)
+                                                if existing == d16 || existing == skip_tag
+                                        ) {
+                                            self.session_seg_candidates.push((hr, hour_objs));
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(day_key) = self.state.catalog_day_keys.remove(&day) {
                                 self.state.clean_days.insert(day, day_key);
                                 self.state.clean_hours.retain(|h, _| day_start(*h) != day);
@@ -5961,6 +6057,7 @@ mod tests {
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
             request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
             lease_held: true,
             lease_secs: 70,
         };
@@ -6017,6 +6114,7 @@ mod tests {
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
             request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
             lease_held: true,
             lease_secs: 70,
         };
@@ -6068,6 +6166,7 @@ mod tests {
             watermark_gen: None,
             watermark_days: BTreeSet::new(),
             request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
             lease_held: true,
             lease_secs: 70,
         };

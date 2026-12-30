@@ -1617,7 +1617,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                         let private_browser_cache = wanted("since_generation").is_none()
                             && !is_fresh_query(request)
                             && ((first_page_complete
-                                && matches!(dataset.as_str(), "rum" | "cmcd_summary")
+                                && matches!(
+                                    dataset.as_str(),
+                                    "rum" | "cmcd_summary" | "session_segments"
+                                )
                                 && wanted("fork").is_none()
                                 && matches!(
                                     view.as_deref(),
