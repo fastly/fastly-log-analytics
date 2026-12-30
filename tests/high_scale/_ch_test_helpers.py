@@ -81,6 +81,20 @@ class FakeRealCHClient(ClickHouseClient):
         self._http = SimpleNamespace(_transport=object())
         self._materialized_cf = materialized_cf
         self._pending = pending
+        self._pub_fence_lock = threading.Lock()
+        self._pub_fence_raw_non_visible: dict[str, Any] = {}
+        self._pub_fence_stale_s = 300
+
+    def _request(
+        self,
+        _op: str,
+        *,
+        data: Mapping[str, Any] | None = None,
+        settings: Mapping[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
+        payload = data or {}
+        params = {k[6:]: v for k, v in payload.items() if k.startswith("param_")}
+        return self.execute(str(payload.get("query") or ""), params, settings=settings, rewrite_cf=False)
 
     def _has_materialized_cf_columns(self) -> bool:
         return self._materialized_cf

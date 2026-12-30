@@ -3430,7 +3430,9 @@ def test_pending_snapshot_query_runs_outside_the_fence_lock_and_is_single_flight
             c._pub_fence_lock.release()
             release.set()
             results = [f.result(timeout=5) for f in futures]
-        assert len(queries) == 1 and lock_held == [False]
+        assert len(queries) == 2 and lock_held == [False, False]
+        assert "LIMIT 251" in queries[0]
+        assert "HAVING argMax(publication_state, manifest_version) != 'visible'" in queries[1]
         assert all(r is results[0] for r in results)
         assert dict(results[0].by_domain) == {"request": ("ab-1",)}
         assert results[0].taken_at.tzinfo is not None

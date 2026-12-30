@@ -763,6 +763,7 @@ fn convert_shard<R: Runtime>(
             let parts = bytes.len().div_ceil(PART_BYTES);
             remaining_puts = remaining_puts.saturating_sub(1);
             let after = remaining_puts + 1;
+            let footer_len = super::file_metadata::parquet_footer_len(&bytes);
             let md5 = if parts > 1 && runtime.admin_remaining_calls() as usize >= parts + 2 + after
             {
                 put_parts(store, key, bytes, &may_put)?
@@ -777,7 +778,7 @@ fn convert_shard<R: Runtime>(
                     bytes: size,
                     md5,
                     metadata,
-                    footer_len: None,
+                    footer_len,
                 },
             );
             if !rum {
@@ -816,6 +817,7 @@ fn convert_shard<R: Runtime>(
             drop(errors_batches);
             let bytes = bytes?;
             let size = bytes.len() as u64;
+            let footer_len = super::file_metadata::parquet_footer_len(&bytes);
             remaining_puts = remaining_puts.saturating_sub(1);
             let md5 = store.put_verified_retrying(rum_summary_key, bytes, Some(&retry))?;
             summary_outputs.push(Output {
@@ -824,7 +826,7 @@ fn convert_shard<R: Runtime>(
                 bytes: size,
                 md5,
                 metadata: None,
-                footer_len: None,
+                footer_len,
             });
         }
     }
@@ -1041,7 +1043,8 @@ fn put_request_summaries<R: Runtime>(
         summary_vcpu.set(summary_vcpu.get() + runtime.vcpu_ms().saturating_sub(vcpu));
         let bytes = bytes?;
         let size = bytes.len() as u64;
-        Some((summary_key, bytes, size))
+        let footer_len = super::file_metadata::parquet_footer_len(&bytes);
+        Some((summary_key, bytes, size, footer_len))
     } else {
         None
     };
@@ -1057,7 +1060,7 @@ fn put_request_summaries<R: Runtime>(
     drop(batch_refs);
     drop(batches);
     match (summary_bytes, cmcd_bytes) {
-        (Some((summary_key, s_bytes, size)), Some((cmcd_key, c_bytes))) => {
+        (Some((summary_key, s_bytes, size, footer_len)), Some((cmcd_key, c_bytes))) => {
             may_put()?;
             *remaining_puts = remaining_puts.saturating_sub(2);
             let mut md5s = store.put_verified_many_retrying(
@@ -1071,10 +1074,10 @@ fn put_request_summaries<R: Runtime>(
                 bytes: size,
                 md5,
                 metadata: None,
-                footer_len: None,
+                footer_len,
             }))
         }
-        (Some((summary_key, s_bytes, size)), None) => {
+        (Some((summary_key, s_bytes, size, footer_len)), None) => {
             *remaining_puts = remaining_puts.saturating_sub(1);
             let md5 = store.put_verified_retrying(summary_key, s_bytes, Some(retry))?;
             Ok(Some(Output {
@@ -1083,7 +1086,7 @@ fn put_request_summaries<R: Runtime>(
                 bytes: size,
                 md5,
                 metadata: None,
-                footer_len: None,
+                footer_len,
             }))
         }
         (None, Some((cmcd_key, c_bytes))) => {
