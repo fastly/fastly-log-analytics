@@ -283,7 +283,8 @@ def test_impossible_distance_uses_join_free_transform_and_early_filter() -> None
     assert "pop_coords" not in sql
     assert "transform(pop, ['IAD', 'SJC'], [38.94, 37.36], 999.0) AS pop_lat" in sql
     assert "transform(pop, ['IAD', 'SJC'], [-77.46, -121.93], 999.0) AS pop_lon" in sql
-    assert "WHERE transform(pop, ['IAD', 'SJC'], [38.94, 37.36], 999.0) <= 90.0" in sql
+    assert "WHERE pop_lat <= 90.0" in sql
+    assert sql.count("transform(pop,") == 2
     assert "WHERE distance_km > max_km GROUP BY fp HAVING hits >= 2" in sql
     assert "custom_fields[" not in sql
 

@@ -3363,6 +3363,8 @@ def _evaluate(
                     return _on_error(exc), None
                 return _finish_batch_with_meta(raw_rows)
 
+            if cand_key in ("batch_url_perf_candidates", "batch_latency_dim_window"):
+                cand_active_ids[cand_key] = set(active_ids)
             return _QueryUnit(
                 key=f"batch_{batch.name}",
                 sql="",
@@ -3476,6 +3478,7 @@ def _evaluate(
                     return _on_error(exc)
                 return _finish(raw_rows)
 
+            cand_active_ids["batch_latency_dim_window"] = set(active_ids)
             return _QueryUnit(
                 key="batch_latency_dim",
                 sql=lat_win_sql,
@@ -3793,6 +3796,7 @@ def _evaluate(
             rollup_dependent_groups.add(_group_name_for(definition.id))
 
     prefetched_cands: dict[str, list[dict[str, Any]] | Exception] = {}
+    cand_active_ids: dict[str, set[str]] = {}
 
     def _take_prefetched_or_run(
         key: str,
@@ -3824,11 +3828,43 @@ def _evaluate(
                     if unit.cand_key:
                         prefetched_cands[unit.cand_key] = exc
                 continue
-            branches = [
-                f"SELECT '{unit.cand_key}' AS _q, formatRow('JSONEachRow', *) AS _r "
-                f"FROM ({_INSIGHT_MARKER_RE.sub('', unit.cand_sql, count=1).strip()})"
-                for unit in c_units
-            ]
+            lat_unit = next((u for u in c_units if u.cand_key == "batch_latency_dim_window"), None)
+            url_unit = next((u for u in c_units if u.cand_key == "batch_url_perf_candidates"), None)
+            fused_lat_url_sql = ""
+            if (
+                lat_unit is not None
+                and url_unit is not None
+                and _has_compatible_mux_params(lat_unit)
+                and _has_compatible_mux_params(url_unit)
+                and "batch_latency_dim_window" in cand_active_ids
+                and "batch_url_perf_candidates" in cand_active_ids
+            ):
+                from .batches import _build_latency_and_url_perf_candidates_fused
+
+                fused_lat_url_sql = rewrite_materialized_cf(
+                    _build_latency_and_url_perf_candidates_fused(
+                        cand_active_ids["batch_latency_dim_window"],
+                        cand_active_ids["batch_url_perf_candidates"],
+                        filter_clause=filter_clause,
+                        window_hours=window_hours,
+                        window_start=window_start,
+                        window_end=now,
+                        row_sample_stride=row_sample_stride,
+                    ),
+                    params,
+                    use_cf=use_cf,
+                    table=table,
+                )
+            branches: list[str] = []
+            if fused_lat_url_sql:
+                branches.append(fused_lat_url_sql)
+            for unit in c_units:
+                if fused_lat_url_sql and unit.cand_key in ("batch_latency_dim_window", "batch_url_perf_candidates"):
+                    continue
+                branches.append(
+                    f"SELECT '{unit.cand_key}' AS _q, formatRow('JSONEachRow', *) AS _r "
+                    f"FROM ({_INSIGHT_MARKER_RE.sub('', unit.cand_sql, count=1).strip()})"
+                )
             combined_sql = f"/* insight:{gname} */ " + " UNION ALL ".join(branches)
             try:
                 raw_rows = trace.run(gname, lambda: _exec(combined_sql, params), source="fact")

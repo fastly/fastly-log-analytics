@@ -265,9 +265,11 @@ def test_url_cache_wraps_branches_and_scoped_rollup_uses_in_latest_markers() -> 
         window_end=end,
     )
     assert src == "mixed"
-    assert "GROUP BY url, cache" in uc_sql
-    assert "sum(w_cnt) AS p_w_total" in uc_sql
-    assert "sum(b_cnt) AS p_b_total" in uc_sql
+    assert "GROUP BY url, cache" not in uc_sql
+    assert "GROUP BY url" in uc_sql
+    assert "win_urls AS (" in uc_sql
+    assert "sum(p_w_total) AS p_w_total" in uc_sql
+    assert "sum(p_b_total) AS p_b_total" in uc_sql
 
     eff_sql = rollup.scoped_effective_rollup_from_sql(
         "geo",
