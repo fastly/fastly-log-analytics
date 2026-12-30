@@ -9,6 +9,7 @@ detection's standalone query in ``sql_queries.py``.
 
 from __future__ import annotations
 
+import ipaddress
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -240,6 +241,25 @@ def _candidate_in_clause(
     return f"{col_expr} IN {_chunked_json_array_sql(values, prefix, candidate_params, ch_type='String')}"
 
 
+def _canonicalize_ipv6_candidate(value: str) -> str | None:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.scope_id is not None:
+            return None
+        if addr.ipv4_mapped is not None:
+            return str(addr.ipv4_mapped)
+    return str(addr)
+
+
+def _ip_v6_in_subquery(arr_sql: str, *, parse_ipv6: bool = False) -> str:
+    # Subquery materializes one constant Set; inline arrayFilter(arrayMap(toIPv6OrNull, ...)) rebuilds per block.
+    elems = f"arrayMap(x -> toIPv6(x), {arr_sql})" if parse_ipv6 else arr_sql
+    return f"client_ip IN (SELECT arrayJoin({elems}))"
+
+
 def _ip_candidate_in_clause(
     values: list[str],
     prefix: str,
@@ -249,10 +269,11 @@ def _ip_candidate_in_clause(
 ) -> str:
     if not is_v2:
         return _candidate_in_clause("client_ip", values, prefix, candidate_params)
-    if not values:
+    valid = list(dict.fromkeys(c for v in values if (c := _canonicalize_ipv6_candidate(v)) is not None))
+    if not valid:
         return "0 = 1"
-    arr_sql = _candidate_in_clause("__IP__", values, prefix, candidate_params).removeprefix("__IP__ IN ")
-    return f"client_ip IN arrayFilter(x -> isNotNull(x), arrayMap(x -> toIPv6OrNull(x), {arr_sql}))"
+    arr_sql = _chunked_json_array_sql(valid, prefix, candidate_params, ch_type="String")
+    return _ip_v6_in_subquery(arr_sql, parse_ipv6=True)
 
 
 def _pk_time_sample_clause_with_window_plan(
@@ -2706,6 +2727,20 @@ def _build_ip_outlier_baseline(
         return None
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
+    if is_v2:
+        norm_rs: dict[str, float] = {}
+        norm_ca: dict[str, float] = {}
+        for ip, val in rs_by_ip.items():
+            canon = _canonicalize_ipv6_candidate(ip)
+            if canon is not None:
+                norm_rs[canon] = max(norm_rs.get(canon, 0.0), val)
+        for ip, val in ca_by_ip.items():
+            canon = _canonicalize_ipv6_candidate(ip)
+            if canon is not None:
+                norm_ca[canon] = max(norm_ca.get(canon, 0.0), val)
+        rs_by_ip, ca_by_ip = norm_rs, norm_ca
+        if not rs_by_ip and not ca_by_ip:
+            return None
     ip_expr = _column_expr("ip", table)
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
     _, _, sample_clause = _baseline_pk_sample_clause(
@@ -2713,17 +2748,14 @@ def _build_ip_outlier_baseline(
     )
     all_ips = sorted(set(rs_by_ip) | set(ca_by_ip))
     params: dict[str, Any] = {}
-    with_defs = [f"{_chunked_json_array_sql(all_ips, 'io_b_t_c0', params, ch_type='String')} AS _io_ips"]
+    ips_arr_sql = _chunked_json_array_sql(all_ips, "io_b_t_c0", params, ch_type="String")
+    with_defs = [f"arrayMap(x -> toIPv6(x), {ips_arr_sql}) AS _io_ips" if is_v2 else f"{ips_arr_sql} AS _io_ips"]
     zip_args = ["_io_ips"]
-    ip_pre = (
-        "client_ip IN arrayFilter(x -> isNotNull(x), arrayMap(x -> toIPv6OrNull(x), _io_ips))"
-        if is_v2
-        else "client_ip IN _io_ips"
-    )
+    ip_pre = _ip_v6_in_subquery("_io_ips") if is_v2 else "client_ip IN _io_ips"
     join_cols = ["p.1 AS ip"]
-    raw_cols = [f"{ip_expr} AS ip"]
+    raw_cols = ["assumeNotNull(client_ip) AS ip"] if is_v2 else [f"{ip_expr} AS ip"]
     non_empty_parts: list[str] = []
-    sel_cols = ["b.ip AS ip"]
+    sel_cols = [f"{ip_expr.replace('client_ip', 'b.ip')} AS ip"] if is_v2 else ["b.ip AS ip"]
     col_idx = 2
     if rs_by_ip:
         with_defs.append(
