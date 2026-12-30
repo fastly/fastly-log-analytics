@@ -5,6 +5,7 @@ import { computeRocAuc } from "./scoring-train";
 import { roundTo } from "./engine-utils";
 import { buildScoringSourceSql } from "./sessions";
 import { duckSqlString, type DuckDBReadContext } from "./dashboard/duckdb";
+import type { RowGroupFilterPredicate } from "./dashboard/parquet-projection";
 import { dashboardCacheIdentity } from "./dashboard/sources";
 import { TDigest } from "./dashboard/tdigest";
 import { currentCloudMetadataEpoch } from "./metadata-cache";
@@ -54,6 +55,7 @@ export type ScoringRangeLoader = (
   fromMs: number,
   toMs: number,
   columns: readonly string[] | null,
+  rowGroupFilters?: readonly RowGroupFilterPredicate[],
 ) => Promise<{
   runSql: (sql: string) => Promise<Record<string, unknown>[]>;
   release?: () => void;
@@ -605,7 +607,10 @@ async function enrichTopFlaggedRows(
   const loadCluster = async (cluster: { minTs: number; maxTs: number; tsList: number[] }, depth = 0): Promise<void> => {
     let loaded: Awaited<ReturnType<ScoringRangeLoader>> | undefined;
     try {
-      loaded = await loadRange(cluster.minTs, cluster.maxTs + 2, enrichCols);
+      const clusterFilters: RowGroupFilterPredicate[] = [
+        { field: "ts_ms", mode: "include", values: cluster.tsList.map(String) },
+      ];
+      loaded = await loadRange(cluster.minTs, cluster.maxTs + 2, enrichCols, clusterFilters);
     } catch (error) {
       if (!(error instanceof CloudBudgetError)) throw error;
       if (cluster.tsList.length > 1 && depth < 6) {

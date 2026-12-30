@@ -234,9 +234,9 @@ describe("Cloud scoring reads", () => {
     ] });
 
     await engine.syncWindow([{ key: "narrow", bytes: narrowBytes }]);
-    const loads: { fromMs: number; toMs: number; columns: readonly string[] | null }[] = [];
-    const loadRange = vi.fn(async (fromMs: number, toMs: number, columns: readonly string[] | null) => {
-      loads.push({ fromMs, toMs, columns });
+    const loads: { fromMs: number; toMs: number; columns: readonly string[] | null; filters?: unknown }[] = [];
+    const loadRange = vi.fn(async (fromMs: number, toMs: number, columns: readonly string[] | null, filters?: unknown) => {
+      loads.push({ fromMs, toMs, columns, filters });
       await engine.syncWindow([{ key: "enrich", bytes: fullBytes }]);
       await engine.retainFiles({ request: ["enrich"], vitals: [], errors: [] });
       return {
@@ -250,6 +250,9 @@ describe("Cloud scoring reads", () => {
     expect(loads[0].fromMs).toBe(at - 1000);
     expect(loads[0].toMs).toBe(at + 2);
     expect(loads[0].columns).toEqual(expect.arrayContaining(["ip", "ua", "url", "status", "country"]));
+    expect(loads[0].filters).toEqual([
+      { field: "ts_ms", mode: "include", values: [String(at - 1000), String(at)] },
+    ]);
     expect(result).toMatchObject({
       available: true,
       top_flagged: {
@@ -421,9 +424,9 @@ describe("Cloud scoring reads", () => {
     // When a tight cluster exceeds budget, binary split retries both halves cleanly.
     await engine.reset();
     await engine.syncWindow([{ key: "narrow-same-hour", bytes: narrowBytes }]);
-    const splitLoads: { fromMs: number; toMs: number }[] = [];
-    const splitLoadRange = vi.fn(async (fromMs: number, toMs: number) => {
-      splitLoads.push({ fromMs, toMs });
+    const splitLoads: { fromMs: number; toMs: number; filters?: unknown }[] = [];
+    const splitLoadRange = vi.fn(async (fromMs: number, toMs: number, _cols: readonly string[] | null, filters?: unknown) => {
+      splitLoads.push({ fromMs, toMs, filters });
       if (fromMs === t1 && toMs === t1b + 2) {
         throw new CloudBudgetError("over", { unit: "bytes", needed: 80 * 1024 * 1024, limit: 64 * 1024 * 1024 });
       }
@@ -439,12 +442,12 @@ describe("Cloud scoring reads", () => {
       enrichment_partial?: boolean;
     };
     expect(splitLoads).toEqual([
-      { fromMs: t1, toMs: t1b + 2 },
-      { fromMs: t1, toMs: t1 + 2 },
-      { fromMs: t1b, toMs: t1b + 2 },
-      { fromMs: t2, toMs: t2 + 2 },
-      { fromMs: t3, toMs: t3 + 2 },
-      { fromMs: tOther, toMs: tOther + 2 },
+      { fromMs: t1, toMs: t1b + 2, filters: [{ field: "ts_ms", mode: "include", values: [String(t1), String(t1b)] }] },
+      { fromMs: t1, toMs: t1 + 2, filters: [{ field: "ts_ms", mode: "include", values: [String(t1)] }] },
+      { fromMs: t1b, toMs: t1b + 2, filters: [{ field: "ts_ms", mode: "include", values: [String(t1b)] }] },
+      { fromMs: t2, toMs: t2 + 2, filters: [{ field: "ts_ms", mode: "include", values: [String(t2)] }] },
+      { fromMs: t3, toMs: t3 + 2, filters: [{ field: "ts_ms", mode: "include", values: [String(t3)] }] },
+      { fromMs: tOther, toMs: tOther + 2, filters: [{ field: "ts_ms", mode: "include", values: [String(tOther)] }] },
     ]);
     expect(splitResult).not.toHaveProperty("enrichment_partial");
     expect(splitResult.rows.map((r) => [r.edge_sid, r.edge_score])).toEqual([

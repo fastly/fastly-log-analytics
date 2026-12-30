@@ -6037,7 +6037,7 @@ describe("adapter.ts domain route dispatching", () => {
       expect(projectedCols).not.toContain(heavy);
     }
     expect(analyticsProjection?.requireAnyColumns).toEqual(["edge_score"]);
-    expect(analyticsProjection?.preferWholeUpToBytes).toBe(2 * 1024 * 1024);
+    expect(analyticsProjection?.preferWholeUpToBytes).toBe(512 * 1024);
 
     vi.mocked(ensureCloudRange).mockClear();
     await handleCloudAnalyticalRequest(
@@ -6046,7 +6046,7 @@ describe("adapter.ts domain route dispatching", () => {
     expect(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]?.projection).toMatchObject({
       columns: [...SCORING_CORE_COLUMNS],
       requireAnyColumns: ["edge_score"],
-      preferWholeUpToBytes: 2 * 1024 * 1024,
+      preferWholeUpToBytes: 512 * 1024,
     });
 
     vi.mocked(ensureCloudRange).mockClear();
@@ -6055,7 +6055,7 @@ describe("adapter.ts domain route dispatching", () => {
     );
     expect(vi.mocked(ensureCloudRange).mock.calls[0]?.[4]?.projection).toMatchObject({
       requireAnyColumns: ["edge_score", "edge_sid"],
-      preferWholeUpToBytes: 2 * 1024 * 1024,
+      preferWholeUpToBytes: 512 * 1024,
     });
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set<string>());
   });
@@ -7125,14 +7125,24 @@ describe("adapter.ts domain route dispatching", () => {
     const from = "2026-11-10T00:00:00.000Z";
     const to = "2026-11-11T00:00:00.000Z";
     const pass1Sql: string[] = [];
-    const enrichCalls: Array<{ columns: readonly string[] | undefined; maxBytes: number | undefined }> = [];
+    const enrichCalls: Array<{
+      columns: readonly string[] | undefined;
+      maxBytes: number | undefined;
+      filters: unknown;
+      requireAnyColumns: readonly string[] | undefined;
+    }> = [];
     const chunkMaxBytes: Array<number | undefined> = [];
     let unchunkedThrown = false;
     vi.mocked(cloudActiveLogFieldIds).mockResolvedValue(new Set(["edge_score"]));
     vi.mocked(ensureCloudRange).mockImplementation(async (_winFrom, _winTo, _signal, _datasets, opts) => {
       const cols = opts?.projection?.columns;
       if (cols?.includes("ua")) {
-        enrichCalls.push({ columns: cols, maxBytes: opts?.projection?.maxBytes });
+        enrichCalls.push({
+          columns: cols,
+          maxBytes: opts?.projection?.maxBytes,
+          filters: opts?.projection?.filters,
+          requireAnyColumns: opts?.projection?.requireAnyColumns,
+        });
         return {
           assertCurrent: () => {},
           release: vi.fn(),
@@ -7197,6 +7207,10 @@ describe("adapter.ts domain route dispatching", () => {
       expect(pass1Sql[0]).not.toMatch(/\b(ua|ip|url|status|country)\b/);
       expect(enrichCalls.length).toBeGreaterThanOrEqual(1);
       expect(enrichCalls[0].columns).toEqual(expect.arrayContaining(["ua", "ip", "url"]));
+      expect(enrichCalls[0].requireAnyColumns).toEqual(["edge_score"]);
+      expect(enrichCalls[0].filters).toEqual([
+        { field: "ts_ms", mode: "include", values: [String(Date.parse(from))] },
+      ]);
       expect(body.rows[0]).toMatchObject({ edge_sid: "sid-oom-1", ua: "bot/1.0", ip: "203.0.113.9" });
     } finally {
       useSessionRoleStore.getState().setRole(prevRole);

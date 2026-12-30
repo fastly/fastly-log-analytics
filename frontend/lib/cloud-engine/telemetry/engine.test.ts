@@ -1844,11 +1844,11 @@ describe("tagged compact files (Rust parity)", () => {
 
   it("readIngestLifecycle projects 7 raw columns for historical files < outputsFromMs, keeps <= 64 KiB whole, and falls back to output_keys_json only when parquet_deleted is present", async () => {
     clearOpsDecodedCache();
-    const rowCount = 6_000;
+    const rowCount = 12_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const makeIngest = (includeParquetDeleted: boolean) => parquetWriteBuffer({
       columnData: [
-        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 500)) },
         { name: "raw_key", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `raw/k-${i % 10}.gz`) },
         { name: "raw_size", type: "INT64", data: Array.from({ length: rowCount }, () => BigInt(2048)) },
         {
@@ -1891,7 +1891,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(historicalBuf.byteLength).toBeGreaterThan(128 * 1024);
+    expect(historicalBuf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
     expect(tinyBuf.byteLength).toBeLessThanOrEqual(64 * 1024);
 
     const histKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=100-150-c2-n${rowCount}.parquet`;
@@ -1947,7 +1947,7 @@ describe("tagged compact files (Rust parity)", () => {
 
   it("readIngestLifecycle never persists output-stripped folds when file.end precedes parsed.end", async () => {
     clearOpsDecodedCache();
-    const rowCount = 6_000;
+    const rowCount = 12_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const buf = parquetWriteBuffer({
       columnData: [
@@ -1970,7 +1970,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(buf.byteLength).toBeGreaterThan(128 * 1024);
+    expect(buf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
 
     // compact=600-660 => parsed.end = 11:00Z (parsedEnd + 60s = 11:01Z), while file.end = 10:40Z.
     // outputsFromMs = 10:50Z falls strictly between file.end (10:40Z) and parsed.end+60s (11:01Z).
@@ -2013,7 +2013,7 @@ describe("tagged compact files (Rust parity)", () => {
 
   it("readIngestLifecycle shares historical fold cache across shifting outputsFromMs and persists raw-only folds", async () => {
     clearOpsDecodedCache();
-    const rowCount = 6_000;
+    const rowCount = 12_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const buf = parquetWriteBuffer({
       columnData: [
@@ -2095,11 +2095,11 @@ describe("tagged compact files (Rust parity)", () => {
 
   it("readIngestLifecycle skips output_keys_json whole-file fallback for files ending before deletedParquetSinceMs", async () => {
     clearOpsDecodedCache();
-    const rowCount = 6_000;
+    const rowCount = 12_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const deletedBuf = parquetWriteBuffer({
       columnData: [
-        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 1000)) },
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(baseTs + i * 500)) },
         { name: "raw_key", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `raw/k-${i % 10}.gz`) },
         { name: "raw_size", type: "INT64", data: Array.from({ length: rowCount }, () => BigInt(2048)) },
         {
@@ -2125,7 +2125,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(deletedBuf.byteLength).toBeGreaterThan(128 * 1024);
+    expect(deletedBuf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
     const oldDeletedKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=100-150-c2-n${rowCount}.parquet`;
     const recentDeletedKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=150-200-c2-n${rowCount}.parquet`;
     const files: Record<string, ArrayBuffer> = {
@@ -2436,9 +2436,9 @@ describe("tagged compact files (Rust parity)", () => {
     expect(rangeBytes).toBeLessThan(multiRgFos.byteLength * 0.35);
   });
 
-  it("readIngestLifecycle keeps <= 256 KiB historical compacts whole and projects larger ones via Range reads", async () => {
+  it("readIngestLifecycle keeps <= OPS_PROJECTED_MIN_BYTES (512 KiB) historical compacts whole and projects larger ones via Range reads", async () => {
     clearOpsDecodedCache();
-    const rowCount = 2_400;
+    const rowCount = 9_000;
     const baseTs = DAY_MS + 10 * 3_600_000;
     const mediumBuf = parquetWriteBuffer({
       columnData: [
@@ -2461,12 +2461,12 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(mediumBuf.byteLength).toBeGreaterThan(64 * 1024);
-    expect(mediumBuf.byteLength).toBeLessThanOrEqual(256 * 1024);
+    expect(mediumBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(mediumBuf.byteLength).toBeLessThanOrEqual(OPS_PROJECTED_MIN_BYTES);
 
-    // High-ratio (>50%, <85%) historical file above 256 KiB where rawColumns + footer is a majority of file bytes
+    // High-ratio (>50%, <85%) historical file above OPS_PROJECTED_MIN_BYTES where rawColumns + footer is a majority of file bytes
     // because raw_key + rawColumns dominate output_keys_json.
-    const ratioRows = 5_000;
+    const ratioRows = 12_000;
     const highRatioBuf = parquetWriteBuffer({
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: ratioRows }, (_, i) => new Date(baseTs + i * 1000)) },
@@ -2488,7 +2488,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(highRatioBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(highRatioBuf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
 
     const medKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=100-140-c2-n${rowCount}.parquet`;
     const ratioKey = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=140-180-c2-n${ratioRows}.parquet`;
@@ -2525,8 +2525,8 @@ describe("tagged compact files (Rust parity)", () => {
     clearOpsDecodedCache();
     const baseTs = DAY_MS + 10 * 3_600_000;
 
-    // File 1 (>256 KiB): has status="parquet_deleted" and another large column, but lacks output_keys_json -> 2nd pass returns empty.
-    const noOutRows = 6_000;
+    // File 1 (> OPS_PROJECTED_MIN_BYTES): has status="parquet_deleted" and another large column, but lacks output_keys_json -> 2nd pass returns empty.
+    const noOutRows = 14_000;
     const noOutBuf = parquetWriteBuffer({
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: noOutRows }, (_, i) => new Date(baseTs + i * 1000)) },
@@ -2544,10 +2544,10 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(noOutBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(noOutBuf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
 
-    // File 2 (>256 KiB): has status="parquet_deleted" and output_keys_json (<50% of file thanks to extra_metadata) -> 2-pass Range read.
-    const twoPassRows = 7_000;
+    // File 2 (> OPS_PROJECTED_MIN_BYTES): has status="parquet_deleted" and output_keys_json (<50% of file thanks to extra_metadata) -> 2-pass Range read.
+    const twoPassRows = 16_000;
     const twoPassBuf = parquetWriteBuffer({
       columnData: [
         { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: twoPassRows }, (_, i) => new Date(baseTs + i * 1000)) },
@@ -2573,7 +2573,7 @@ describe("tagged compact files (Rust parity)", () => {
       ],
       codec: "SNAPPY",
     });
-    expect(twoPassBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(twoPassBuf.byteLength).toBeGreaterThan(OPS_PROJECTED_MIN_BYTES);
 
     const kNoOut = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=200-240-c2-n${noOutRows}.parquet`;
     const kTwoPass = `processed/ops/ingest_files/year=2026/month=10/day=29/compact=240-280-c2-n${twoPassRows}.parquet`;
