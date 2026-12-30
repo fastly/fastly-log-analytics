@@ -1331,7 +1331,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
                             response = response
                                 .header("cache-control", "private, max-age=15")
                                 .header("surrogate-control", "max-age=15")
-                                .header("surrogate-key", crate::admin::status_surrogate(&sid));
+                                .header("surrogate-key", format!("fla-rt-{sid}"));
                         } else if !is_error_tick
                             && raw_cursor.as_deref().is_some_and(|raw| {
                                 !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit())
@@ -7442,6 +7442,22 @@ mod tests {
         let purged = rt.purged.borrow().clone();
         assert!(purged.contains(&format!("/service/frontSvc123/purge/fla-views-{sid}")));
         assert!(purged.contains(&format!("/service/frontSvc123/purge/fla-bootstrap-{sid}")));
+
+        // Realtime seed uses the fla-rt tag so ingest status purges do not invalidate it.
+        let seed = admin_shell.handle(&bootstrap_request("/api/realtime/seed", Some(&cookie_hdr)));
+        assert_eq!(seed.status, 200);
+        assert_eq!(
+            seed.headers.get("cache-control").map(String::as_str),
+            Some("private, max-age=15")
+        );
+        assert_eq!(
+            seed.headers.get("surrogate-control").map(String::as_str),
+            Some("max-age=15")
+        );
+        assert_eq!(
+            seed.headers.get("surrogate-key").map(String::as_str),
+            Some("fla-rt-fixtureService12345678")
+        );
 
         // Realtime tick emits 1s surrogate headers only with valid cursor and non-error payload.
         let tick = admin_shell.handle(&bootstrap_request(

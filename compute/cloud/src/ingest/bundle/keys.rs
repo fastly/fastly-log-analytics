@@ -88,11 +88,14 @@ pub(super) const DAY_S: i64 = 86_400;
 pub(super) const WALL_STOP: std::time::Duration = std::time::Duration::from_secs(40);
 /// Stop folding once this much vCPU is spent; leaves wide headroom for parquet/zstd write under 1,000 ms.
 pub const VCPU_STOP_MS: u64 = 400;
-/// Stop folding windows into a tree node once this much vCPU is spent. A node is a packed partial,
-/// which costs about a third of the Parquet write the other stops leave room for.
-pub(super) const NODE_VCPU_STOP_MS: u64 = 500;
+/// Stop folding windows into a tree node once this much vCPU is spent, reserving 120 ms below
+/// 500 ms for the packed partial write so `write_ms` does not push an execution past 1,000 ms.
+pub(super) const NODE_VCPU_STOP_MS: u64 = 380;
 /// The same for a node that merges others, which costs two to four times as much to write.
-pub(super) const MERGE_VCPU_STOP_MS: u64 = 400;
+pub(super) const MERGE_VCPU_STOP_MS: u64 = 320;
+/// Hard vCPU ceiling for bypassing [`MERGE_VCPU_STOP_MS`] to pair a second merge node, and for
+/// starting another partial encode, on a turn that already spent prior work or stage reserve.
+pub(super) const PAIRING_VCPU_STOP_MS: u64 = 550;
 /// The last merge of a tree writes the bundle itself unless it spent this much. Saving the merged
 /// node for another execution to read back avoids stacking a ~350-450 ms Parquet write on top of
 /// a heavy fold and hitting `BUNDLE_CHAIN_VCPU_STOP_MS` (750 ms).
@@ -102,9 +105,13 @@ pub const WRITE_VCPU_STOP_MS: u64 = 420;
 /// Reserve headroom for a ~350-450 ms final Parquet finish plus the state and response tail under
 /// `BUNDLE_CHAIN_VCPU_STOP_MS` (750 ms).
 pub(super) const FINAL_WRITE_VCPU_STOP_MS: u64 = 250;
-/// Snapshot gate for rolling `open_bundle=` writes so a partial decode plus startup work does not
-/// defer every open-hour refresh onto an extra zero-fold execution.
+/// Snapshot gate for zero-fold rolling `open_bundle=` re-decode turns so a partial decode plus
+/// startup work does not starve open-hour refreshes.
 pub(super) const OPEN_WRITE_VCPU_STOP_MS: u64 = 380;
+/// Combined gate when an open-hour turn would stack `encode_packed_ref()` and `acc.finish()` in
+/// the same execution; defer `acc.finish()` onto a zero-fold turn past this point to stay under
+/// ~800 ms.
+pub(super) const OPEN_COMBINED_WRITE_VCPU_STOP_MS: u64 = 250;
 /// Even on the final source (`done + 1 == limit`), never start a large fold past this threshold.
 pub(super) const FINAL_FOLD_VCPU_STOP_MS: u64 = 450;
 /// Day bundles fold `hour_bundle=` files (~300-350ms each in Wasm) and serialize 24h 111-column
