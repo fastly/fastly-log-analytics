@@ -5735,6 +5735,7 @@ impl TreeHour {
             job,
             open,
             sizes,
+            &BTreeMap::new(),
             failed_partials,
             false,
             None,

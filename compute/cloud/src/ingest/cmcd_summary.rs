@@ -1444,12 +1444,10 @@ fn opt_bin(col: Option<&arrow_array::BinaryArray>, i: usize) -> Option<&[u8]> {
 }
 
 impl BundleAcc {
-    /// Folds one window summary or bundle (v1 Int64 or v2 Float64).
-    pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
-            .map_err(|_| "cmcd_summary_unreadable")?;
-        let meta_kv = builder.metadata().file_metadata().key_value_metadata();
+    pub(super) fn parse_source_meta(
+        &mut self,
+        meta_kv: Option<&Vec<KeyValue>>,
+    ) -> Result<(), String> {
         let version = meta_kv.and_then(|kv| {
             kv.iter()
                 .find(|entry| entry.key == "flp_cmcd_summary")
@@ -1468,18 +1466,49 @@ impl BundleAcc {
                 self.min_sample_prob = self.min_sample_prob.min(p);
             }
         }
-        let reader = builder.build().map_err(|_| "cmcd_summary_unreadable")?;
-        let mut seen_dims: BTreeMap<String, f64> = BTreeMap::new();
+        Ok(())
+    }
+
+    pub(super) fn fold_row_group_reader<R: parquet::file::reader::ChunkReader + 'static>(
+        &mut self,
+        reader: R,
+        metadata: &parquet::arrow::arrow_reader::ArrowReaderMetadata,
+        rg_idx: usize,
+        seen_dims: &mut BTreeMap<String, f64>,
+    ) -> Result<(), String> {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata.clone())
+            .with_row_groups(vec![rg_idx])
+            .build()
+            .map_err(|_| "cmcd_summary_unreadable")?;
         for batch in reader {
             let batch = batch.map_err(|_| "cmcd_summary_unreadable")?;
-            self.fold_batch(&batch, &mut seen_dims)?;
+            self.fold_batch(&batch, seen_dims)?;
         }
+        Ok(())
+    }
+
+    pub(super) fn finish_source(&mut self, seen_dims: BTreeMap<String, f64>) {
         self.sources += 1;
         for (name, n) in seen_dims {
             let entry = self.dim_totals.entry(name).or_insert((0, 0.0));
             entry.0 += 1;
             entry.1 += n;
         }
+    }
+
+    /// Folds one window summary or bundle (v1 Int64 or v2 Float64).
+    pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+        let pq_bytes = bytes::Bytes::from(bytes);
+        let metadata = ArrowReaderMetadata::load(&pq_bytes, Default::default())
+            .map_err(|_| "cmcd_summary_unreadable")?;
+        self.parse_source_meta(metadata.metadata().file_metadata().key_value_metadata())?;
+        let mut seen_dims: BTreeMap<String, f64> = BTreeMap::new();
+        for rg_idx in 0..metadata.metadata().num_row_groups() {
+            self.fold_row_group_reader(pq_bytes.clone(), &metadata, rg_idx, &mut seen_dims)?;
+        }
+        self.finish_source(seen_dims);
         Ok(())
     }
 

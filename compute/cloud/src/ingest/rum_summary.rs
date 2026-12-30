@@ -375,11 +375,10 @@ fn merge_hll_opt(target: &mut Hll, blob: Option<&[u8]>) -> Result<(), String> {
 }
 
 impl BundleAcc {
-    /// Folds one `rum_summary` Parquet object (v1 Int64 or v2 Float64) into this accumulator.
-    pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
-        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
-            .map_err(|_| "rum_summary_unreadable")?;
-        let meta_kv = builder.metadata().file_metadata().key_value_metadata();
+    pub(super) fn parse_source_meta(
+        &mut self,
+        meta_kv: Option<&Vec<KeyValue>>,
+    ) -> Result<(bool, bool), String> {
         let version = meta_kv.and_then(|kv| {
             kv.iter()
                 .find(|entry| entry.key == "flp_rum_summary")
@@ -419,159 +418,196 @@ impl BundleAcc {
         }) {
             self.metrics_truncated = true;
         }
-        let reader = builder.build().map_err(|_| "rum_summary_unreadable")?;
+        Ok((is_v1, weighted_kv))
+    }
+
+    pub(super) fn fold_row_group_reader<R: parquet::file::reader::ChunkReader + 'static>(
+        &mut self,
+        reader: R,
+        metadata: &parquet::arrow::arrow_reader::ArrowReaderMetadata,
+        rg_idx: usize,
+        is_v1: bool,
+        weighted_kv: bool,
+    ) -> Result<(), String> {
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata.clone())
+            .with_row_groups(vec![rg_idx])
+            .build()
+            .map_err(|_| "rum_summary_unreadable")?;
         for batch in reader {
             let batch = batch.map_err(|_| "rum_summary_unreadable")?;
-            let kinds = col::<StringArray>(&batch, "kind").ok_or("rum_summary_unreadable")?;
-            let buckets = col::<TimestampMillisecondArray>(&batch, "bucket");
-            let keys = col::<StringArray>(&batch, "key");
-            let counts = NumCol::new(&batch, "count");
-            let goods = NumCol::new(&batch, "good");
-            let poors = NumCol::new(&batch, "poor");
-            let value_hists = col::<BinaryArray>(&batch, "value_hist");
-            let lcp_hists = col::<BinaryArray>(&batch, "lcp_hist");
-            let cls_hists = col::<BinaryArray>(&batch, "cls_hist");
-            let inp_hists = col::<BinaryArray>(&batch, "inp_hist");
-            let cid_hlls = col::<BinaryArray>(&batch, "cid_hll");
-            let msg_hlls = col::<BinaryArray>(&batch, "msg_hll");
-            let min_lines = col::<Int64Array>(&batch, "min_line");
-            let min_cols = col::<Int64Array>(&batch, "min_col");
-            let load_sum_ms_col = NumCol::new(&batch, "load_sum_ms");
-            let load_count_w_col = NumCol::new(&batch, "load_count_w");
-            let last_ts_col = col::<TimestampMillisecondArray>(&batch, "last_ts");
-            let truncated = col::<BooleanArray>(&batch, "truncated");
+            self.fold_batch(&batch, is_v1, weighted_kv)?;
+        }
+        Ok(())
+    }
 
-            for row in 0..batch.num_rows() {
-                if kinds.is_null(row) {
-                    continue;
+    /// Folds one `rum_summary` Parquet object (v1 Int64 or v2 Float64) into this accumulator.
+    pub fn fold(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+        let pq_bytes = Bytes::from(bytes);
+        let metadata = ArrowReaderMetadata::load(&pq_bytes, Default::default())
+            .map_err(|_| "rum_summary_unreadable")?;
+        let (is_v1, weighted_kv) =
+            self.parse_source_meta(metadata.metadata().file_metadata().key_value_metadata())?;
+        for rg_idx in 0..metadata.metadata().num_row_groups() {
+            self.fold_row_group_reader(pq_bytes.clone(), &metadata, rg_idx, is_v1, weighted_kv)?;
+        }
+        Ok(())
+    }
+
+    fn fold_batch(
+        &mut self,
+        batch: &RecordBatch,
+        is_v1: bool,
+        weighted_kv: bool,
+    ) -> Result<(), String> {
+        let kinds = col::<StringArray>(batch, "kind").ok_or("rum_summary_unreadable")?;
+        let buckets = col::<TimestampMillisecondArray>(batch, "bucket");
+        let keys = col::<StringArray>(batch, "key");
+        let counts = NumCol::new(batch, "count");
+        let goods = NumCol::new(batch, "good");
+        let poors = NumCol::new(batch, "poor");
+        let value_hists = col::<BinaryArray>(batch, "value_hist");
+        let lcp_hists = col::<BinaryArray>(batch, "lcp_hist");
+        let cls_hists = col::<BinaryArray>(batch, "cls_hist");
+        let inp_hists = col::<BinaryArray>(batch, "inp_hist");
+        let cid_hlls = col::<BinaryArray>(batch, "cid_hll");
+        let msg_hlls = col::<BinaryArray>(batch, "msg_hll");
+        let min_lines = col::<Int64Array>(batch, "min_line");
+        let min_cols = col::<Int64Array>(batch, "min_col");
+        let load_sum_ms_col = NumCol::new(batch, "load_sum_ms");
+        let load_count_w_col = NumCol::new(batch, "load_count_w");
+        let last_ts_col = col::<TimestampMillisecondArray>(batch, "last_ts");
+        let truncated = col::<BooleanArray>(batch, "truncated");
+
+        for row in 0..batch.num_rows() {
+            if kinds.is_null(row) {
+                continue;
+            }
+            match kinds.value(row) {
+                "metric" => {
+                    let Some(bucket5) = cell(buckets, row) else {
+                        continue;
+                    };
+                    let Some(metric) = cell(keys, row) else {
+                        continue;
+                    };
+                    self.hourly_metrics |= cell(truncated, row) == Some(true);
+                    let entry = self
+                        .metrics
+                        .entry((bucket5, metric.to_owned()))
+                        .or_default();
+                    entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    entry.good += goods.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    entry.poor += poors.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    merge_hist_opt(&mut entry.hist, cell(value_hists, row))?;
                 }
-                match kinds.value(row) {
-                    "metric" => {
-                        let Some(bucket5) = cell(buckets, row) else {
-                            continue;
-                        };
-                        let Some(metric) = cell(keys, row) else {
-                            continue;
-                        };
-                        self.hourly_metrics |= cell(truncated, row) == Some(true);
-                        let entry = self
-                            .metrics
-                            .entry((bucket5, metric.to_owned()))
-                            .or_default();
-                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        entry.good += goods.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        entry.poor += poors.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        merge_hist_opt(&mut entry.hist, cell(value_hists, row))?;
-                    }
-                    "vitals_total" => {
-                        let Some(bucket5) = cell(buckets, row) else {
-                            continue;
-                        };
-                        let entry = self.vitals_totals.entry(bucket5).or_default();
-                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
-                    }
-                    "beacon" => {
-                        let Some(bucket5) = cell(buckets, row) else {
-                            continue;
-                        };
-                        let Some(cat) = cell(keys, row) else {
-                            continue;
-                        };
-                        let entry = self.beacons.entry((bucket5, cat.to_owned())).or_default();
-                        merge_hll_opt(entry, cell(cid_hlls, row))?;
-                    }
-                    "page" => {
-                        let path = cell(keys, row).unwrap_or("/");
-                        if cell(truncated, row) == Some(true) {
-                            self.pages_truncated = true;
-                        }
-                        let entry = self.pages.entry(path.to_owned()).or_default();
-                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        entry.errors += poors.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        let load_sum = load_sum_ms_col
-                            .as_ref()
-                            .and_then(|c| c.get(row))
-                            .or_else(|| {
-                                is_v1
-                                    .then(|| cell(min_lines, row))
-                                    .flatten()
-                                    .map(|v| v as f64 / 1000.0)
-                            })
-                            .unwrap_or(0.0);
-                        let load_cnt = load_count_w_col
-                            .as_ref()
-                            .and_then(|c| c.get(row))
-                            .or_else(|| {
-                                is_v1
-                                    .then(|| cell(min_cols, row))
-                                    .flatten()
-                                    .map(|v| v as f64)
-                            })
-                            .unwrap_or(0.0);
-                        entry.load_sum_ms += load_sum;
-                        entry.load_count_w += load_cnt;
-                        merge_hist_opt(&mut entry.lcp, cell(lcp_hists, row))?;
-                        merge_hist_opt(&mut entry.cls, cell(cls_hists, row))?;
-                        merge_hist_opt(&mut entry.inp, cell(inp_hists, row))?;
-                    }
-                    "env" => {
-                        let Some(raw_key) = cell(keys, row) else {
-                            continue;
-                        };
-                        let Ok([dim, val]) = serde_json::from_str::<[String; 2]>(raw_key) else {
-                            continue;
-                        };
-                        let idx = match dim.as_str() {
-                            "browser" => 0,
-                            "os" => 1,
-                            "device" => 2,
-                            _ => continue,
-                        };
-                        if cell(truncated, row) == Some(true) {
-                            self.envs_truncated[idx] = true;
-                        }
-                        *self.envs[idx].entry(val).or_default() +=
-                            counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                    }
-                    "errors_total" => {
-                        let Some(bucket5) = cell(buckets, row) else {
-                            continue;
-                        };
-                        let entry = self.errors_totals.entry(bucket5).or_default();
-                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
-                        merge_hll_opt(&mut entry.msg_hll, cell(msg_hlls, row))?;
-                    }
-                    "error" => {
-                        let Some(raw_key) = cell(keys, row) else {
-                            continue;
-                        };
-                        let Ok([message, file]) = serde_json::from_str::<[String; 2]>(raw_key)
-                        else {
-                            continue;
-                        };
-                        if cell(truncated, row) == Some(true) {
-                            self.errors_truncated = true;
-                        }
-                        let entry = self.error_rows.entry((message, file)).or_default();
-                        entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
-                        if let Some(l) = cell(min_lines, row) {
-                            entry.min_line = Some(entry.min_line.map_or(l, |cur| cur.min(l)));
-                        }
-                        if let Some(c) = cell(min_cols, row) {
-                            entry.min_col = Some(entry.min_col.map_or(c, |cur| cur.min(c)));
-                        }
-                        merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
-                        if let Some(t) = cell(last_ts_col, row) {
-                            entry.last_ts = Some(entry.last_ts.map_or(t, |cur| cur.max(t)));
-                        }
-                    }
-                    "sampled" if !weighted_kv => {
-                        self.sampled_unweighted = true;
-                    }
-                    _ => {}
+                "vitals_total" => {
+                    let Some(bucket5) = cell(buckets, row) else {
+                        continue;
+                    };
+                    let entry = self.vitals_totals.entry(bucket5).or_default();
+                    entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
                 }
+                "beacon" => {
+                    let Some(bucket5) = cell(buckets, row) else {
+                        continue;
+                    };
+                    let Some(cat) = cell(keys, row) else {
+                        continue;
+                    };
+                    let entry = self.beacons.entry((bucket5, cat.to_owned())).or_default();
+                    merge_hll_opt(entry, cell(cid_hlls, row))?;
+                }
+                "page" => {
+                    let path = cell(keys, row).unwrap_or("/");
+                    if cell(truncated, row) == Some(true) {
+                        self.pages_truncated = true;
+                    }
+                    let entry = self.pages.entry(path.to_owned()).or_default();
+                    entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    entry.errors += poors.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    let load_sum = load_sum_ms_col
+                        .as_ref()
+                        .and_then(|c| c.get(row))
+                        .or_else(|| {
+                            is_v1
+                                .then(|| cell(min_lines, row))
+                                .flatten()
+                                .map(|v| v as f64 / 1000.0)
+                        })
+                        .unwrap_or(0.0);
+                    let load_cnt = load_count_w_col
+                        .as_ref()
+                        .and_then(|c| c.get(row))
+                        .or_else(|| {
+                            is_v1
+                                .then(|| cell(min_cols, row))
+                                .flatten()
+                                .map(|v| v as f64)
+                        })
+                        .unwrap_or(0.0);
+                    entry.load_sum_ms += load_sum;
+                    entry.load_count_w += load_cnt;
+                    merge_hist_opt(&mut entry.lcp, cell(lcp_hists, row))?;
+                    merge_hist_opt(&mut entry.cls, cell(cls_hists, row))?;
+                    merge_hist_opt(&mut entry.inp, cell(inp_hists, row))?;
+                }
+                "env" => {
+                    let Some(raw_key) = cell(keys, row) else {
+                        continue;
+                    };
+                    let Ok([dim, val]) = serde_json::from_str::<[String; 2]>(raw_key) else {
+                        continue;
+                    };
+                    let idx = match dim.as_str() {
+                        "browser" => 0,
+                        "os" => 1,
+                        "device" => 2,
+                        _ => continue,
+                    };
+                    if cell(truncated, row) == Some(true) {
+                        self.envs_truncated[idx] = true;
+                    }
+                    *self.envs[idx].entry(val).or_default() +=
+                        counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                }
+                "errors_total" => {
+                    let Some(bucket5) = cell(buckets, row) else {
+                        continue;
+                    };
+                    let entry = self.errors_totals.entry(bucket5).or_default();
+                    entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
+                    merge_hll_opt(&mut entry.msg_hll, cell(msg_hlls, row))?;
+                }
+                "error" => {
+                    let Some(raw_key) = cell(keys, row) else {
+                        continue;
+                    };
+                    let Ok([message, file]) = serde_json::from_str::<[String; 2]>(raw_key) else {
+                        continue;
+                    };
+                    if cell(truncated, row) == Some(true) {
+                        self.errors_truncated = true;
+                    }
+                    let entry = self.error_rows.entry((message, file)).or_default();
+                    entry.count += counts.as_ref().and_then(|c| c.get(row)).unwrap_or(0.0);
+                    if let Some(l) = cell(min_lines, row) {
+                        entry.min_line = Some(entry.min_line.map_or(l, |cur| cur.min(l)));
+                    }
+                    if let Some(c) = cell(min_cols, row) {
+                        entry.min_col = Some(entry.min_col.map_or(c, |cur| cur.min(c)));
+                    }
+                    merge_hll_opt(&mut entry.cid_hll, cell(cid_hlls, row))?;
+                    if let Some(t) = cell(last_ts_col, row) {
+                        entry.last_ts = Some(entry.last_ts.map_or(t, |cur| cur.max(t)));
+                    }
+                }
+                "sampled" if !weighted_kv => {
+                    self.sampled_unweighted = true;
+                }
+                _ => {}
             }
         }
         Ok(())

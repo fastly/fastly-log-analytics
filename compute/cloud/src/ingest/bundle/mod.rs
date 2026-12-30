@@ -64,6 +64,7 @@ mod driver;
 mod keys;
 mod merge;
 mod partial_io;
+mod range_read;
 mod shield_join;
 #[cfg(test)]
 mod tests;

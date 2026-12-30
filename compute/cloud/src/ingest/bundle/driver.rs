@@ -597,9 +597,16 @@ fn should_switch_to_tree(
 
 struct HourListing {
     windows: Vec<String>,
+    source_sizes: BTreeMap<String, u64>,
     partials: Vec<String>,
     partial_sizes: BTreeMap<String, u64>,
     sub_partials: BTreeMap<String, Vec<(String, u64)>>,
+}
+
+enum SourceFold {
+    Folded,
+    Deferred,
+    Vanished { mutated: bool },
 }
 
 impl<R: Runtime> Ctx<'_, '_, R> {
@@ -1095,6 +1102,78 @@ impl<R: Runtime> Ctx<'_, '_, R> {
     /// into one `partial=sub-L{level}-...` node, stopping early on vCPU, memory or calls. A node
     /// is a packed partial, so it holds every candidate and a merge loses no more than one fold
     /// would.
+    fn fold_level0_source<A: Fold>(
+        &mut self,
+        acc: &mut A,
+        key: &str,
+        source_sizes: &BTreeMap<String, u64>,
+        write_reserve: u32,
+        measure_fold_ms: bool,
+    ) -> Result<SourceFold, String> {
+        let source = file_name(key);
+        let known_size = source_sizes
+            .get(key)
+            .copied()
+            .filter(|&size| size > CDN_READ_LIMIT as u64);
+        let too_large_err = if known_size.is_some() {
+            "cdn_body_too_large".to_owned()
+        } else {
+            match self.store.get(self.cdn_key, key, CDN_READ_LIMIT) {
+                Ok(Some(bytes)) => {
+                    let fold_started_raw = measure_fold_ms.then(|| self.store.runtime.vcpu_ms());
+                    acc.fold_source(bytes)
+                        .map_err(|e| format!("{e}:{source}"))?;
+                    if let Some(started) = fold_started_raw {
+                        self.report.fold_ms += self.store.runtime.vcpu_ms().saturating_sub(started);
+                    }
+                    return Ok(SourceFold::Folded);
+                }
+                Ok(None) => return Ok(SourceFold::Vanished { mutated: false }),
+                Err(error) if unreadable(&error) => error,
+                Err(error) => return Err(format!("{error}:{source}")),
+            }
+        };
+        let size = match known_size {
+            Some(size) => size,
+            None => {
+                if !self.room(write_reserve + 2) {
+                    return Ok(SourceFold::Deferred);
+                }
+                match self
+                    .store
+                    .object_size(key)
+                    .map_err(|e| format!("{e}:{source}"))?
+                {
+                    Some(size) => size,
+                    None => return Ok(SourceFold::Vanished { mutated: false }),
+                }
+            }
+        };
+        let max_fresh_calls = 32u32.saturating_sub(WORKER_CALL_RESERVE + write_reserve);
+        let fold_started_raw = measure_fold_ms.then(|| self.store.runtime.vcpu_ms());
+        let reserve = self.reserve;
+        let result = acc.fold_source_ranged(
+            size,
+            &mut |start, length| self.store.range(self.cdn_key, key, start, length),
+            &|need| self.store.runtime.admin_remaining_calls() >= reserve + write_reserve + need,
+            max_fresh_calls,
+        );
+        if let Some(started) = fold_started_raw {
+            self.report.fold_ms += self.store.runtime.vcpu_ms().saturating_sub(started);
+        }
+        match result {
+            Ok(super::range_read::Ranged::Ok(())) => Ok(SourceFold::Folded),
+            Ok(super::range_read::Ranged::Deferred) => Ok(SourceFold::Deferred),
+            Ok(super::range_read::Ranged::Vanished { mutated }) => {
+                Ok(SourceFold::Vanished { mutated })
+            }
+            Err(error) if error == "cdn_range_unavailable" => {
+                Err(format!("{too_large_err}:{source}"))
+            }
+            Err(error) => Err(format!("{error}:{source}")),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_tree<A: Fold>(
         &mut self,
@@ -1104,6 +1183,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         start_s: i64,
         partials: Vec<String>,
         partial_sizes: &BTreeMap<String, u64>,
+        source_sizes: &BTreeMap<String, u64>,
         coverage: Option<crate::ingest::catalog::bundles::Coverage>,
         sources: &[String],
         names: &[&str],
@@ -1305,25 +1385,30 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     acc.set_hist_repack_mode(!pressure, pressure);
                 }
                 if level == 0 {
-                    let Some(bytes) = self
-                        .store
-                        .get(self.cdn_key, key, CDN_READ_LIMIT)
-                        .map_err(|e| format!("{e}:{source}"))?
-                    else {
-                        self.report
-                            .errors
-                            .push(format!("summary_vanished:{source}"));
-                        self.report.more_pending = true;
-                        return Ok(Step::Pending);
-                    };
-                    let fold_started_raw = self.store.runtime.vcpu_ms();
-                    acc.fold_source(bytes)
-                        .map_err(|e| format!("{e}:{source}"))?;
-                    self.report.fold_ms += self
-                        .store
-                        .runtime
-                        .vcpu_ms()
-                        .saturating_sub(fold_started_raw);
+                    match self.fold_level0_source(
+                        &mut acc,
+                        key,
+                        source_sizes,
+                        write_reserve,
+                        true,
+                    )? {
+                        SourceFold::Folded => {}
+                        SourceFold::Deferred => {
+                            self.report.stopped.get_or_insert("call_budget");
+                            if folded_nodes > 0 {
+                                break;
+                            }
+                            self.report.more_pending = true;
+                            return Ok(Step::Pending);
+                        }
+                        SourceFold::Vanished { .. } => {
+                            self.report
+                                .errors
+                                .push(format!("summary_vanished:{source}"));
+                            self.report.more_pending = true;
+                            return Ok(Step::Pending);
+                        }
+                    }
                 } else {
                     let has_existing_work = folded_nodes > 0 || self.has_prior_work();
                     let Some(objects) = self.partial_objects(key, has_existing_work)? else {
@@ -1582,14 +1667,27 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
     ) -> Result<Step, String> {
-        self.build_with_sizes_inner::<A>(job, open, partial_sizes, None, false, None, false, None)
+        let empty = BTreeMap::new();
+        self.build_with_sizes_inner::<A>(
+            job,
+            open,
+            partial_sizes,
+            &empty,
+            None,
+            false,
+            None,
+            false,
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn build_with_sizes_and_failures<A: Fold>(
         &mut self,
         job: Job<'_>,
         open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
+        source_sizes: &BTreeMap<String, u64>,
         failed_partials: &mut BTreeMap<String, u8>,
         rebuilding: bool,
         edge_changed: Option<&mut bool>,
@@ -1598,6 +1696,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             job,
             open,
             partial_sizes,
+            source_sizes,
             None,
             false,
             Some(failed_partials),
@@ -1612,6 +1711,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         job: Job<'_>,
         mut open: Option<Open<'_>>,
         partial_sizes: &BTreeMap<String, u64>,
+        source_sizes: &BTreeMap<String, u64>,
         mut cached_partials: Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
         cached_partials_hit: bool,
         failed_partials: Option<&mut BTreeMap<String, u8>>,
@@ -1673,6 +1773,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     job.start,
                     job.partials,
                     partial_sizes,
+                    source_sizes,
                     job.coverage,
                     &sources,
                     &names,
@@ -1902,25 +2003,38 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 break;
             }
             let source = file_name(&sources[done]);
-            let Some(bytes) = self
-                .store
-                .get(self.cdn_key, &sources[done], CDN_READ_LIMIT)
-                .map_err(|e| format!("{e}:{source}"))?
-            else {
-                fold_from = None;
-                // Removed since the LIST (an abandoned plan): relist next execution.
-                self.report
-                    .errors
-                    .push(format!("summary_vanished:{source}"));
-                break;
-            };
+            let write_reserve = tail.saturating_sub(1) + seam(done + 1);
             self.report.unit = Some(job.unit.label());
             if job.unit == Unit::Day {
                 let pressure = self.memory_approaching();
                 acc.set_hist_repack_mode(!pressure, pressure);
             }
-            acc.fold_source(bytes)
-                .map_err(|e| format!("{e}:{source}"))?;
+            match self.fold_level0_source(
+                &mut acc,
+                &sources[done],
+                source_sizes,
+                write_reserve,
+                false,
+            )? {
+                SourceFold::Folded => {}
+                SourceFold::Deferred => {
+                    fold_from = None;
+                    self.report.stopped.get_or_insert("call_budget");
+                    break;
+                }
+                SourceFold::Vanished { mutated } => {
+                    fold_from = None;
+                    // Removed since the LIST (an abandoned plan): relist next execution.
+                    self.report
+                        .errors
+                        .push(format!("summary_vanished:{source}"));
+                    if mutated {
+                        self.report.more_pending = true;
+                        return Ok(Step::Pending);
+                    }
+                    break;
+                }
+            }
             if job.unit == Unit::Day {
                 let pressure = self.memory_approaching();
                 acc.set_hist_repack_mode(!pressure, pressure);
@@ -2411,12 +2525,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
 
     /// Best-effort build of one missing or stale 15-minute reader-facing `sub_bundle=` for `hour`.
     /// Leaves `last.bin` untouched and stages catalog publication in `self.publication`.
+    #[allow(clippy::too_many_arguments)]
     fn maybe_build_sub_bundle<A: Fold>(
         &mut self,
         state: &mut State,
         hour: i64,
         folder: &str,
         windows: &[String],
+        source_sizes: &BTreeMap<String, u64>,
         settled_limit: Option<i64>,
         prefetched_sub_partials: Option<&BTreeMap<String, Vec<(String, u64)>>>,
     ) -> Result<Step, String> {
@@ -2505,6 +2621,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 },
                 None,
                 &partial_sizes,
+                source_sizes,
                 None,
                 false,
                 Some(&mut state.failed_partials),
@@ -2727,8 +2844,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         folder: &str,
         listed: Vec<crate::ingest::storage::Object>,
     ) -> HourListing {
-        let (mut windows, mut partials, mut partial_sizes) =
-            (Vec::new(), Vec::new(), BTreeMap::new());
+        let (mut windows, mut source_sizes, mut partials, mut partial_sizes) =
+            (Vec::new(), BTreeMap::new(), Vec::new(), BTreeMap::new());
         let mut sub_partials: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
         for o in listed {
             let Some(rel) = o.key.strip_prefix(folder) else {
@@ -2736,6 +2853,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             };
             if !rel.contains('/') {
                 if rel.starts_with(self.marker) {
+                    source_sizes.insert(o.key.clone(), o.size);
                     windows.push(o.key);
                 } else if rel.starts_with("partial=") {
                     partial_sizes.insert(o.key.clone(), o.size);
@@ -2752,6 +2870,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         HourListing {
             windows,
+            source_sizes,
             partials,
             partial_sizes,
             sub_partials,
@@ -2782,6 +2901,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             hour,
             &folder,
             &listing.windows,
+            &listing.source_sizes,
             None,
             Some(&listing.sub_partials),
         )?;
@@ -2809,7 +2929,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
         let mut listed_empty_partials = false;
-        let (windows, partials, partial_sizes, prefetched_sub_partials) =
+        let (windows, source_sizes, partials, partial_sizes, prefetched_sub_partials) =
             if self.catalog.version == crate::ingest::catalog::VERSION {
                 let Some(committed) = self.catalog_windows(state, hour, true)? else {
                     return Ok(Step::Pending);
@@ -2872,7 +2992,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     listed_empty_partials = partials.is_empty();
                     (partials, partial_sizes)
                 };
-                (committed, partials, partial_sizes, None)
+                (committed, BTreeMap::new(), partials, partial_sizes, None)
             } else {
                 let Some(listed) = self.take_or_list_all(&folder, None)? else {
                     return Ok(Step::Pending);
@@ -2880,6 +3000,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 let listing = self.split_hour_listing(&folder, listed);
                 (
                     listing.windows,
+                    listing.source_sizes,
                     listing.partials,
                     listing.partial_sizes,
                     Some(listing.sub_partials),
@@ -2917,6 +3038,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     hour,
                     &folder,
                     &windows,
+                    &source_sizes,
                     None,
                     prefetched_sub_partials.as_ref(),
                 )?;
@@ -2954,6 +3076,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             },
             None,
             &partial_sizes,
+            &source_sizes,
             &mut state.failed_partials,
             rebuilding,
             Some(&mut edge_changed),
@@ -2992,6 +3115,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     hour,
                     &folder,
                     &all_windows,
+                    &source_sizes,
                     None,
                     prefetched_sub_partials.as_ref(),
                 )?;
@@ -3027,126 +3151,138 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
-        let (windows, partials, partial_sizes, cached_partials, prefetched_sub_partials) =
-            if self.catalog.version == crate::ingest::catalog::VERSION {
-                let needs_init = state.open_inventories.get(&hour).is_none_or(|inventory| {
-                    inventory.reset_generation != self.catalog.reset_generation
-                });
-                if needs_init {
-                    state.open_capped.remove(&hour);
-                    if let Some(map) = open_partials.as_deref_mut() {
-                        map.remove(&hour);
-                    }
+        let (
+            windows,
+            source_sizes,
+            partials,
+            partial_sizes,
+            cached_partials,
+            prefetched_sub_partials,
+        ) = if self.catalog.version == crate::ingest::catalog::VERSION {
+            let needs_init = state.open_inventories.get(&hour).is_none_or(|inventory| {
+                inventory.reset_generation != self.catalog.reset_generation
+            });
+            if needs_init {
+                state.open_capped.remove(&hour);
+                if let Some(map) = open_partials.as_deref_mut() {
+                    map.remove(&hour);
                 }
-                let Some(committed) = self.catalog_windows(state, hour, false)? else {
+            }
+            let Some(committed) = self.catalog_windows(state, hour, false)? else {
+                return Ok(Step::Pending);
+            };
+            let open_covered = open_bundle_covered(state, hour, committed.len());
+            let mut sorted: Vec<&str> = committed.iter().map(|k| k.as_str()).collect();
+            sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+            let foldable = sorted
+                .iter()
+                .take_while(|k| {
+                    crate::ingest::catalog::file_bounds(k).is_some_and(|(_, end)| end <= settled)
+                })
+                .count();
+            if foldable.saturating_sub(open_covered) < self.open_bundle_min()
+                && !state.open_capped.contains_key(&hour)
+            {
+                return Ok(Step::Done);
+            }
+            let (partials, partial_sizes, cached_partials) = if let Some(cached) = open_partials
+                .as_deref()
+                .and_then(|map| map.get(&hour))
+                .filter(|entries| entries.iter().all(|entry| entry.size.is_some()))
+            {
+                let mut keys = Vec::with_capacity(cached.len());
+                let mut sizes = BTreeMap::new();
+                for entry in cached {
+                    if let Some(size) = entry.size {
+                        sizes.insert(entry.key.clone(), size);
+                    }
+                    keys.push(entry.key.clone());
+                }
+                (keys, sizes, true)
+            } else {
+                // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
+                if !self.room(5) {
+                    self.report.stopped.get_or_insert("call_budget");
+                    self.report.more_pending = true;
+                    return Ok(Step::Pending);
+                }
+                let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
                     return Ok(Step::Pending);
                 };
-                let open_covered = open_bundle_covered(state, hour, committed.len());
-                let mut sorted: Vec<&str> = committed.iter().map(|k| k.as_str()).collect();
-                sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
-                let foldable = sorted
-                    .iter()
-                    .take_while(|k| {
-                        crate::ingest::catalog::file_bounds(k)
-                            .is_some_and(|(_, end)| end <= settled)
-                    })
-                    .count();
-                if foldable.saturating_sub(open_covered) < self.open_bundle_min()
-                    && !state.open_capped.contains_key(&hour)
-                {
-                    return Ok(Step::Done);
+                let mut keys = Vec::new();
+                let mut sizes = BTreeMap::new();
+                let mut entries = Vec::new();
+                for o in listed {
+                    if file_name(&o.key).starts_with("partial=") {
+                        sizes.insert(o.key.clone(), o.size);
+                        entries.push(CachedPartial::new(o.key.clone(), o.size));
+                        keys.push(o.key);
+                    }
                 }
-                let (partials, partial_sizes, cached_partials) = if let Some(cached) = open_partials
-                    .as_deref()
-                    .and_then(|map| map.get(&hour))
-                    .filter(|entries| entries.iter().all(|entry| entry.size.is_some()))
-                {
-                    let mut keys = Vec::with_capacity(cached.len());
-                    let mut sizes = BTreeMap::new();
-                    for entry in cached {
-                        if let Some(size) = entry.size {
-                            sizes.insert(entry.key.clone(), size);
-                        }
-                        keys.push(entry.key.clone());
-                    }
-                    (keys, sizes, true)
-                } else {
-                    // LIST (1) plus build_with_sizes' minimum open-hour budget (4).
-                    if !self.room(5) {
-                        self.report.stopped.get_or_insert("call_budget");
-                        self.report.more_pending = true;
+                if let Some(map) = open_partials.as_deref_mut() {
+                    map.insert(hour, entries);
+                }
+                (keys, sizes, false)
+            };
+            (
+                committed,
+                BTreeMap::new(),
+                partials,
+                partial_sizes,
+                cached_partials,
+                None,
+            )
+        } else {
+            if let Some(check) = check.as_deref_mut() {
+                if !check.rum_watermark_loaded && check.dataset == RUM_TABLE {
+                    if !self.room(1) {
                         return Ok(Step::Pending);
                     }
-                    let Some(listed) = self.list_all(&format!("{folder}partial="), None)? else {
-                        return Ok(Step::Pending);
-                    };
-                    let mut keys = Vec::new();
-                    let mut sizes = BTreeMap::new();
-                    let mut entries = Vec::new();
-                    for o in listed {
-                        if file_name(&o.key).starts_with("partial=") {
-                            sizes.insert(o.key.clone(), o.size);
-                            entries.push(CachedPartial::new(o.key.clone(), o.size));
-                            keys.push(o.key);
+                    check.rum_watermark_loaded = true;
+                    let wm = self
+                        .store
+                        .runtime
+                        .admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))?;
+                    check.marker = rum_marker(wm.as_ref());
+                }
+                if let Some(marker) = check.marker.as_deref() {
+                    if let Some(prev) = check.checks.get(&hour) {
+                        if prev.marker == marker && prev.next_settle_at.is_none_or(|t| settled < t)
+                        {
+                            return Ok(Step::Done);
                         }
-                    }
-                    if let Some(map) = open_partials.as_deref_mut() {
-                        map.insert(hour, entries);
-                    }
-                    (keys, sizes, false)
-                };
-                (committed, partials, partial_sizes, cached_partials, None)
-            } else {
-                if let Some(check) = check.as_deref_mut() {
-                    if !check.rum_watermark_loaded && check.dataset == RUM_TABLE {
-                        if !self.room(1) {
-                            return Ok(Step::Pending);
-                        }
-                        check.rum_watermark_loaded = true;
-                        let wm = self
-                            .store
-                            .runtime
-                            .admin_get(&crate::ingest::watermark_key(crate::ingest::rum::STREAM))?;
-                        check.marker = rum_marker(wm.as_ref());
-                    }
-                    if let Some(marker) = check.marker.as_deref() {
-                        if let Some(prev) = check.checks.get(&hour) {
-                            if prev.marker == marker
-                                && prev.next_settle_at.is_none_or(|t| settled < t)
+                    } else if self.store.service.data_reset.is_none() {
+                        if let Some(cached) = load_open_check_cache(
+                            self.store.runtime,
+                            self.store.service,
+                            check.dataset,
+                            hour,
+                        ) {
+                            if cached.marker == marker
+                                && cached.next_settle_at.is_none_or(|t| settled < t)
                             {
+                                check.checks.insert(hour, cached);
                                 return Ok(Step::Done);
                             }
-                        } else if self.store.service.data_reset.is_none() {
-                            if let Some(cached) = load_open_check_cache(
-                                self.store.runtime,
-                                self.store.service,
-                                check.dataset,
-                                hour,
-                            ) {
-                                if cached.marker == marker
-                                    && cached.next_settle_at.is_none_or(|t| settled < t)
-                                {
-                                    check.checks.insert(hour, cached);
-                                    return Ok(Step::Done);
-                                }
-                            }
                         }
                     }
-                    // Drop any prior entry once we commit to re-listing so Pending/Err cannot leave it stale.
-                    check.checks.remove(&hour);
                 }
-                let Some(listed) = self.list_all(&folder, None)? else {
-                    return Ok(Step::Pending);
-                };
-                let listing = self.split_hour_listing(&folder, listed);
-                (
-                    listing.windows,
-                    listing.partials,
-                    listing.partial_sizes,
-                    false,
-                    Some(listing.sub_partials),
-                )
+                // Drop any prior entry once we commit to re-listing so Pending/Err cannot leave it stale.
+                check.checks.remove(&hour);
+            }
+            let Some(listed) = self.list_all(&folder, None)? else {
+                return Ok(Step::Pending);
             };
+            let listing = self.split_hour_listing(&folder, listed);
+            (
+                listing.windows,
+                listing.source_sizes,
+                listing.partials,
+                listing.partial_sizes,
+                false,
+                Some(listing.sub_partials),
+            )
+        };
         let window_keys = check
             .as_ref()
             .is_some_and(|c| c.marker.is_some())
@@ -3182,6 +3318,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 cached_partials,
             }),
             &partial_sizes,
+            &source_sizes,
             open_partials,
             cached_partials,
             None,
@@ -3203,6 +3340,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     hour,
                     &sub_folder_base,
                     &all_windows,
+                    &source_sizes,
                     Some(settled),
                     prefetched_sub_partials.as_ref(),
                 )?;
@@ -3256,6 +3394,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .collect();
         let mut committed_hours = BTreeMap::new();
         let mut hour_window_counts = BTreeMap::new();
+        let mut source_sizes = BTreeMap::new();
         if self.catalog.version == crate::ingest::catalog::VERSION {
             sources.clear();
             for (hour, reference) in self.catalog.hour_bundles.range(day..day + DAY_S) {
@@ -3277,6 +3416,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                             reference,
                             self.reserve,
                         )?;
+                        source_sizes.insert(coverage.file.key.clone(), coverage.file.bytes);
                         state
                             .files
                             .insert(reference.key.clone(), coverage.file.key.clone());
@@ -3447,6 +3587,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             },
             None,
             &partial_sizes,
+            &source_sizes,
             day_partials.as_deref_mut(),
             cached_partials_hit,
             None,
@@ -9397,6 +9538,7 @@ mod tests {
                 },
                 None,
                 &BTreeMap::new(),
+                &BTreeMap::new(),
                 &mut failed,
                 false,
                 None,
@@ -12260,6 +12402,7 @@ mod tests {
                     DAY,
                     partials,
                     &sizes,
+                    &BTreeMap::new(),
                     None,
                     &sources,
                     &names,
@@ -15465,5 +15608,175 @@ mod tests {
         let cmcd_lead = reports_req.cmcd.unwrap().unwrap();
         assert!(!cmcd_lead.more_pending);
         assert!(rt_req.cas_keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn fold_level0_source_skips_full_get_when_known_size_exceeds_cdn_limit() {
+        use crate::ingest::bundle::range_read::Ranged;
+        use serde_json::Value;
+        use std::time::Duration;
+        struct RangeOnlyRt {
+            bytes: Vec<u8>,
+            full_gets: Cell<u32>,
+            ranges: RefCell<Vec<(u64, usize)>>,
+            remaining: Cell<u32>,
+        }
+        impl crate::setup::SetupStores for RangeOnlyRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for RangeOnlyRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                HOUR as u64
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(Value::Null)
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_cdn_get(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: usize,
+                _: Duration,
+            ) -> Result<FosResponse, String> {
+                self.full_gets.set(self.full_gets.get() + 1);
+                Err("full_get_should_be_skipped".into())
+            }
+            fn admin_cdn_read(
+                &self,
+                _: &str,
+                _: &str,
+                _: &str,
+                _: usize,
+                _: Duration,
+                range: Option<(u64, u64)>,
+            ) -> Result<FosResponse, String> {
+                let Some((start, end)) = range else {
+                    self.full_gets.set(self.full_gets.get() + 1);
+                    return Err("full_get_should_be_skipped".into());
+                };
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                let len = (end - start + 1) as usize;
+                self.ranges.borrow_mut().push((start, len));
+                Ok(FosResponse {
+                    status: 206,
+                    body: self.bytes[start as usize..=end as usize].to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+        struct RangeCaptureFold(bool);
+        impl Fold for RangeCaptureFold {
+            fn fresh(_: Unit) -> Self {
+                Self(false)
+            }
+            fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+                Err("unexpected_whole_fold".into())
+            }
+            fn fold_source_ranged(
+                &mut self,
+                size: u64,
+                fetch: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, String>,
+                can_fetch: &dyn Fn(u32) -> bool,
+                _: u32,
+            ) -> Result<Ranged<()>, String> {
+                assert!(can_fetch(1));
+                let tail = fetch(size - 8, 8)?;
+                assert_eq!(&tail, b"PAR1TAIL");
+                self.0 = true;
+                Ok(Ranged::Ok(()))
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn decode(_: &[u8], _: Unit) -> Result<Self, String> {
+                Ok(Self(false))
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(Vec::new())
+            }
+            fn layout() -> String {
+                "range-capture".into()
+            }
+        }
+
+        let size = CDN_READ_LIMIT + 1024;
+        let mut bytes = vec![0u8; size];
+        bytes[size - 8..].copy_from_slice(b"PAR1TAIL");
+        let rt = RangeOnlyRt {
+            bytes,
+            full_gets: Cell::new(0),
+            ranges: RefCell::new(Vec::new()),
+            remaining: Cell::new(32),
+        };
+        let svc = test_service();
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "ck",
+            reserve: 2,
+            windows: "w/".into(),
+            bundles: "b/".into(),
+            marker: "summary=",
+            now: HOUR,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        };
+        let key = "b/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h0000000000000001.parquet";
+        let source_sizes = BTreeMap::from([(key.to_owned(), size as u64)]);
+        let mut acc = RangeCaptureFold(false);
+        assert!(matches!(
+            ctx.fold_level0_source(&mut acc, key, &source_sizes, 3, false)
+                .unwrap(),
+            SourceFold::Folded
+        ));
+        assert!(acc.0);
+        assert_eq!(rt.full_gets.get(), 0);
+        assert_eq!(*rt.ranges.borrow(), vec![(size as u64 - 8, 8)]);
     }
 }
