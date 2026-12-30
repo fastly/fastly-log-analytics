@@ -100,12 +100,12 @@ export function InProcessSchedulesSection({
   return (
     <div
       data-testid="admin-queue-schedules-reservation"
-      className="min-h-[200px] min-w-0 overflow-hidden [contain-intrinsic-size:auto_200px] [content-visibility:visible]"
+      className="min-h-[400px] min-w-0 overflow-hidden [contain-intrinsic-size:auto_400px] [content-visibility:visible]"
     >
       <AnalyticsCard
         title={`In-Process Schedules (${inprocessSchedules.length})`}
         helpTitle="In-Process Schedules"
-        className="min-h-[200px]"
+        className="min-h-[400px]"
         isLoading={isLoading}
         isFetching={isStatusRefetching}
         loadingMessage="Loading scheduler telemetry..."
@@ -134,6 +134,7 @@ export function InProcessSchedulesSection({
               data={inprocessSchedules}
               hideToolbar
               showPagination={false}
+              tableContainerClassName="max-h-[300px]"
               tableCaption="In-process APScheduler jobs"
             />
           </div>

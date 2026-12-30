@@ -13,8 +13,6 @@ import { PageHeader } from '@/components/ui/confirm-dialog';
 import { RumStatusPanel } from '@/app/rum/_sections/RumStatusSection';
 import { RumPanelFallback } from './loading';
 
-export const dynamic = 'force-dynamic';
-
 export const metadata: Metadata = {
   title: 'RUM Configuration',
 };

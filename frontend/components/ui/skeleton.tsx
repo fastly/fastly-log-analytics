@@ -351,7 +351,7 @@ export function RouteSkeleton({ variant }: { variant: RouteSkeletonVariant }) {
     case 'admin-queue':
       return (
         <div className="space-y-6" data-testid="admin-queue-loading">
-          <SkeletonHeader title="Queue & Workers" description="Monitor in-process job schedules and the ingest ledger's dead-letter / quarantine state.">
+          <SkeletonHeader title="Queue & Workers" description="Monitor in-process job schedules and source files that failed, stalled, or went missing during ingest.">
             <Skeleton className="h-7 w-28" />
           </SkeletonHeader>
           <div
@@ -365,8 +365,8 @@ export function RouteSkeleton({ variant }: { variant: RouteSkeletonVariant }) {
             <Skeleton className="h-8 w-24" />
           </div>
           {(['ledger', 'schedules'] as const).map((sectionKey) => (
-            <div key={sectionKey} className={sectionKey === 'ledger' ? 'min-h-[240px]' : 'min-h-[200px]'}>
-              <Card className={sectionKey === 'ledger' ? 'min-h-[240px]' : 'min-h-[200px]'}>
+            <div key={sectionKey} className={sectionKey === 'ledger' ? 'min-h-[240px]' : 'min-h-[400px]'}>
+              <Card className={sectionKey === 'ledger' ? 'min-h-[240px]' : 'min-h-[400px]'}>
                 <CardHeader className="pb-3 flex flex-row items-center justify-between space-y-0">
                   <Skeleton className="h-5 w-48" />
                   <span className="text-xs text-muted-foreground">Loading queue telemetry...</span>

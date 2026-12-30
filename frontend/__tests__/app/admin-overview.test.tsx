@@ -1479,6 +1479,9 @@ describe('AdminQueuePage (/admin/queue)', () => {
     const { unmount } = render(<QueueLoading />)
     expect(screen.getByTestId('admin-queue-loading')).toBeInTheDocument()
     expect(screen.getByTestId('admin-queue-toolbar-skeleton')).toBeInTheDocument()
+    expect(screen.getByText('Monitor in-process job schedules and source files that failed, stalled, or went missing during ingest.')).toBeInTheDocument()
+    expect(screen.getByTestId('admin-queue-loading').innerHTML).toContain('min-h-[240px]')
+    expect(screen.getByTestId('admin-queue-loading').innerHTML).toContain('min-h-[400px]')
     expect(screen.queryByText(/Celery|broker/i)).not.toBeInTheDocument()
     expect(screen.getAllByText(/Loading queue telemetry/i).length).toBeGreaterThan(0)
     unmount()
@@ -1488,6 +1491,12 @@ describe('AdminQueuePage (/admin/queue)', () => {
     for (const id of ['admin-queue-root', 'admin-queue-ledger-reservation', 'admin-queue-schedules-reservation']) {
       expect(screen.getByTestId(id)).toBeInTheDocument()
     }
+    expect(screen.getByTestId('admin-queue-toolbar').className).not.toContain('flex-wrap')
+    expect(screen.getByTestId('admin-queue-toolbar').firstElementChild?.className).toContain('min-h-5')
+    expect(screen.getByTestId('admin-queue-ledger-reservation').className).toContain('min-h-[240px]')
+    expect(screen.getByTestId('admin-queue-ledger-reservation').innerHTML).not.toContain('h-[320px]')
+    expect(screen.getByTestId('admin-queue-schedules-reservation').className).toContain('min-h-[400px]')
+    expect(screen.getByTestId('admin-queue-schedules-reservation').className).toContain('[contain-intrinsic-size:auto_400px]')
     for (const id of ['admin-queue-trends-reservation', 'admin-queue-depths-reservation', 'admin-queue-workers-reservation']) {
       expect(screen.queryByTestId(id)).not.toBeInTheDocument()
     }
@@ -1525,6 +1534,7 @@ describe('AdminQueuePage (/admin/queue)', () => {
     expect(screen.getByTestId('admin-queue-ledger-archived')).toHaveTextContent('140')
     expect(screen.queryByTestId('admin-queue-ledger-problem')).not.toBeInTheDocument()
     expect(screen.getByTestId('admin-queue-inprocess-schedules-table')).toBeInTheDocument()
+    expect(screen.getByTestId('admin-queue-inprocess-schedules-table').querySelector('.max-h-\\[300px\\]')).toBeInTheDocument()
     expect(screen.getByText('log_discovery_svc-alpha')).toBeInTheDocument()
     expect(screen.queryByTestId('admin-queue-broker-badge')).not.toBeInTheDocument()
     expect(screen.queryByText(/Celery|Active Workers|Queue Depth/i)).not.toBeInTheDocument()
