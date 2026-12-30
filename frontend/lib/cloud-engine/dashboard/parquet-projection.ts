@@ -15,6 +15,22 @@ export function defaultFooterProbeBytes(size: number): number {
   return size >= 300 * 1024 ? FOOTER_PROBE_BYTES : SMALL_FOOTER_PROBE_BYTES;
 }
 /**
+ * Converts a manifest-reported Parquet metadata length into the exact tail read
+ * size (`metadata_len + 8` bytes for length + `PAR1`), or `undefined` when absent/invalid.
+ */
+export function validKnownFooterBytes(knownFooterLen: number | undefined, size: number): number | undefined {
+  if (
+    typeof knownFooterLen !== "number"
+    || !Number.isSafeInteger(knownFooterLen)
+    || knownFooterLen <= 0
+    || !Number.isSafeInteger(size)
+    || knownFooterLen + 12 > size
+  ) {
+    return undefined;
+  }
+  return knownFooterLen + 8;
+}
+/**
  * Needed chunks closer than this always share one HTTP range. Compacted files
  * hold many row groups of ~100 columns, so most chunks are a few KiB and a
  * wider gap pulls in the unneeded columns between them.

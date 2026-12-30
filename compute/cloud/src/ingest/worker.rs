@@ -106,6 +106,8 @@ pub struct Output {
     pub md5: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<super::file_metadata::Metadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_len: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -775,6 +777,7 @@ fn convert_shard<R: Runtime>(
                     bytes: size,
                     md5,
                     metadata,
+                    footer_len: None,
                 },
             );
             if !rum {
@@ -821,6 +824,7 @@ fn convert_shard<R: Runtime>(
                 bytes: size,
                 md5,
                 metadata: None,
+                footer_len: None,
             });
         }
     }
@@ -846,6 +850,7 @@ fn convert_shard<R: Runtime>(
                         bytes: row_share(outputs[start].bytes, *rows, outputs[start].rows),
                         md5: String::new(),
                         metadata: None,
+                        footer_len: None,
                     })
                     .collect(),
             },
@@ -1066,6 +1071,7 @@ fn put_request_summaries<R: Runtime>(
                 bytes: size,
                 md5,
                 metadata: None,
+                footer_len: None,
             }))
         }
         (Some((summary_key, s_bytes, size)), None) => {
@@ -1077,6 +1083,7 @@ fn put_request_summaries<R: Runtime>(
                 bytes: size,
                 md5,
                 metadata: None,
+                footer_len: None,
             }))
         }
         (None, Some((cmcd_key, c_bytes))) => {

@@ -482,6 +482,8 @@ pub struct Queued {
     pub etag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata: Option<super::file_metadata::Metadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer_len: Option<u64>,
 }
 
 impl Queued {
@@ -619,6 +621,8 @@ pub struct Job {
     etag: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<super::file_metadata::Metadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    footer_len: Option<u64>,
     #[serde(default)]
     aborting: bool,
     #[serde(default)]
@@ -1685,6 +1689,7 @@ fn commit_watermark<R: Runtime>(
                     bytes: queued.output_bytes(),
                     md5: queued.etag.clone(),
                     metadata: queued.metadata.clone(),
+                    footer_len: queued.footer_len,
                 }
             })
             .collect::<Vec<_>>();
@@ -2109,6 +2114,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                         file.md5.clone()
                     },
                     metadata: job.metadata,
+                    footer_len: job.footer_len.or(file.footer_len),
                 }
             } else {
                 Queued {
@@ -2120,6 +2126,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     compact_bytes: file.bytes,
                     etag: file.md5.clone(),
                     metadata: None,
+                    footer_len: file.footer_len,
                 }
             };
             self.state.queue.push(queued);
@@ -3197,6 +3204,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             bytes: 0,
             etag: String::new(),
             metadata: None,
+            footer_len: None,
             aborting: false,
             copying: None,
         });
@@ -3352,6 +3360,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             let total_out = writer.buffer.len() as u64 + footer.len() as u64;
             if total_out <= PART_BYTES as u64 {
                 let metadata = super::file_metadata::from_metadata(writer.metadata());
+                let footer_len = super::file_metadata::encoded_footer_len(&footer);
                 let bloom_hashes = std::mem::take(&mut writer.bloom_hashes);
                 writer.buffer.extend_from_slice(&footer);
                 let etag = self.store.put_verified(&key, writer.buffer)?;
@@ -3369,6 +3378,7 @@ impl<R: Runtime> Run<'_, '_, R> {
                     bytes: total_out,
                     etag,
                     metadata,
+                    footer_len,
                     aborting: false,
                     copying: None,
                 };
@@ -3448,6 +3458,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             bytes: 0,
             etag: String::new(),
             metadata: None,
+            footer_len: None,
             aborting: false,
             copying: None,
         };
@@ -3529,6 +3540,7 @@ impl<R: Runtime> Run<'_, '_, R> {
             compact_bytes: job.bytes,
             etag: job.etag.clone(),
             metadata: job.metadata.clone(),
+            footer_len: job.footer_len,
         });
         self.state.job = Some(job.clone());
         self.changed = true;
@@ -3970,6 +3982,7 @@ impl<R: Runtime> Run<'_, '_, R> {
         let mut writer = writer.ok_or("compact_writer_missing")?;
         let footer = writer.footer()?;
         job.bytes = writer.flushed + writer.buffer.len() as u64 + footer.len() as u64;
+        job.footer_len = super::file_metadata::encoded_footer_len(&footer);
         job.metadata = super::file_metadata::from_metadata(writer.metadata());
         let existing_etag = if initial_next == job.sources.len() {
             let (exists, etag) = self.store.head_etag(&job.upload.key)?;
@@ -5169,6 +5182,7 @@ mod tests {
                 bytes: 0,
                 etag: String::new(),
                 metadata: None,
+                footer_len: None,
                 aborting: false,
                 copying: None,
             }),
@@ -5262,6 +5276,7 @@ mod tests {
                 bytes: 0,
                 etag: String::new(),
                 metadata: None,
+                footer_len: None,
                 aborting: false,
                 copying: None,
             }),
@@ -5360,6 +5375,7 @@ mod tests {
                 bytes: 0,
                 etag: String::new(),
                 metadata: None,
+                footer_len: None,
                 aborting: false,
                 copying: None,
             }),
@@ -6296,15 +6312,27 @@ mod tests {
         let compact_key = wm_after["catalog"]["last_compaction"]["files"][0]["key"]
             .as_str()
             .unwrap();
+        let compact_bytes = rt.fos.borrow()[compact_key].clone();
         let expected_md5 = {
             use md5::{Digest, Md5};
-            hex::encode(Md5::digest(&rt.fos.borrow()[compact_key]))
+            hex::encode(Md5::digest(&compact_bytes))
         };
+        let expected_footer_len =
+            super::super::file_metadata::parquet_footer_len(&compact_bytes).expect("footer_len");
         assert_eq!(saved.queue[0].etag, expected_md5);
+        assert_eq!(saved.queue[0].footer_len, Some(expected_footer_len));
         assert_eq!(
             wm_after["catalog"]["last_compaction"]["files"][0]["md5"],
             expected_md5
         );
+        assert_eq!(
+            wm_after["catalog"]["last_compaction"]["files"][0]["footer_len"],
+            expected_footer_len
+        );
+        let manifest_key = wm_after["catalog"]["manifest"].as_str().unwrap();
+        let manifest: super::super::catalog::Manifest =
+            serde_json::from_slice(&rt.fos.borrow()[manifest_key]).unwrap();
+        assert_eq!(manifest.files[0].footer_len, Some(expected_footer_len));
         let manifest_key = wm_after["catalog"]["manifest"].as_str().unwrap();
         let manifest: super::super::catalog::Manifest =
             serde_json::from_slice(&rt.fos.borrow()[manifest_key]).unwrap();
@@ -6387,13 +6415,20 @@ mod tests {
             .as_str()
             .unwrap()
             .to_owned();
+        let compact_bytes = rt.fos.borrow()[&compact_key].clone();
         let expected_md5 = {
             use md5::{Digest, Md5};
-            hex::encode(Md5::digest(&rt.fos.borrow()[&compact_key]))
+            hex::encode(Md5::digest(&compact_bytes))
         };
+        let expected_footer_len =
+            super::super::file_metadata::parquet_footer_len(&compact_bytes).expect("footer_len");
         assert_eq!(
             wm_after["catalog"]["last_compaction"]["files"][0]["md5"],
             expected_md5
+        );
+        assert_eq!(
+            wm_after["catalog"]["last_compaction"]["files"][0]["footer_len"],
+            expected_footer_len
         );
         assert_eq!(wm_after["catalog"]["last_compaction"]["at"], first_now);
 
@@ -6410,6 +6445,7 @@ mod tests {
         assert_eq!(saved.queue.len(), 1);
         assert_eq!(saved.queue[0].compact, compact_key);
         assert_eq!(saved.queue[0].etag, expected_md5);
+        assert_eq!(saved.queue[0].footer_len, Some(expected_footer_len));
         assert_eq!(saved.queue[0].at, first_now);
         assert!(saved.queue[0].sizes.is_empty());
         assert_eq!(
@@ -7552,6 +7588,7 @@ mod tests {
                     bytes: 0,
                     etag: String::new(),
                     metadata: None,
+                    footer_len: None,
                     aborting: false,
                     copying: None,
                 }),
@@ -7591,6 +7628,21 @@ mod tests {
             assert_eq!(
                 manifest.files[0].md5, expected_etag,
                 "manifest md5 on {label}"
+            );
+            let footer_len = saved.queue[0].footer_len.expect("multipart footer_len");
+            assert!(
+                footer_len > 0 && footer_len + 12 <= manifest.files[0].bytes,
+                "invalid multipart footer_len={footer_len} for bytes={} on {label}",
+                manifest.files[0].bytes
+            );
+            assert_eq!(
+                wm_after["catalog"]["last_compaction"]["files"][0]["footer_len"], footer_len,
+                "receipt footer_len on {label}"
+            );
+            assert_eq!(
+                manifest.files[0].footer_len,
+                Some(footer_len),
+                "manifest footer_len on {label}"
             );
         }
     }

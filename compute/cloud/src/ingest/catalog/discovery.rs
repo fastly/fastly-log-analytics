@@ -522,6 +522,11 @@ pub fn entry_with_summary_index(
     }
     if let Some(index) = summary_index.filter(|idx| idx.is_valid_for(file.bytes)) {
         value["summary_index"] = json!(index);
+    } else if let Some(footer_len) = file
+        .footer_len
+        .filter(|&len| len > 0 && len.checked_add(12).is_some_and(|n| n <= file.bytes))
+    {
+        value["footer_len"] = footer_len.into();
     }
     value
 }
@@ -2717,6 +2722,7 @@ mod tests {
                 rows: 10,
                 md5: format!("m{i}"),
                 metadata: None,
+                footer_len: None,
             });
             windows.push(key);
         }
@@ -2730,6 +2736,7 @@ mod tests {
                 rows: 280,
                 md5: "openmd5".into(),
                 metadata: None,
+                footer_len: None,
             },
             start: BASE,
             end: BASE + 28 * 120,
@@ -3006,6 +3013,7 @@ mod tests {
                     rows: 1,
                     md5: format!("h0m{i}"),
                     metadata: None,
+                    footer_len: None,
                 });
             }
             let h0_block_key = "processed/_catalog/block-h0.json".to_owned();
@@ -3035,6 +3043,7 @@ mod tests {
                     rows: 10,
                     md5: format!("h1m{i}"),
                     metadata: None,
+                    footer_len: None,
                 });
                 h1_windows.push(key);
             }
@@ -3053,6 +3062,7 @@ mod tests {
                     rows: 100,
                     md5: "openmd5h1".into(),
                     metadata: None,
+                    footer_len: None,
                 },
                 start: hour1,
                 end: hour1 + 10 * 120,
@@ -3221,6 +3231,7 @@ mod tests {
                         rows: 1,
                         md5: format!("hb0m{i}"),
                         metadata: None,
+                        footer_len: None,
                     }
                 })
                 .collect();
@@ -3242,6 +3253,7 @@ mod tests {
                     rows: 10,
                     md5: format!("hb1m{i}"),
                     metadata: None,
+                    footer_len: None,
                 })
                 .collect();
             let h2_key = format!(
@@ -3261,6 +3273,7 @@ mod tests {
                     rows: 10,
                     md5: "hb2m0".into(),
                     metadata: None,
+                    footer_len: None,
                 }],
                 replaces: Vec::new(),
                 committed_at: BTreeMap::new(),
@@ -3275,6 +3288,7 @@ mod tests {
                     rows: 100,
                     md5: "hourmd5h1".into(),
                     metadata: None,
+                    footer_len: None,
                 },
                 start: hour1,
                 end: hour1 + 3600,
@@ -5219,6 +5233,7 @@ mod tests {
             rows: 10,
             bytes: 100,
             md5: "md5".into(),
+            footer_len: None,
             metadata: Some(Metadata {
                 columns_complete: true,
                 row_groups: vec![RowGroup {
@@ -9649,6 +9664,7 @@ mod tests {
                 rows: 10,
                 md5: md5.into(),
                 metadata: None,
+                footer_len: None,
             },
             7,
         );
@@ -9662,6 +9678,7 @@ mod tests {
                 rows: 10,
                 md5: upper_md5.into(),
                 metadata: None,
+                footer_len: None,
             },
             7,
         );
@@ -9674,6 +9691,7 @@ mod tests {
                 rows: 10,
                 md5: format!("\"{md5}\""),
                 metadata: None,
+                footer_len: None,
             },
             7,
         );
@@ -9686,6 +9704,7 @@ mod tests {
                 rows: 10,
                 md5: format!("{md5}-2"),
                 metadata: None,
+                footer_len: None,
             },
             7,
         );
@@ -9699,6 +9718,7 @@ mod tests {
                 rows: 10,
                 md5: md5.into(),
                 metadata: None,
+                footer_len: None,
             },
             7,
         );
@@ -9713,6 +9733,7 @@ mod tests {
                     rows: 10,
                     md5: md5.into(),
                     metadata: None,
+                    footer_len: None,
                 },
                 7,
             );
@@ -9726,6 +9747,7 @@ mod tests {
                 rows: 10,
                 md5: String::new(),
                 metadata: None,
+                footer_len: None,
             },
             7,
         );
@@ -9752,6 +9774,7 @@ mod tests {
                     rows: 10,
                     md5: invalid.clone(),
                     metadata: None,
+                    footer_len: None,
                 },
                 7,
             );
@@ -9771,6 +9794,7 @@ mod tests {
             rows: 10,
             md5: "0123456789abcdef0123456789abcdef".into(),
             metadata: None,
+            footer_len: None,
         };
         let valid = bundles::SummaryIndex {
             footer_len: 100,
@@ -9797,11 +9821,50 @@ mod tests {
 
         let partial = Output {
             key: "processed/summary_bundle/request/year=2027/month=01/day=15/hour=08/partial=c1-n1-h0000000000000001.parquet".into(),
-            ..file
+            footer_len: Some(100),
+            ..file.clone()
         };
         assert!(entry_with_summary_index(&partial, 7, Some(&valid))
             .get("summary_index")
             .is_none());
+        assert!(entry_with_summary_index(&partial, 7, None)
+            .get("footer_len")
+            .is_none());
+
+        let with_footer = Output {
+            key: "processed/request/year=2027/month=01/day=15/compact=1-2-c1-n10-h.parquet".into(),
+            footer_len: Some(128),
+            ..file.clone()
+        };
+        assert_eq!(
+            entry_with_summary_index(&with_footer, 7, None)["footer_len"],
+            json!(128)
+        );
+        assert!(entry_with_summary_index(&file, 7, None)
+            .get("footer_len")
+            .is_none());
+        assert!(entry_with_summary_index(
+            &Output {
+                footer_len: Some(100),
+                ..file.clone()
+            },
+            7,
+            Some(&valid),
+        )
+        .get("footer_len")
+        .is_none());
+        for bad_len in [0u64, file.bytes - 11, file.bytes, u64::MAX] {
+            let bad = Output {
+                footer_len: Some(bad_len),
+                ..with_footer.clone()
+            };
+            assert!(
+                entry_with_summary_index(&bad, 7, None)
+                    .get("footer_len")
+                    .is_none(),
+                "bad footer_len={bad_len} must be omitted"
+            );
+        }
     }
 
     #[test]

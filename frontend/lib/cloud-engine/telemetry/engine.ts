@@ -1172,6 +1172,7 @@ async function fetchParquetWithOptionalRange(params: {
         canPersist: () => !loadSignal?.aborted && Boolean(file.etag),
         cacheInMemory: Boolean(source.cacheScope && file.etag),
         probeBytes,
+        knownFooterLen: file.footer_len,
       });
       if (fromCache && footer.tail) {
         cachedBytes += footer.tail.bytes.byteLength;
