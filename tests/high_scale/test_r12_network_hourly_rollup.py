@@ -1457,3 +1457,234 @@ def test_heatmap_v2_single_stage_summap_raw_float_and_negative_rtt_cong_parity(
             assert f"9223372036854775808)))), {col})" not in pure_hm_sql
         assert "9223372036854775808)))), rtt_cong_sk_v)" in pure_hm_sql
         _assert_close(pure_resp.model_dump(mode="json"), pure_base.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_network_raw_sites_aggregate_int32_slots_before_key_conversion(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+    monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+
+    start_iso = "2026-12-25T09:59:30Z"
+    end_iso = "2026-12-25T13:00:30Z"
+    s_dt = datetime(2026, 12, 25, 9, 59, 30, tzinfo=UTC)
+    e_dt = datetime(2026, 12, 25, 13, 0, 30, tzinfo=UTC)
+    seal_now = datetime(2026, 12, 25, 12, 10, tzinfo=UTC)
+    retrans_bit = capture_mask("retrans_verified")
+
+    with Session() as db:
+        _, late_dims = _seed_chdb(db, ea=enable_analyzer)
+        db.query(
+            "INSERT INTO network_minute_dimensions FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in late_dims)
+        )
+        # Edge rows covering negative rtt_cong, zero/negative-zero, NULL/NaN/Inf, and empty sketch groups.
+        edge_facts = [
+            {
+                "service_id": _SVC,
+                "event_id": "edge-neg-cong",
+                "event_timestamp": "2026-12-25 09:59:40.000",
+                "batch_id": _BID_1,
+                "publication_state": "visible",
+                "line_ordinal": 9001,
+                "country": "US",
+                "custom_fields": {
+                    "region": "CA",
+                    "city": "SF",
+                    "metro": "807",
+                    "lat": "37.77",
+                    "lon": "-122.42",
+                    "pop": "SJC",
+                    "asn": "13335",
+                    "c_speed": "broadband",
+                    "status": "200",
+                    "cache": "HIT",
+                    "resp_bytes": "0",
+                    "elapsed": "1000",
+                    "ttfb": "5000",
+                    "tcp_rtt": "2000",
+                    "rtt_min": "7500",
+                    "rtt_var": "-0.0",
+                    "ploss": "0.0",
+                    "delivery_rate": "1000",
+                    "transport": "tcp",
+                    "retrans": "0",
+                    "proto": "h2",
+                    "sample_prob": "1.0",
+                },
+                "capture_v1": retrans_bit,
+            },
+            {
+                "service_id": _SVC,
+                "event_id": "edge-nonfinite-empty-sk",
+                "event_timestamp": "2026-12-25 13:00:10.000",
+                "batch_id": _BID_1,
+                "publication_state": "visible",
+                "line_ordinal": 9002,
+                "country": "DE",
+                "custom_fields": {
+                    "region": "BE",
+                    "city": "Berlin",
+                    "metro": "999",
+                    "lat": "52.52",
+                    "lon": "13.40",
+                    "pop": "BER",
+                    "asn": "13335",
+                    "c_speed": "mobile",
+                    "status": "200",
+                    "cache": "MISS",
+                    "resp_bytes": "100",
+                    "elapsed": "0",
+                    "ttfb": "nan",
+                    "tcp_rtt": "inf",
+                    "rtt_min": "nan",
+                    "rtt_var": "inf",
+                    "ploss": "0.0",
+                    "delivery_rate": "",
+                    "transport": "tcp",
+                    "retrans": "0",
+                    "proto": "h2",
+                    "sample_prob": "1.0",
+                },
+                "capture_v1": retrans_bit,
+            },
+        ]
+        db.query("INSERT INTO request_facts FORMAT JSONEachRow\n" + "\n".join(json.dumps(r) for r in edge_facts))
+        nhr.backfill_network_hours(_ChdbClient(db), _SVC, days=2, apply=True, now=seal_now)
+
+        _clear_caches()
+        client_split = _ChdbClient(db)
+        nh_split = network_health(
+            _svc(client_split),
+            NetworkHealthRequest(bucket_seconds=300, top_n=10),
+            start_iso,
+            end_iso,
+        )
+        _clear_caches()
+        client_hm = _ChdbClient(db)
+        nh_hm = network_health(
+            _svc(client_hm),
+            NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["heatmap", "buckets"]),
+            start_iso,
+            end_iso,
+        )
+        _clear_caches()
+        client_pop = _ChdbClient(db)
+        pop_resp = get_pop_health(_svc(client_pop), s_dt, e_dt)
+        _clear_caches()
+        client_tr = _ChdbClient(db)
+        tr_resp = get_transport_metrics(_svc(client_tr), start_iso, end_iso)
+
+        map_sql = next(s for s, _ in client_split.calls if "/* hs_network:map_v2 */" in s)
+        metro_sql = next(s for s, _ in client_split.calls if "/* hs_network:metro_whole_v2 */" in s)
+        hm_whole_sql = next(s for s, _ in client_split.calls if "/* hs_network:heatmap_whole_v2 */" in s)
+        hm_sql = next(s for s, _ in client_hm.calls if "/* hs_network:heatmap_v2 */" in s)
+        pop_sql = next(s for s, _ in client_pop.calls if "/* hs_network:pop_v2 */" in s)
+        tr_sql = next(s for s, _ in client_tr.calls if "/* hs_network:transport_v2 */" in s)
+
+        for tag, sql in (
+            ("map_v2", map_sql),
+            ("metro_whole_v2", metro_sql),
+            ("heatmap_whole_v2", hm_whole_sql),
+            ("heatmap_v2", hm_sql),
+            ("pop_v2", pop_sql),
+            ("transport_v2", tr_sql),
+        ):
+            assert "arrayMap(_rv ->" not in sql, f"{tag} still quantizes per raw row via nested arrayMap"
+            assert "sumMapIf([" in sql, f"{tag} must aggregate Int32 slots via sumMapIf"
+        for tag, sql in (
+            ("map_v2", map_sql),
+            ("metro_whole_v2", metro_sql),
+            ("heatmap_whole_v2", hm_whole_sql),
+            ("pop_v2", pop_sql),
+        ):
+            assert "initializeAggregation('sumMapState'," in sql, tag
+        assert "initializeAggregation('sumMapIfState'," in tr_sql
+        assert "initializeAggregation(" not in hm_sql
+        for slot_col in ("tp_m.1", "rtt_m.1", "min_m.1", "var_m.1"):
+            assert "arrayMap(_rm ->" not in hm_sql.split(slot_col, 1)[0].rsplit("AS ", 1)[-1]
+            assert slot_col in hm_sql
+        assert "cong_m.1" in hm_sql
+        assert "9223372036854775808" in hm_sql.split("AS cong_v", 1)[0].rsplit("AS min_w", 1)[-1]
+        assert "9223372036854775808" not in hm_sql.split("AS tp_v", 1)[0].rsplit("i_total_reqs,", 1)[-1]
+
+        # Verify empty-sketch raw row (BER / inf RTT) and negative congestion / -0.0 edge row materialized cleanly.
+        pop_by_name = {p.pop: p for p in pop_resp.data}
+        assert pop_by_name["BER"].requests == 1
+        assert pop_by_name["BER"].p50_rtt_us is None
+        assert pop_by_name["BER"].p95_ttfb_ms is None
+        assert pop_by_name["SJC"].requests >= 1
+        assert tr_resp.tcp_rtt_p50_ms is not None
+        assert nh_split.has_data is True
+        edge_hm_buckets = [
+            b
+            for row in nh_hm.heatmap
+            if row.asn == 13335
+            for b in row.buckets
+            if b.bucket.startswith("2026-12-25T09:00:00")
+        ]
+        assert len(edge_hm_buckets) == 1
+        assert edge_hm_buckets[0].rtt_congestion_us is not None and edge_hm_buckets[0].rtt_congestion_us < 0
+        assert edge_hm_buckets[0].rtt_jitter_us == 0.0
+        assert edge_hm_buckets[0].throughput_bps == 0.0
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_heatmap_v2_prewhere_inline_clean_pairs_and_cutoff_pushdown(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda c: getattr(c, "_real_ch", False))
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+    monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+
+    # 1. Inline clean_pairs in PREWHERE + use_bucket_pre_pass cutoff pushdown.
+    start_iso = "2026-12-25T09:59:30Z"
+    end_iso = "2026-12-25T13:30:30Z"
+    seal_now = datetime(2026, 12, 25, 12, 10, tzinfo=UTC)
+    with Session() as db:
+        _seed_chdb(db, ea=enable_analyzer)
+        nhr.backfill_network_hours(_ChdbClient(db), _SVC, days=2, apply=True, now=seal_now)
+        _clear_caches()
+        client_pre = _ChdbClient(db)
+        # 3.5h at bs=60 -> 12,630s > 200*60 (12,000s), triggering use_bucket_pre_pass.
+        resp_pre = network_health(
+            _svc(client_pre),
+            NetworkHealthRequest(bucket_seconds=60, top_n=10, sections=["heatmap"]),
+            start_iso,
+            end_iso,
+        )
+        hm_sql = next(s for s, _ in client_pre.calls if "/* hs_network:heatmap_v2 */" in s)
+        prewhere_part = hm_sql.split("PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+        assert "bucket_start >= toDateTime64(" in prewhere_part
+        raw_pre_part = hm_sql.split("PREWHERE ", 2)[2].split(")))) GROUP BY asn, bucket_ts", 1)[0]
+        assert "event_timestamp >= toDateTime64(" in raw_pre_part.split(") WHERE ", 1)[0]
+        assert resp_pre.has_data is True
+
+        # Pure hourly window with 1 sealed hour pushes clean_pairs predicate into PREWHERE (no arrayJoin).
+        _clear_caches()
+        client_hr = _ChdbClient(db)
+        resp_hr = network_health(
+            _svc(client_hr),
+            NetworkHealthRequest(bucket_seconds=3600, top_n=10, sections=["heatmap"]),
+            "2026-12-25T10:00:00Z",
+            "2026-12-25T11:00:00Z",
+        )
+        hr_hm_sql = next(s for s, _ in client_hr.calls if "/* hs_network:heatmap_v2 */" in s)
+        assert "arrayJoin(" not in hr_hm_sql
+        assert "generation = toUInt64(" in hr_hm_sql.split("PREWHERE ", 1)[1].split(" GROUP BY ", 1)[0]
+        assert resp_hr.has_data is True
+
+    # 2. Fallback to arrayJoin in WHERE when clean_pairs exceeds inline caps (> 48 ranges).
+    base_h = int(datetime(2026, 12, 20, 0, 0, tzinfo=UTC).timestamp())
+    many_pairs = tuple((base_h + i * 3600, 1 + (i % 2)) for i in range(50))
+    pre_sql, where_sql = hs_network._network_hourly_pairs_split(many_pairs)
+    assert pre_sql == ""
+    assert "arrayJoin(" in where_sql
+    small_pre, small_where = hs_network._network_hourly_pairs_split(many_pairs[:4])
+    assert "generation = toUInt64(" in small_pre
+    assert small_where == ""
