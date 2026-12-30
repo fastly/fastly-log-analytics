@@ -1239,6 +1239,92 @@ _MAX_INLINE_ELIGIBLE_DIM_VALUES = 5000
 _MAX_INLINE_ELIGIBLE_DIM_BYTES = 65_536
 
 
+def _hybrid_facts_coarse_bounds_sql(q_val: float) -> tuple[str, str, str]:
+    """Compute sound O(1)-memory IEEE-754 exponent+2-mantissa-bit quantile bounds for ``stage1_facts``."""
+    q_lo = max(0.0, q_val - 1e-9)
+    q_hi = min(1.0, q_val + 1e-9)
+    bk_expr = (
+        "if(us == 0.0, toInt64(0), "
+        "if(us > 0.0, toInt64(bitShiftRight(reinterpretAsUInt64(us), 50)) + 1, "
+        "-toInt64(bitShiftRight(reinterpretAsUInt64(-us), 50)) - 1))"
+    )
+    lo_from_k = (
+        "multiIf(_k == 0, 0.0, "
+        f"_k > 0, {_CENTROID_DN_BOUND} * reinterpretAsFloat64(bitShiftLeft(toUInt64(greatest(0, _k - 1)), 50)), "
+        f"-{_CENTROID_UP_BOUND} * reinterpretAsFloat64(bitShiftLeft(toUInt64(greatest(0, -_k)), 50)))"
+    )
+    hi_from_k = (
+        "multiIf(_k == 0, 0.0, "
+        f"_k > 0, {_CENTROID_UP_BOUND} * reinterpretAsFloat64(bitShiftLeft(toUInt64(greatest(0, _k)), 50)), "
+        f"-{_CENTROID_DN_BOUND} * reinterpretAsFloat64(bitShiftLeft(toUInt64(greatest(0, -_k - 1)), 50)))"
+    )
+    agg_expr = f", sumMap([{bk_expr}], [_sample_weight]) AS _bm"
+    bounds_tuple = (
+        ", arrayElement(arrayMap((_tot, _cs) -> "
+        "if(length(_bm.1) > 0 AND _tot > 0.0, "
+        "arrayElement(arrayMap((_ihi, _ilo) -> ("
+        f"arrayElement(arrayMap(_k -> {hi_from_k}, [_bm.1[if(_ihi > 0, _ihi, length(_bm.1))]]), 1), "
+        f"arrayElement(arrayMap(_k -> {lo_from_k}, [_bm.1[if(_ilo > 0, _ilo, 1)]]), 1)), "
+        f"[arrayFirstIndex(_c -> _c >= {q_hi} * _tot, _cs)], "
+        f"[arrayFirstIndex(_c -> _c >= {q_lo} * _tot, _cs)]), 1), "
+        "(max_us, min_us)), "
+        "[arraySum(_bm.2)], [arrayCumSum(_bm.2)]), 1) AS _q_bounds"
+    )
+    outer_cols = (
+        ", toNullable(if(isFinite(tupleElement(_q_bounds, 1)), "
+        "greatest(min_us, least(max_us, tupleElement(_q_bounds, 1))), max_us)) AS row_ub_us"
+        ", toNullable(if(isFinite(tupleElement(_q_bounds, 2)), "
+        "greatest(min_us, least(max_us, tupleElement(_q_bounds, 2))), min_us)) AS row_lb_us"
+    )
+    return agg_expr, bounds_tuple, outer_cols
+
+
+def _top_dims_proj_bound_sqls(q_spec: tuple[str, float, int] | None) -> tuple[str, str, str, str, str, str, str]:
+    """Return projection/hourly per-row quantile bound SQL fragments and aggregate clauses."""
+    if q_spec is None:
+        return "", "", "", "", "", "", ""
+    q_col, _, q_pct = q_spec
+    row_is_unweighted = (
+        f"(semantic_version = {_DIMENSIONS_MIN_SUPPORTED_VERSION} "
+        f"OR (semantic_version >= {DIMENSIONS_SEMANTIC_VERSION} AND w_latency_count = toFloat64(latency_count)))"
+    )
+    safe_n_minus_1 = "if(latency_count > 0, toInt64(latency_count) - 1, toInt64(0))"
+    ub_floor_ok = (
+        "latency_count >= 1"
+        if q_pct == 50
+        else (
+            f"latency_count >= 1 AND (intDiv({safe_n_minus_1} * {q_pct}, 100) + 1) * 100 "
+            f">= toInt64(latency_count) * {q_pct}"
+        )
+    )
+    lb_ceil_ok = (
+        f"latency_count >= 1 AND intDiv({safe_n_minus_1} * {q_pct} + 99, 100) * 100 < toInt64(latency_count) * {q_pct}"
+    )
+    q_valid = f"{q_col} IS NOT NULL AND isFinite(ifNull({q_col}, 0.0)) AND ifNull({q_col}, -1.0) >= 0.0"
+    row_ub_proj = (
+        f", if(latency_count > 0, if({row_is_unweighted} AND {ub_floor_ok} AND {q_valid}, "
+        f"ifNull({q_col}, 0.0) * {_CENTROID_UP_BOUND}, latency_max_us), CAST(NULL, 'Nullable(Float64)')) "
+        "AS row_ub_us"
+    )
+    row_lb_proj = (
+        f", if(latency_count > 0, if({row_is_unweighted} AND {lb_ceil_ok} AND {q_valid}, "
+        f"ifNull({q_col}, 0.0) * {_CENTROID_DN_BOUND}, latency_min_us), CAST(NULL, 'Nullable(Float64)')) "
+        "AS row_lb_us"
+    )
+    row_ub_hourly = (
+        f", if(latency_count > 0.0, if(p{q_pct}_ub_us IS NOT NULL AND isFinite(ifNull(p{q_pct}_ub_us, 0.0)), "
+        f"p{q_pct}_ub_us, latency_max_us), CAST(NULL, 'Nullable(Float64)')) AS row_ub_us"
+    )
+    row_lb_hourly = (
+        f", if(latency_count > 0.0, if(p{q_pct}_lb_us IS NOT NULL AND isFinite(ifNull(p{q_pct}_lb_us, 0.0)), "
+        f"p{q_pct}_lb_us, latency_min_us), CAST(NULL, 'Nullable(Float64)')) AS row_lb_us"
+    )
+    bound_aggs = ", max(row_ub_us) AS max_row_ub_us, min(row_lb_us) AS min_row_lb_us"
+    bound_cols = ", max_row_ub_us, min_row_lb_us"
+    ranked_bound_cols = ", ranked.max_row_ub_us AS max_row_ub_us, ranked.min_row_lb_us AS min_row_lb_us"
+    return row_ub_proj, row_lb_proj, row_ub_hourly, row_lb_hourly, bound_aggs, bound_cols, ranked_bound_cols
+
+
 def _hybrid_dim_percentile_batch(
     service: HighScaleService,
     *,
@@ -1285,24 +1371,35 @@ def _hybrid_dim_percentile_batch(
     p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
     p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
     perf_table = performance_dimensions_read_table()
-    stage1_min_cols = (
+    q_spec = _SORT_QUANTILE_SPECS.get(sort_column)
+    row_ub_proj, row_lb_proj, row_ub_hourly, row_lb_hourly, bound_aggs, _, _ = _top_dims_proj_bound_sqls(q_spec)
+    sum_expr = _gated_col_expr("latency_sum_ms", DIMENSIONS_SEMANTIC_VERSION, is_float=True)
+    missing_bounds_expr = (
+        f"toUInt64(latency_count > 0 AND (latency_min_us IS NULL OR latency_max_us IS NULL OR ({sum_expr}) IS NULL "
+        f"OR NOT isFinite(ifNull(latency_min_us, 0.0)) OR NOT isFinite(ifNull(latency_max_us, 0.0)) "
+        f"OR NOT isFinite(ifNull({sum_expr}, 0.0)))) AS missing_bounds"
+    )
+    hourly_missing_bounds_expr = (
+        "toUInt64(latency_count > 0.0 AND (latency_min_us IS NULL OR latency_max_us IS NULL "
+        "OR latency_sum_ms IS NULL OR NOT isFinite(ifNull(latency_min_us, 0.0)) "
+        "OR NOT isFinite(ifNull(latency_max_us, 0.0)) OR NOT isFinite(ifNull(latency_sum_ms, 0.0)))) "
+        "AS missing_bounds"
+    )
+    stage1_min_basic_cols = (
         f"dimension, value, {_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='latency_count')}"
     )
-    stage2_min_cols = (
-        "dimension, value, latency_count AS raw_lat_cnt, "
-        f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
-        f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
-        "latency_min_us, latency_max_us, "
-        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
-        f"{_gated_sk_wf_expr('latency', DIMENSIONS_SEMANTIC_VERSION, alias='latency_sk_wf')}, "
-        "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum"
+    stage1_min_cols = (
+        f"dimension, value, {_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='latency_count')}, "
+        f"{sum_expr} AS g_lat_sum, "
+        f"toUInt64(semantic_version < {DIMENSIONS_SEMANTIC_VERSION}) AS is_v2, "
+        f"toUInt64(semantic_version >= {DIMENSIONS_SEMANTIC_VERSION} "
+        "AND w_latency_count != toFloat64(latency_count)) AS is_weighted, "
+        f"latency_min_us, latency_max_us, {missing_bounds_expr}{row_ub_proj}{row_lb_proj}"
     )
-    stage2_hourly_cols = (
-        "dimension, value, raw_latency_count AS raw_lat_cnt, "
-        "latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
-        "latency_min_us, latency_max_us, "
-        f"arrayMap(_v -> {f64_order_key_expr('_v')}, latency_sk_v) AS latency_sk_k, "
-        "latency_sk_wf, raw_sk_w_sum"
+    stage1_hourly_cols = (
+        "dimension, value, latency_count, latency_sum_ms AS g_lat_sum, "
+        "toUInt64(0) AS is_v2, toUInt64(0) AS is_weighted, "
+        f"latency_min_us, latency_max_us, {hourly_missing_bounds_expr}{row_ub_hourly}{row_lb_hourly}"
     )
     dim_in = f"dimension IN ({placeholders})"
     h_pre = (
@@ -1320,7 +1417,7 @@ def _hybrid_dim_percentile_batch(
         stage1_proj = _perf_dim_union_sql(
             eff_plan,
             perf_table=perf_table,
-            hourly_select="dimension, value, latency_count",
+            hourly_select=stage1_hourly_cols,
             minute_select=stage1_min_cols,
             hourly_prewhere=h_pre,
             minute_prewhere=m_pre,
@@ -1329,55 +1426,141 @@ def _hybrid_dim_percentile_batch(
         )
     else:
         stage1_proj = f"SELECT {stage1_min_cols} FROM {perf_table} PREWHERE {proj_prewhere} WHERE {proj_where} AND NOT ({proj_excl})"
-    stage1_facts = (
-        "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count "
-        "FROM ("
-        f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, sum(_sample_weight) AS cnt "
-        "  FROM ("
-        f"    SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-        f"    {_sample_weight_expr(table)} AS _sample_weight, {_elapsed_us_expr(table)} AS raw_us "
-        f"    FROM {table} WHERE {facts_where}"
-        "  ) "
-        "  WHERE raw_us IS NOT NULL AND isFinite(raw_us) "
-        f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
-        "  HAVING out_dim != '' AND out_val != ''"
-        ")"
+    facts_inner = (
+        f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
+        f"{_sample_weight_expr(table)} AS _sample_weight, {_elapsed_us_expr(table)} AS raw_us "
+        f"FROM {table} WHERE {facts_where}"
     )
-    # Materialize eligible keys in a separate pass so ClickHouse does not re-execute stage1 per IN reference.
-    eligible_rows = service.client.execute(
-        f"/* perf:top_dims_eligible */ SELECT dimension, value FROM ({stage1_proj} UNION ALL {stage1_facts}) "
+    if q_spec is not None:
+        bm_agg, bm_tuple, bm_outer = _hybrid_facts_coarse_bounds_sql(q_spec[1])
+        stage1_facts = (
+            "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count, "
+            "toNullable(sum_us) AS g_lat_sum, toUInt64(0) AS is_v2, toUInt64(0) AS is_weighted, "
+            "toNullable(min_us) AS latency_min_us, toNullable(max_us) AS latency_max_us, "
+            f"toUInt64(0) AS missing_bounds{bm_outer} "
+            "FROM ("
+            f"  SELECT out_dim, out_val, cnt, sum_us, min_us, max_us{bm_tuple} "
+            "  FROM ("
+            f"    SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
+            f"    sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, min(us) AS min_us, max(us) AS max_us{bm_agg} "
+            "    FROM ("
+            f"      SELECT {', '.join(k for k, _ in key_projections)}, _sample_weight, {_safe_float_expr('raw_us')} AS us "
+            f"      FROM ({facts_inner}) "
+            "      WHERE raw_us IS NOT NULL AND isFinite(raw_us)"
+            "    ) "
+            f"    GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+            "    HAVING out_dim != '' AND out_val != ''"
+            "  )"
+            ")"
+        )
+    else:
+        stage1_facts = (
+            "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count, "
+            "toNullable(sum_us) AS g_lat_sum, toUInt64(0) AS is_v2, toUInt64(0) AS is_weighted, "
+            "toNullable(min_us) AS latency_min_us, toNullable(max_us) AS latency_max_us, "
+            "toUInt64(0) AS missing_bounds "
+            "FROM ("
+            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
+            "  sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, min(us) AS min_us, max(us) AS max_us "
+            "  FROM ("
+            f"    SELECT {', '.join(k for k, _ in key_projections)}, _sample_weight, {_safe_float_expr('raw_us')} AS us "
+            f"    FROM ({facts_inner}) "
+            "    WHERE raw_us IS NOT NULL AND isFinite(raw_us)"
+            "  ) "
+            f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+            "  HAVING out_dim != '' AND out_val != ''"
+            ")"
+        )
+    # Materialize eligible candidate bounds in Pass 1 so Pass 2 skips non-candidate sketch decoding and merging.
+    cand_rows = service.client.execute(
+        f"/* perf:top_dims_eligible */ SELECT dimension, value, "
+        "sum(latency_count) AS req_count, sum(g_lat_sum) AS sum_us, "
+        "min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
+        "sum(is_v2) AS v2_rows, sum(is_weighted) AS weighted_rows, "
+        f"sum(missing_bounds) AS missing_bounds{bound_aggs} "
+        f"FROM ({stage1_proj} UNION ALL {stage1_facts}) "
         f"GROUP BY dimension, value HAVING sum(latency_count) > {min_reqs_expr}",
         stage1_params,
     )
-    eligible_by_dim: dict[str, list[str]] = {}
-    seen_eligible: set[tuple[str, str]] = set()
-    total_eligible = 0
-    total_encoded_bytes = 0
-    has_unsafe_char = False
-    for row in eligible_rows or ():
-        dim = str(row.get("dimension") or "")
-        if dim not in dimensions:
-            continue
-        val = str(row.get("value") if row.get("value") is not None else "")
-        pair = (dim, val)
-        if pair in seen_eligible:
-            continue
-        seen_eligible.add(pair)
-        if "\x00" in val or "\n" in val or "\r" in val:
-            has_unsafe_char = True
-        total_eligible += 1
-        total_encoded_bytes += len(clickhouse_string_literal(val)) + 2
-        eligible_by_dim.setdefault(dim, []).append(val)
-    if not eligible_by_dim:
+    kept_by_dim, pruned_thresholds, has_eligible = _select_top_dims_candidates(cand_rows, dimensions, sort_column)
+    if not has_eligible:
         return {d: [] for d in dimensions}
 
-    use_inline_eligible = (
-        not has_unsafe_char
-        and total_eligible <= _MAX_INLINE_ELIGIBLE_DIM_VALUES
-        and total_encoded_bytes <= _MAX_INLINE_ELIGIBLE_DIM_BYTES
+    has_v2_rows = any("v2_rows" not in r or int(r.get("v2_rows") or 0) > 0 for r in cand_rows)
+    has_weighted_rows = any("weighted_rows" not in r or int(r.get("weighted_rows") or 0) > 0 for r in cand_rows)
+    s2_sk_wf_sql = (
+        _gated_sk_wf_expr("latency", DIMENSIONS_SEMANTIC_VERSION, alias="latency_sk_wf")
+        if has_v2_rows
+        else "latency_sk_wf"
     )
-    if use_inline_eligible:
-        active_dims = [d for d in dimensions if eligible_by_dim.get(d)]
+    # Only skip reading latency_sk_w when every eligible row is unweighted v3; weighted rows still need raw counts.
+    s2_raw_sk_w_sum_sql = (
+        "toUInt64(arraySum(latency_sk_w)) AS raw_sk_w_sum"
+        if has_v2_rows or has_weighted_rows
+        else "toUInt64(arraySum(latency_sk_wf)) AS raw_sk_w_sum"
+    )
+    stage2_min_cols = (
+        "dimension, value, latency_count AS raw_lat_cnt, "
+        f"{_gated_col_expr('latency_count', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_cnt')}, "
+        f"{_gated_col_expr('latency_sum_ms', DIMENSIONS_SEMANTIC_VERSION, alias='g_lat_sum', is_float=True)}, "
+        "latency_min_us, latency_max_us, "
+        f"arrayMap(_v -> {f64_order_key_expr('toFloat64(_v)')}, latency_sk_v) AS latency_sk_k, "
+        f"{s2_sk_wf_sql}, "
+        f"{s2_raw_sk_w_sum_sql}"
+    )
+    stage2_hourly_cols = (
+        "dimension, value, raw_latency_count AS raw_lat_cnt, "
+        "latency_count AS g_lat_cnt, latency_sum_ms AS g_lat_sum, "
+        "latency_min_us, latency_max_us, "
+        f"arrayMap(_v -> {f64_order_key_expr('_v')}, latency_sk_v) AS latency_sk_k, "
+        "latency_sk_wf, raw_sk_w_sum"
+    )
+
+    request_fn = getattr(service.client, "_request", None)
+    rewrite_fence_fn = getattr(service.client, "rewrite_publication_fence", None)
+    can_use_array_params = callable(request_fn) and callable(rewrite_fence_fn)
+
+    def _can_inline(cands: dict[str, list[str]]) -> bool:
+        total_vals = 0
+        total_bytes = 0
+        for d in dimensions:
+            for val in cands.get(d, ()):
+                if "\x00" in val or "\n" in val or "\r" in val:
+                    return False
+                total_vals += 1
+                total_bytes += len(clickhouse_string_literal(val)) + 2
+        return total_vals <= _MAX_INLINE_ELIGIBLE_DIM_VALUES and total_bytes <= _MAX_INLINE_ELIGIBLE_DIM_BYTES
+
+    def _run_stage2(
+        target_dims: list[str], cand_filter: dict[str, list[str]] | None
+    ) -> tuple[dict[str, list[dict[str, Any]]], bool]:
+        if cand_filter is None:
+            mode = "unpruned"
+            cand_array_params: dict[str, str] = {}
+        elif can_use_array_params:
+            cand_array_params = {f"cands_{d}": _ch_string_array_param(vals) for d, vals in cand_filter.items() if vals}
+            if cand_array_params and all(
+                len(v.encode("utf-8")) <= _MAX_CAND_ARRAY_PARAM_BYTES for v in cand_array_params.values()
+            ):
+                mode = "array_params"
+            elif _can_inline(cand_filter):
+                mode = "inline"
+                cand_array_params = {}
+            else:
+                mode = "eligible_cte"
+                cand_array_params = {}
+        elif _can_inline(cand_filter):
+            mode = "inline"
+            cand_array_params = {}
+        else:
+            mode = "eligible_cte"
+            cand_array_params = {}
+
+        active_dims = (
+            [d for d in target_dims if cand_filter is not None and cand_filter.get(d)]
+            if mode in ("array_params", "inline")
+            else list(target_dims)
+        )
         active_key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in active_dims]
         active_gsets = [f"({key_alias})" for key_alias, _ in active_key_projections]
         active_dim_arms = ", ".join(
@@ -1387,39 +1570,125 @@ def _hybrid_dim_percentile_batch(
         active_val_arms = ", ".join(
             f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in active_key_projections
         )
-        elig_ctes = [
-            f"[{', '.join(clickhouse_string_literal(v) for v in eligible_by_dim[d])}] AS _elig_{d}" for d in active_dims
-        ]
-        proj_elig_terms = [f"(dimension = '{d}' AND value IN _elig_{d})" for d in active_dims]
-        elig_clause = proj_elig_terms[0] if len(proj_elig_terms) == 1 else f"({' OR '.join(proj_elig_terms)})"
-        elig_checks = [
-            f"{alias} IN _elig_{d}" for d, (alias, _) in zip(active_dims, active_key_projections, strict=True)
-        ]
-        masked_keys = ", ".join(
-            f"if({chk}, {alias}, '') AS {alias}"
-            for chk, (_, (alias, _)) in zip(
-                elig_checks, zip(active_dims, active_key_projections, strict=True), strict=True
-            )
+        active_facts_inner = (
+            f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in active_key_projections)}, "
+            f"{_sample_weight_expr(table)} AS _sample_weight, {_elapsed_us_expr(table)} AS raw_us "
+            f"FROM {table} WHERE {facts_where}"
         )
-        stage2_ctes_sql = f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, {', '.join(elig_ctes)} "
+        target_dim_clause = (
+            ""
+            if active_dims == dimensions
+            else f"dimension IN ({', '.join(f'{{dim_{dimensions.index(d)}:String}}' for d in active_dims)})"
+        )
+        if mode == "array_params" and cand_filter is not None:
+            elig_clause = _cand_dim_value_clause(
+                "dimension", "value", {d: cand_filter[d] for d in active_dims}, use_array_params=True
+            )
+            elig_checks = [
+                f"{alias} IN {{cands_{d}:Array(String)}}"
+                for d, (alias, _) in zip(active_dims, active_key_projections, strict=True)
+            ]
+            stage2_ctes_sql = f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+            s2_pre = f"{proj_prewhere} AND {elig_clause}"
+            s2_h_pre = f"{h_pre} AND {elig_clause}" if h_pre else ""
+            s2_m_pre = f"{m_pre} AND {elig_clause}" if m_pre else ""
+            s2_extra_h = ""
+            s2_extra_m = f"NOT ({proj_excl})"
+        elif mode == "inline" and cand_filter is not None:
+            elig_ctes = [
+                f"[{', '.join(clickhouse_string_literal(v) for v in cand_filter[d])}] AS _elig_{d}" for d in active_dims
+            ]
+            proj_elig_terms = [f"(dimension = '{d}' AND value IN _elig_{d})" for d in active_dims]
+            elig_clause = proj_elig_terms[0] if len(proj_elig_terms) == 1 else f"({' OR '.join(proj_elig_terms)})"
+            elig_checks = [
+                f"{alias} IN _elig_{d}" for d, (alias, _) in zip(active_dims, active_key_projections, strict=True)
+            ]
+            stage2_ctes_sql = f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, {', '.join(elig_ctes)} "
+            s2_pre = f"{proj_prewhere} AND {elig_clause}"
+            s2_h_pre = f"{h_pre} AND {elig_clause}" if h_pre else ""
+            s2_m_pre = f"{m_pre} AND {elig_clause}" if m_pre else ""
+            s2_extra_h = ""
+            s2_extra_m = f"NOT ({proj_excl})"
+        elif mode == "eligible_cte":
+            if isinstance(eff_plan, _PerfHourlyPlan):
+                elig_proj_sql = _perf_dim_union_sql(
+                    eff_plan,
+                    perf_table=perf_table,
+                    hourly_select="dimension, value, latency_count",
+                    minute_select=stage1_min_basic_cols,
+                    hourly_prewhere=h_pre,
+                    minute_prewhere=m_pre,
+                    minute_fence=proj_where,
+                    extra_minute_where=f"NOT ({proj_excl})",
+                )
+            else:
+                elig_proj_sql = (
+                    f"SELECT {stage1_min_basic_cols} FROM {perf_table} "
+                    f"PREWHERE {proj_prewhere} WHERE {proj_where} AND NOT ({proj_excl})"
+                )
+            elig_facts_sql = (
+                "SELECT out_dim AS dimension, out_val AS value, cnt AS latency_count "
+                "FROM ("
+                f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, sum(_sample_weight) AS cnt "
+                f"  FROM ({facts_inner}) "
+                "  WHERE raw_us IS NOT NULL AND isFinite(raw_us) "
+                f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
+                "  HAVING out_dim != '' AND out_val != ''"
+                ")"
+            )
+            elig_clause = "(dimension, value) IN (SELECT dimension, value FROM eligible)"
+            elig_checks = [
+                f"{alias} IN (SELECT value FROM eligible WHERE dimension = '{d}')"
+                for d, (alias, _) in zip(active_dims, active_key_projections, strict=True)
+            ]
+            stage2_ctes_sql = (
+                f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, eligible AS ("
+                f"  SELECT dimension, value FROM ({elig_proj_sql} UNION ALL {elig_facts_sql}) "
+                f"  GROUP BY dimension, value HAVING sum(latency_count) > {min_reqs_expr}"
+                ") "
+            )
+            s2_pre = proj_prewhere
+            s2_h_pre = h_pre
+            s2_m_pre = m_pre
+            s2_extra_h = elig_clause
+            s2_extra_m = f"NOT ({proj_excl}) AND {elig_clause}"
+        else:
+            elig_checks = []
+            stage2_ctes_sql = f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+            s2_pre = f"{proj_prewhere} AND {target_dim_clause}" if target_dim_clause else proj_prewhere
+            s2_h_pre = f"{h_pre} AND {target_dim_clause}" if h_pre and target_dim_clause else h_pre
+            s2_m_pre = f"{m_pre} AND {target_dim_clause}" if m_pre and target_dim_clause else m_pre
+            s2_extra_h = ""
+            s2_extra_m = f"NOT ({proj_excl})"
+
         if isinstance(eff_plan, _PerfHourlyPlan):
             stage2_proj = _perf_dim_union_sql(
                 eff_plan,
                 perf_table=perf_table,
                 hourly_select=stage2_hourly_cols,
                 minute_select=stage2_min_cols,
-                hourly_prewhere=h_pre,
-                minute_prewhere=m_pre,
+                hourly_prewhere=s2_h_pre,
+                minute_prewhere=s2_m_pre,
                 minute_fence=proj_where,
-                extra_hourly_where=elig_clause,
-                extra_minute_where=f"NOT ({proj_excl}) AND {elig_clause}",
+                extra_hourly_where=s2_extra_h,
+                extra_minute_where=s2_extra_m,
             )
         else:
-            stage2_proj = (
-                f"SELECT {stage2_min_cols} "
-                f"FROM {perf_table} PREWHERE {proj_prewhere} "
-                f"WHERE {proj_where} AND NOT ({proj_excl}) AND {elig_clause}"
+            extra_m = f" AND {s2_extra_m}" if s2_extra_m else ""
+            stage2_proj = f"SELECT {stage2_min_cols} FROM {perf_table} PREWHERE {s2_pre} WHERE {proj_where}{extra_m}"
+
+        if elig_checks:
+            masked_keys = ", ".join(
+                f"if({chk}, {alias}, '') AS {alias}"
+                for chk, (_, (alias, _)) in zip(
+                    elig_checks, zip(active_dims, active_key_projections, strict=True), strict=True
+                )
             )
+            facts_filter = f"raw_us IS NOT NULL AND isFinite(raw_us) AND ({' OR '.join(elig_checks)})"
+        else:
+            masked_keys = ", ".join(alias for alias, _ in active_key_projections)
+            facts_filter = "raw_us IS NOT NULL AND isFinite(raw_us)"
+
         stage2_facts = (
             "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, cnt AS g_lat_cnt, "
             "toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
@@ -1435,107 +1704,70 @@ def _hybrid_dim_percentile_batch(
             f"    SELECT {', '.join(k for k, _ in active_key_projections)}, _sample_weight, us, {_sk_slot_expr('us')} AS mid_s "
             "    FROM ("
             f"      SELECT {masked_keys}, _sample_weight, raw_us, {_safe_float_expr('raw_us')} AS us "
-            "      FROM ("
-            f"        SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in active_key_projections)}, "
-            f"        {_sample_weight_expr(table)} AS _sample_weight, {_elapsed_us_expr(table)} AS raw_us "
-            f"        FROM {table} WHERE {facts_where}"
-            "      ) "
-            f"      WHERE raw_us IS NOT NULL AND isFinite(raw_us) AND ({' OR '.join(elig_checks)})"
+            f"      FROM ({active_facts_inner}) "
+            f"      WHERE {facts_filter}"
             "    )"
             "  ) "
             f"  GROUP BY GROUPING SETS ({', '.join(active_gsets)}) "
             "  HAVING out_dim != '' AND out_val != ''"
             ")"
         )
-    else:
-        elig_clause = "(dimension, value) IN (SELECT dimension, value FROM eligible)"
-        if isinstance(eff_plan, _PerfHourlyPlan):
-            stage2_proj = _perf_dim_union_sql(
-                eff_plan,
-                perf_table=perf_table,
-                hourly_select=stage2_hourly_cols,
-                minute_select=stage2_min_cols,
-                hourly_prewhere=h_pre,
-                minute_prewhere=m_pre,
-                minute_fence=proj_where,
-                extra_hourly_where=elig_clause,
-                extra_minute_where=f"NOT ({proj_excl}) AND {elig_clause}",
-            )
-        else:
-            stage2_proj = (
-                f"SELECT {stage2_min_cols} "
-                f"FROM {perf_table} PREWHERE {proj_prewhere} "
-                f"WHERE {proj_where} AND NOT ({proj_excl}) AND {elig_clause}"
-            )
-        elig_checks = [
-            f"{alias} IN (SELECT value FROM eligible WHERE dimension = '{d}')"
-            for d, (alias, _) in zip(dimensions, key_projections, strict=True)
-        ]
-        masked_keys = ", ".join(
-            f"if({chk}, {alias}, '') AS {alias}"
-            for chk, (_, (alias, _)) in zip(elig_checks, zip(dimensions, key_projections, strict=True), strict=True)
-        )
-        stage2_ctes_sql = (
-            f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, eligible AS ("
-            f"  SELECT dimension, value FROM ({stage1_proj} UNION ALL {stage1_facts}) "
-            f"  GROUP BY dimension, value HAVING sum(latency_count) > {min_reqs_expr}"
-            ") "
-        )
-        stage2_facts = (
-            "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, cnt AS g_lat_cnt, "
-            "toNullable(sum_us) AS g_lat_sum, toNullable(min_us) AS latency_min_us, "
-            "toNullable(max_us) AS latency_max_us, "
-            f"{_sk_slot_keys_to_f64_keys_expr('lat_m.1')} AS latency_sk_k, lat_m.2 AS latency_sk_wf, "
-            "raw_cnt AS raw_sk_w_sum "
+        having_sql = f" HAVING req_count > {min_reqs_expr}" if mode == "unpruned" else ""
+        sql = (
+            f"/* perf:top_dims_fallback */ {stage2_ctes_sql}"
+            "SELECT dimension, value, req_count, "
+            "round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
+            f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
+            f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
+            f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
             "FROM ("
-            f"  SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
-            "  count() AS raw_cnt, sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, "
-            "  min(us) AS min_us, max(us) AS max_us, "
-            "  sumMap([mid_s], [_sample_weight]) AS lat_m "
+            "  SELECT dimension, value, raw_req_count, req_count, sum_us, min_us, max_us, raw_total_w, "
+            "  arraySum(lat_m.2) AS total_w, "
+            f"  {_weighted_map_quantiles_sql('lat_m', (0.5, 0.95, 0.99))} AS q_arr "
             "  FROM ("
-            f"    SELECT {', '.join(k for k, _ in key_projections)}, _sample_weight, us, {_sk_slot_expr('us')} AS mid_s "
-            "    FROM ("
-            f"      SELECT {masked_keys}, _sample_weight, raw_us, {_safe_float_expr('raw_us')} AS us "
-            "      FROM ("
-            f"        SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-            f"        {_sample_weight_expr(table)} AS _sample_weight, {_elapsed_us_expr(table)} AS raw_us "
-            f"        FROM {table} WHERE {facts_where}"
-            "      ) "
-            f"      WHERE raw_us IS NOT NULL AND isFinite(raw_us) AND ({' OR '.join(elig_checks)})"
-            "    )"
-            "  ) "
-            f"  GROUP BY GROUPING SETS ({', '.join(gsets)}) "
-            "  HAVING out_dim != '' AND out_val != ''"
-            ")"
+            "    SELECT dimension, value, sum(raw_lat_cnt) AS raw_req_count, sum(g_lat_cnt) AS req_count, "
+            "    sum(g_lat_sum) AS sum_us, min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
+            "    sum(raw_sk_w_sum) AS raw_total_w, sumMap(latency_sk_k, latency_sk_wf) AS lat_m "
+            f"    FROM ({stage2_proj} UNION ALL {stage2_facts}) "
+            f"    GROUP BY dimension, value{having_sql}"
+            "  )"
+            ") "
+            f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
+            "LIMIT {limit:UInt32} BY dimension"
         )
-    rows = service.client.execute(
-        f"/* perf:top_dims_fallback */ {stage2_ctes_sql}"
-        "SELECT dimension, value, req_count, "
-        "round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
-        f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
-        f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
-        f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
-        "FROM ("
-        "  SELECT dimension, value, raw_req_count, req_count, sum_us, min_us, max_us, raw_total_w, "
-        "  arraySum(lat_m.2) AS total_w, "
-        f"  {_weighted_map_quantiles_sql('lat_m', (0.5, 0.95, 0.99))} AS q_arr "
-        "  FROM ("
-        "    SELECT dimension, value, sum(raw_lat_cnt) AS raw_req_count, sum(g_lat_cnt) AS req_count, "
-        "    sum(g_lat_sum) AS sum_us, min(latency_min_us) AS min_us, max(latency_max_us) AS max_us, "
-        "    sum(raw_sk_w_sum) AS raw_total_w, sumMap(latency_sk_k, latency_sk_wf) AS lat_m "
-        f"    FROM ({stage2_proj} UNION ALL {stage2_facts}) "
-        "    GROUP BY dimension, value"
-        "  )"
-        ") "
-        f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
-        "LIMIT {limit:UInt32} BY dimension",
-        params,
-    )
-    grouped: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
-    for row in rows:
-        dim = str(row.get("dimension") or "")
-        if dim in grouped:
-            grouped[dim].append(row)
+        if mode == "array_params" and callable(request_fn) and callable(rewrite_fence_fn):
+            rewritten_sql = rewrite_fence_fn(sql, params)
+            form: dict[str, str] = {"query": rewritten_sql}
+            for name, value in params.items():
+                if not isinstance(name, str) or not _PARAM_NAME.fullmatch(name):
+                    raise ValueError("invalid ClickHouse parameter name")
+                form[f"param_{name}"] = _parameter(value)
+            for name, encoded in cand_array_params.items():
+                if not _PARAM_NAME.fullmatch(name):
+                    raise ValueError("invalid ClickHouse parameter name")
+                form[f"param_{name}"] = encoded
+            rows_out = request_fn("execute", data=form, settings=None) or []
+        else:
+            rows_out = service.client.execute(sql, params)
+        grouped_out: dict[str, list[dict[str, Any]]] = {d: [] for d in target_dims}
+        for row in rows_out:
+            dim = str(row.get("dimension") or "")
+            if dim in grouped_out:
+                grouped_out[dim].append(row)
+        return grouped_out, mode in ("array_params", "inline")
+
+    grouped, pruned_used = _run_stage2(dimensions, kept_by_dim)
+    if pruned_used and pruned_thresholds:
+        retry_dims = [
+            d
+            for d, threshold in pruned_thresholds.items()
+            if sum(1 for r in grouped[d] if r.get(sort_column) is not None and float(r[sort_column]) >= threshold)
+            < _TOP_N
+        ]
+        if retry_dims:
+            full_grouped, _ = _run_stage2(retry_dims, None)
+            for d in retry_dims:
+                grouped[d] = full_grouped[d]
     return grouped
 
 
@@ -1970,53 +2202,14 @@ def _projection_percentile_batch(
     tie_expr = "if(dimension = 'asn', toInt64OrNull(value), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, value ASC"
     sum_expr = _gated_col_expr("latency_sum_ms", DIMENSIONS_SEMANTIC_VERSION, is_float=True)
     q_spec = _SORT_QUANTILE_SPECS.get(sort_column)
-
+    row_ub_proj, row_lb_proj, row_ub_hourly, row_lb_hourly, bound_aggs, bound_cols, ranked_bound_cols = (
+        _top_dims_proj_bound_sqls(q_spec)
+    )
     if q_spec is not None:
-        q_col, _, q_pct = q_spec
-        row_is_unweighted = (
-            f"(semantic_version = {_DIMENSIONS_MIN_SUPPORTED_VERSION} "
-            f"OR (semantic_version >= {DIMENSIONS_SEMANTIC_VERSION} AND w_latency_count = toFloat64(latency_count)))"
-        )
-        safe_n_minus_1 = "if(latency_count > 0, toInt64(latency_count) - 1, toInt64(0))"
-        ub_floor_ok = (
-            "latency_count >= 1"
-            if q_pct == 50
-            else (
-                f"latency_count >= 1 AND (intDiv({safe_n_minus_1} * {q_pct}, 100) + 1) * 100 "
-                f">= toInt64(latency_count) * {q_pct}"
-            )
-        )
-        lb_ceil_ok = (
-            f"latency_count >= 1 AND intDiv({safe_n_minus_1} * {q_pct} + 99, 100) * 100 "
-            f"< toInt64(latency_count) * {q_pct}"
-        )
-        q_valid = f"{q_col} IS NOT NULL AND isFinite(ifNull({q_col}, 0.0)) AND ifNull({q_col}, -1.0) >= 0.0"
-        row_ub_proj = (
-            f", if(latency_count > 0, if({row_is_unweighted} AND {ub_floor_ok} AND {q_valid}, "
-            f"ifNull({q_col}, 0.0) * {_CENTROID_UP_BOUND}, latency_max_us), CAST(NULL, 'Nullable(Float64)')) "
-            "AS row_ub_us"
-        )
-        row_lb_proj = (
-            f", if(latency_count > 0, if({row_is_unweighted} AND {lb_ceil_ok} AND {q_valid}, "
-            f"ifNull({q_col}, 0.0) * {_CENTROID_DN_BOUND}, latency_min_us), CAST(NULL, 'Nullable(Float64)')) "
-            "AS row_lb_us"
-        )
-        row_ub_hourly = (
-            f", if(latency_count > 0.0, if(p{q_pct}_ub_us IS NOT NULL AND isFinite(ifNull(p{q_pct}_ub_us, 0.0)), "
-            f"p{q_pct}_ub_us, latency_max_us), CAST(NULL, 'Nullable(Float64)')) AS row_ub_us"
-        )
-        row_lb_hourly = (
-            f", if(latency_count > 0.0, if(p{q_pct}_lb_us IS NOT NULL AND isFinite(ifNull(p{q_pct}_lb_us, 0.0)), "
-            f"p{q_pct}_lb_us, latency_min_us), CAST(NULL, 'Nullable(Float64)')) AS row_lb_us"
-        )
         row_ub_edge = ", toNullable(max_us) AS row_ub_us"
         row_lb_edge = ", toNullable(min_us) AS row_lb_us"
-        bound_aggs = ", max(row_ub_us) AS max_row_ub_us, min(row_lb_us) AS min_row_lb_us"
-        bound_cols = ", max_row_ub_us, min_row_lb_us"
-        ranked_bound_cols = ", ranked.max_row_ub_us AS max_row_ub_us, ranked.min_row_lb_us AS min_row_lb_us"
     else:
-        row_ub_proj = row_lb_proj = row_ub_hourly = row_lb_hourly = row_ub_edge = row_lb_edge = ""
-        bound_aggs = bound_cols = ranked_bound_cols = ""
+        row_ub_edge = row_lb_edge = ""
 
     missing_bounds_expr = (
         f"toUInt64(latency_count > 0 AND (latency_min_us IS NULL OR latency_max_us IS NULL OR ({sum_expr}) IS NULL "
