@@ -8,12 +8,12 @@ use super::{
         FINAL_LINEAR_MEMORY_STOP_BYTES, FINAL_WRITE_VCPU_STOP_MS, HEAL_INTERVAL_S, HEAP_STOP_MIB,
         HOUR_S, LINEAR_MEMORY_STOP_BYTES, LOOKBACK_DAYS, MAX_SOURCES, MERGE_VCPU_STOP_MS,
         NODE_VCPU_STOP_MS, OPEN_BATCH_SOURCES, OPEN_BUNDLE_MAX_NEW, OPEN_BUNDLE_MIN,
-        OPEN_WRITE_VCPU_STOP_MS, PARTIAL_CAP_DROP_VCPU_MS, QUARTER_S, RETIRE_GRACE_S,
-        REVISIT_INTERVAL_S, REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE,
-        SMALL_MAX_SOURCES, SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS,
-        STATE_KEY, SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS,
-        TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
-        WRITE_VCPU_STOP_MS,
+        OPEN_COMBINED_WRITE_VCPU_STOP_MS, OPEN_WRITE_VCPU_STOP_MS, PAIRING_VCPU_STOP_MS,
+        PARTIAL_CAP_DROP_VCPU_MS, QUARTER_S, RETIRE_GRACE_S, REVISIT_INTERVAL_S, REVISIT_S,
+        RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE, SMALL_MAX_SOURCES,
+        SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS, STATE_KEY,
+        SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS, TREE_FOLD_SWITCH_PARTIAL_BYTES,
+        VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE, WRITE_VCPU_STOP_MS,
     },
     merge::{Acc, Fold},
     partial_io::{
@@ -809,15 +809,19 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         self.stop_with_raw_vcpu(raw_vcpu_ms)
     }
 
+    fn node_vcpu_limit(unit: Unit, level: u8) -> u64 {
+        match unit {
+            Unit::Day => DAY_VCPU_STOP_MS,
+            Unit::Hour if level == 0 => NODE_VCPU_STOP_MS,
+            Unit::Hour => MERGE_VCPU_STOP_MS,
+        }
+    }
+
     /// [`Ctx::stop`] for a tree-fold node about to spend `fold_ms` more.
     fn node_stop(&mut self, unit: Unit, level: u8, fold_ms: u64) -> bool {
         let runtime = self.store.runtime;
         self.vcpu_seen = self.vcpu();
-        let limit = match unit {
-            Unit::Day => DAY_VCPU_STOP_MS,
-            Unit::Hour if level == 0 => NODE_VCPU_STOP_MS,
-            Unit::Hour => MERGE_VCPU_STOP_MS,
-        };
+        let limit = Self::node_vcpu_limit(unit, level);
         let reason = if runtime.admin_elapsed(self.store.started) >= WALL_STOP {
             Some("wall_time")
         } else if self.vcpu_seen + fold_ms >= limit {
@@ -837,6 +841,12 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let runtime = self.store.runtime;
         runtime.admin_elapsed(self.store.started) >= WALL_STOP
             || self.vcpu() >= OPEN_WRITE_VCPU_STOP_MS
+    }
+
+    fn open_combined_write_stop(&self) -> bool {
+        let runtime = self.store.runtime;
+        runtime.admin_elapsed(self.store.started) >= WALL_STOP
+            || self.vcpu() >= OPEN_COMBINED_WRITE_VCPU_STOP_MS
     }
 
     fn memory_stop(&self) -> bool {
@@ -1242,6 +1252,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             } else {
                 2
             };
+            let prior_spent =
+                wrote_any || entered_with_prior_work || self.reserve >= STAGE_CALL_RESERVE;
             while folded_nodes < tail.len() && folded_nodes < sub_chunk {
                 let (_, c, rows, ref key) = tail[folded_nodes];
                 let node_calls = if level > 0 {
@@ -1264,8 +1276,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         fold_ms = self.vcpu_seen.saturating_sub(from);
                     }
                     // Above level 0 one node alone is only copied up a level, forever, so a merge
-                    // that has started always takes a second.
-                    let pairing = level > 0 && folded_nodes == 1;
+                    // that has started always takes a second; on non-fresh turns, never bypass the
+                    // stop past PAIRING_VCPU_STOP_MS (a fresh worker turn retries with full budget).
+                    let pairing = level > 0
+                        && folded_nodes == 1
+                        && (!prior_spent || self.vcpu_seen + fold_ms < PAIRING_VCPU_STOP_MS);
                     if (self.node_stop(unit, level, fold_ms) && !pairing)
                         || !self.room(write_reserve + node_calls)
                     {
@@ -1408,8 +1423,6 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             // it, one node covering the hour is saved and the next execution only writes that.
             let whole = can_finish && folded_nodes == tail.len();
             let room = self.vcpu() < finish_vcpu_stop && !self.final_memory_stop();
-            let prior_spent =
-                wrote_any || entered_with_prior_work || self.reserve >= STAGE_CALL_RESERVE;
             if whole && folded_nodes == 1 && !room && prior_spent {
                 self.report.more_pending = true;
                 self.report
@@ -1483,6 +1496,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     file_name(&key)
                 ));
             }
+            if prior_spent && self.vcpu() >= PAIRING_VCPU_STOP_MS {
+                self.report.stopped.get_or_insert("vcpu");
+                self.report.more_pending = true;
+                return Ok(Step::Pending);
+            }
             let write_started_raw = self.store.runtime.vcpu_ms();
             let mut objects = acc.encode_packed_owned(PARTIAL_PART_LIMIT)?;
             self.report.write_ms += self
@@ -1536,7 +1554,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     key,
                 ),
             );
-            if self.stop() || self.memory_stop() || self.vcpu_seen + fold_ms >= write_vcpu_stop {
+            let next_node_stop = write_vcpu_stop.min(Self::node_vcpu_limit(unit, level));
+            if self.stop() || self.memory_stop() || self.vcpu_seen + fold_ms >= next_node_stop {
                 self.report.more_pending = true;
                 return Ok(Step::Pending);
             }
@@ -1974,19 +1993,20 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 (Some(final_key.to_owned()), vec![body], true)
             }
             None if done > resumed => {
-                if prior_work && self.memory_stop() {
+                let heap = self.memory_stop();
+                if prior_work && (heap || self.vcpu() >= PAIRING_VCPU_STOP_MS) {
                     drop(acc);
                     if self.report.stopped.is_none() {
-                        self.report.stopped = Some("heap");
+                        self.report.stopped = Some(if heap { "heap" } else { "vcpu" });
                     }
                     return Ok(Step::Pending);
                 }
                 let min_open_room = if partials.is_empty() { 3 } else { 4 };
                 let keep_for_open = open_due
                     && self.room(min_open_room)
-                    && !self.write_stop()
+                    && !self.open_combined_write_stop()
                     && !open_defer
-                    && !self.memory_stop()
+                    && !heap
                     && !self.final_memory_stop();
                 self.report.unit = Some(job.unit.label());
                 let write_started_raw = self.store.runtime.vcpu_ms();
@@ -2134,9 +2154,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         if let Some(Open { state, .. }) = open.as_mut() {
             let open_memory_defer =
                 open_defer || ((done > resumed || prior_work) && self.final_memory_stop());
+            let open_vcpu_stop = if wrote_partial {
+                self.open_combined_write_stop()
+            } else {
+                self.write_stop()
+            };
             let write = open_due
                 && acc.is_some()
-                && !self.write_stop()
+                && !open_vcpu_stop
                 && !open_memory_defer
                 // The PUT, then the state write.
                 && self.room(2 + seam(done));
@@ -2145,7 +2170,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     "heap"
                 } else if self.store.runtime.admin_elapsed(self.store.started) >= WALL_STOP {
                     "wall_time"
-                } else if self.write_stop() {
+                } else if open_vcpu_stop {
                     "vcpu"
                 } else {
                     "call_budget"

@@ -9075,3 +9075,226 @@ fn partial_drop_keeps_its_own_threshold_above_final_write_stops() {
         "closed-day partial must drop at DAY_PARTIAL_DROP_VCPU_MS"
     );
 }
+
+#[test]
+fn open_combined_write_defers_finish_while_zero_fold_publishes() {
+    let service: crate::admin::Service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), OPEN_BUNDLE_MIN));
+    let mut state = State::default();
+    let run_open = |state: &mut State, entry_vcpu_ms: u64, read_ms: u64| {
+        hour.rt.remaining.set(32);
+        hour.rt.vcpu.set(entry_vcpu_ms);
+        hour.rt.read_ms.set(read_ms);
+        let store = Store {
+            runtime: &hour.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve: WORKER_CALL_RESERVE,
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport::default(),
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms,
+        };
+        let step = ctx
+            .build_with_sizes::<Acc>(
+                Job {
+                    sources: hour.sources.clone(),
+                    partials: hour.rt.partials(),
+                    final_key: None,
+                    folder: TREE_FOLDER.into(),
+                    start: TreeHour::START,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                Some(Open {
+                    state,
+                    covered: 0,
+                    settled: TreeHour::START + (OPEN_BUNDLE_MIN as i64) * 60,
+                    cached_partials: true,
+                }),
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        (step, ctx.report)
+    };
+
+    // Folding turn landing between OPEN_COMBINED_WRITE_VCPU_STOP_MS and OPEN_WRITE_VCPU_STOP_MS
+    // writes the partial and defers acc.finish() onto a zero-fold turn.
+    let (step1, rep1) = run_open(&mut state, OPEN_COMBINED_WRITE_VCPU_STOP_MS, 10);
+    assert!(matches!(step1, Step::Pending));
+    assert_eq!(rep1.partials, 1);
+    assert_eq!(rep1.stopped, Some("vcpu"));
+    assert!(state.open_bundles.is_empty());
+    assert_eq!(hour.rt.partials().len(), 1);
+
+    // Zero-fold re-decode turn between OPEN_COMBINED_WRITE_VCPU_STOP_MS and
+    // OPEN_WRITE_VCPU_STOP_MS still publishes open_bundle= so open hours never starve.
+    let zero_fold_read_ms = (OPEN_COMBINED_WRITE_VCPU_STOP_MS + OPEN_WRITE_VCPU_STOP_MS) / 2;
+    const {
+        assert!(
+            OPEN_COMBINED_WRITE_VCPU_STOP_MS < OPEN_WRITE_VCPU_STOP_MS
+                && (OPEN_COMBINED_WRITE_VCPU_STOP_MS + OPEN_WRITE_VCPU_STOP_MS) / 2
+                    < OPEN_WRITE_VCPU_STOP_MS
+        );
+    }
+    let (step2, rep2) = run_open(&mut state, 0, zero_fold_read_ms);
+    assert!(matches!(step2, Step::Done));
+    assert_eq!(rep2.partials, 0);
+    assert!(state.open_bundles.contains_key(&TreeHour::START));
+    assert_eq!(
+        hour.rt.objects.borrow()[&state.open_bundles[&TreeHour::START]],
+        hour.one_fold()
+    );
+}
+
+#[test]
+fn tree_pairing_respects_hard_vcpu_ceiling_when_prior_spent() {
+    let service: crate::admin::Service = serde_json::from_value(serde_json::json!({
+        "service_id": "svc", "name": "n", "status": "active", "created_at": 0,
+        "updated_at": 0, "config_version": 1, "logging_enabled": true,
+        "logging_endpoint_name": "e", "log_period": 120, "sample_rate": 1,
+        "edge_only": false, "custom_condition": "",
+        "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "",
+        "fos_region": "us-east-1", "fos_endpoint": "x", "log_fields": [], "field_limits": {},
+        "fastly_token_ref": "t", "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk",
+        "owner": "o", "bucket_adopted": false, "bucket_checked": false,
+        "last_activated_version": null, "last_reconcile": null, "pending_job_id": null
+    }))
+    .unwrap();
+    let hour = TreeHour::new(std::iter::repeat_n(window(0, false), 8 * SUB_CHUNK));
+    hour.fold_level_0();
+    let run_tree = |reserve: u32, bytes_written: u64, read_ms: u64| {
+        hour.rt.remaining.set(32);
+        hour.rt.vcpu.set(0);
+        hour.rt.read_ms.set(read_ms);
+        let store = Store {
+            runtime: &hour.rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx = Ctx {
+            store: &store,
+            cdn_key: "cdn",
+            reserve,
+            windows: "processed/summary/request/".into(),
+            bundles: "processed/summary_bundles/".into(),
+            marker: "summary=",
+            now: 1_800_004_000,
+            present: HashMap::new(),
+            prefetched_lists: HashMap::new(),
+            report: BundleReport {
+                bytes_written,
+                ..BundleReport::default()
+            },
+            catalog: crate::ingest::catalog::Head::default(),
+            catalog_day_cache: HashMap::new(),
+            publication: None,
+            referenced: None,
+            vcpu_seen: 0,
+            entry_vcpu_ms: 0,
+        };
+        let step = ctx
+            .build_with_sizes::<Acc>(
+                Job {
+                    sources: hour.sources.clone(),
+                    partials: hour.rt.partials(),
+                    final_key: Some(&hour.final_key),
+                    folder: TREE_FOLDER.into(),
+                    start: TreeHour::START,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                None,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        (step, ctx.report)
+    };
+
+    // With stage reserve (200ms) and 200ms per node read: vcpu after node 0 is 400ms, so
+    // vcpu + fold_ms = 600ms >= PAIRING_VCPU_STOP_MS (550ms) — must not bypass stop.
+    let before = hour.rt.partials();
+    let (stage_step, stage_rep) = run_tree(STAGE_CALL_RESERVE, 0, 200);
+    assert!(matches!(stage_step, Step::Pending));
+    assert_eq!(stage_rep.stopped, Some("vcpu"));
+    assert!(stage_rep.more_pending);
+    assert_eq!(hour.rt.partials(), before);
+
+    // Same on a worker turn that already performed prior work.
+    let (prior_step, prior_rep) = run_tree(WORKER_CALL_RESERVE, 1, 300);
+    assert!(matches!(prior_step, Step::Pending));
+    assert_eq!(prior_rep.stopped, Some("vcpu"));
+    assert!(prior_rep.more_pending);
+    assert_eq!(hour.rt.partials(), before);
+
+    // Fresh worker turn retries and advances past level 0.
+    let (fresh_step, fresh_rep) = run_tree(WORKER_CALL_RESERVE, 0, 300);
+    assert!(matches!(fresh_step, Step::Pending));
+    assert!(fresh_rep.partials >= 1);
+    assert!(hour
+        .rt
+        .partials()
+        .iter()
+        .any(|k| k.contains("partial=sub-L1-")));
+}
+
+#[test]
+fn counting_zstd_writer_batches_primitives_across_buffer_boundary() {
+    let mut expected = Vec::new();
+    let mut writer = CountingZstdWriter::new(PARTIAL_PART_LIMIT).unwrap();
+    expected.put(PARTIAL_MAGIC).unwrap();
+    writer.put(PARTIAL_MAGIC).unwrap();
+    // Span > 2x the 128 KiB internal buffer using mixed primitive writes and a large slice.
+    for i in 0..20_000u32 {
+        expected.put_u8((i & 0xff) as u8).unwrap();
+        writer.put_u8((i & 0xff) as u8).unwrap();
+        expected.put_u32(i).unwrap();
+        writer.put_u32(i).unwrap();
+        expected.put_u64(u64::from(i) * 17).unwrap();
+        writer.put_u64(u64::from(i) * 17).unwrap();
+        expected.put_i64(-(i as i64)).unwrap();
+        writer.put_i64(-(i as i64)).unwrap();
+        expected.put_f64(f64::from(i) * 0.25).unwrap();
+        writer.put_f64(f64::from(i) * 0.25).unwrap();
+    }
+    let big = vec![0xabu8; 192 * 1024];
+    expected.put(&big).unwrap();
+    writer.put(&big).unwrap();
+    expected.put_u8(0x7f).unwrap();
+    writer.put_u8(0x7f).unwrap();
+
+    let objects = writer.finish_split().unwrap();
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].capacity(), PARTIAL_PART_LIMIT);
+    assert_eq!(unpack_partial(&objects).unwrap(), expected);
+}

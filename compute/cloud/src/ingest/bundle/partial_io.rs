@@ -150,11 +150,37 @@ pub(super) fn pack_partial_owned(raw: Vec<u8>, limit: usize) -> Result<Vec<Vec<u
 
 pub(super) trait PartialSink {
     fn put(&mut self, bytes: &[u8]) -> Result<(), String>;
+    #[inline]
+    fn put_u8(&mut self, v: u8) -> Result<(), String> {
+        self.put(&[v])
+    }
+    #[inline]
+    fn put_u32(&mut self, v: u32) -> Result<(), String> {
+        self.put(&v.to_le_bytes())
+    }
+    #[inline]
+    fn put_u64(&mut self, v: u64) -> Result<(), String> {
+        self.put(&v.to_le_bytes())
+    }
+    #[inline]
+    fn put_i64(&mut self, v: i64) -> Result<(), String> {
+        self.put(&v.to_le_bytes())
+    }
+    #[inline]
+    fn put_f64(&mut self, v: f64) -> Result<(), String> {
+        self.put(&v.to_le_bytes())
+    }
 }
 
 impl PartialSink for Vec<u8> {
+    #[inline]
     fn put(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.extend_from_slice(bytes);
+        Ok(())
+    }
+    #[inline]
+    fn put_u8(&mut self, v: u8) -> Result<(), String> {
+        self.push(v);
         Ok(())
     }
 }
@@ -170,10 +196,12 @@ impl ChunkedSink {
         if limit <= PACKED_HEAD {
             return Err("partial_encode_failed".into());
         }
+        let mut current = Vec::with_capacity(limit);
+        current.resize(PACKED_HEAD, 0);
         Ok(Self {
             limit,
             objects: Vec::new(),
-            current: vec![0u8; PACKED_HEAD],
+            current,
         })
     }
 
@@ -191,16 +219,12 @@ impl std::io::Write for ChunkedSink {
         let total = buf.len();
         while !buf.is_empty() {
             if self.current.len() == self.limit {
-                let full = std::mem::take(&mut self.current);
+                let full = std::mem::replace(&mut self.current, Vec::with_capacity(self.limit));
                 self.objects.push(full);
             }
             let avail = self.limit - self.current.len();
             let take = buf.len().min(avail);
-            let need = self.current.len() + take;
-            if need > self.current.capacity() {
-                let target = need.next_power_of_two().min(self.limit);
-                self.current.reserve_exact(target - self.current.len());
-            }
+            debug_assert!(self.current.len() + take <= self.current.capacity());
             self.current.extend_from_slice(&buf[..take]);
             buf = &buf[take..];
         }
@@ -212,8 +236,11 @@ impl std::io::Write for ChunkedSink {
     }
 }
 
+const ZSTD_WRITE_BUF_CAP: usize = 128 * 1024;
+
 pub(super) struct CountingZstdWriter {
-    encoder: std::io::BufWriter<zstd::stream::write::Encoder<'static, ChunkedSink>>,
+    encoder: zstd::stream::write::Encoder<'static, ChunkedSink>,
+    buf: Vec<u8>,
     raw_len: usize,
 }
 
@@ -223,37 +250,95 @@ impl CountingZstdWriter {
         let encoder = zstd::stream::write::Encoder::new(ChunkedSink::new(limit)?, -1)
             .map_err(|_| "partial_encode_failed")?;
         Ok(Self {
-            encoder: std::io::BufWriter::with_capacity(16 * 1024, encoder),
+            encoder,
+            buf: Vec::with_capacity(ZSTD_WRITE_BUF_CAP),
             raw_len: 0,
         })
     }
 
-    pub(super) fn finish_split(self) -> Result<Vec<Vec<u8>>, String> {
+    #[inline(never)]
+    fn flush_buf(&mut self) -> Result<(), String> {
         use std::io::Write;
+        if self.buf.is_empty() {
+            return Ok(());
+        }
+        self.raw_len = self
+            .raw_len
+            .checked_add(self.buf.len())
+            .ok_or("partial_encode_failed")?;
+        self.encoder
+            .write_all(&self.buf)
+            .map_err(|_| "partial_encode_failed")?;
+        self.buf.clear();
+        Ok(())
+    }
+
+    #[inline]
+    fn put_small(&mut self, bytes: &[u8]) -> Result<(), String> {
+        if bytes.len() > self.buf.capacity() - self.buf.len() {
+            self.flush_buf()?;
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub(super) fn finish_split(mut self) -> Result<Vec<Vec<u8>>, String> {
+        use std::io::Write;
+        self.flush_buf()?;
         if self.raw_len as u64 > PARTIAL_RAW_MAX {
             return Err("partial_raw_too_large".into());
         }
-        let mut encoder = self
-            .encoder
-            .into_inner()
-            .map_err(|_| "partial_encode_failed")?;
-        encoder.flush().map_err(|_| "partial_encode_failed")?;
-        let sink = encoder.finish().map_err(|_| "partial_encode_failed")?;
+        self.encoder.flush().map_err(|_| "partial_encode_failed")?;
+        let sink = self.encoder.finish().map_err(|_| "partial_encode_failed")?;
         sink.finish(self.raw_len)
     }
 }
 
 impl PartialSink for CountingZstdWriter {
+    #[inline]
     fn put(&mut self, bytes: &[u8]) -> Result<(), String> {
-        use std::io::Write;
-        self.encoder
-            .write_all(bytes)
-            .map_err(|_| "partial_encode_failed")?;
-        self.raw_len = self
-            .raw_len
-            .checked_add(bytes.len())
-            .ok_or("partial_encode_failed")?;
+        if bytes.len() >= self.buf.capacity() {
+            use std::io::Write;
+            self.flush_buf()?;
+            self.raw_len = self
+                .raw_len
+                .checked_add(bytes.len())
+                .ok_or("partial_encode_failed")?;
+            self.encoder
+                .write_all(bytes)
+                .map_err(|_| "partial_encode_failed")?;
+            return Ok(());
+        }
+        self.put_small(bytes)
+    }
+
+    #[inline]
+    fn put_u8(&mut self, v: u8) -> Result<(), String> {
+        if self.buf.len() == self.buf.capacity() {
+            self.flush_buf()?;
+        }
+        self.buf.push(v);
         Ok(())
+    }
+
+    #[inline]
+    fn put_u32(&mut self, v: u32) -> Result<(), String> {
+        self.put_small(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn put_u64(&mut self, v: u64) -> Result<(), String> {
+        self.put_small(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn put_i64(&mut self, v: i64) -> Result<(), String> {
+        self.put_small(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn put_f64(&mut self, v: f64) -> Result<(), String> {
+        self.put_small(&v.to_le_bytes())
     }
 }
 
@@ -476,9 +561,9 @@ const LEG_CHUNK: usize = 512;
 impl ShieldJoin {
     pub(super) fn encode(join: Option<&Self>, out: &mut impl PartialSink) -> Result<(), String> {
         let Some(join) = join else {
-            return out.put(&[0]);
+            return out.put_u8(0);
         };
-        out.put(&[1 | u8::from(join.follows) << 1 | u8::from(join.lost) << 2])?;
+        out.put_u8(1 | u8::from(join.follows) << 1 | u8::from(join.lost) << 2)?;
         Self::encode_legs(&join.early, out)?;
         Acc::put_u32(out, join.windows.len() as u32)?;
         for (&start, window) in &join.windows {
@@ -511,18 +596,23 @@ impl ShieldJoin {
 }
 
 impl Acc {
+    #[inline]
     pub(super) fn put_u32(out: &mut impl PartialSink, v: u32) -> Result<(), String> {
-        out.put(&v.to_le_bytes())
+        out.put_u32(v)
     }
+    #[inline]
     fn put_u64(out: &mut impl PartialSink, v: u64) -> Result<(), String> {
-        out.put(&v.to_le_bytes())
+        out.put_u64(v)
     }
+    #[inline]
     pub(super) fn put_i64(out: &mut impl PartialSink, v: i64) -> Result<(), String> {
-        out.put(&v.to_le_bytes())
+        out.put_i64(v)
     }
+    #[inline]
     fn put_f64(out: &mut impl PartialSink, v: f64) -> Result<(), String> {
-        out.put(&v.to_le_bytes())
+        out.put_f64(v)
     }
+    #[inline]
     fn put_str(out: &mut impl PartialSink, s: &str) -> Result<(), String> {
         Self::put_u32(out, s.len() as u32)?;
         out.put(s.as_bytes())
@@ -535,36 +625,36 @@ impl Acc {
         Self::put_u32(out, cells.len() as u32)?;
         for c in cells {
             match c {
-                Cell::Null => out.put(&[0])?,
+                Cell::Null => out.put_u8(0)?,
                 Cell::I(i) => {
-                    out.put(&[1])?;
+                    out.put_u8(1)?;
                     Self::put_i64(out, *i)?;
                 }
                 Cell::F(f) => {
-                    out.put(&[2])?;
-                    out.put(&f.to_le_bytes())?;
+                    out.put_u8(2)?;
+                    Self::put_f64(out, *f)?;
                 }
                 Cell::S(s) => {
-                    out.put(&[3])?;
+                    out.put_u8(3)?;
                     Self::put_str(out, s)?;
                 }
                 Cell::H(h) => {
                     scratch.clear();
                     if h.encode_into(scratch) {
-                        out.put(&[4])?;
+                        out.put_u8(4)?;
                         Self::put_u32(out, scratch.len() as u32)?;
                         out.put(scratch)?;
                     } else {
-                        out.put(&[0])?;
+                        out.put_u8(0)?;
                     }
                 }
                 Cell::PackedHist(bytes) => {
-                    out.put(&[4])?;
+                    out.put_u8(4)?;
                     Self::put_u32(out, bytes.len() as u32)?;
                     out.put(bytes)?;
                 }
                 Cell::Sketch(hll) => {
-                    out.put(&[5])?;
+                    out.put_u8(5)?;
                     Self::put_hll(out, hll, scratch)?;
                 }
             }
@@ -588,7 +678,7 @@ impl Acc {
             Self::put_i64(out, *hour)?;
             Self::put_cells(out, cells, scratch)?;
             Self::put_hll(out, hll, scratch)?;
-            out.put(&[u8::from(*capped)])?;
+            out.put_u8(u8::from(*capped))?;
         }
         Ok(())
     }
@@ -615,20 +705,20 @@ impl Acc {
         for (field, acc) in fields {
             Self::put_str(out, field)?;
             Self::put_f64(out, acc.total)?;
-            out.put(&[u8::from(acc.truncated)])?;
+            out.put_u8(u8::from(acc.truncated))?;
             Self::put_u64(out, acc.sources)?;
             Self::put_u32(out, acc.values.len() as u32)?;
             for (val, v) in &acc.values {
                 Self::put_str(out, val)?;
                 Self::put_f64(out, v.count)?;
                 Self::put_f64(out, v.ip_rows)?;
-                out.put(&[u8::from(v.capped)])?;
+                out.put_u8(u8::from(v.capped))?;
                 match &v.sketch {
                     Some(hll) => {
-                        out.put(&[1])?;
+                        out.put_u8(1)?;
                         Self::put_hll(out, hll, scratch)?;
                     }
-                    None => out.put(&[0])?,
+                    None => out.put_u8(0)?,
                 }
             }
         }
@@ -645,10 +735,10 @@ impl Acc {
             Self::put_str(out, ip)?;
             match ja4 {
                 Some(j) => {
-                    out.put(&[1])?;
+                    out.put_u8(1)?;
                     Self::put_str(out, j)?;
                 }
-                None => out.put(&[0])?,
+                None => out.put_u8(0)?,
             }
             Self::put_cells(out, cells, scratch)?;
         }
@@ -666,7 +756,7 @@ impl Acc {
             debug_assert_eq!(matches!(acc.values, GroupRows::Timed(_)), timed);
             Self::put_str(out, field)?;
             Self::put_f64(out, acc.total)?;
-            out.put(&[u8::from(acc.truncated)])?;
+            out.put_u8(u8::from(acc.truncated))?;
             Self::put_u64(out, acc.sources)?;
             match &acc.values {
                 GroupRows::Untimed(map) => {
@@ -731,7 +821,7 @@ impl Acc {
                 for (field, f) in &slice.fields {
                     Self::put_str(out, field)?;
                     Self::put_f64(out, f.total)?;
-                    out.put(&[u8::from(f.truncated)])?;
+                    out.put_u8(u8::from(f.truncated))?;
                     Self::put_u32(out, f.values.len() as u32)?;
                     for (v, n) in &f.values {
                         Self::put_str(out, v)?;
@@ -771,9 +861,9 @@ impl Acc {
         Self::write_pivots_section(out, &self.pivots, &mut scratch)?;
         Self::write_field_ip_sources_section(out, &self.field_ip_sources)?;
         ShieldJoin::encode(self.shield_join.as_ref(), out)?;
-        out.put(&[u8::from(self.foreign)])?;
+        out.put_u8(u8::from(self.foreign))?;
         Self::put_f64(out, self.min_sample_prob)?;
-        out.put(&[u8::from(self.weights_exact)])
+        out.put_u8(u8::from(self.weights_exact))
     }
 
     fn encode_partial_owned_to(mut self, out: &mut impl PartialSink) -> Result<(), String> {
@@ -814,9 +904,9 @@ impl Acc {
             Self::write_field_ip_sources_section(out, &field_ip_sources)?;
         }
         ShieldJoin::encode(self.shield_join.as_ref(), out)?;
-        out.put(&[u8::from(self.foreign)])?;
+        out.put_u8(u8::from(self.foreign))?;
         Self::put_f64(out, self.min_sample_prob)?;
-        out.put(&[u8::from(self.weights_exact)])
+        out.put_u8(u8::from(self.weights_exact))
     }
 
     /// Encodes the full intermediate `Acc` state in a compact binary format (`PARTIAL_MAGIC`) so
