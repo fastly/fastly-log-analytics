@@ -881,7 +881,7 @@ const VERY_WIDE_PROJECTION_MIN_COLUMNS = 25;
 const WIDE_PROJECTION_MIN_OVERLAP = 0.5;
 const WIDE_PROJECTION_MAX_BYTES = 32 * 1024 * 1024;
 const WIDE_PROJECTION_WHOLE_MAX_BYTES = 6 * 1024 * 1024;
-const VERY_WIDE_PROJECTION_WHOLE_MAX_BYTES = 12 * 1024 * 1024;
+const VERY_WIDE_PROJECTION_WHOLE_MAX_BYTES = WIDE_PROJECTION_WHOLE_MAX_BYTES;
 
 const LEGACY_PROJECTED_ALIAS_GROUPS: readonly (readonly string[])[] = [
   ["timestamp", "ts_ms"],
@@ -999,10 +999,9 @@ export function isPartialCompactWindow(
 
 /**
  * Wide projections (dashboard cards, security residual, insights) covering most of a
- * compact's span fetch whole-first to skip serial footer probes and range fan-out:
- * up to `WIDE_PROJECTION_WHOLE_MAX_BYTES` for 16–24 columns and
- * `VERY_WIDE_PROJECTION_WHOLE_MAX_BYTES` for >=25 columns. Larger or clipped compacts
- * probe the footer first so `planParquetProjection` measures the actual footprint.
+ * compact's span up to `WIDE_PROJECTION_WHOLE_MAX_BYTES` (6 MiB) fetch whole-first to skip
+ * serial footer probes and range fan-out. Larger (>6 MiB) or clipped compacts probe the
+ * footer first so `planParquetProjection` measures the actual column footprint.
  */
 export function prefersWholeForWideProjection(
   file: Pick<ManifestFile, "size" | "start" | "end"> & { key?: string },

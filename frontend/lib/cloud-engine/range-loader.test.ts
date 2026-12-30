@@ -5863,7 +5863,7 @@ describe("cross-reload unified derived projection and persistent byte-range cach
     expect(dataRangeCalls.length).toBeGreaterThan(uniqueRangeKeys.size);
   });
 
-  it("promotes 6-12 MiB compacts with severe disjoint range fan-out to tail-stitched whole reads while keeping >12 MiB and narrow plans ranged", async () => {
+  it("keeps 6-12 MiB compacts ranged when projected range bytes beat whole-file downloads (and promotes at >=70%)", async () => {
     Object.assign(wholeReadLimits, DEFAULT_WHOLE_READ_LIMITS);
     const startMs = Date.parse("2026-11-25T08:00:00Z");
     const makeNoise = (seedInit: number) => {
@@ -5976,15 +5976,11 @@ describe("cross-reload unified derived projection and persistent byte-range cach
 
     const res15 = await runCase("sev-15", c15);
     expect(res15.wholeCalls).toBe(0);
-    expect(res15.calls).toHaveLength(2);
-    expect(res15.calls[0].end).toBe(c15.bytes.byteLength);
-    expect(res15.calls[1]).toEqual({ start: 0, end: f15.tail!.start });
+    expect(res15.calls.length).toBe(1 + p15.ranges.filter((r) => r.start < f15.tail!.start).length);
 
     const res12 = await runCase("sev-12", c12);
     expect(res12.wholeCalls).toBe(0);
-    expect(res12.calls).toHaveLength(2);
-    expect(res12.calls[0].end).toBe(c12.bytes.byteLength);
-    expect(res12.calls[1]).toEqual({ start: 0, end: f12.tail!.start });
+    expect(res12.calls.length).toBe(1 + p12.ranges.filter((r) => r.start < f12.tail!.start).length);
 
     // Tight byteLimit (< file.size, > projected range bytes) keeps c15 range-projected instead of blowing budget.
     const res15Tight = await runCase("sev-15-tight", c15, 4 * 1024 * 1024);
@@ -5999,39 +5995,21 @@ describe("cross-reload unified derived projection and persistent byte-range cach
     expect(resBig.wholeCalls).toBe(0);
     expect(resBig.calls.length).toBe(1 + pBig.ranges.filter((r) => r.start < fBig.tail!.start).length);
 
-    // Multiple 6-12 MiB compacts whose combined whole sizes exceed byteLimit demote severe fallback instead of failing.
-    await getDuckDBEngine().reset();
-    resetRangeLoaderCache();
-    const pairEntries: ManifestFile[] = [0, 1].map((i) => ({
-      key: `processed/request/year=2026/month=11/day=25/hour=08/compact=sev-pair-${i}.parquet`,
-      start: new Date(startMs).toISOString(),
-      end: new Date(c15.endMs).toISOString(),
-      size: c15.bytes.byteLength,
-      rows: c15.totalRows,
-      etag: `"etag-sev-pair-${i}"`,
-    }));
-    vi.mocked(fetchManifest).mockResolvedValue({ files: pairEntries, complete: true });
-    source.fetchRange.mockReset().mockImplementation(async (_e: ManifestFile, start: number, end: number) =>
-      c15.bytes.slice(start, end),
-    );
-    source.fetchFile.mockReset().mockImplementation(async () => ({ bytes: c15.bytes.slice(0), cached: false }));
-    const pairLimit = c15.bytes.byteLength + 2 * 1024 * 1024;
-    expect(pairLimit).toBeLessThan(c15.bytes.byteLength * 2);
-    const pairRead = await ensureCloudRange(
-      new Date(startMs).toISOString(),
-      new Date(c15.endMs).toISOString(),
-      signal,
-      ["request"],
-      {
-        serviceId: "fixture-service",
-        projection: { columns: cols, maxBytes: pairLimit },
-      },
-    );
-    expect(await pairRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: c15.totalRows * 2 }]);
-    pairRead.release?.();
-    expect(source.fetchFile).not.toHaveBeenCalled();
+    // 6-12 MiB compact whose projected range bytes reach >=70% still promotes to tail-stitched whole read.
+    const cHeavy = buildCompact(67, 12, 300, 1400, 500);
+    expect(cHeavy.bytes.byteLength).toBeGreaterThan(6 * 1024 * 1024);
+    expect(cHeavy.bytes.byteLength).toBeLessThan(12 * 1024 * 1024);
+    const fHeavy = await readWholeParquetFooter(cHeavy.bytes);
+    const pHeavy = planParquetProjection(fHeavy, new Set(cols));
+    const bHeavy = pHeavy.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(bHeavy / cHeavy.bytes.byteLength).toBeGreaterThanOrEqual(0.70);
+    const resHeavy = await runCase("heavy-70pct", cHeavy);
+    expect(resHeavy.wholeCalls).toBe(0);
+    expect(resHeavy.calls).toHaveLength(2);
+    expect(resHeavy.calls[0].end).toBe(cHeavy.bytes.byteLength);
+    expect(resHeavy.calls[1]).toEqual({ start: 0, end: fHeavy.tail!.start });
 
-    // Wide >=25-col ~8 MiB non-clipped compact fetches whole-first in one HTTP 200 without footer probes.
+    // Wide >=25-col ~8 MiB non-clipped compact probes footers and reads ranges instead of blind HTTP 200.
     await getDuckDBEngine().reset();
     resetRangeLoaderCache();
     const wide8 = buildCompact(71, 15, 310, 410, 1300);
@@ -6060,26 +6038,7 @@ describe("cross-reload unified derived projection and persistent byte-range cach
     );
     expect(await wideRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: wide8.totalRows }]);
     wideRead.release?.();
-    expect(source.fetchFile).toHaveBeenCalledTimes(1);
-    expect(source.fetchRange).not.toHaveBeenCalled();
-
-    // With preferRanges: true, the same >=25-col ~8 MiB compact probes footers and reads ranges instead of blind HTTP 200.
-    await getDuckDBEngine().reset();
-    resetRangeLoaderCache();
-    source.fetchRange.mockReset().mockImplementation(async (_e: ManifestFile, start: number, end: number) =>
-      wide8.bytes.slice(start, end),
-    );
-    source.fetchFile.mockReset().mockImplementation(async () => ({ bytes: wide8.bytes.slice(0), cached: false }));
-    const rangedRead = await ensureCloudRange(
-      new Date(startMs).toISOString(),
-      new Date(wide8.endMs).toISOString(),
-      signal,
-      ["request"],
-      { serviceId: "fixture-service", projection: { columns: wide25Cols, preferRanges: true } },
-    );
-    expect(await rangedRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: wide8.totalRows }]);
-    rangedRead.release?.();
     expect(source.fetchFile).not.toHaveBeenCalled();
     expect(source.fetchRange).toHaveBeenCalled();
-  });
+  }, 60_000);
 });

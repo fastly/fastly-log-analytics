@@ -872,10 +872,10 @@ describe("query schemas from footers", () => {
     expect(prefersWholeForWideProjection({ ...compact, size: 40 * 1024 * 1024 }, 20)).toBe(false);
     expect(prefersWholeForWideProjection({ ...compact, size: 6 * 1024 * 1024 }, 20)).toBe(false);
     expect(prefersWholeForWideProjection({ ...compact, size: 7 * 1024 * 1024 }, 20)).toBe(false);
-    expect(prefersWholeForWideProjection({ ...compact, size: 7 * 1024 * 1024 }, 30)).toBe(true);
-    expect(prefersWholeForWideProjection({ ...compact, size: 12 * 1024 * 1024 }, 30)).toBe(true);
+    expect(prefersWholeForWideProjection({ ...compact, size: 7 * 1024 * 1024 }, 30)).toBe(false);
+    expect(prefersWholeForWideProjection({ ...compact, size: 12 * 1024 * 1024 }, 30)).toBe(false);
     expect(prefersWholeForWideProjection({ ...compact, size: 12 * 1024 * 1024 + 1 }, 30)).toBe(false);
-    expect(prefersWholeForWideProjection({ ...compact, size: 8 * 1024 * 1024 }, 25, { fromMs: startMs + 9_000, toMs: endMs + 3_600_000 })).toBe(true);
+    expect(prefersWholeForWideProjection({ ...compact, size: 8 * 1024 * 1024 }, 25, { fromMs: startMs + 9_000, toMs: endMs + 3_600_000 })).toBe(false);
     expect(prefersWholeForWideProjection({ ...compact, size: 8 * 1024 * 1024 }, 25, { fromMs: endMs - 4 * 60_000, toMs: endMs + 3_600_000 })).toBe(false);
     expect(prefersWholeForWideProjection({ ...compact, size: 5 * 1024 * 1024 }, 30)).toBe(true);
   });
