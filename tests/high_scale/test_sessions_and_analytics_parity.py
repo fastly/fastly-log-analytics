@@ -402,6 +402,178 @@ def test_sessions_keep_the_where_index_while_the_final_fence_remains() -> None:
     assert "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in page_sql
 
 
+def _prewhere_clauses(sql: str) -> list[str]:
+    import re
+
+    clauses: list[str] = []
+    for match in re.finditer(r"\bPREWHERE\b", sql):
+        depth = 0
+        idx = match.end()
+        while idx < len(sql):
+            ch = sql[idx]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif depth == 0 and re.match(r"\b(?:WHERE|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|UNION|SETTINGS)\b", sql[idx:]):
+                break
+            idx += 1
+        clauses.append(sql[match.end() : idx])
+    return clauses
+
+
+def _assert_no_subquery_in_prewhere(sql: str) -> None:
+    for clause in _prewhere_clauses(sql):
+        assert "SELECT" not in clause, f"SELECT subquery leaked into PREWHERE: {clause}"
+
+
+_UNREWRITTEN_FENCE = (
+    "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+    "WHERE service_id={service_id:String} AND domain='request' "
+    "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+)
+
+
+@pytest.mark.parametrize("reason", ["replicated", "too_many_pending"])
+def test_sessions_keep_slim_and_packed_paths_when_publication_fence_remains_unrewritten(
+    monkeypatch: pytest.MonkeyPatch,
+    reason: str,
+) -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "0")
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+    hs_sessions._session_ip_form_cache.clear()
+    pending = (
+        PendingBatchSnapshot(
+            datetime(2026, 9, 15, 1, tzinfo=UTC),
+            {"request": tuple(f"00000000-0000-4000-8000-{i:012x}" for i in range(251))},
+        )
+        if reason == "too_many_pending"
+        else PendingBatchSnapshot(datetime(2026, 9, 15, 1, tzinfo=UTC), {})
+    )
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:ja4_dict" in sql:
+            return [{"ja4": "j1", "has_ipv6": 0, "has_fallback_ip": 0}]
+        if "sessions:page" in sql and "needs_fallback_row" in sql:
+            return [
+                {
+                    "ip": "1.2.3.4",
+                    "jid": 0,
+                    "session_start": "2026-09-15 00:05:00.000",
+                    "session_end": "2026-09-15 00:10:00.000",
+                    "req_count": 3,
+                    "total_sessions": 1,
+                    "needs_fallback": 0,
+                }
+            ]
+        return []
+
+    client = FakeRealCHClient(_handler, pending=pending)
+    if reason == "replicated":
+        client._pub_fence_table_replicated = True
+    sessions_endpoint = hs_sessions.sessions_endpoint
+    sessions_endpoint(
+        SimpleNamespace(service_id=f"svc-unrewritten-{reason}", client=client),  # type: ignore[arg-type]
+        SessionsRequest(
+            limit=2,
+            sort_by="req_count",
+            sort_dir="desc",
+            filters={"status": FilterSpec(mode="include", values=["200"])},
+        ),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    ja4_sql = next(sql for sql, _, _ in client.calls if "sessions:ja4_dict" in sql)
+    page_sql = next(sql for sql, _, _ in client.calls if "sessions:page" in sql)
+    enrich_sql = next(sql for sql, _, _ in client.calls if "sessions:enrich" in sql)
+    assert "needs_fallback_row" in page_sql
+    for raw_col in ("AS has_rtt,", "AS has_edge,", "AS has_esid,", "AS has_cmcd"):
+        assert raw_col not in page_sql
+    for sql in (ja4_sql, page_sql, enrich_sql):
+        _assert_no_subquery_in_prewhere(sql)
+        assert "WHERE " in sql and _UNREWRITTEN_FENCE in sql
+
+
+def test_sessions_slim_fallback_and_keyed_raw_arm_use_where_when_fence_remains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "0")
+    monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+    hs_sessions._ja4_dict_cache.clear()
+    hs_sessions._sessions_memo.cache.clear()
+    hs_sessions._sessions_memo._telemetry_cache.clear()
+    hs_sessions._session_ip_form_cache.clear()
+
+    def _fallback_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "sessions:page" in sql and "needs_fallback_row" in sql:
+            return [{"needs_fallback": 1}]
+        return []
+
+    client = FakeRealCHClient(_fallback_handler, pending=None)
+    hs_sessions.sessions_endpoint(
+        SimpleNamespace(service_id="svc-slim-fallback", client=client),  # type: ignore[arg-type]
+        SessionsRequest(limit=2, sort_by="req_count", sort_dir="desc"),
+        "2026-09-15T00:00:00Z",
+        "2026-09-15T01:00:00Z",
+    )
+    fallback_pages = [sql for sql, _, _ in client.calls if "sessions:page" in sql and "needs_fallback_row" not in sql]
+    assert len(fallback_pages) == 1
+    fallback_sql = fallback_pages[0]
+    for raw_col in ("AS has_rtt,", "AS has_edge,", "AS has_esid,", "AS has_cmcd"):
+        assert raw_col not in fallback_sql
+    assert "FROM request_facts\n        WHERE " in fallback_sql
+    assert _UNREWRITTEN_FENCE in fallback_sql
+    _assert_no_subquery_in_prewhere(fallback_sql)
+
+    client_keyed = FakeRealCHClient(lambda _sql, _params: [], pending=None)
+    hs_sessions.sessions_endpoint(
+        SimpleNamespace(service_id="svc-keyed-raw-arm", client=client_keyed),  # type: ignore[arg-type]
+        SessionsRequest(limit=2, sort_by="req_count", sort_dir="desc"),
+        "2026-09-15T00:00:00.250Z",
+        "2026-09-15T01:00:00.750Z",
+    )
+    keyed_pages = [sql for sql, _, _ in client_keyed.calls if "sessions:page" in sql]
+    assert keyed_pages
+    for sql in keyed_pages:
+        assert "FROM request_facts\n        WHERE " in sql
+        assert _UNREWRITTEN_FENCE in sql
+        _assert_no_subquery_in_prewhere(sql)
+
+
+@pytest.mark.parametrize("table", ["request_facts", "request_facts_v2"])
+@pytest.mark.parametrize("allow_ipv6", [False, True])
+def test_ja4_dict_and_packed_sql_avoid_prewhere_for_unrewritten_fence(table: str, allow_ipv6: bool) -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    where = f"service_id={{service_id:String}} AND {_UNREWRITTEN_FENCE}"
+    ja4_sql = hs_sessions._build_ja4_dict_facts_sql(table, where)
+    assert f"FROM {table} WHERE {where}" in ja4_sql
+    _assert_no_subquery_in_prewhere(ja4_sql)
+    packed = hs_sessions._build_packed_sessions_page_sql(
+        where,
+        ja4_values=["", "j1"],
+        base_s=1_789_430_400,
+        end_s=1_789_434_000,
+        sort_by="req_count",
+        sort_dir="DESC",
+        allow_ipv6=allow_ipv6,
+        table=table,
+    )
+    assert packed is not None
+    packed_sql, _ = packed
+    assert f"FROM {table}\n        WHERE {where}" in packed_sql
+    _assert_no_subquery_in_prewhere(packed_sql)
+
+
 def test_sessions_real_ch_uses_event_timestamp_and_fast_prewhere_without_final_fence() -> None:
     from backend.high_scale.sessions import sessions_endpoint
 
@@ -488,7 +660,7 @@ def test_sessions_prebucket_parity_in_chdb(tmp_path) -> None:
         sample_w = hs_sessions._request_weight_expr("request_facts")
         for cte in (
             hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(
-                where=where, request_timestamp="event_timestamp", sample_weight=sample_w
+                where_clause=f"PREWHERE {where}", request_timestamp="event_timestamp", sample_weight=sample_w
             ),
             hs_sessions._SESSIONS_INDEX_FAST_CTE.format(
                 where_clause=f"WHERE {where}", request_timestamp="event_timestamp", sample_weight=sample_w
@@ -611,7 +783,7 @@ def test_sessions_packed_key_parity_and_fallback_in_chdb(tmp_path) -> None:
 
             ref_sql = (
                 hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(
-                    where=where_v4,
+                    where_clause=f"PREWHERE {where_v4}",
                     request_timestamp="event_timestamp",
                     sample_weight=hs_sessions._request_weight_expr("request_facts"),
                 )
@@ -764,7 +936,7 @@ def test_sessions_packed_ipv6_parity_and_fallback_in_chdb() -> None:
                 ]
                 ref_sql = (
                     hs_sessions._SESSIONS_SLIM_INDEX_FAST_CTE.format(
-                        where=where_mix,
+                        where_clause=f"PREWHERE {where_mix}",
                         request_timestamp="event_timestamp",
                         sample_weight=hs_sessions._request_weight_expr("request_facts"),
                     )
