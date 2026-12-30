@@ -694,8 +694,9 @@ def test_clickhouse_background_pool_satisfies_mergetree_sanity_check():
     pool = int(root.findtext("background_pool_size") or "0")
     ratio = int(root.findtext("background_merges_mutations_concurrency_ratio") or "0")
     assert pool == 8
-    assert ratio == 2
+    assert ratio == 4
     slots = pool * ratio
+    assert slots >= 25, f"background_pool_size*ratio={slots} < 25 triggers Code 36 on PROJECTION DDL"
     mt = root.find("merge_tree")
     assert mt is not None
     for name in (
