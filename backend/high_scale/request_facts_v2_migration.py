@@ -290,11 +290,6 @@ def _column_types() -> dict[str, str]:
 
 
 REQUEST_FACTS_V2_COLUMN_TYPES: dict[str, str] = _column_types()
-# RowBinary encodes String and LowCardinality(String) identically, so dual-write may keep accepting String
-# on these five restored columns until the manual part-rewriting ALTER TABLE finishes on live installs.
-REQUEST_FACTS_V2_LEGACY_STRING_TO_LC_COLUMNS: frozenset[str] = frozenset(
-    {"_cf_ja3", "_cf_ja4", "_cf_referer", "_cf_tls_ciphers_sha", "_cf_ua"}
-)
 _TARGET_COLUMNS_SQL = ", ".join(f"`{name}`" if name.startswith("_cf_") else name for name in REQUEST_FACTS_V2_COLUMNS)
 _INSERT_SELECT_SQL = ", ".join(expr for _, expr, _ in _COLUMN_SPECS)
 

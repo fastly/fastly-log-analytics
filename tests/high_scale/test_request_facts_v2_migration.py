@@ -2123,16 +2123,15 @@ def test_backfill_chunks_inserts_keeps_oversized_batch_intact_and_recovers_parti
         assert _table_count(db, mig.TARGET_TABLE) == 10
 
 
-def test_legacy_string_to_lc_transition_compat_and_rowbinary_parity() -> None:
+def test_request_facts_v2_requires_low_cardinality_and_rowbinary_parity() -> None:
     import ipaddress
     import tempfile
 
     from backend.core.clickhouse.rowbinary import encode_rowbinary
     from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter
 
-    lc_restored = ("_cf_ja3", "_cf_ja4", "_cf_referer", "_cf_tls_ciphers_sha", "_cf_ua")
-    assert mig.REQUEST_FACTS_V2_LEGACY_STRING_TO_LC_COLUMNS == frozenset(lc_restored)
-    for col in lc_restored:
+    lc_cols = ("_cf_ja3", "_cf_ja4", "_cf_referer", "_cf_tls_ciphers_sha", "_cf_ua")
+    for col in lc_cols:
         assert col in mig._CF_KEEP_LC
         assert col not in mig._CF_LC_TO_STRING
         assert mig.REQUEST_FACTS_V2_COLUMN_TYPES[col] == "LowCardinality(String)"
@@ -2147,16 +2146,14 @@ def test_legacy_string_to_lc_transition_compat_and_rowbinary_parity() -> None:
     with _isolated_chdb() as db:
         desc = _query_json(db, f"DESCRIBE TABLE {mig.TARGET_TABLE}")
     valid_cols = [{"name": r["name"], "type": r["type"]} for r in desc]
-    legacy_string_cols = [
-        {"name": r["name"], "type": "String" if r["name"] in lc_restored else r["type"]} for r in valid_cols
-    ]
+    all_string_cols = [{"name": r["name"], "type": "String" if r["name"] in lc_cols else r["type"]} for r in valid_cols]
     assert ClickHouseBatchAdapter(_StaticColsClient(valid_cols))._request_facts_v2_ready() is True
-    assert ClickHouseBatchAdapter(_StaticColsClient(legacy_string_cols))._request_facts_v2_ready() is True
+    assert ClickHouseBatchAdapter(_StaticColsClient(all_string_cols))._request_facts_v2_ready() is False
 
-    # Each single legacy column still as String is accepted, while wrong types or non-legacy drift fail closed.
-    for col in lc_restored:
-        single_legacy = [{"name": r["name"], "type": "String" if r["name"] == col else r["type"]} for r in valid_cols]
-        assert ClickHouseBatchAdapter(_StaticColsClient(single_legacy))._request_facts_v2_ready() is True
+    # Every LowCardinality(String) column must match exactly; String, Nullable(String), missing, or drift fail closed.
+    for col in lc_cols:
+        single_string = [{"name": r["name"], "type": "String" if r["name"] == col else r["type"]} for r in valid_cols]
+        assert ClickHouseBatchAdapter(_StaticColsClient(single_string))._request_facts_v2_ready() is False
         bad_nullable = [
             {"name": r["name"], "type": "Nullable(String)" if r["name"] == col else r["type"]} for r in valid_cols
         ]
@@ -2172,7 +2169,7 @@ def test_legacy_string_to_lc_transition_compat_and_rowbinary_parity() -> None:
         drifted = [{"name": r["name"], "type": bad_type if r["name"] == strict_col else r["type"]} for r in valid_cols]
         assert ClickHouseBatchAdapter(_StaticColsClient(drifted))._request_facts_v2_ready() is False
 
-    # Verify RowBinary (_enc_str) roundtrip directly into LowCardinality(String) and across ALTER from String.
+    # Verify RowBinary (_enc_str) roundtrip directly into LowCardinality(String).
     def _rb_row(event_id: str, values: dict[str, Any]) -> tuple[Any, ...]:
         ts = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
         nullable_cols = (
@@ -2207,21 +2204,14 @@ def test_legacy_string_to_lc_transition_compat_and_rowbinary_parity() -> None:
         base.update(values)
         return tuple(base.get(c, None if c in nullable_cols else "") for c in mig.REQUEST_FACTS_V2_COLUMNS)
 
-    sample_pre = {
+    sample = {
         "_cf_ja3": "ja3-alpha",
         "_cf_ja4": "t13d1516h2_abc_def",
         "_cf_referer": "https://example.com/café",
         "_cf_tls_ciphers_sha": "sha-001",
         "_cf_ua": "Mozilla/5.0 (Test)",
     }
-    sample_empty = dict.fromkeys(lc_restored, "")
-    sample_post = {
-        "_cf_ja3": "ja3-post",
-        "_cf_ja4": "t13d1516h2_post_val",
-        "_cf_referer": "https://example.com/after",
-        "_cf_tls_ciphers_sha": "sha-post",
-        "_cf_ua": "curl/8.7",
-    }
+    sample_empty = dict.fromkeys(lc_cols, "")
     col_sql = ", ".join(f"`{c}`" if c.startswith("_cf_") else c for c in mig.REQUEST_FACTS_V2_COLUMNS)
 
     def _insert_rb(db: Any, rows: list[tuple[Any, ...]]) -> None:
@@ -2237,32 +2227,13 @@ def test_legacy_string_to_lc_transition_compat_and_rowbinary_parity() -> None:
             )
 
     with _isolated_chdb() as db:
-        _insert_rb(db, [_rb_row(_E1, sample_pre), _rb_row(_E2, sample_empty)])
-        select_cols = ", ".join(f"`{c}`, toTypeName(`{c}`) AS `t_{c}`" for c in lc_restored)
+        _insert_rb(db, [_rb_row(_E1, sample), _rb_row(_E2, sample_empty)])
+        select_cols = ", ".join(f"`{c}`, toTypeName(`{c}`) AS `t_{c}`" for c in lc_cols)
         got = {
             r["event_id"]: r
             for r in _query_json(db, f"SELECT toString(event_id) AS event_id, {select_cols} FROM {mig.TARGET_TABLE}")
         }
-        for col in lc_restored:
-            assert got[_E1][col] == sample_pre[col]
+        for col in lc_cols:
+            assert got[_E1][col] == sample[col]
             assert got[_E1][f"t_{col}"] == "LowCardinality(String)"
             assert got[_E2][col] == ""
-
-        # Simulate legacy table with those 5 columns still String, insert, ALTER in one statement, then insert again.
-        alter_to_str = ", ".join(f"MODIFY COLUMN `{c}` String CODEC(ZSTD(1))" for c in lc_restored)
-        db.query(f"ALTER TABLE {mig.TARGET_TABLE} {alter_to_str} SETTINGS mutations_sync = 1")
-        _insert_rb(db, [_rb_row(_E3, sample_pre)])
-        alter_to_lc = ", ".join(
-            f"MODIFY COLUMN `{c}` LowCardinality(String) DEFAULT '' CODEC(ZSTD(1))" for c in lc_restored
-        )
-        db.query(f"ALTER TABLE {mig.TARGET_TABLE} {alter_to_lc} SETTINGS mutations_sync = 1")
-        _insert_rb(db, [_rb_row(_E4, sample_post)])
-        after = {
-            r["event_id"]: r
-            for r in _query_json(db, f"SELECT toString(event_id) AS event_id, {select_cols} FROM {mig.TARGET_TABLE}")
-        }
-        for col in lc_restored:
-            assert after[_E3][col] == sample_pre[col]
-            assert after[_E3][f"t_{col}"] == "LowCardinality(String)"
-            assert after[_E4][col] == sample_post[col]
-            assert after[_E4][f"t_{col}"] == "LowCardinality(String)"
