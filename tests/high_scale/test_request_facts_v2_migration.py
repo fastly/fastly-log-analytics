@@ -2013,3 +2013,12 @@ def test_cf_metro_uint32_backfill_parity_and_ready_type_check() -> None:
     assert ClickHouseBatchAdapter(_StaticColsClient(stale_mat_probe_cols))._request_facts_v2_ready() is False
     assert ClickHouseBatchAdapter(_StaticColsClient(stale_metro_cols))._request_facts_v2_ready() is False
     assert ClickHouseBatchAdapter(_StaticColsClient(no_type_cols))._request_facts_v2_ready() is False
+
+
+def test_request_facts_v2_columns_are_all_allowlisted_for_rowbinary() -> None:
+    from backend.core.clickhouse.constants import CLICKHOUSE_TABLE_COLUMNS
+
+    cols = mig.REQUEST_FACTS_V2_COLUMNS
+    assert len(set(cols)) == len(cols)
+    missing = set(cols) - set(CLICKHOUSE_TABLE_COLUMNS[mig.TARGET_TABLE])
+    assert not missing, f"REQUEST_FACTS_V2_COLUMNS missing from CLICKHOUSE_TABLE_COLUMNS: {sorted(missing)}"

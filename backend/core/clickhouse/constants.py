@@ -694,6 +694,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "w_event_count",
         "w_value_sum",
         "w_error_count",
+        "url_is_probe",
         *PROMOTED_CF_COLUMNS,
     }
 )
