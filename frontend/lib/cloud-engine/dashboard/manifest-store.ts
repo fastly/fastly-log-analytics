@@ -15,12 +15,25 @@ import type { Manifest, ManifestFile } from "./manifest";
 
 export const MANIFEST_SNAPSHOT_CACHE = "fla-manifest-v1";
 
-export function manifestSnapshotCacheName(
-  metaEpoch = currentStoreMetaEpoch(),
-): string {
-  return metaEpoch === 0
-    ? MANIFEST_SNAPSHOT_CACHE
-    : `${MANIFEST_SNAPSHOT_CACHE}:e${metaEpoch}`;
+export function manifestSnapshotCacheName(): string {
+  return MANIFEST_SNAPSHOT_CACHE;
+}
+
+const activeManifestOps = new Set<Promise<unknown>>();
+
+async function trackManifestOp<T>(op: Promise<T>): Promise<T> {
+  activeManifestOps.add(op);
+  try {
+    return await op;
+  } finally {
+    activeManifestOps.delete(op);
+  }
+}
+
+export async function drainManifestStore(): Promise<void> {
+  while (activeManifestOps.size > 0) {
+    await Promise.allSettled([...activeManifestOps]);
+  }
 }
 export const MANIFEST_SNAPSHOT_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 export const SUMMARY_SNAPSHOT_MAX_AGE_MS = 5 * 60 * 1000;
@@ -278,7 +291,7 @@ async function report(
   if (callMetaEpoch !== currentStoreMetaEpoch()) return;
   const detail = {
     at: Date.now(),
-    cache: manifestSnapshotCacheName(callMetaEpoch),
+    cache: manifestSnapshotCacheName(),
     key: `manifest:${action}:${cacheKey}`,
     bytes,
     message: describeError(error),
@@ -305,7 +318,7 @@ export async function readManifestSnapshotWithAge(
     if (typeof caches === "undefined" || callMetaEpoch !== currentStoreMetaEpoch()) {
       return null;
     }
-    const cache = await caches.open(manifestSnapshotCacheName(callMetaEpoch));
+    const cache = await caches.open(manifestSnapshotCacheName());
     if (callMetaEpoch !== currentStoreMetaEpoch()) return null;
     const url = manifestSnapshotUrl(cacheKey);
     const response = await cache.match(url);
@@ -317,7 +330,7 @@ export async function readManifestSnapshotWithAge(
     const raw = await boundedBody(response, MAX_MANIFEST_BYTES);
     if (callMetaEpoch !== currentStoreMetaEpoch()) return null;
     if (!raw) {
-      await cache.delete(url);
+      await trackManifestOp(cache.delete(url));
       return null;
     }
     bytes = raw.byteLength;
@@ -325,12 +338,14 @@ export async function readManifestSnapshotWithAge(
     try {
       body = JSON.parse(new TextDecoder().decode(raw));
     } catch {
-      if (callMetaEpoch === currentStoreMetaEpoch()) await cache.delete(url);
+      if (callMetaEpoch === currentStoreMetaEpoch()) {
+        await trackManifestOp(cache.delete(url));
+      }
       return null;
     }
     const record = parseSnapshotRecord(body, cacheKey, now);
     if (!record && callMetaEpoch === currentStoreMetaEpoch()) {
-      await cache.delete(url);
+      await trackManifestOp(cache.delete(url));
     }
     return callMetaEpoch === currentStoreMetaEpoch() ? record : null;
   } catch (error) {
@@ -373,9 +388,9 @@ export async function persistManifestSnapshot(
     if (bytes > MAX_MANIFEST_BYTES)
       throw new Error("File manifest exceeded the metadata byte limit");
     if (callMetaEpoch !== currentStoreMetaEpoch()) return;
-    const cache = await caches.open(manifestSnapshotCacheName(callMetaEpoch));
+    const cache = await caches.open(manifestSnapshotCacheName());
     if (callMetaEpoch !== currentStoreMetaEpoch()) return;
-    await cache.put(manifestSnapshotUrl(cacheKey), response);
+    await trackManifestOp(cache.put(manifestSnapshotUrl(cacheKey), response));
   } catch (error) {
     await report("write", cacheKey, bytes, error, callMetaEpoch);
   }
@@ -392,9 +407,9 @@ export async function deleteManifestSnapshot(
     ) {
       return true;
     }
-    const cache = await caches.open(manifestSnapshotCacheName(callMetaEpoch));
+    const cache = await caches.open(manifestSnapshotCacheName());
     if (callMetaEpoch !== currentStoreMetaEpoch()) return true;
-    await cache.delete(manifestSnapshotUrl(cacheKey));
+    await trackManifestOp(cache.delete(manifestSnapshotUrl(cacheKey)));
     return true;
   } catch (error) {
     await report("delete", cacheKey, 0, error, callMetaEpoch);
@@ -411,7 +426,7 @@ export async function deleteManifestSnapshots(): Promise<boolean> {
     ) {
       return true;
     }
-    await caches.delete(manifestSnapshotCacheName(callMetaEpoch));
+    await trackManifestOp(caches.delete(manifestSnapshotCacheName()));
     return true;
   } catch (error) {
     await report("clear", "*", 0, error, callMetaEpoch);
