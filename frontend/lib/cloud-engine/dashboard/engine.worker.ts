@@ -12,6 +12,7 @@ import {
   type Scalar,
   type SearchFieldOptions,
 } from "./engine";
+import { captureCatalogCacheState, seedRawManifestRecent } from "./catalog-manifest";
 import {
   clearManifestCache,
   invalidateManifestRecent,
@@ -283,6 +284,12 @@ self.onmessage = createWorkerRpcHost<WorkerRequest>(async (msg, ctx) => {
   if (msg.type === "rollup") {
     const collector = msg.reportTelemetry ? createRollupTelemetryCollector() : null;
     const baseSource = rollupSource(msg.cacheScope, msg.serviceId);
+    if (msg.rollupManifest?.rawManifests?.length) {
+      const expected = captureCatalogCacheState(baseSource.fetchJson);
+      for (const entry of msg.rollupManifest.rawManifests) {
+        seedRawManifestRecent(baseSource.fetchJson, entry.from, entry.to, entry.manifest, expected);
+      }
+    }
     const source = collector
       ? { ...baseSource, onRollupTelemetry: collector.record }
       : baseSource;

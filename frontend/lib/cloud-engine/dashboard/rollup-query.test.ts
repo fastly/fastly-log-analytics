@@ -3515,6 +3515,32 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
       endMs,
     );
     expect(chunkMismatch?.fetchedRawIntervals).toBeUndefined();
+    expect(chunkMismatch?.rawManifests).toBeUndefined();
+
+    // When raw advances past summary, keep fetchedRawIntervals empty but forward complete rawManifests for worker seeding.
+    expect(emptyManifest?.rawManifests).toBeUndefined();
+    expect(mismatchManifest?.rawManifests).toEqual([
+      {
+        from: new Date(midMs).toISOString(),
+        to: new Date(endMs).toISOString(),
+        manifest: { files: [], complete: true, catalogGeneration: 6 },
+      },
+    ]);
+
+    // When raw lags behind summary, omit both fetchedRawIntervals and rawManifests.
+    clearManifestCache();
+    const staleRawManifest = await fetchSummaryFirstManifest(
+      async (url) => {
+        if (url.includes("view=summary")) {
+          return { files: [day0], next_cursor: null, complete: true, catalog_generation: 7 };
+        }
+        return { files: [], next_cursor: null, complete: true, catalog_generation: 6 };
+      },
+      startMs,
+      endMs,
+    );
+    expect(staleRawManifest?.fetchedRawIntervals).toBeUndefined();
+    expect(staleRawManifest?.rawManifests).toBeUndefined();
   });
 
   it("fetchSummaryFirstManifest reuses closed-hour summary prefix on reload and lists live open-hour raw files in one call for <=26h", async () => {
