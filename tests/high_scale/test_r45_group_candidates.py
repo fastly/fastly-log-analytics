@@ -783,7 +783,163 @@ def test_evaluator_fuses_io_ia_only_when_v2_sampled_and_unstratified(monkeypatch
     assert len(gc_exact) == 1
     assert "row_number() OVER (PARTITION BY _tag)" not in gc_exact[0]
 
-    # Case 3: v2, row_sample_stride=100 (125M rows), 24h WITH hour counts -> ip_outlier stratified -> NOT fused
+    # Case 3: v2, row_sample_stride=100 (125M rows), 24h WITH hour counts -> FUSED with per-branch masks
     gc_strat = _run_eval(125_000_000.0, 100, has_hour_counts=True)
     assert len(gc_strat) == 1
-    assert "row_number() OVER (PARTITION BY _tag)" not in gc_strat[0]
+    assert "row_number() OVER (PARTITION BY _tag)" in gc_strat[0]
+    assert "_in_io" in gc_strat[0] and "_in_ia" in gc_strat[0]
+    assert "batch_ip_outlier_candidates" in gc_strat[0] and "batch_ip_abuse_candidates" in gc_strat[0]
+    assert "GROUP BY _ip_raw HAVING _is_io OR _is_ia" in gc_strat[0]
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_fused_io_ia_with_window_sample_plan_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, analyzer: int
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    w_start = (_NOW - timedelta(hours=24)).replace(minute=0, second=0, microsecond=0)
+    w_end = _NOW.replace(minute=0, second=0, microsecond=0)
+    # Pick one slice inside w_stride=4 blocks (ia_only) and one disjoint slice (io_only) plus one overlap.
+    ia_windows = batches._pk_range_windows(
+        batches.to_utc_epoch_s(w_start), batches.to_utc_epoch_s(w_end), batches._window_sample_stride(24.0)
+    )
+    ia_lo, ia_hi = ia_windows[0]
+    io_disjoint_lo = ia_hi + 300
+    io_disjoint_hi = io_disjoint_lo + 300
+    io_overlap_lo = ia_lo
+    io_overlap_hi = ia_lo + 300
+    w_plan = (((io_overlap_lo, io_overlap_hi), (io_disjoint_lo, io_disjoint_hi)), 12.0)
+
+    with chdb_session.Session(path=str(tmp_path / f"fused_io_ia_plan_{analyzer}")) as db:
+        _seed(db)
+
+        def _pick_ip(want_zero: bool, start: int = 1) -> str:
+            for i in range(start, 500):
+                ip = f"198.51.100.{i}"
+                h = int(str(db.query(f"SELECT cityHash64(assumeNotNull(toIPv6('{ip}'))) % 5", "TSV")).strip())
+                if (h == 0) == want_zero:
+                    return ip
+            raise AssertionError("no matching IP")
+
+        ip_both = _pick_ip(True, 1)
+        ip_io_only = _pick_ip(True, int(ip_both.rsplit(".", 1)[1]) + 1)
+        ip_ia_only = _pick_ip(True, int(ip_io_only.rsplit(".", 1)[1]) + 1)
+        ts_overlap = datetime.fromtimestamp(io_overlap_lo + 10, tz=UTC)
+        ts_io_disjoint = datetime.fromtimestamp(io_disjoint_lo + 10, tz=UTC)
+        ts_ia_only = datetime.fromtimestamp(ia_hi - 30, tz=UTC)
+
+        v2_rows: list[str] = []
+        for i in range(20):
+            # In overlap slice: qualifies for both IO and IA.
+            v2_rows.append(
+                _row_str(
+                    ts=ts_overlap,
+                    bid=_B_VIS,
+                    country="US",
+                    v2_ip=ip_both,
+                    v1_ip=ip_both,
+                    url=f"/err/{i}",
+                    status=404,
+                    req_hb=400 + i,
+                    conn_reqs=60,
+                )[0]
+            )
+            # In disjoint IO slice: qualifies for IO ONLY (must NOT leak into IA).
+            v2_rows.append(
+                _row_str(
+                    ts=ts_io_disjoint,
+                    bid=_B_VIS,
+                    country="US",
+                    v2_ip=ip_io_only,
+                    v1_ip=ip_io_only,
+                    url=f"/io-err/{i}",
+                    status=404,
+                    req_hb=500 + i,
+                    conn_reqs=70,
+                )[0]
+            )
+            # In IA-only slice: qualifies for IA ONLY (must NOT leak into IO).
+            v2_rows.append(
+                _row_str(
+                    ts=ts_ia_only,
+                    bid=_B_VIS,
+                    country="US",
+                    v2_ip=ip_ia_only,
+                    v1_ip=ip_ia_only,
+                    url=f"/auth/login/{i}",
+                    status=401,
+                    req_hb=999,
+                    conn_reqs=99,
+                )[0]
+            )
+        # NULL client_ip & NULL status row must be ignored cleanly.
+        v2_null, v1_dummy = _row_str(
+            ts=ts_overlap,
+            bid=_B_VIS,
+            country="US",
+            v2_ip=None,
+            v1_ip="",
+            url="/null",
+            status=None,
+        )
+        v2_rows.append(v2_null)
+        _insert_pair(db, v2_rows, [v1_dummy])
+
+        params = _base_params(w_start)
+        params["window_end"] = w_end
+        io_active = {"request_size_anomaly", "connection_abuse"}
+        ia_active = {"content_discovery", "credential_enumeration", "session_harvesting", "orphaned_deep_crawl"}
+        sep_io = _run(
+            db,
+            batches._build_ip_outlier_candidates(
+                io_active,
+                present=set(),
+                rollup_span=None,
+                filter_clause="",
+                window_hours=24.0,
+                window_start=w_start,
+                window_end=w_end,
+                row_sample_stride=5,
+                window_sample_plan=w_plan,
+            ),
+            params,
+            analyzer=analyzer,
+            table="request_facts_v2",
+            use_v2=True,
+        )
+        sep_ia = _run(
+            db,
+            batches._build_ip_abuse_candidates(
+                ia_active,
+                present=set(),
+                rollup_span=None,
+                filter_clause="",
+                window_hours=24.0,
+                window_start=w_start,
+                window_end=w_end,
+                row_sample_stride=5,
+            ),
+            params,
+            analyzer=analyzer,
+            table="request_facts_v2",
+            use_v2=True,
+        )
+        fused_sql = batches._build_ip_outlier_and_abuse_candidates_fused(
+            io_active,
+            ia_active,
+            filter_clause="",
+            window_hours=24.0,
+            window_start=w_start,
+            window_end=w_end,
+            row_sample_stride=5,
+            window_sample_plan=w_plan,
+        )
+        assert "_in_io" in fused_sql and "_in_ia" in fused_sql
+        fused_rows = _run(db, fused_sql, params, analyzer=analyzer, table="request_facts_v2", use_v2=True)
+        fused_io = [json.loads(r["_r"]) for r in fused_rows if r["_q"] == "batch_ip_outlier_candidates"]
+        fused_ia = [json.loads(r["_r"]) for r in fused_rows if r["_q"] == "batch_ip_abuse_candidates"]
+
+        assert {r["k"] for r in sep_io} == {ip_both, ip_io_only}
+        assert {r["k"] for r in sep_ia} == {ip_both, ip_ia_only}
+        assert sorted(fused_io, key=lambda r: r["k"]) == sorted(sep_io, key=lambda r: r["k"])
+        assert sorted(fused_ia, key=lambda r: r["k"]) == sorted(sep_ia, key=lambda r: r["k"])

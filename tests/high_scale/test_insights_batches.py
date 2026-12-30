@@ -2893,7 +2893,6 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
             "batch_network_asn",
             "error_spikes",
             "new_probe_urls",
-            "origin_ip_failure",
         ):
             sql = exact_q[key][0]
             assert "cityHash64(" not in sql or key.startswith("batch_fingerprint_spread"), key
@@ -2901,7 +2900,11 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
             assert " * 20" not in sql, key
         assert "countIf(is_w) * " not in exact_q["new_probe_urls"][0]
         assert "sumIf(_sample_weight, is_w) * " not in exact_q["error_spikes"][0]
-        assert "sum(_sample_weight) * " not in exact_q["origin_ip_failure"][0]
+        exact_gfb = exact_q["group_fact_baseline"][0]
+        assert "origin_ip_failure" in exact_gfb
+        assert "GROUPING SETS ((_ua), (_pop), (_oip))" in exact_gfb
+        assert " * 20) AS _oip_reqs" not in exact_gfb
+        assert "(any(_oip_raw_reqs)) AS _oip_reqs" in exact_gfb
 
         # (b) 21M+ est rows in 1h applies row_sample_stride=20 across all 7 targets
         big_client = _FinalBatchFakeClient()
@@ -2945,9 +2948,10 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
 
         assert "__W_SCALE__" not in probe_sql
 
-        oip_sql = big_q["origin_ip_failure"][0]
-        assert "sum(_sample_weight) * 20 AS requests" in oip_sql
-        assert "__W_SCALE__" not in oip_sql
+        big_gfb = big_q["group_fact_baseline"][0]
+        assert "origin_ip_failure" in big_gfb
+        assert "(any(_oip_raw_reqs) * 20) AS _oip_reqs" in big_gfb
+        assert "__W_SCALE__" not in big_gfb
 
         # (c) Rollup path for error_spikes & new_probe_urls strips __W_SCALE__ and weights window rows only
         err_rollup_exact = rollup.rollup_base_sql(sql_queries.DETECTIONS["error_spikes"], "error_spikes", "url_status")
@@ -3016,7 +3020,7 @@ def test_final_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest.Mon
         exact_24h_q = _run_window(exact_24h_client, "svc-final-row-exact-24h", window_hours=24.0)
         assert "sumIf(_sample_weight, is_w) * " not in exact_24h_q["error_spikes"][0]
         assert "sumIf(_sample_weight, is_w) * " not in exact_24h_q["new_probe_urls"][0]
-        assert "sum(_sample_weight) * " not in exact_24h_q["origin_ip_failure"][0]
+        assert "(any(_oip_raw_reqs)) AS _oip_reqs" in exact_24h_q["group_fact_baseline"][0]
     finally:
         hs_dashboard._header_metrics_cache._cache.clear()
 

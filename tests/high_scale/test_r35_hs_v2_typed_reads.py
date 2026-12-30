@@ -569,7 +569,7 @@ def test_group_fact_baseline_fused_pairs_chdb_parity(
         assert _norm_rows(fused_b_rows.get("stale_browser_version", [])) == _norm_rows(sbv_ref)
         assert _norm_rows(fused_b_rows.get("shield_path_degradation", [])) == _norm_rows(sp_ref)
 
-        # Combined group_fact_baseline UNION ALL: origin_ip_failure + Pair A + Pair B == 3 scans total
+        # 3-way fusion: stale_browser_version + edge-only shield_path_degradation + origin_ip_failure == 1 scan
         oip_sql = _apply_flt(
             sql_queries._base_sql(
                 sql_queries._detection_for("origin_ip_failure", _ALL_FIELDS),
@@ -586,16 +586,36 @@ def test_group_fact_baseline_fused_pairs_chdb_parity(
                 table=table,
             )
         )
-        oip_branch = re.sub(r"^\s*/\*\s*insight:\w+\s*\*/\s*", "", oip_sql, count=1).strip()
+        oip_ref = _ch_exec(db, oip_sql, params, analyzer=analyzer)
+        assert oip_ref
+        fused_b3 = sql_queries.fused_sbv_and_shield_edge_only_sql(
+            use_cf=use_cf,
+            params=params,
+            filter_clause=filter_clause,
+            baseline_hours=24.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=w_end,
+            weight_counts=weighted,
+            constant_sample_weight=constant_sw,
+            table=table,
+            include_oip=True,
+        )
+        assert _ch_read_count(db, fused_b3, params, analyzer=analyzer) == 1
+        assert "position(_raw_ua, 'Chrome/') > 0" in fused_b3
+        assert "GROUPING SETS ((_ua), (_pop), (_oip))" in fused_b3
+        if use_cf and table == "request_facts_v2":
+            assert "`_cf_oip` != '' AND isNotNull(`_cf_ost`)" in oip_sql
+
+        # Combined group_fact_baseline UNION ALL: Pair A + 3-way Pair B == 2 scans total
         combined = (
             "/* insight:group_fact_baseline */ "
-            f"SELECT 'origin_ip_failure' AS _q, formatRow('JSONEachRow', *) AS _r FROM ({oip_branch}) "
-            f"UNION ALL SELECT _q, _r FROM ({fused_a}) "
-            f"UNION ALL SELECT _q, _r FROM ({fused_b})"
+            f"SELECT _q, _r FROM ({fused_a}) "
+            f"UNION ALL SELECT _q, _r FROM ({fused_b3})"
         )
-        assert _ch_read_count(db, combined, params, analyzer=analyzer) == 3
+        assert _ch_read_count(db, combined, params, analyzer=analyzer) == 2
         combined_rows = _parse_mux_rows(_ch_exec(db, combined, params, analyzer=analyzer))
-        oip_ref = _ch_exec(db, oip_sql, params, analyzer=analyzer)
         assert _norm_rows(combined_rows.get("origin_ip_failure", [])) == _norm_rows(oip_ref)
         assert _norm_rows(combined_rows.get("fastly_error_spike", [])) == _norm_rows(fe_ref)
         assert _norm_rows(combined_rows.get("residential_fingerprint_dispersion", [])) == _norm_rows(rfd_ref)
@@ -675,8 +695,9 @@ def test_evaluator_emits_fused_group_fact_baseline_on_v2(monkeypatch: pytest.Mon
         )
         assert len(gfb_sqls) == 1
         gfb_sql, read_count = gfb_sqls[0]
-        assert read_count == 3, f"expected 3 ReadFromMergeTree scans, got {read_count}: {gfb_sql}"
-        assert "GROUPING SETS ((_ua), (_pop))" in gfb_sql
+        assert read_count == 2, f"expected 2 ReadFromMergeTree scans, got {read_count}: {gfb_sql}"
+        assert "GROUPING SETS ((_ua), (_pop), (_oip))" in gfb_sql
+        assert "position(_raw_ua, 'Chrome/') > 0" in gfb_sql
         cards = {c["id"]: c for c in payload["insights"]}
         assert cards["fastly_error_spike"]["items"]
         assert cards["stale_browser_version"]["items"]
@@ -701,9 +722,9 @@ def test_evaluator_emits_fused_group_fact_baseline_on_v2(monkeypatch: pytest.Mon
         )
         assert len(gfb_sqls) == 1
         gfb_sql_s, read_count_s = gfb_sqls[0]
-        assert read_count_s == 3, f"expected 3 ReadFromMergeTree scans, got {read_count_s}: {gfb_sql_s}"
+        assert read_count_s == 2, f"expected 2 ReadFromMergeTree scans, got {read_count_s}: {gfb_sql_s}"
         assert "GROUPING SETS ((_fe_k), (_rfd_k))" in gfb_sql_s
-        assert "GROUPING SETS ((_ua), (_pop))" in gfb_sql_s
+        assert "GROUPING SETS ((_ua), (_pop), (_oip))" in gfb_sql_s
         cards_s = {c["id"]: c for c in payload_standalone["insights"]}
         assert cards_s["fastly_error_spike"]["items"]
         assert cards_s["residential_fingerprint_dispersion"]["items"]

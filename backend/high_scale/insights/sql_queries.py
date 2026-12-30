@@ -216,6 +216,8 @@ def _prewhere_for_table(insight_id: str, prewhere: str, table: str) -> str:
         return "isNotNull(`_cf_conn_requests`) AND isNotNull(client_ip)"
     if insight_id == "network_asn_health":
         return "isNotNull(`_cf_asn`)"
+    if insight_id == "origin_ip_failure":
+        return "`_cf_oip` != '' AND isNotNull(`_cf_ost`)"
     if insight_id == "shield_path_degradation":
         return "isNotNull(`_cf_ottfb`) AND `_cf_edge` IN (0, 1)"
     if insight_id == "repeated_patterns":
@@ -1271,6 +1273,7 @@ DETECTIONS: dict[str, Detection] = {
             FROM base GROUP BY oip HAVING requests >= 10)
     SELECT s.oip, s.requests, s.error_pct, s.median_rate FROM stats s WHERE s.error_pct > s.median_rate * 3 AND s.error_pct > 5 ORDER BY s.error_pct DESC """,
         row_filter="oip != '' AND ost IS NOT NULL",
+        prewhere="custom_fields['oip'] != '' AND custom_fields['ost'] != ''",
         window_only=True,
         window_sampled=True,
     ),
@@ -1807,6 +1810,35 @@ def orphaned_deep_crawl_baseline_sql(
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
+def apply_error_spikes_urls(sql: str, err_in_sql: str, url_count: int) -> str:
+    """Inline Phase 1 error URLs, pushing small lists into ``PREWHERE`` to skip status reads."""
+    base_sql = re.sub(
+        r"err_w_urls AS \(.*?\),\s*base AS \(",
+        "base AS (",
+        sql,
+        count=1,
+        flags=re.DOTALL,
+    )
+    if url_count <= 200:
+        pushed = re.sub(
+            r" WHERE url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
+            f" AND url IN {err_in_sql}",
+            base_sql,
+            count=1,
+        )
+        if pushed != base_sql:
+            return pushed
+        pushed = re.sub(
+            r" WHERE \((.+?)\) AND url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
+            rf" AND url IN {err_in_sql} WHERE (\1)",
+            base_sql,
+            count=1,
+        )
+        if pushed != base_sql:
+            return pushed
+    return base_sql.replace("url IN (SELECT url FROM err_w_urls)", f"url IN {err_in_sql}")
+
+
 def error_spikes_window_sql(
     *,
     use_cf: bool = False,
@@ -1996,8 +2028,9 @@ def _base_sql(
             "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )
+        probe_outer_pre = f"{_URL_IS_PROBE_PREWHERE} AND " if use_url_probe_col else ""
         from_clause = (
-            f"FROM {target} PREWHERE url IN (SELECT url FROM probe_w_urls) WHERE {scope} "
+            f"FROM {target} PREWHERE {probe_outer_pre}url IN (SELECT url FROM probe_w_urls) WHERE {scope} "
             f"AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
         )
     elif insight_id == "error_spikes":
@@ -2027,6 +2060,7 @@ def _base_sql(
                 "request_size_anomaly",
                 "connection_abuse",
                 "network_asn_health",
+                "origin_ip_failure",
             )
         ):
             where_filter = (
@@ -3066,8 +3100,9 @@ def fused_sbv_and_shield_edge_only_sql(
     row_sample_exact: bool = False,
     table: str | None = None,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    include_oip: bool = False,
 ) -> str:
-    """Single-pass fusion of ``stale_browser_version`` (no IPs) and edge-only ``shield_path_degradation``."""
+    """Single-pass fusion of ``stale_browser_version`` (no IPs), edge-only ``shield_path_degradation``, and optional ``origin_ip_failure``."""
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
@@ -3097,40 +3132,124 @@ def fused_sbv_and_shield_edge_only_sql(
     if is_v2:
         is_sp_expr = "(isNotNull(`_cf_ottfb`) AND `_cf_edge` = 1 AND custom_fields['rid'] != '')"
         ottfb_ms_expr = "ifNull(toFloat64(`_cf_ottfb`), 0.0) / 1000.0"
+        oip_col = "`_cf_oip`"
+        oip_ok_expr = "(`_cf_oip` != '' AND isNotNull(`_cf_ost`))"
+        oip_5xx_expr = "(`_cf_ost` >= 500)"
     else:
         is_sp_expr = (
             "(custom_fields['ottfb'] != '' AND toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL "
             "AND custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') AND custom_fields['rid'] != '')"
         )
         ottfb_ms_expr = "ifNull(toFloat64OrNull(custom_fields['ottfb']), 0.0) / 1000.0"
+        oip_col = "custom_fields['oip']"
+        oip_ok_expr = "(custom_fields['oip'] != '' AND toInt32OrNull(custom_fields['ost']) IS NOT NULL)"
+        oip_5xx_expr = "(toInt32OrNull(custom_fields['ost']) >= 500)"
     filter_pred = f" AND ({filter_clause})" if filter_clause else ""
     fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+    ua_expr = (
+        "if(position(_raw_ua, 'Chrome/') > 0 "
+        "AND NOT multiSearchAnyCaseInsensitive(_raw_ua, ['bot', 'crawler', 'spider']), _raw_ua, '') AS _ua, "
+    )
+    if not include_oip:
+        sql = (
+            "SELECT _q, _r FROM ("
+            "SELECT "
+            "if(_g_ua = 0, 'stale_browser_version', 'shield_path_degradation') AS _q, "
+            "if(_g_ua = 0, "
+            "formatRow('JSONEachRow', concat('Chrome ', _cv) AS label, _w_reqs AS w_reqs, "
+            "toUInt64(0) AS w_ips, _surge AS surge_ratio), "
+            "formatRow('JSONEachRow', _pop AS edge_pop, 'Direct to Origin' AS shield_pop, "
+            "_sp_w_p50 AS w_p50, _sp_b_p50 AS b_p50, _sp_w_cnt AS w_cnt)"
+            ") AS _r, "
+            "row_number() OVER (PARTITION BY _g_ua "
+            "ORDER BY if(_g_ua = 0, _surge, _sp_w_p50 / nullIf(_sp_b_p50, 0)) DESC) AS _rn "
+            "FROM ("
+            "WITH by_ua AS ("
+            "SELECT "
+            "grouping(_ua) AS _g_ua, _ua, _pop, "
+            f"{ua_w_expr} AS _ua_w_reqs, {ua_b_expr} AS _ua_b_reqs, "
+            "quantileIf(0.50)(_ottfb_ms, _is_sp AND is_w) AS _sp_w_p50_raw, "
+            "quantileIf(0.50)(_ottfb_ms, _is_sp AND is_b) AS _sp_b_p50_raw, "
+            f"{sp_w_cnt_expr} AS _sp_w_cnt_raw "
+            "FROM ("
+            "SELECT "
+            f"{_column_expr('ua', target)} AS _raw_ua, "
+            f"{ua_expr}"
+            "toLowCardinality(custom_fields['pop']) AS _pop, "
+            f"{sw_select}"
+            "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
+            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+            f"{is_sp_expr} AS _is_sp, "
+            f"{ottfb_ms_expr} AS _ottfb_ms "
+            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{filter_pred}"
+            f"{fence_where}"
+            ") "
+            "GROUP BY GROUPING SETS ((_ua), (_pop))"
+            ") "
+            "SELECT "
+            "_g_ua, "
+            r"if(_g_ua = 0 AND _ua != '', extract(_ua, 'Chrome/([0-9]+)\.'), '') AS _cv, "
+            "_pop, "
+            f"(sum(_ua_w_reqs){w_scale}) AS _w_reqs, "
+            f"(sum(_ua_b_reqs){b_scale}) AS _b_reqs, "
+            f"(sum(_ua_w_reqs){w_scale}) * 1.0 / "
+            f"greatest((sum(_ua_b_reqs){b_scale}) / greatest({{baseline_hours:Float64}}, 1.0) * {{window_hours:Float64}}, 1.0) "
+            "AS _surge, "
+            "any(_sp_w_p50_raw) AS _sp_w_p50, "
+            "any(_sp_b_p50_raw) AS _sp_b_p50, "
+            f"(any(_sp_w_cnt_raw){w_scale}) AS _sp_w_cnt "
+            "FROM by_ua "
+            "WHERE (_g_ua = 1) OR _ua != '' "
+            "GROUP BY _g_ua, _cv, _pop "
+            "HAVING (_g_ua = 0 AND _cv != '' AND toInt32OrZero(_cv) < 131 AND _w_reqs >= 500 "
+            "AND _w_reqs > _b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2.5) "
+            "OR (_g_ua = 1 AND _sp_w_cnt >= 5 AND _sp_w_p50 > _sp_b_p50 * 1.5)"
+            ")"
+            ") "
+            "WHERE _rn <= if(_q = 'stale_browser_version', 10, 20) "
+            "ORDER BY _q, _rn"
+        )
+        return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+    oip_reqs_expr = "sumIf(_sw, _is_oip)" if weighted else "countIf(_is_oip)"
+    oip_5xx_agg_expr = "sumIf(_sw, _is_oip AND _oip_5xx = 1)" if weighted else "countIf(_is_oip AND _oip_5xx = 1)"
     sql = (
         "SELECT _q, _r FROM ("
         "SELECT "
-        "if(_g_ua = 0, 'stale_browser_version', 'shield_path_degradation') AS _q, "
-        "if(_g_ua = 0, "
-        "formatRow('JSONEachRow', concat('Chrome ', _cv) AS label, _w_reqs AS w_reqs, "
+        "multiIf(_g_ua = 0, 'stale_browser_version', _g_pop = 0, 'shield_path_degradation', 'origin_ip_failure') AS _q, "
+        "multiIf("
+        "_g_ua = 0, formatRow('JSONEachRow', concat('Chrome ', _cv) AS label, _w_reqs AS w_reqs, "
         "toUInt64(0) AS w_ips, _surge AS surge_ratio), "
-        "formatRow('JSONEachRow', _pop AS edge_pop, 'Direct to Origin' AS shield_pop, "
-        "_sp_w_p50 AS w_p50, _sp_b_p50 AS b_p50, _sp_w_cnt AS w_cnt)"
+        "_g_pop = 0, formatRow('JSONEachRow', _pop AS edge_pop, 'Direct to Origin' AS shield_pop, "
+        "_sp_w_p50 AS w_p50, _sp_b_p50 AS b_p50, _sp_w_cnt AS w_cnt), "
+        "formatRow('JSONEachRow', _oip AS oip, _oip_reqs AS requests, "
+        "_oip_err_pct AS error_pct, _oip_median_rate AS median_rate)"
         ") AS _r, "
-        "row_number() OVER (PARTITION BY _g_ua "
-        "ORDER BY if(_g_ua = 0, _surge, _sp_w_p50 / nullIf(_sp_b_p50, 0)) DESC) AS _rn "
+        "_oip_err_pct, _oip_median_rate, "
+        "row_number() OVER (PARTITION BY _g_ua, _g_pop "
+        "ORDER BY multiIf(_g_ua = 0, _surge, _g_pop = 0, _sp_w_p50 / nullIf(_sp_b_p50, 0), _oip_err_pct) DESC) AS _rn "
+        "FROM ("
+        "SELECT *, "
+        "quantileExactInclusive(0.5)(_oip_err_pct) OVER (PARTITION BY _g_ua, _g_pop) AS _oip_median_rate "
         "FROM ("
         "WITH by_ua AS ("
         "SELECT "
-        "grouping(_ua) AS _g_ua, _ua, _pop, "
+        "grouping(_ua) AS _g_ua, grouping(_pop) AS _g_pop, _ua, _pop, _oip, "
         f"{ua_w_expr} AS _ua_w_reqs, {ua_b_expr} AS _ua_b_reqs, "
         "quantileIf(0.50)(_ottfb_ms, _is_sp AND is_w) AS _sp_w_p50_raw, "
         "quantileIf(0.50)(_ottfb_ms, _is_sp AND is_b) AS _sp_b_p50_raw, "
-        f"{sp_w_cnt_expr} AS _sp_w_cnt_raw "
+        f"{sp_w_cnt_expr} AS _sp_w_cnt_raw, "
+        f"{oip_reqs_expr} AS _oip_raw_reqs, "
+        f"{oip_5xx_agg_expr} AS _oip_raw_5xx "
         "FROM ("
         "SELECT "
         f"{_column_expr('ua', target)} AS _raw_ua, "
-        "if(_raw_ua != '' AND positionCaseInsensitive(_raw_ua, 'chrome') > 0 "
-        "AND NOT multiSearchAnyCaseInsensitive(_raw_ua, ['bot', 'crawler', 'spider']), _raw_ua, '') AS _ua, "
+        f"{ua_expr}"
         "toLowCardinality(custom_fields['pop']) AS _pop, "
+        f"if(is_w AND {oip_ok_expr}, {oip_col}, '') AS _oip, "
+        f"toUInt8(is_w AND {oip_ok_expr}) AS _is_oip, "
+        f"if(is_w AND {oip_ok_expr} AND {oip_5xx_expr}, toUInt8(1), toUInt8(0)) AS _oip_5xx, "
         f"{sw_select}"
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
@@ -3140,12 +3259,12 @@ def fused_sbv_and_shield_edge_only_sql(
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{filter_pred}"
         f"{fence_where}"
         ") "
-        "GROUP BY GROUPING SETS ((_ua), (_pop))"
+        "GROUP BY GROUPING SETS ((_ua), (_pop), (_oip))"
         ") "
         "SELECT "
-        "_g_ua, "
-        r"if(_g_ua = 0, extract(_ua, 'Chrome/([0-9]+)\.'), '') AS _cv, "
-        "_pop, "
+        "_g_ua, _g_pop, "
+        r"if(_g_ua = 0 AND _ua != '', extract(_ua, 'Chrome/([0-9]+)\.'), '') AS _cv, "
+        "_pop, _oip, "
         f"(sum(_ua_w_reqs){w_scale}) AS _w_reqs, "
         f"(sum(_ua_b_reqs){b_scale}) AS _b_reqs, "
         f"(sum(_ua_w_reqs){w_scale}) * 1.0 / "
@@ -3153,16 +3272,22 @@ def fused_sbv_and_shield_edge_only_sql(
         "AS _surge, "
         "any(_sp_w_p50_raw) AS _sp_w_p50, "
         "any(_sp_b_p50_raw) AS _sp_b_p50, "
-        f"(any(_sp_w_cnt_raw){w_scale}) AS _sp_w_cnt "
+        f"(any(_sp_w_cnt_raw){w_scale}) AS _sp_w_cnt, "
+        f"(any(_oip_raw_reqs){w_scale}) AS _oip_reqs, "
+        "round(any(_oip_raw_5xx) * 100.0 / nullIf(any(_oip_raw_reqs), 0), 1) AS _oip_err_pct "
         "FROM by_ua "
-        "WHERE (_g_ua = 1) OR _ua != '' "
-        "GROUP BY _g_ua, _cv, _pop "
+        "WHERE (_g_ua = 0 AND _ua != '') OR (_g_ua = 1 AND _g_pop = 0) OR (_g_ua = 1 AND _g_pop = 1 AND _oip != '') "
+        "GROUP BY _g_ua, _g_pop, _cv, _pop, _oip "
         "HAVING (_g_ua = 0 AND _cv != '' AND toInt32OrZero(_cv) < 131 AND _w_reqs >= 500 "
         "AND _w_reqs > _b_reqs / greatest({baseline_hours:Float64}, 1.0) * {window_hours:Float64} * 2.5) "
-        "OR (_g_ua = 1 AND _sp_w_cnt >= 5 AND _sp_w_p50 > _sp_b_p50 * 1.5)"
+        "OR (_g_ua = 1 AND _g_pop = 0 AND _sp_w_cnt >= 5 AND _sp_w_p50 > _sp_b_p50 * 1.5) "
+        "OR (_g_ua = 1 AND _g_pop = 1 AND _oip_reqs >= 10)"
+        ")"
         ")"
         ") "
-        "WHERE _rn <= if(_q = 'stale_browser_version', 10, 20) "
+        "WHERE (_q = 'stale_browser_version' AND _rn <= 10) "
+        "OR (_q = 'shield_path_degradation' AND _rn <= 20) "
+        "OR (_q = 'origin_ip_failure' AND _oip_err_pct > _oip_median_rate * 3 AND _oip_err_pct > 5) "
         "ORDER BY _q, _rn"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)

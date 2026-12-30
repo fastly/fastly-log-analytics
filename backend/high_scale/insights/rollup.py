@@ -717,7 +717,11 @@ def rollup_base_sql(
                 "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
                 "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
             )
-        raw_prewhere = " PREWHERE url IN (SELECT url FROM probe_w_urls)"
+        raw_prewhere = (
+            f" PREWHERE {_URL_IS_PROBE_PREWHERE} AND url IN (SELECT url FROM probe_w_urls)"
+            if use_url_probe_col
+            else " PREWHERE url IN (SELECT url FROM probe_w_urls)"
+        )
         rollup_filter = " AND url IN (SELECT url FROM probe_w_urls)"
         probe_filter = ""
     elif insight_id == "error_spikes":

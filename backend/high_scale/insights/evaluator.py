@@ -112,6 +112,7 @@ from .sql_queries import (
     _pk_range_or_expr,
     _sample_weight_sql,
     _uncovered_spans,
+    apply_error_spikes_urls,
     baseline_sample_stride,
     beaconing_trailing_subwindow_s,
     build_baseline_sample_plan,
@@ -2140,11 +2141,14 @@ def _evaluate(
                         "table": table,
                     },
                 }
-            elif (definition.id == "stale_browser_version" and sbv_defer_ips) or (
-                definition.id == "shield_path_degradation" and shield_edge_only
+            elif (
+                (definition.id == "stale_browser_version" and sbv_defer_ips)
+                or (definition.id == "shield_path_degradation" and shield_edge_only)
+                or definition.id == "origin_ip_failure"
             ):
                 fusion_spec = {
                     "pair": ("stale_browser_version", "shield_path_degradation"),
+                    "optional": ("origin_ip_failure",),
                     "key": (
                         "sbv_sp",
                         table,
@@ -2366,13 +2370,17 @@ def _evaluate(
                         return _finish([])
                     base_params: dict[str, Any] = {}
                     err_in_sql = _url_in_sql(err_urls, "err_spike_url", base_params)
-                    base_sql = re.sub(
-                        r"err_w_urls AS \(.*?\),\s*base AS \(",
-                        "base AS (",
-                        sql,
-                        count=1,
-                        flags=re.DOTALL,
-                    ).replace("url IN (SELECT url FROM err_w_urls)", f"url IN {err_in_sql}")
+                    base_sql = (
+                        apply_error_spikes_urls(sql, err_in_sql, len(err_urls))
+                        if source == "fact"
+                        else re.sub(
+                            r"err_w_urls AS \(.*?\),\s*base AS \(",
+                            "base AS (",
+                            sql,
+                            count=1,
+                            flags=re.DOTALL,
+                        ).replace("url IN (SELECT url FROM err_w_urls)", f"url IN {err_in_sql}")
+                    )
                     base_merged = {**query_params, **base_params}
                     raw_rows = trace.run(definition.id, lambda: _exec(base_sql, base_merged), source=source)
                 except Exception as exc:
@@ -3230,9 +3238,58 @@ def _evaluate(
                             )
                         return _finish(merged_rows), None
                     cand_params: dict[str, Any] = {}
+                    extra_build_kwargs: dict[str, Any] = {}
+                    parsed_ips = parsed.get("ip")
+                    parsed_active = parsed.get("active")
+                    if (
+                        batch.name == "ip_abuse"
+                        and is_real_ch
+                        and is_v2
+                        and window_sample_stride(window_hours) > 1
+                        and isinstance(parsed_ips, list)
+                        and parsed_ips
+                        and isinstance(parsed_active, list)
+                        and window_start is not None
+                        and "verified_active" in build_params
+                    ):
+                        parsed_active_set = set(parsed_active)
+                        missing_status = (active_ids - parsed_active_set) & {
+                            "content_discovery",
+                            "credential_enumeration",
+                        }
+                        if missing_status:
+                            from .batches import _build_ip_abuse_active_probe
+
+                            probe_spec = _build_ip_abuse_active_probe(
+                                missing_status, parsed_ips, filter_clause=filter_clause
+                            )
+                            if probe_spec is not None:
+                                probe_sql, probe_params = probe_spec
+                                probe_merged = {**query_params, **probe_params}
+                                probe_sql = rewrite_materialized_cf(probe_sql, probe_merged, use_cf=use_cf, table=table)
+                                probe_rows = trace.run(
+                                    "batch_ip_abuse_active_probe",
+                                    lambda: _exec(probe_sql, probe_merged),
+                                    source="fact",
+                                )
+                                if probe_rows:
+                                    probed = probe_rows[0]
+                                    flag_by_det = {
+                                        "content_discovery": "c_cd",
+                                        "credential_enumeration": "c_ce",
+                                    }
+                                    verified = {
+                                        det
+                                        for det in active_ids
+                                        if det in parsed_active_set
+                                        or det not in missing_status
+                                        or int(probed.get(flag_by_det[det]) or 0) > 0
+                                    }
+                                    extra_build_kwargs["verified_active"] = verified
                     built_sql, built_source = batch.build_sql(
                         active_ids,
                         **build_kwargs,
+                        **extra_build_kwargs,
                         candidates=parsed,
                         candidate_params=cand_params,
                     )
@@ -3629,15 +3686,21 @@ def _evaluate(
                 for unit in mux_units:
                     if unit.fusion_spec is not None:
                         fused_by_key.setdefault(unit.fusion_spec["key"], []).append(unit)
-            fused_members: dict[str, tuple[tuple[Any, ...], _QueryUnit]] = {}
+            fused_members: dict[str, tuple[tuple[Any, ...], _QueryUnit, bool]] = {}
             for fkey, bucket in fused_by_key.items():
-                if len(bucket) == 2 and {u.key for u in bucket} == set(bucket[0].fusion_spec["pair"]):  # type: ignore[index]
-                    fused_members[bucket[0].key] = (fkey, bucket[0])
-                    fused_members[bucket[1].key] = (fkey, bucket[0])
+                pair = set(bucket[0].fusion_spec["pair"])  # type: ignore[index]
+                optional = set(bucket[0].fusion_spec.get("optional") or ())  # type: ignore[union-attr]
+                by_key_unit = {u.key: u for u in bucket}
+                if pair <= set(by_key_unit):
+                    lead = by_key_unit[next(iter(pair))]
+                    matched_keys = pair | (optional & set(by_key_unit))
+                    include_oip = "origin_ip_failure" in matched_keys
+                    for mk in matched_keys:
+                        fused_members[mk] = (fkey, lead, include_oip)
             emitted_fused: set[tuple[Any, ...]] = set()
             for idx, unit in enumerate(mux_units):
                 if unit.key in fused_members:
-                    fkey, lead = fused_members[unit.key]
+                    fkey, lead, include_oip = fused_members[unit.key]
                     if fkey in emitted_fused:
                         continue
                     emitted_fused.add(fkey)
@@ -3647,7 +3710,9 @@ def _evaluate(
                     fused_sql = (
                         fused_fastly_error_and_rfd_sql(params=combined_params, **spec["kwargs"])
                         if fkey[0] == "fe_rfd"
-                        else fused_sbv_and_shield_edge_only_sql(params=combined_params, **spec["kwargs"])
+                        else fused_sbv_and_shield_edge_only_sql(
+                            params=combined_params, include_oip=include_oip, **spec["kwargs"]
+                        )
                     )
                     branches.append(f"SELECT _q, _r FROM ({fused_sql})")
                     continue
@@ -3868,7 +3933,6 @@ def _evaluate(
                 is_v2
                 and row_sample_stride > 1
                 and window_sample_stride(window_hours) > 1
-                and ip_outlier_window_sample_plan is None
                 and io_unit is not None
                 and ia_unit is not None
                 and _has_compatible_mux_params(io_unit)
@@ -3887,6 +3951,7 @@ def _evaluate(
                         window_start=window_start,
                         window_end=now,
                         row_sample_stride=row_sample_stride,
+                        window_sample_plan=ip_outlier_window_sample_plan,
                     ),
                     params,
                     use_cf=use_cf,
