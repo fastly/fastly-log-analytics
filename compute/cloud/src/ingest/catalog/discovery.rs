@@ -9777,6 +9777,8 @@ mod tests {
             rg: vec![vec!["overview".into()]],
             rg_bytes: vec![(4, 392)],
             ins_source: Some(vec!["!sampling:unsampled_v2".into()]),
+            cols: None,
+            rg_cols: None,
         };
         let emitted = entry_with_summary_index(&file, 7, Some(&valid));
         assert_eq!(emitted["summary_index"], json!(valid));
@@ -9786,6 +9788,8 @@ mod tests {
             rg: vec![vec!["overview".into()]],
             rg_bytes: vec![(4, 400)],
             ins_source: None,
+            cols: None,
+            rg_cols: None,
         };
         assert!(entry_with_summary_index(&file, 7, Some(&stale))
             .get("summary_index")

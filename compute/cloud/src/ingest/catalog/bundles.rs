@@ -4,8 +4,9 @@ pub const COVERAGE_LIMIT: usize = 2 * 1024 * 1024;
 pub const SUMMARY_INDEX_MAX_BYTES: usize = 4096;
 const MAX_SOURCES: usize = 16_384;
 
-/// Compact Parquet footer length and per-row-group layout/byte offsets stored on `Coverage`
-/// so readers can fetch needed row groups and the exact footer concurrently in 1 RTT.
+/// Compact Parquet footer length, per-row-group layout/byte offsets, and optional large-column
+/// byte spans stored on `Coverage` so readers can fetch only needed row groups/columns and the
+/// exact footer concurrently in 1 RTT.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SummaryIndex {
     pub footer_len: u64,
@@ -13,6 +14,10 @@ pub struct SummaryIndex {
     pub rg_bytes: Vec<(u64, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ins_source: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rg_cols: Option<Vec<Vec<(usize, u64, u64)>>>,
 }
 
 impl SummaryIndex {
@@ -48,6 +53,28 @@ impl SummaryIndex {
             .is_some_and(|fields| fields.iter().any(String::is_empty))
         {
             return false;
+        }
+        match (&self.cols, &self.rg_cols) {
+            (None, None) => {}
+            (Some(cols), Some(rg_cols)) => {
+                if cols.is_empty()
+                    || cols.iter().any(String::is_empty)
+                    || rg_cols.len() != self.rg.len()
+                {
+                    return false;
+                }
+                for (entries, &(rg_start, rg_end)) in rg_cols.iter().zip(&self.rg_bytes) {
+                    let mut prev_end = rg_start;
+                    for &(col_idx, start, end) in entries {
+                        if col_idx >= cols.len() || start < prev_end || start >= end || end > rg_end
+                        {
+                            return false;
+                        }
+                        prev_end = end;
+                    }
+                }
+            }
+            _ => return false,
         }
         serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= SUMMARY_INDEX_MAX_BYTES)
     }
@@ -2783,6 +2810,8 @@ mod tests {
             rg: vec![vec!["overview".into()], vec!["urls".into()]],
             rg_bytes: vec![(4, 200), (200, 392)],
             ins_source: Some(vec!["!sampling:unsampled_v2".into()]),
+            cols: Some(vec!["ttfb_hist".into()]),
+            rg_cols: Some(vec![vec![], vec![(0, 210, 350)]]),
         };
         assert!(valid.is_valid_for(500));
         assert!(!valid.is_valid_for(499));
@@ -2812,6 +2841,41 @@ mod tests {
             ..valid.clone()
         }
         .is_valid_for(500));
+        assert!(!SummaryIndex {
+            cols: Some(vec!["ttfb_hist".into()]),
+            rg_cols: None,
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            cols: Some(vec!["".into()]),
+            rg_cols: Some(vec![vec![], vec![(0, 210, 350)]]),
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            rg_cols: Some(vec![vec![], vec![(1, 210, 350)]]),
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            rg_cols: Some(vec![vec![], vec![(0, 199, 350)]]),
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            rg_cols: Some(vec![vec![], vec![(0, 210, 300), (0, 250, 350)]]),
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        let legacy: SummaryIndex = serde_json::from_str(
+            r#"{"footer_len":100,"rg":[["overview"],["urls"]],"rg_bytes":[[4,200],[200,392]]}"#,
+        )
+        .unwrap();
+        assert!(legacy.is_valid_for(500));
+        assert_eq!(legacy.cols, None);
+        assert_eq!(legacy.rg_cols, None);
+        assert!(!serde_json::to_string(&legacy).unwrap().contains("rg_cols"));
         assert!(!SummaryIndex {
             ins_source: Some(vec!["x".repeat(SUMMARY_INDEX_MAX_BYTES)]),
             ..valid
