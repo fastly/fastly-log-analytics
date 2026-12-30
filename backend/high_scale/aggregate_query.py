@@ -536,6 +536,12 @@ def _bucketed_dim_value_sql(dim_expr: str = "dimension") -> str:
     return f"CASE WHEN {dim_expr} = 'conn_requests' THEN ({_CONN_REQUESTS_BUCKET_SQL}) ELSE value END"
 
 
+def _dim_subset_value_sql(dims_subset: tuple[str, ...] | list[str]) -> str:
+    if "conn_requests" not in dims_subset:
+        return "value"
+    return _CONN_REQUESTS_BUCKET_SQL if len(dims_subset) == 1 else _bucketed_dim_value_sql()
+
+
 def _require_window_bounds(start: datetime | None, end: datetime | None) -> tuple[datetime, datetime]:
     if start is None or end is None:
         raise ValueError("aggregate fact query requires both range bounds")
@@ -602,7 +608,7 @@ def _query_fact_aggregates(
         f"WHERE {' AND '.join(clauses)}"
     )
     totals = client.execute(f"SELECT dimension, sum(_w) AS total_count FROM ({fact_values}) GROUP BY dimension", params)
-    fact_val_sql = _bucketed_dim_value_sql()
+    fact_val_sql = _dim_subset_value_sql(dimensions)
     rows = client.execute(
         f"SELECT dimension, {fact_val_sql} AS value, sum(_w) AS aggregate_count FROM ({fact_values}) "
         "GROUP BY dimension, value "
@@ -1181,55 +1187,18 @@ def query_clickhouse_aggregates_batch(
                 clauses_when.append(f"WHEN {{{k}:String}} THEN {lim}")
         return None, f"CASE dimension {' '.join(clauses_when)} ELSE {default_limit} END"
 
-    batch_val_sql = _bucketed_dim_value_sql()
-
-    def _build_minute_top_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
-        sub_placeholders, sub_params = _dimension_query_params(params, dims_subset)
-        sub_clauses = [
-            f"dimension IN ({', '.join(sub_placeholders)})" if c.startswith("dimension IN (") else c for c in clauses
-        ]
-        uniform_limit, multi_limit_expr = _per_dim_limit_expr(dims_subset, sub_params)
-        if uniform_limit is not None:
-            sql = (
-                f"SELECT dimension, {batch_val_sql} AS value, sum({metric}) AS aggregate_count, "
-                f"sum(sum({metric})) OVER (PARTITION BY dimension) AS dim_total "
-                f"FROM {table} WHERE {' AND '.join(sub_clauses)} "
-                "GROUP BY dimension, value "
-                "ORDER BY dimension ASC, aggregate_count DESC, value ASC "
-                f"LIMIT {uniform_limit} BY dimension"
-            )
-            return sql, sub_params
-        sql = (
-            "SELECT dimension, value, aggregate_count, dim_total FROM ("
-            f"SELECT dimension, {batch_val_sql} AS value, sum({metric}) AS aggregate_count, "
-            f"sum(sum({metric})) OVER (PARTITION BY dimension) AS dim_total, "
-            f"row_number() OVER (PARTITION BY dimension ORDER BY sum({metric}) DESC, value ASC) AS _rn "
-            f"FROM {table} WHERE {' AND '.join(sub_clauses)} "
-            "GROUP BY dimension, value"
-            f") WHERE _rn <= {multi_limit_expr} "
-            "ORDER BY dimension ASC, aggregate_count DESC, value ASC"
-        )
-        return sql, sub_params
-
-    def _build_minute_heavy_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
+    def _build_minute_grouped_top_query(
+        dims_subset: tuple[str, ...],
+        *,
+        param_prefix: str,
+        val_sql: str,
+    ) -> tuple[str, dict[str, Any]]:
         _, sub_params = _dimension_query_params(params, ())
         non_dim_clauses = [c for c in clauses if not c.startswith("dimension IN (")]
-        if len(dims_subset) == 1:
-            dim = dims_subset[0]
-            sub_params["mdim_0"] = dim
-            # ClickHouse otherwise resolves dimension to the constant SELECT alias.
-            where_sql = " AND ".join([*non_dim_clauses, "src.dimension={mdim_0:String}"])
-            return (
-                f"SELECT {{mdim_0:String}} AS dimension, value, sum({metric}) AS aggregate_count, "
-                f"sum(sum({metric})) OVER () AS dim_total "
-                f"FROM {table} AS src WHERE {where_sql} "
-                f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)}",
-                sub_params,
-            )
         dim_placeholders: list[str] = []
         placeholders_by_limit: dict[int, list[str]] = {}
         for idx, dim in enumerate(dims_subset):
-            k = f"mdim_{idx}"
+            k = f"{param_prefix}_{idx}"
             sub_params[k] = dim
             ph = f"{{{k}:String}}"
             dim_placeholders.append(ph)
@@ -1250,7 +1219,7 @@ def query_clickhouse_aggregates_batch(
             "if(tupleElement(_top_item, 1) = 0, 0.0, -tupleElement(_top_item, 1)) AS aggregate_count, "
             "dim_total FROM ("
             f"SELECT dimension, sum(item_count) AS dim_total, {top_items_expr} AS _top_items FROM ("
-            f"SELECT dimension, value, sum({metric}) AS item_count "
+            f"SELECT dimension, {val_sql} AS value, sum({metric}) AS item_count "
             f"FROM {table} WHERE {where_sql} "
             "GROUP BY dimension, value"
             ") GROUP BY dimension"
@@ -1258,6 +1227,42 @@ def query_clickhouse_aggregates_batch(
             "ORDER BY dimension ASC, aggregate_count DESC, value ASC"
         )
         return sql, sub_params
+
+    def _build_minute_top_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
+        sub_placeholders, sub_params = _dimension_query_params(params, dims_subset)
+        sub_clauses = [
+            f"dimension IN ({', '.join(sub_placeholders)})" if c.startswith("dimension IN (") else c for c in clauses
+        ]
+        val_sql = _dim_subset_value_sql(dims_subset)
+        uniform_limit, _ = _per_dim_limit_expr(dims_subset, sub_params)
+        if uniform_limit is not None:
+            sql = (
+                f"SELECT dimension, {val_sql} AS value, sum({metric}) AS aggregate_count, "
+                f"sum(sum({metric})) OVER (PARTITION BY dimension) AS dim_total "
+                f"FROM {table} WHERE {' AND '.join(sub_clauses)} "
+                "GROUP BY dimension, value "
+                "ORDER BY dimension ASC, aggregate_count DESC, value ASC "
+                f"LIMIT {uniform_limit} BY dimension"
+            )
+            return sql, sub_params
+        return _build_minute_grouped_top_query(dims_subset, param_prefix="dim", val_sql=val_sql)
+
+    def _build_minute_heavy_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
+        _, sub_params = _dimension_query_params(params, ())
+        non_dim_clauses = [c for c in clauses if not c.startswith("dimension IN (")]
+        if len(dims_subset) == 1:
+            dim = dims_subset[0]
+            sub_params["mdim_0"] = dim
+            # ClickHouse otherwise resolves dimension to the constant SELECT alias.
+            where_sql = " AND ".join([*non_dim_clauses, "src.dimension={mdim_0:String}"])
+            return (
+                f"SELECT {{mdim_0:String}} AS dimension, value, sum({metric}) AS aggregate_count, "
+                f"sum(sum({metric})) OVER () AS dim_total "
+                f"FROM {table} AS src WHERE {where_sql} "
+                f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)}",
+                sub_params,
+            )
+        return _build_minute_grouped_top_query(dims_subset, param_prefix="mdim", val_sql="value")
 
     try:
         totals_sql = (
@@ -1303,10 +1308,11 @@ def query_clickhouse_aggregates_batch(
                 def _build_hourly_fast_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
                     sub_placeholders, sub_params = _dimension_query_params(h_params, dims_subset)
                     dim_in = f"dimension IN ({', '.join(sub_placeholders)})"
+                    fast_val_sql = _dim_subset_value_sql(dims_subset)
                     cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
                     if plan is not None:
                         union_sql = _hourly_rollup_v2_sql(
-                            select=f"dimension, {batch_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                            select=f"dimension, {fast_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
                             where=dim_in,
                             group_by="dimension, value",
                             plan=plan,
@@ -1316,13 +1322,13 @@ def query_clickhouse_aggregates_batch(
                         union_sql = hourly_rollup_sql(
                             client,
                             service_id,
-                            select=f"dimension, {batch_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
+                            select=f"dimension, {fast_val_sql} AS value, sum({_REQUEST_AGG_WEIGHT}) AS agg_cnt",
                             where=dim_in,
                             group_by="dimension, value",
                         )
                     if edge_clause is not None:
                         union_sql += (
-                            f" UNION ALL SELECT dimension, {batch_val_sql} AS value, {_REQUEST_AGG_WEIGHT} AS agg_cnt FROM {table} "
+                            f" UNION ALL SELECT dimension, {fast_val_sql} AS value, {_REQUEST_AGG_WEIGHT} AS agg_cnt FROM {table} "
                             f"WHERE service_id={{service_id:String}} AND {dim_in} AND {edge_clause} AND {fence}"
                         )
                     uniform_limit, multi_limit_expr = _per_dim_limit_expr(dims_subset, sub_params)
