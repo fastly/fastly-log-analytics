@@ -35,7 +35,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeGuard
 
 from cachetools import LRUCache
@@ -51,7 +51,11 @@ from backend.core.clickhouse.constants import (
 )
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import is_real_clickhouse_client, visible_publication_fence_sql
-from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+from backend.high_scale.archive.clickhouse_batch import (
+    _PUBLICATION_COLUMNS,
+    _PUBLICATION_TABLE,
+    publication_batch_uuid,
+)
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
 from backend.utils.date_utils import ensure_utc, parse_iso_utc
 from backend.utils.runtime_modes import agg_v1_write_enabled, perf_dims_v1_write_enabled
@@ -122,6 +126,9 @@ _PUBLICATION_CLICKHOUSE_TABLES: dict[str, str] = {
     "rum_errors": "rum_error_facts",
     "rum_errors_aggregate": "rum_error_aggregates",
 }
+_PROMOTABLE_DERIVED_DOMAINS: frozenset[str] = frozenset(_PUBLICATION_CLICKHOUSE_TABLES) - frozenset(
+    {"request", "cmcd", "rum_vitals", "rum_errors"}
+)
 
 
 def publication_batch_id(manifest_id: str, manifest_domain: str, domain: str) -> str:
@@ -609,6 +616,145 @@ def clickhouse_batch_is_duplicate_orphan(
     return is_duplicate_orphan
 
 
+_PROMOTION_RECEIPT_COLUMNS = (
+    f"{_RECEIPT_COLUMNS}, "
+    "argMax(batch_digest, manifest_version) AS latest_batch_digest, "
+    "max(manifest_version) AS latest_manifest_version, "
+    "uniqExact(batch_digest) AS digest_count, "
+    "uniqExact(expected_rows) AS expected_rows_count "
+)
+
+
+@dataclass(frozen=True)
+class PromotionCandidate:
+    manifest_version: int
+    batch_digest: str
+    expected_rows: int
+
+
+class DerivedBatchPromoter:
+    """Verify a pending derived batch has all expected visible rows in ClickHouse and append its visible receipt."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def check(
+        self,
+        service_id: str,
+        domain: str,
+        generation: str,
+        batch_uuid: str,
+        expected_rows: int,
+    ) -> PromotionCandidate | None:
+        if (
+            domain not in _PROMOTABLE_DERIVED_DOMAINS
+            or not service_id
+            or not generation
+            or not _is_int(expected_rows)
+            or expected_rows <= 0
+        ):
+            return None
+        tables = _publication_tables_for_domain(domain)
+        if not tables:
+            return None
+        uid = str(uuid.UUID(batch_uuid))
+        receipt_rows = self._client.execute(
+            f"SELECT {_PROMOTION_RECEIPT_COLUMNS}"
+            f"FROM {_PUBLICATION_TABLE} "
+            "WHERE service_id={service_id:String} AND domain={domain:String} "
+            "AND generation={generation:String} AND batch_id={batch_id:String}",
+            {"service_id": service_id, "domain": domain, "generation": generation, "batch_id": uid},
+        )
+        if not isinstance(receipt_rows, list) or len(receipt_rows) != 1 or not isinstance(receipt_rows[0], Mapping):
+            return None
+        receipt = receipt_rows[0]
+        if not _receipt_never_visible(receipt):
+            return None
+        latest_version = receipt.get("latest_manifest_version")
+        latest_expected = receipt.get("latest_expected_rows")
+        latest_digest = receipt.get("latest_batch_digest")
+        digest_count = receipt.get("digest_count")
+        expected_rows_count = receipt.get("expected_rows_count")
+        if (
+            not _is_int(latest_version)
+            or latest_version < 1
+            or not _is_int(latest_expected)
+            or latest_expected != expected_rows
+            or not _is_int(digest_count)
+            or digest_count != 1
+            or not _is_int(expected_rows_count)
+            or expected_rows_count != 1
+            or not isinstance(latest_digest, str)
+            or not latest_digest
+        ):
+            return None
+
+        for table in tables:
+            stats = self._client.execute(
+                "SELECT count() AS total_rows, "
+                "countIf(publication_state != 'visible') AS non_visible_rows "
+                f"FROM `{table}` "
+                "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
+                {"service_id": service_id, "batch_id": uid},
+            )
+            if not isinstance(stats, list) or len(stats) != 1 or not isinstance(stats[0], Mapping):
+                return None
+            total_rows = stats[0].get("total_rows")
+            non_visible_rows = stats[0].get("non_visible_rows")
+            if (
+                not _is_int(total_rows)
+                or not _is_int(non_visible_rows)
+                or total_rows != expected_rows
+                or non_visible_rows != 0
+            ):
+                return None
+
+        return PromotionCandidate(
+            manifest_version=latest_version,
+            batch_digest=latest_digest,
+            expected_rows=expected_rows,
+        )
+
+    def promote(
+        self,
+        service_id: str,
+        domain: str,
+        generation: str,
+        batch_uuid: str,
+        candidate: PromotionCandidate,
+    ) -> None:
+        if (
+            domain not in _PROMOTABLE_DERIVED_DOMAINS
+            or not service_id
+            or not generation
+            or not _is_int(candidate.manifest_version)
+            or candidate.manifest_version < 1
+            or not _is_int(candidate.expected_rows)
+            or candidate.expected_rows <= 0
+            or not candidate.batch_digest
+        ):
+            raise ValueError("Invalid derived batch promotion candidate")
+        uid = str(uuid.UUID(batch_uuid))
+        row = (
+            uid,
+            service_id,
+            domain,
+            generation,
+            candidate.batch_digest,
+            candidate.expected_rows,
+            candidate.expected_rows,
+            1,
+            "visible",
+            candidate.manifest_version + 1,
+            datetime.now(UTC),
+        )
+        self._client.insert_rows(_PUBLICATION_TABLE, list(_PUBLICATION_COLUMNS), [row])
+
+
+def clickhouse_derived_batch_promoter(client: Any) -> DerivedBatchPromoter:
+    return DerivedBatchPromoter(client)
+
+
 @dataclass(frozen=True)
 class ReapResult:
     superseded: tuple[str, ...]
@@ -624,6 +770,9 @@ class ReapResult:
     reconciled_applied: int = 0
     reconciled_by_domain: dict[str, int] = field(default_factory=dict)
     pending_cursor: tuple[datetime, str] | None = None
+    promoted: tuple[str, ...] = ()
+    promoted_applied: int = 0
+    promoted_by_domain: dict[str, int] = field(default_factory=dict)
 
 
 class PublicationReaper:
@@ -635,6 +784,7 @@ class PublicationReaper:
         zero_rows_checker: ZeroRowsChecker | None = None,
         duplicate_orphan_checker: DuplicateOrphanChecker | None = None,
         publication_receipts: PublicationReceipts | None = None,
+        batch_promoter: DerivedBatchPromoter | None = None,
         grace_seconds: float = 3600.0,
         max_age_seconds: float | None = None,
         interval_seconds: float = 600.0,
@@ -646,6 +796,7 @@ class PublicationReaper:
         self._zero_rows_checker = zero_rows_checker
         self._duplicate_orphan_checker = duplicate_orphan_checker
         self._publication_receipts = publication_receipts
+        self._batch_promoter = batch_promoter
         self.grace_seconds = grace_seconds
         self.max_age_seconds = max_age_seconds
         self._interval_seconds = interval_seconds
@@ -690,13 +841,16 @@ class PublicationReaper:
         superseded: list[str] = list(first.superseded)
         abandoned: list[str] = list(first.abandoned)
         reconciled: list[str] = list(first.reconciled)
+        promoted: list[str] = list(first.promoted)
         kept: Counter[str] = Counter(first.kept)
         by_domain: Counter[str] = Counter(first.by_domain)
         abandoned_by_domain: Counter[str] = Counter(first.abandoned_by_domain)
         reconciled_by_domain: Counter[str] = Counter(first.reconciled_by_domain)
+        promoted_by_domain: Counter[str] = Counter(first.promoted_by_domain)
         applied = first.applied
         abandoned_applied = first.abandoned_applied
         reconciled_applied = first.reconciled_applied
+        promoted_applied = first.promoted_applied
         scanned = first.scanned
         pages = 1
         while pages < page_limit and (
@@ -723,13 +877,16 @@ class PublicationReaper:
             superseded.extend(page.superseded)
             abandoned.extend(page.abandoned)
             reconciled.extend(page.reconciled)
+            promoted.extend(page.promoted)
             kept.update(page.kept)
             by_domain.update(page.by_domain)
             abandoned_by_domain.update(page.abandoned_by_domain)
             reconciled_by_domain.update(page.reconciled_by_domain)
+            promoted_by_domain.update(page.promoted_by_domain)
             applied += page.applied
             abandoned_applied += page.abandoned_applied
             reconciled_applied += page.reconciled_applied
+            promoted_applied += page.promoted_applied
             scanned += page.scanned
             self._log_pass(service_id, page)
 
@@ -747,6 +904,9 @@ class PublicationReaper:
             reconciled_applied,
             dict(sorted(reconciled_by_domain.items())),
             pending_cursor=self._pending_cursor.get(service_id),
+            promoted=tuple(sorted(set(promoted))),
+            promoted_applied=promoted_applied,
+            promoted_by_domain=dict(sorted(promoted_by_domain.items())),
         )
         self._update_next_interval(service_id, combined)
         return combined
@@ -757,6 +917,7 @@ class PublicationReaper:
             or self._pending_cursor.get(service_id) is not None
             or result.applied > 0
             or result.reconciled_applied > 0
+            or result.promoted_applied > 0
             or result.abandoned_applied > 0
         )
         self._next_interval[service_id] = (
@@ -765,7 +926,13 @@ class PublicationReaper:
 
     @staticmethod
     def _log_pass(service_id: str, result: ReapResult) -> None:
-        if result.applied or result.reconciled_applied or result.abandoned_applied or result.kept:
+        if (
+            result.applied
+            or result.reconciled_applied
+            or result.promoted_applied
+            or result.abandoned_applied
+            or result.kept
+        ):
             logger.info(
                 "high-scale publication reaper pass",
                 extra={
@@ -774,6 +941,8 @@ class PublicationReaper:
                     "superseded_by_domain": result.by_domain,
                     "reconciled_visible": result.reconciled_applied,
                     "reconciled_by_domain": result.reconciled_by_domain,
+                    "promoted_visible": result.promoted_applied,
+                    "promoted_by_domain": result.promoted_by_domain,
                     "abandoned": result.abandoned_applied,
                     "abandoned_by_domain": result.abandoned_by_domain,
                     "kept": result.kept,
@@ -975,6 +1144,14 @@ class PublicationReaper:
             publication_batch_id(manifest_id, manifest_domain, domain): manifest_id
             for manifest_id, manifest_domain, _created in orphans
             for domain in domains
+        }
+        archive_request_batches = {
+            publication_batch_id(manifest_id, manifest_domain, domain): publication_batch_id(
+                manifest_id, manifest_domain, "request"
+            )
+            for manifest_id, manifest_domain, _created in orphans
+            for domain in domains
+            if manifest_domain == "request" and domain != "request"
         }
         states = self._control.publication_manifest_states(service_id, tuple(candidates))
         pending: dict[str, dict[str, Any]] = {b: s for b, s in states.items() if s["status"] == "pending"}
@@ -1203,6 +1380,8 @@ class PublicationReaper:
                 continue
             zero_row_checks.append((batch_id, info, "auto_abandon" if is_missing else "supersede"))
 
+        promoted_list: list[str] = []
+        promote_rows_by_batch: dict[str, int] = {}
         if zero_row_checks:
             zero_row_batches = self._zero_rows_for_batches(
                 service_id,
@@ -1217,12 +1396,22 @@ class PublicationReaper:
                     if disposition == "supersede" and batch_id not in zero_row_batches
                 },
             )
+            promotion_checks: list[tuple[str, dict[str, Any]]] = []
             for batch_id, info, disposition in zero_row_checks:
                 if batch_id not in zero_row_batches:
                     if batch_id in republished_siblings or self._is_duplicate_orphan(
                         service_id, info["domain"], info["generation"], batch_id
                     ):
                         direct_proven.append(batch_id)
+                    elif (
+                        self._batch_promoter is not None
+                        and disposition == "supersede"
+                        and info["domain"] in _PROMOTABLE_DERIVED_DOMAINS
+                        and info.get("source_keys")
+                        and _is_int(info.get("expected_rows"))
+                        and info["expected_rows"] > 0
+                    ):
+                        promotion_checks.append((batch_id, info))
                     else:
                         kept["clickhouse_rows_present"] += 1
                         unprovable.append(batch_id)
@@ -1230,6 +1419,16 @@ class PublicationReaper:
                     auto_abandoned.append(batch_id)
                 else:
                     direct_proven.append(batch_id)
+            if promotion_checks:
+                promoted_list, promote_rows_by_batch = self._promote_verified_derived_batches(
+                    service_id,
+                    promotion_checks,
+                    archive_request_batches=archive_request_batches,
+                    states=states,
+                    apply=apply,
+                    kept=kept,
+                    unprovable=unprovable,
+                )
 
         replacement_domains = self._control.archive_manifest_domains(
             service_id, sorted({m for owners in replacements.values() for m in owners})
@@ -1261,6 +1460,12 @@ class PublicationReaper:
             if abandon_after_seconds is not None
             else []
         )
+        promoted = tuple(sorted(promoted_list))
+        promoted_applied = (
+            self._control.mark_publications_visible(service_id, promote_rows_by_batch)
+            if apply and promote_rows_by_batch
+            else 0
+        )
         superseded = tuple(sorted(proven))
         abandoned = tuple(sorted({*stale, *auto_abandoned}))
         applied = self._control.mark_publications_superseded(service_id, superseded) if apply and superseded else 0
@@ -1281,7 +1486,132 @@ class PublicationReaper:
             reconciled_applied,
             dict(sorted(Counter(pending[b]["domain"] for b in reconciled).items())),
             pending_cursor=pending_cursor,
+            promoted=promoted,
+            promoted_applied=promoted_applied,
+            promoted_by_domain=dict(sorted(Counter(pending[b]["domain"] for b in promoted).items())),
         )
+
+    def _promote_verified_derived_batches(
+        self,
+        service_id: str,
+        candidates: Sequence[tuple[str, dict[str, Any]]],
+        *,
+        archive_request_batches: Mapping[str, str],
+        states: Mapping[str, Mapping[str, Any]],
+        apply: bool,
+        kept: Counter[str],
+        unprovable: list[str],
+    ) -> tuple[list[str], dict[str, int]]:
+        promoter = self._batch_promoter
+        if promoter is None:
+            for batch_id, _info in candidates:
+                kept["clickhouse_rows_present"] += 1
+                unprovable.append(batch_id)
+            return [], {}
+        all_source_keys = sorted(
+            {str(key) for _batch_id, info in candidates for key in (info.get("source_keys") or ())}
+        )
+        superseded_attempts: set[tuple[str, frozenset[str]]] = set()
+        if all_source_keys:
+            try:
+                related = self._control.publications_sharing_sources(service_id, ("request",), all_source_keys)
+            except Exception:
+                logger.warning(
+                    "high-scale publication reaper promotion request-sibling check failed",
+                    extra={"service_id": service_id, "batches": len(candidates)},
+                    exc_info=True,
+                )
+                for batch_id, _info in candidates:
+                    kept["clickhouse_rows_present"] += 1
+                    unprovable.append(batch_id)
+                return [], {}
+            superseded_attempts = {
+                (str(row["generation"]), frozenset(row["source_keys"]))
+                for row in related
+                if row.get("domain") == "request" and row.get("status") == "superseded" and row.get("source_keys")
+            }
+
+        promoted: list[str] = []
+        promote_rows_by_batch: dict[str, int] = {}
+        for batch_id, info in candidates:
+            domain = str(info["domain"])
+            generation = str(info["generation"])
+            expected_rows = info["expected_rows"]
+            source_keys = frozenset(str(key) for key in (info.get("source_keys") or ()))
+            req_batch_id = archive_request_batches.get(batch_id)
+            if (generation, source_keys) in superseded_attempts or (
+                req_batch_id is not None and req_batch_id in states and states[req_batch_id]["status"] != "visible"
+            ):
+                kept["clickhouse_rows_present"] += 1
+                unprovable.append(batch_id)
+                continue
+            batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
+            try:
+                candidate = promoter.check(service_id, domain, generation, batch_uuid, expected_rows)
+            except Exception:
+                logger.warning(
+                    "high-scale publication reaper promotion check failed",
+                    extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                    exc_info=True,
+                )
+                kept["clickhouse_rows_present"] += 1
+                unprovable.append(batch_id)
+                continue
+            if candidate is None:
+                kept["clickhouse_rows_present"] += 1
+                unprovable.append(batch_id)
+                continue
+            try:
+                pg_manifest = self._control.get_batch_manifest(batch_id)
+            except Exception:
+                logger.warning(
+                    "high-scale publication reaper promotion manifest lookup failed",
+                    extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                    exc_info=True,
+                )
+                kept["clickhouse_rows_present"] += 1
+                unprovable.append(batch_id)
+                continue
+            if (
+                pg_manifest is None
+                or getattr(pg_manifest, "service_id", None) != service_id
+                or getattr(pg_manifest, "domain", None) != domain
+                or getattr(pg_manifest, "generation", None) != generation
+                or str(getattr(pg_manifest, "status", "")) != "pending"
+                or getattr(pg_manifest, "expected_rows", None) != candidate.expected_rows
+                or getattr(pg_manifest, "digest", None) != candidate.batch_digest
+            ):
+                kept["clickhouse_rows_present"] += 1
+                unprovable.append(batch_id)
+                continue
+            if not apply:
+                promoted.append(batch_id)
+                continue
+            try:
+                promoter.promote(service_id, domain, generation, batch_uuid, candidate)
+            except Exception:
+                logger.warning(
+                    "high-scale publication reaper promotion receipt write failed",
+                    extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                    exc_info=True,
+                )
+                kept["clickhouse_rows_present"] += 1
+                unprovable.append(batch_id)
+                continue
+            logger.info(
+                "high-scale publication reaper promoted derived batch receipt",
+                extra={
+                    "service_id": service_id,
+                    "domain": domain,
+                    "batch_id": batch_id,
+                    "batch_uuid": batch_uuid,
+                    "expected_rows": candidate.expected_rows,
+                    "manifest_version": candidate.manifest_version + 1,
+                },
+            )
+            promoted.append(batch_id)
+            promote_rows_by_batch[batch_id] = candidate.expected_rows
+        return promoted, promote_rows_by_batch
 
 
 def _sources_settled_with_missing(sources: Sequence[tuple[str | None, str | None]]) -> bool:
@@ -1344,6 +1674,7 @@ def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper 
         zero_rows_checker=clickhouse_batch_has_no_rows(clickhouse),
         duplicate_orphan_checker=clickhouse_batch_is_duplicate_orphan(clickhouse),
         publication_receipts=clickhouse_publication_receipts(clickhouse),
+        batch_promoter=clickhouse_derived_batch_promoter(clickhouse),
         grace_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_GRACE_SECONDS", "300")),
         max_age_seconds=float(raw_max_age) if raw_max_age else None,
         interval_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", "60")),
@@ -1393,11 +1724,13 @@ def _main(argv: Sequence[str] | None) -> int:
                 clickhouse_batch_is_duplicate_orphan(zero_client) if zero_client is not None else None
             ),
             publication_receipts=(clickhouse_publication_receipts(zero_client) if zero_client is not None else None),
+            batch_promoter=(clickhouse_derived_batch_promoter(zero_client) if zero_client is not None else None),
         )
         by_domain: Counter[str] = Counter()
+        promoted_by_domain: Counter[str] = Counter()
         abandoned_by_domain: Counter[str] = Counter()
         kept: Counter[str] = Counter()
-        applied = abandoned = scanned = pages = 0
+        applied = promoted = abandoned = scanned = pages = 0
         cursor: tuple[datetime, str] | None = None
         pending_cursor: tuple[datetime, str] | None = None
         archives_done = False
@@ -1417,6 +1750,8 @@ def _main(argv: Sequence[str] | None) -> int:
             )
             pages += 1
             by_domain.update(result.by_domain)
+            promoted_by_domain.update(result.promoted_by_domain)
+            promoted += result.promoted_applied
             abandoned_by_domain.update(result.abandoned_by_domain)
             abandoned += result.abandoned_applied
             kept.update(result.kept)
@@ -1438,6 +1773,8 @@ def _main(argv: Sequence[str] | None) -> int:
                     "scanned_archive_manifests": scanned,
                     "would_supersede": dict(sorted(by_domain.items())),
                     "applied": applied,
+                    "would_promote": dict(sorted(promoted_by_domain.items())),
+                    "promoted": promoted,
                     "would_abandon": dict(sorted(abandoned_by_domain.items())),
                     "abandoned": abandoned,
                     "kept": dict(sorted(kept.items())),
