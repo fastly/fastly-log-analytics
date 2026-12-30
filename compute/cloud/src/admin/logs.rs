@@ -2281,6 +2281,21 @@ struct PassTarget<'a> {
     turn: &'a str,
 }
 
+const MAX_SESSION_SEG_REASONS: usize = 16;
+
+fn merge_reason_counts(dst: &mut BTreeMap<String, u64>, src: BTreeMap<String, u32>) {
+    for (reason, count) in src {
+        if count == 0 {
+            continue;
+        }
+        if let Some(entry) = dst.get_mut(&reason) {
+            *entry += u64::from(count);
+        } else if dst.len() < MAX_SESSION_SEG_REASONS {
+            dst.insert(reason, u64::from(count));
+        }
+    }
+}
+
 struct PassChain {
     row: StageRow,
     span: VcpuSpan,
@@ -2296,6 +2311,12 @@ struct PassChain {
     cas_conflicts: u64,
     bloom_written: u64,
     sources_skipped: u64,
+    session_seg_built: u64,
+    session_seg_already_built: u64,
+    session_seg_skipped: u64,
+    session_seg_deferred: u64,
+    session_seg_skip_reasons: BTreeMap<String, u64>,
+    session_seg_defer_reasons: BTreeMap<String, u64>,
     passes: u32,
     stopped: Option<String>,
     lease_generation: Option<String>,
@@ -2321,6 +2342,12 @@ impl PassChain {
             cas_conflicts: 0,
             bloom_written: 0,
             sources_skipped: 0,
+            session_seg_built: 0,
+            session_seg_already_built: 0,
+            session_seg_skipped: 0,
+            session_seg_deferred: 0,
+            session_seg_skip_reasons: BTreeMap::new(),
+            session_seg_defer_reasons: BTreeMap::new(),
             passes: 0,
             stopped: None,
             lease_generation: None,
@@ -2356,15 +2383,16 @@ impl PassChain {
         dataset: &str,
         turn: &str,
         report: compaction::Report,
-        first_attempt: bool,
     ) -> (bool, bool, bool, bool, bool) {
-        let idle = first_attempt
-            && !report.more_pending
+        let idle = !report.more_pending
             && report.stopped.is_none()
             && report.errors.is_empty()
             && report.failed == 0
             && report.compacts == 0
-            && report.deleted == 0;
+            && report.deleted == 0
+            && report.session_seg_built == 0
+            && self.failed == 0
+            && self.errors.is_empty();
         if idle {
             self.next_check_at = report.next_check_at;
         }
@@ -2398,22 +2426,34 @@ impl PassChain {
         self.cas_conflicts += u64::from(report.cas_conflicts);
         self.bloom_written += u64::from(report.bloom_written);
         self.sources_skipped += u64::from(report.sources_skipped);
+        self.session_seg_built += u64::from(report.session_seg_built);
+        self.session_seg_already_built += u64::from(report.session_seg_already_built);
+        self.session_seg_skipped += u64::from(report.session_seg_skipped);
+        self.session_seg_deferred += u64::from(report.session_seg_deferred);
         // Call, wall, vCPU and heap stops end only that execution; a fresh pass resets them.
         let blocked = report
             .stop_classification()
             .is_some_and(compaction::StopClassification::blocks_pass_chain);
-        let progressed = report.compacts > 0 || report.deleted > 0;
+        let progressed = report.compacts > 0 || report.deleted > 0 || report.session_seg_built > 0;
         let more_pending = report.more_pending;
         let had_error = !report.errors.is_empty();
         self.stopped = report.stopped.or(self.stopped.take());
         self.lease_generation = report.lease_generation.or(self.lease_generation.take());
         self.errors.extend(report.errors);
+        merge_reason_counts(
+            &mut self.session_seg_skip_reasons,
+            report.session_seg_skip_reasons,
+        );
+        merge_reason_counts(
+            &mut self.session_seg_defer_reasons,
+            report.session_seg_defer_reasons,
+        );
         (idle, more_pending, blocked, progressed, had_error)
     }
 
     /// Chains passes over the request dataset, or the RUM `table`, until one leaves nothing
     /// pending, is blocked or fails, the stage is down to `reserve` of its wall time, or the
-    /// chain has made `limit` passes. Only a completed, clean empty pass proves idle.
+    /// chain has made `limit` passes. A completed, clean empty pass proves idle.
     fn run<R: Runtime>(
         &mut self,
         store: &Store<'_, R>,
@@ -2489,7 +2529,7 @@ impl PassChain {
             };
             let dataset = if table.is_some() { "rum" } else { "request" };
             let (pass_idle, more_pending, blocked, pass_progressed, had_error) =
-                self.record_report(runtime, buffer, dataset, turn, report, pass == 1);
+                self.record_report(runtime, buffer, dataset, turn, report);
             idle = pass_idle;
             self.row.more_pending = more_pending;
             // Keep blocked work visible as pending, but don't poll a lease or stale state
@@ -2519,7 +2559,6 @@ impl PassChain {
         let runtime = store.runtime;
         let maintenance = self.row.kind;
         let mut active: Vec<&'static str> = due.to_vec();
-        let mut attempts: BTreeMap<&'static str, u32> = BTreeMap::new();
         let mut idle_tables: BTreeSet<&'static str> = BTreeSet::new();
         let mut progressed_tables: BTreeSet<&'static str> = BTreeSet::new();
         let mut pending_tables: BTreeSet<&'static str> = BTreeSet::new();
@@ -2621,8 +2660,6 @@ impl PassChain {
                 if !seen.insert(table) {
                     continue;
                 }
-                let attempt = attempts.entry(table).or_insert(0);
-                *attempt += 1;
                 if entry.status != "ok" {
                     idle_tables.remove(table);
                     pending_tables.remove(table);
@@ -2643,7 +2680,7 @@ impl PassChain {
                 };
                 let table_turn = format!("{turn}:{table}");
                 let (table_idle, more_pending, blocked, progressed, had_error) =
-                    self.record_report(runtime, buffer, "rum", &table_turn, report, *attempt == 1);
+                    self.record_report(runtime, buffer, "rum", &table_turn, report);
                 if table_idle {
                     idle_tables.insert(table);
                 } else {
@@ -2707,7 +2744,7 @@ impl PassChain {
         if self.passes > 0 {
             // Each pass is its own worker execution: its vCPU belongs beside the row, as the
             // ingest rows report it, not inside the admin execution's own `vcpu_ms`.
-            row.details = Some(json!({
+            let mut details = json!({
                 "passes": self.passes,
                 "stopped": self.stopped,
                 "lease_generation": self.lease_generation,
@@ -2721,9 +2758,45 @@ impl PassChain {
                 "cas_conflicts": self.cas_conflicts,
                 "bloom_written": self.bloom_written,
                 "sources_skipped": self.sources_skipped,
-            }));
+            });
+            if let Some(map) = details.as_object_mut() {
+                if self.session_seg_built > 0 {
+                    map.insert("session_seg_built".into(), self.session_seg_built.into());
+                }
+                if self.session_seg_already_built > 0 {
+                    map.insert(
+                        "session_seg_already_built".into(),
+                        self.session_seg_already_built.into(),
+                    );
+                }
+                if self.session_seg_skipped > 0 {
+                    map.insert(
+                        "session_seg_skipped".into(),
+                        self.session_seg_skipped.into(),
+                    );
+                }
+                if self.session_seg_deferred > 0 {
+                    map.insert(
+                        "session_seg_deferred".into(),
+                        self.session_seg_deferred.into(),
+                    );
+                }
+                if !self.session_seg_skip_reasons.is_empty() {
+                    map.insert(
+                        "session_seg_skip_reasons".into(),
+                        json!(self.session_seg_skip_reasons),
+                    );
+                }
+                if !self.session_seg_defer_reasons.is_empty() {
+                    map.insert(
+                        "session_seg_defer_reasons".into(),
+                        json!(self.session_seg_defer_reasons),
+                    );
+                }
+            }
+            row.details = Some(details);
         }
-        if row.files > 0 || row.deleted > 0 || self.failed > 0 {
+        if row.files > 0 || row.deleted > 0 || self.failed > 0 || self.session_seg_built > 0 {
             row.outcome = if row.more_pending { "partial" } else { "done" };
         } else if row.error.is_some() {
             row.outcome = "error";
@@ -5504,6 +5577,403 @@ mod tests {
         assert_eq!(details["cas_conflicts"], 1);
         assert_eq!(details["bloom_written"], 1);
         assert_eq!(details["sources_skipped"], 1);
+    }
+
+    #[test]
+    fn pass_chain_forwards_session_seg_telemetry_and_treats_built_as_progress() {
+        use std::collections::VecDeque;
+        struct SeqPassRt(TestRt, RefCell<VecDeque<Value>>);
+        impl crate::setup::SetupStores for SeqPassRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for SeqPassRt {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                self.0.config(key)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.0.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.0.random()
+            }
+            fn now(&self) -> u64 {
+                self.0.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.0.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.0.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.0.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.0.compute_service_version()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                vec![Ok(self.1.borrow_mut().pop_front().unwrap())]
+            }
+        }
+        let service: crate::admin::Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc1", "turn1");
+        let mut metrics = Vec::new();
+        let mut usage_rows = Vec::new();
+
+        // Multi-pass chain progressing solely via session_seg_built forwards all 6 fields.
+        let mut skip_reasons = serde_json::Map::new();
+        for idx in 0..20 {
+            skip_reasons.insert(format!("r{idx:02}"), json!(1));
+        }
+        let rt = SeqPassRt(
+            TestRt::default(),
+            RefCell::new(VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "report": {
+                        "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                        "deleted": 0, "failed": 0, "more_pending": true, "errors": [],
+                        "session_seg_built": 1,
+                        "session_seg_already_built": 2,
+                        "session_seg_skipped": 1,
+                        "session_seg_deferred": 3,
+                        "session_seg_skip_reasons": {"files": 1},
+                        "session_seg_defer_reasons": {"calls": 2, "vcpu": 1},
+                    }
+                }),
+                json!({
+                    "status": "ok",
+                    "report": {
+                        "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                        "deleted": 0, "failed": 0, "more_pending": false, "errors": [],
+                        "session_seg_built": 2,
+                        "session_seg_skipped": 20,
+                        "session_seg_skip_reasons": skip_reasons,
+                        "session_seg_defer_reasons": {"calls": 0},
+                    }
+                }),
+            ])),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut chain = PassChain::new(&rt, "request_compact");
+        let idle = chain.run(
+            &store,
+            &buffer,
+            &mut metrics,
+            &mut usage_rows,
+            PassTarget {
+                reserve: Duration::ZERO,
+                limit: 4,
+                table: None,
+                turn: "turn1",
+            },
+        );
+        assert!(!idle);
+        let row = chain.finish(&rt).unwrap();
+        assert_eq!(row.outcome, "done");
+        assert!(!row.backlog);
+        let details = row.details.unwrap();
+        assert_eq!(details["passes"], 2);
+        assert_eq!(details["session_seg_built"], 3);
+        assert_eq!(details["session_seg_already_built"], 2);
+        assert_eq!(details["session_seg_skipped"], 21);
+        assert_eq!(details["session_seg_deferred"], 3);
+        assert_eq!(
+            details["session_seg_skip_reasons"]
+                .as_object()
+                .unwrap()
+                .len(),
+            MAX_SESSION_SEG_REASONS
+        );
+        assert_eq!(details["session_seg_skip_reasons"]["files"], 1);
+        assert_eq!(
+            details["session_seg_defer_reasons"],
+            json!({"calls": 2, "vcpu": 1})
+        );
+
+        // Blocked pass that built a session segment still marks backlog (progressed = true).
+        let rt_blocked = SeqPassRt(
+            TestRt::default(),
+            RefCell::new(VecDeque::from([json!({
+                "status": "ok",
+                "report": {
+                    "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                    "deleted": 0, "failed": 0, "more_pending": true,
+                    "stopped": "state_lag", "errors": [],
+                    "session_seg_built": 1,
+                }
+            })])),
+        );
+        let store_blocked = Store {
+            runtime: &rt_blocked,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut chain_blocked = PassChain::new(&rt_blocked, "request_compact");
+        assert!(!chain_blocked.run(
+            &store_blocked,
+            &buffer,
+            &mut metrics,
+            &mut usage_rows,
+            PassTarget {
+                reserve: Duration::ZERO,
+                limit: 4,
+                table: None,
+                turn: "turn-blocked",
+            },
+        ));
+        let row_blocked = chain_blocked.finish(&rt_blocked).unwrap();
+        assert_eq!(row_blocked.outcome, "partial");
+        assert!(row_blocked.backlog);
+
+        // Zero-valued session_seg_* fields are omitted from details.
+        let rt_empty = SeqPassRt(
+            TestRt::default(),
+            RefCell::new(VecDeque::from([json!({
+                "status": "ok",
+                "report": {
+                    "compacts": 1, "sources": 2, "rows": 10, "bytes_written": 500,
+                    "deleted": 0, "failed": 0, "more_pending": false, "errors": [],
+                }
+            })])),
+        );
+        let store_empty = Store {
+            runtime: &rt_empty,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut chain_empty = PassChain::new(&rt_empty, "request_compact");
+        chain_empty.run(
+            &store_empty,
+            &buffer,
+            &mut metrics,
+            &mut usage_rows,
+            PassTarget {
+                reserve: Duration::ZERO,
+                limit: 1,
+                table: None,
+                turn: "turn2",
+            },
+        );
+        let empty_details = chain_empty.finish(&rt_empty).unwrap().details.unwrap();
+        for key in [
+            "session_seg_built",
+            "session_seg_already_built",
+            "session_seg_skipped",
+            "session_seg_deferred",
+            "session_seg_skip_reasons",
+            "session_seg_defer_reasons",
+        ] {
+            assert!(empty_details.get(key).is_none(), "expected {key} omitted");
+        }
+    }
+
+    #[test]
+    fn pass_chain_reports_idle_when_later_pass_finishes_cleanly() {
+        use std::collections::VecDeque;
+        struct SeqPassRt(TestRt, RefCell<VecDeque<Value>>);
+        impl crate::setup::SetupStores for SeqPassRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for SeqPassRt {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                self.0.config(key)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.0.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.0.random()
+            }
+            fn now(&self) -> u64 {
+                self.0.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.0.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.0.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.0.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.0.compute_service_version()
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                32
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                vec![Ok(self.1.borrow_mut().pop_front().unwrap())]
+            }
+        }
+        let service: crate::admin::Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let buffer = LogBuffer::new("svc1", "turn1");
+        let mut metrics = Vec::new();
+        let mut usage_rows = Vec::new();
+
+        // Pass 1 stops with call_budget, pass 2 finishes clean empty -> chain reports idle
+        // so schedule emits dataset_executions["request_compact"] instead of "missing".
+        let next_check = TestRt::default().now() + 900;
+        let rt = SeqPassRt(
+            TestRt::default(),
+            RefCell::new(VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "report": {
+                        "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                        "deleted": 0, "failed": 0, "more_pending": true,
+                        "stopped": "call_budget", "errors": [],
+                    }
+                }),
+                json!({
+                    "status": "ok",
+                    "report": {
+                        "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                        "deleted": 0, "failed": 0, "more_pending": false,
+                        "errors": [], "next_check_at": next_check,
+                    }
+                }),
+            ])),
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut chain = PassChain::new(&rt, "request_compact");
+        let idle = chain.run(
+            &store,
+            &buffer,
+            &mut metrics,
+            &mut usage_rows,
+            PassTarget {
+                reserve: Duration::ZERO,
+                limit: 4,
+                table: None,
+                turn: "turn1",
+            },
+        );
+        assert!(idle);
+        assert_eq!(chain.next_check_at, Some(next_check));
+        assert!(chain.finish(&rt).is_none());
+
+        // Pass 1 progresses via session_seg_built, pass 2 finishes clean empty ->
+        // chain reports idle (caught up) AND emits a "done" cron_runs row.
+        let rt_done = SeqPassRt(
+            TestRt::default(),
+            RefCell::new(VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "report": {
+                        "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                        "deleted": 0, "failed": 0, "more_pending": true, "errors": [],
+                        "session_seg_built": 1,
+                    }
+                }),
+                json!({
+                    "status": "ok",
+                    "report": {
+                        "compacts": 0, "sources": 0, "rows": 0, "bytes_written": 0,
+                        "deleted": 0, "failed": 0, "more_pending": false,
+                        "errors": [], "next_check_at": next_check,
+                    }
+                }),
+            ])),
+        );
+        let store_done = Store {
+            runtime: &rt_done,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut chain_done = PassChain::new(&rt_done, "request_compact");
+        let idle_done = chain_done.run(
+            &store_done,
+            &buffer,
+            &mut metrics,
+            &mut usage_rows,
+            PassTarget {
+                reserve: Duration::ZERO,
+                limit: 4,
+                table: None,
+                turn: "turn2",
+            },
+        );
+        assert!(idle_done);
+        assert_eq!(chain_done.next_check_at, Some(next_check));
+        let row_done = chain_done.finish(&rt_done).unwrap();
+        assert_eq!(row_done.outcome, "done");
+        assert_eq!(row_done.details.unwrap()["session_seg_built"], 1);
     }
 
     #[test]
