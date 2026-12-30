@@ -24,6 +24,7 @@ from backend.core.clickhouse.constants import (
 )
 from backend.core.clickhouse.params import _date_value
 from backend.core.clickhouse.rowbinary import _parse_ch_ipv6_or_null
+from backend.core.request_telemetry import HighScaleSections
 from backend.high_scale._common import (
     REQUEST_FACTS_V2_CLIENT_IP_SQL,
     is_real_clickhouse_client,
@@ -368,6 +369,53 @@ def _session_rollup_weight_mode(cov: Mapping[str, Any]) -> str:
     return "mixed"
 
 
+def _coalesce_int_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(spans):
+        if hi <= lo:
+            continue
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _store_live_edge_coverage_row(
+    service: HighScaleService,
+    b_start: datetime,
+    vis_key: tuple[Any, ...],
+    cov_key: tuple[Any, ...],
+    cached_vis: bool | None,
+    row: Mapping[str, Any],
+) -> bool:
+    b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+    bucket_check_vis = cached_vis is None
+    s_unfenced = int(row.get("s_unfenced") or 0) if bucket_check_vis else 0
+    has_sess = int(row.get("has_sess") or 0)
+    has_agg = int(row.get("has_agg") or 0)
+    sess_reqs = int(row.get("m_sess_reqs") or 0)
+    agg_reqs = int(row.get("m_agg_reqs") or 0)
+    covered_ok = has_sess == 1 and sess_reqs > 0 and has_agg == 1 and sess_reqs == agg_reqs
+    if bucket_check_vis:
+        if s_unfenced == 0:
+            _session_rollup_visibility_cache[vis_key] = True
+        else:
+            _session_rollup_coverage_cache.pop(cov_key, None)
+            if not covered_ok and sess_reqs <= 0:
+                _session_rollup_visibility_cache[vis_key] = False
+                _log_session_rollup(service.service_id, "unfenced_rows", b_start, b_end, s_unfenced=s_unfenced)
+                return False
+            _session_rollup_visibility_cache.pop(vis_key, None)
+    if covered_ok:
+        if s_unfenced == 0:
+            _session_rollup_coverage_cache[cov_key] = (((), ()), _session_rollup_weight_mode(row))
+        return True
+    if s_unfenced == 0:
+        _session_rollup_coverage_cache[cov_key] = _COV_MISS
+    return False
+
+
 def _fetch_session_rollup_coverage(
     service: HighScaleService,
     int_start: datetime,
@@ -378,13 +426,15 @@ def _fetch_session_rollup_coverage(
     settled_bounds: tuple[datetime, datetime] | None = None,
     return_settled_snapshot: bool = False,
 ) -> Any:
+    token = client_cache_token(service.client)
+    wm = _watermark_cache_key(service)
     vis_key = (
         service.service_id,
-        client_cache_token(service.client),
+        token,
         normalize_cache_bound(int_start),
         normalize_cache_bound(int_end),
     )
-    base_cov_key = (*vis_key, _watermark_cache_key(service))
+    base_cov_key = (*vis_key, wm)
     cov_key = (*base_cov_key, "settled") if include_settled else base_cov_key
     cached_vis = _session_rollup_visibility_cache.get(vis_key)
     if not include_settled and cached_vis is False:
@@ -408,6 +458,9 @@ def _fetch_session_rollup_coverage(
     def _fetch() -> tuple[Any, _SettledSnapshot | None]:
         inner_vis = _session_rollup_visibility_cache.get(vis_key)
         settled_snapshot: _SettledSnapshot | None = None
+        extra_edges: list[tuple[int, datetime, tuple[Any, ...], tuple[Any, ...], bool | None]] = []
+        core_s = int(ensure_utc(int_start).timestamp())
+        core_e = int(ensure_utc(int_end).timestamp())
         if include_settled:
             inner_cov = _session_rollup_coverage_cache.get(cov_key)
             if inner_cov is _COV_MISS:
@@ -424,9 +477,41 @@ def _fetch_session_rollup_coverage(
             settled_snapshot = (int(q_start.timestamp()), int(q_end.timestamp()), settled_map)
             settled_pairs, unsettled_spans = split_settled_session_spans(int_start, int_end, settled_map)
             nonzero_settled = tuple((b, settled_map[b]) for b, _ in settled_pairs if settled_map[b].source_requests > 0)
+            # Fold unsettled partial edge buckets from settled_bounds into this query so boundary_totals hits cache.
+            if settled_bounds is not None:
+                sb_s = int(ensure_utc(settled_bounds[0]).timestamp())
+                sb_e = int(ensure_utc(settled_bounds[1]).timestamp())
+                candidate_edges: list[int] = []
+                if sb_s <= core_s - _GAP_BUCKET_SECONDS and (core_s - _GAP_BUCKET_SECONDS) % _GAP_BUCKET_SECONDS == 0:
+                    candidate_edges.append(core_s - _GAP_BUCKET_SECONDS)
+                if (
+                    sb_e >= core_e + _GAP_BUCKET_SECONDS
+                    and core_e % _GAP_BUCKET_SECONDS == 0
+                    and core_e not in candidate_edges
+                ):
+                    candidate_edges.append(core_e)
+                for b_s in candidate_edges:
+                    marker = settled_map.get(b_s)
+                    if marker is not None and marker.generation > 0:
+                        continue
+                    e_start = datetime.fromtimestamp(b_s, tz=UTC)
+                    e_end = e_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+                    e_vis_key = (
+                        service.service_id,
+                        token,
+                        normalize_cache_bound(e_start),
+                        normalize_cache_bound(e_end),
+                    )
+                    e_cov_key = (*e_vis_key, wm)
+                    e_cached_vis = _session_rollup_visibility_cache.get(e_vis_key)
+                    if e_cached_vis is False:
+                        continue
+                    if e_cached_vis is True and _session_rollup_coverage_cache.get(e_cov_key) is not None:
+                        continue
+                    extra_edges.append((b_s, e_start, e_vis_key, e_cov_key, e_cached_vis))
         else:
             settled_pairs = ()
-            unsettled_spans = ((int(int_start.timestamp()), int(int_end.timestamp())),)
+            unsettled_spans = ((core_s, core_e),)
             nonzero_settled = ()
         if not settled_pairs and inner_vis is False:
             _log_session_rollup(service.service_id, "unfenced_cached", int_start, int_end)
@@ -437,34 +522,59 @@ def _fetch_session_rollup_coverage(
                 return None, None
             if inner_cov is not None:
                 return inner_cov, None
-        has_live = bool(unsettled_spans)
-        include_visibility = has_live and inner_vis is None
+        has_live = bool(unsettled_spans) or bool(extra_edges)
+        core_include_vis = bool(unsettled_spans) and inner_vis is None
+        include_visibility = core_include_vis or any(e[4] is None for e in extra_edges)
         sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets")
         agg_table = request_aggregates_read_table()
         agg_fence = visible_publication_fence_sql("request_aggregate")
         gap_cond = "(has_agg = 0 AND has_sess = 1) OR (has_agg = 1 AND (has_sess = 0 OR m_sess_reqs != m_agg_reqs))"
-        select_cols = [
-            "sumIf(m_sess_reqs, NOT (" + gap_cond + ")) AS sess_reqs",
-            f"countIf(has_sess = 1 AND NOT ({gap_cond})) AS covered_buckets",
-            "countIf(has_agg = 0 AND has_sess = 1) AS orphan_buckets",
-            "countIf(has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
-            "countIf(has_agg = 1 AND has_sess = 1 AND m_sess_reqs != m_agg_reqs) AS short_buckets",
-            f"countIf({gap_cond}) AS gap_count",
-            f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
-            f"toUInt32(toUnixTimestamp(gap_bucket)), {gap_cond})) AS gap_buckets",
-            "sum(m_w_rows) AS s_w_rows",
-            "sum(m_u_rows) AS s_u_rows",
-        ]
+        if extra_edges:
+            in_core = f"(toUnixTimestamp(gap_bucket) >= {core_s} AND toUnixTimestamp(gap_bucket) < {core_e})"
+            select_cols = [
+                f"sumIf(m_sess_reqs, {in_core} AND NOT ({gap_cond})) AS sess_reqs",
+                f"countIf({in_core} AND has_sess = 1 AND NOT ({gap_cond})) AS covered_buckets",
+                f"countIf({in_core} AND has_agg = 0 AND has_sess = 1) AS orphan_buckets",
+                f"countIf({in_core} AND has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
+                f"countIf({in_core} AND has_agg = 1 AND has_sess = 1 AND m_sess_reqs != m_agg_reqs) AS short_buckets",
+                f"countIf({in_core} AND ({gap_cond})) AS gap_count",
+                f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
+                f"toUInt32(toUnixTimestamp(gap_bucket)), {in_core} AND ({gap_cond}))) AS gap_buckets",
+                f"sumIf(m_w_rows, {in_core}) AS s_w_rows",
+                f"sumIf(m_u_rows, {in_core}) AS s_u_rows",
+            ]
+        else:
+            in_core = ""
+            select_cols = [
+                "sumIf(m_sess_reqs, NOT (" + gap_cond + ")) AS sess_reqs",
+                f"countIf(has_sess = 1 AND NOT ({gap_cond})) AS covered_buckets",
+                "countIf(has_agg = 0 AND has_sess = 1) AS orphan_buckets",
+                "countIf(has_agg = 1 AND has_sess = 0) AS uncovered_buckets",
+                "countIf(has_agg = 1 AND has_sess = 1 AND m_sess_reqs != m_agg_reqs) AS short_buckets",
+                f"countIf({gap_cond}) AS gap_count",
+                f"arraySort(groupArrayIf({_MAX_SESSION_GAP_BUCKETS})("
+                f"toUInt32(toUnixTimestamp(gap_bucket)), {gap_cond})) AS gap_buckets",
+                "sum(m_w_rows) AS s_w_rows",
+                "sum(m_u_rows) AS s_u_rows",
+            ]
         sess_branches: list[str] = []
         mid_weight = ",\n                sum(w_rows) AS m_w_rows,\n                sum(u_rows) AS m_u_rows"
         zero_weight = ",\n                    toUInt64(0) AS w_rows,\n                    toUInt64(0) AS u_rows"
         if include_visibility:
-            select_cols.append("sum(m_unfenced) AS s_unfenced")
+            select_cols.append(
+                f"sumIf(m_unfenced, {in_core}) AS s_unfenced" if extra_edges else "sum(m_unfenced) AS s_unfenced"
+            )
             mid_unfenced = ",\n                sum(unfenced_rows) AS m_unfenced"
             zero_unfenced = ",\n                    toUInt64(0) AS unfenced_rows"
         else:
             mid_unfenced = ""
             zero_unfenced = ""
+        if extra_edges:
+            edge_unf_col = "m_unfenced" if include_visibility else "toUInt64(0)"
+            select_cols.append(
+                "groupArrayIf((toUInt32(toUnixTimestamp(gap_bucket)), has_sess, has_agg, m_sess_reqs, m_agg_reqs, "
+                f"m_w_rows, m_u_rows, {edge_unf_col}), NOT {in_core}) AS edge_stats"
+            )
         if nonzero_settled:
             pairs_lit = ", ".join(f"(toUInt32({b}), toUInt64({m.source_requests}))" for b, m in nonzero_settled)
             sess_branches.append(
@@ -477,9 +587,12 @@ def _fetch_session_rollup_coverage(
                 f"                FROM (SELECT arrayJoin([{pairs_lit}]) AS t)"
             )
         if has_live:
+            live_spans = _coalesce_int_spans(
+                [*unsettled_spans, *((b_s, b_s + _GAP_BUCKET_SECONDS) for b_s, *_rest in extra_edges)]
+            )
             live_time_pred = (
-                f"AND {pk_range_or_expr(list(unsettled_spans), column='gap_bucket')}"
-                if settled_pairs
+                f"AND {pk_range_or_expr(live_spans, column='gap_bucket')}"
+                if (settled_pairs or extra_edges)
                 else "AND gap_bucket >= {sgb_start:DateTime64(3)}\n                  AND gap_bucket < {sgb_end:DateTime64(3)}"
             )
             w_cond = _SESSION_WEIGHT_W_COND
@@ -514,6 +627,16 @@ def _fetch_session_rollup_coverage(
                   AND {sess_fence}
                   {live_time_pred}
                 GROUP BY gap_bucket""")
+        if extra_edges:
+            agg_spans = _coalesce_int_spans(
+                [(core_s, core_e), *((b_s, b_s + _GAP_BUCKET_SECONDS) for b_s, *_rest in extra_edges)]
+            )
+            agg_time_pred = f"AND {pk_range_or_expr(agg_spans, column='bucket_start')}"
+        else:
+            agg_time_pred = (
+                "AND bucket_start >= {sgb_start:DateTime64(3)}\n"
+                "                  AND bucket_start < {sgb_end:DateTime64(3)}"
+            )
         agg_branch = f"""SELECT
                     toStartOfInterval(toDateTime(bucket_start, 'UTC'), INTERVAL 1800 SECOND) AS gap_bucket,
                     toUInt8(0) AS has_sess,
@@ -523,8 +646,7 @@ def _fetch_session_rollup_coverage(
                 FROM {agg_table}
                 WHERE service_id={{service_id:String}}
                   AND {agg_fence}
-                  AND bucket_start >= {{sgb_start:DateTime64(3)}}
-                  AND bucket_start < {{sgb_end:DateTime64(3)}}
+                  {agg_time_pred}
                   AND dimension = 'status'
                 GROUP BY gap_bucket"""
         union_sql = "\n                UNION ALL\n                ".join([*sess_branches, agg_branch])
@@ -553,14 +675,36 @@ def _fetch_session_rollup_coverage(
             _session_rollup_coverage_cache[cov_key] = _COV_MISS
             return None, settled_snapshot
         cov = cov_rows[0]
-        s_unfenced = int(cov.get("s_unfenced") or 0) if include_visibility else 0
+        if extra_edges:
+            edge_by_epoch = {
+                int(item[0]): {
+                    "has_sess": item[1],
+                    "has_agg": item[2],
+                    "m_sess_reqs": item[3],
+                    "m_agg_reqs": item[4],
+                    "s_w_rows": item[5],
+                    "s_u_rows": item[6],
+                    "s_unfenced": item[7],
+                }
+                for item in (cov.get("edge_stats") or ())
+            }
+            for e_b_s, e_start, e_vis_key, e_cov_key, e_cached_vis in extra_edges:
+                _store_live_edge_coverage_row(
+                    service,
+                    e_start,
+                    e_vis_key,
+                    e_cov_key,
+                    e_cached_vis,
+                    edge_by_epoch.get(e_b_s, {}),
+                )
+        s_unfenced = int(cov.get("s_unfenced") or 0) if core_include_vis else 0
         covered_buckets = int(cov.get("covered_buckets") or 0)
         orphan_buckets = int(cov.get("orphan_buckets") or 0)
         uncovered_buckets = int(cov.get("uncovered_buckets") or 0)
         short_buckets = int(cov.get("short_buckets") or 0)
         gap_count = int(cov.get("gap_count") or 0)
         sess_reqs = int(cov.get("sess_reqs") or 0)
-        if include_visibility:
+        if core_include_vis:
             if s_unfenced == 0:
                 _session_rollup_visibility_cache[vis_key] = True
             else:
@@ -1976,34 +2120,9 @@ def _fetch_live_session_edge_coverage(
     rows = service.client.execute(cov_sql, {"service_id": service.service_id}) or []
     by_epoch = {int(r.get("bucket_epoch") or 0): r for r in rows}
     for b_s, b_start, vis_key, cov_key, cached_vis in uncached:
-        b_end = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
-        row = by_epoch.get(b_s, {})
-        bucket_check_vis = cached_vis is None
-        s_unfenced = int(row.get("s_unfenced") or 0) if bucket_check_vis else 0
-        has_sess = int(row.get("has_sess") or 0)
-        has_agg = int(row.get("has_agg") or 0)
-        sess_reqs = int(row.get("m_sess_reqs") or 0)
-        agg_reqs = int(row.get("m_agg_reqs") or 0)
-        covered_ok = has_sess == 1 and sess_reqs > 0 and has_agg == 1 and sess_reqs == agg_reqs
-        if bucket_check_vis:
-            if s_unfenced == 0:
-                _session_rollup_visibility_cache[vis_key] = True
-            else:
-                _session_rollup_coverage_cache.pop(cov_key, None)
-                if not covered_ok and sess_reqs <= 0:
-                    _session_rollup_visibility_cache[vis_key] = False
-                    _log_session_rollup(service.service_id, "unfenced_rows", b_start, b_end, s_unfenced=s_unfenced)
-                    results[b_s] = False
-                    continue
-                _session_rollup_visibility_cache.pop(vis_key, None)
-        if covered_ok:
-            if s_unfenced == 0:
-                _session_rollup_coverage_cache[cov_key] = (((), ()), _session_rollup_weight_mode(row))
-            results[b_s] = True
-        else:
-            if s_unfenced == 0:
-                _session_rollup_coverage_cache[cov_key] = _COV_MISS
-            results[b_s] = False
+        results[b_s] = _store_live_edge_coverage_row(
+            service, b_start, vis_key, cov_key, cached_vis, by_epoch.get(b_s, {})
+        )
     return results
 
 
@@ -3284,7 +3403,12 @@ def _compute_boundary_total_sessions(
                 remaining_edges.extend(chunk)
                 continue
 
-            if len(chunk) == 2 and len(live_slots) == 1 and live_slots[0] == chunk_slots[1]:
+            if (
+                len(chunk) == 2
+                and len(live_slots) == 1
+                and live_slots[0] == chunk_slots[1]
+                and live_slots[0] not in edge_clip_preds
+            ):
                 p_idx, l_idx, c_idx = chunk_slots
                 if p_idx not in pending_rows and c_idx not in pending_rows:
                     l_need = 1 if l_idx in pending_rows else 0
@@ -3421,18 +3545,26 @@ def _compute_boundary_total_sessions(
             bucket_lits = ", ".join(f"toDateTime({ep}, 'UTC')" for ep in l_epochs)
             live_pred = f"gap_bucket IN ({bucket_lits})"
         if len(needed_epochs) == len(triples):
-            need_term = "toInt64(count())"
+            need_term = "toInt64(countIf(has_l = 1))"
         elif not needed_epochs:
             need_term = "toInt64(0)"
         elif len(needed_epochs) == 1:
-            need_term = f"toInt64(countIf(l.l_epoch = toInt64({needed_epochs[0]})))"
+            need_term = f"toInt64(countIf(has_l = 1 AND l_epoch = toInt64({needed_epochs[0]})))"
         else:
             needed_lits = ", ".join(f"toInt64({ep})" for ep in needed_epochs)
-            need_term = f"toInt64(countIf(l.l_epoch IN ({needed_lits})))"
+            need_term = f"toInt64(countIf(has_l = 1 AND l_epoch IN ({needed_lits})))"
 
         p_settled: dict[tuple[int, int], str | None] = {}
         c_settled: dict[tuple[int, int], str | None] = {}
-        n_branches: list[str] = []
+        s_ep = "toInt64(toUnixTimestamp(gap_bucket))"
+        # Single GROUP BY over raw live rows and neighbor branches avoids both the inner live GROUP BY and LEFT JOIN hash table.
+        n_branches: list[str] = [
+            f"SELECT {s_ep} AS l_epoch, toUInt8(0) AS kind, has_ip, client_ip, ja4, "
+            "toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms "
+            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+            f"WHERE service_id={{service_id:String}} AND {live_pred} "
+            f"AND publication_state='visible' AND {sess_fence}"
+        ]
         fused_params = {"service_id": service.service_id}
         for t_idx, (p_idx, l_idx, c_idx, _l_need) in enumerate(triples):
             l_epoch = bucket_epochs[l_idx]
@@ -3452,9 +3584,9 @@ def _compute_boundary_total_sessions(
                 )
                 fused_params.update(p_params)
                 n_branches.append(
-                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(1) AS is_prev, "
+                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(1) AS kind, "
                     "has_ip, client_ip, toString(ja4) AS ja4, "
-                    f"toInt64(b_max_ms) AS b_max_ms, toInt64(0) AS b_min_ms FROM ({p_sql})"
+                    f"toInt64(0) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms FROM ({p_sql})"
                 )
             if (
                 resolved_kinds[c_idx] == "settled"
@@ -3472,16 +3604,15 @@ def _compute_boundary_total_sessions(
                 )
                 fused_params.update(c_params)
                 n_branches.append(
-                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(0) AS is_prev, "
+                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(2) AS kind, "
                     "has_ip, client_ip, toString(ja4) AS ja4, "
-                    f"toInt64(0) AS b_max_ms, toInt64(b_min_ms) AS b_min_ms FROM ({c_sql})"
+                    f"toInt64(b_min_ms) AS b_min_ms, toInt64(0) AS b_max_ms FROM ({c_sql})"
                 )
 
         shared_pairs = {k for k in p_settled if k in c_settled and p_settled[k] == c_settled[k]}
         p_only_pairs = sorted(k for k in p_settled if k not in shared_pairs)
         c_only_pairs = sorted(k for k in c_settled if k not in shared_pairs)
         both_pairs = sorted(shared_pairs)
-        s_ep = "toInt64(toUnixTimestamp(gap_bucket))"
         if p_only_pairs:
             if len(p_only_pairs) == 1:
                 p_b = p_only_pairs[0][0]
@@ -3491,9 +3622,9 @@ def _compute_boundary_total_sessions(
                 p_target_sql = f"{s_ep} + {_GAP_BUCKET_SECONDS}"
                 p_bound_sql = f"b_max_ms >= {s_ep} * 1000"
             n_branches.append(
-                f"SELECT {p_target_sql} AS l_epoch, toUInt8(1) AS is_prev, "
+                f"SELECT {p_target_sql} AS l_epoch, toUInt8(1) AS kind, "
                 "has_ip, client_ip, toString(ja4) AS ja4, "
-                "toInt64(b_max_ms) AS b_max_ms, toInt64(0) AS b_min_ms "
+                "toInt64(0) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms "
                 f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
                 f"WHERE service_id={{service_id:String}} AND {_settled_pair_pred(p_only_pairs)} "
                 f"AND {p_bound_sql}{_settled_clip_sql(p_only_pairs, p_settled)}"
@@ -3507,9 +3638,9 @@ def _compute_boundary_total_sessions(
                 c_target_sql = f"{s_ep} - {_GAP_BUCKET_SECONDS}"
                 c_bound_sql = f"b_min_ms < ({s_ep} + {_GAP_BUCKET_SECONDS}) * 1000"
             n_branches.append(
-                f"SELECT {c_target_sql} AS l_epoch, toUInt8(0) AS is_prev, "
+                f"SELECT {c_target_sql} AS l_epoch, toUInt8(2) AS kind, "
                 "has_ip, client_ip, toString(ja4) AS ja4, "
-                "toInt64(0) AS b_max_ms, toInt64(b_min_ms) AS b_min_ms "
+                "toInt64(b_min_ms) AS b_min_ms, toInt64(0) AS b_max_ms "
                 f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
                 f"WHERE service_id={{service_id:String}} AND {_settled_pair_pred(c_only_pairs)} "
                 f"AND {c_bound_sql}{_settled_clip_sql(c_only_pairs, c_settled)}"
@@ -3518,15 +3649,15 @@ def _compute_boundary_total_sessions(
             p_cond = f"b_max_ms >= {s_ep} * 1000"
             c_cond = f"b_min_ms < ({s_ep} + {_GAP_BUCKET_SECONDS}) * 1000"
             n_branches.append(
-                "SELECT tgt.1 AS l_epoch, tgt.2 AS is_prev, has_ip, client_ip, toString(ja4) AS ja4, "
-                "if(tgt.2 = 1, toInt64(b_max_ms), toInt64(0)) AS b_max_ms, "
-                "if(tgt.2 = 0, toInt64(b_min_ms), toInt64(0)) AS b_min_ms "
+                "SELECT tgt.1 AS l_epoch, tgt.2 AS kind, has_ip, client_ip, toString(ja4) AS ja4, "
+                "if(tgt.2 = 2, toInt64(b_min_ms), toInt64(0)) AS b_min_ms, "
+                "if(tgt.2 = 1, toInt64(b_max_ms), toInt64(0)) AS b_max_ms "
                 "FROM ("
                 "SELECT gap_bucket, has_ip, client_ip, ja4, b_min_ms, b_max_ms, "
                 "arrayJoin(arrayConcat("
                 f"if({p_cond}, [({s_ep} + {_GAP_BUCKET_SECONDS}, toUInt8(1))], "
                 "CAST([], 'Array(Tuple(Int64, UInt8))')), "
-                f"if({c_cond}, [({s_ep} - {_GAP_BUCKET_SECONDS}, toUInt8(0))], "
+                f"if({c_cond}, [({s_ep} - {_GAP_BUCKET_SECONDS}, toUInt8(2))], "
                 "CAST([], 'Array(Tuple(Int64, UInt8))'))"
                 ")) AS tgt "
                 f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
@@ -3534,30 +3665,22 @@ def _compute_boundary_total_sessions(
                 f"AND ({p_cond} OR {c_cond}){_settled_clip_sql(both_pairs, p_settled)})"
             )
         fused_idx += 1
-        # Keep raw gap_bucket inside GROUP BY so optimize_aggregation_in_order matches the table sorting key.
         fused_sql = (
             "/* sessions:boundary_totals */ "
             f"SELECT {need_term} "
-            f"- toInt64(countIf(ifNull(n.has_p, 0) = 1 AND ifNull(intDiv(l.b_min_ms, 1000) - intDiv(n.p_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}, 0))) "
-            f"- toInt64(countIf(ifNull(n.has_c, 0) = 1 AND ifNull(intDiv(n.c_min_ms, 1000) - intDiv(l.b_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}, 0))) AS delta "
+            f"- toInt64(countIf(has_l = 1 AND has_p = 1 AND intDiv(l_min_ms, 1000) - intDiv(p_max_ms, 1000) <= {_GAP_BUCKET_SECONDS})) "
+            f"- toInt64(countIf(has_l = 1 AND has_c = 1 AND intDiv(c_min_ms, 1000) - intDiv(l_max_ms, 1000) <= {_GAP_BUCKET_SECONDS})) AS delta "
             "FROM ("
-            f"SELECT {s_ep} AS l_epoch, has_ip, client_ip, ja4, b_min_ms, b_max_ms FROM ("
-            "SELECT gap_bucket, has_ip, client_ip, ja4, "
-            "toInt64(min(b_min_ms)) AS b_min_ms, toInt64(max(b_max_ms)) AS b_max_ms "
-            f"FROM {SESSION_GAP_BUCKETS_TABLE} "
-            f"WHERE service_id={{service_id:String}} AND {live_pred} "
-            f"AND publication_state='visible' AND {sess_fence} "
-            "GROUP BY gap_bucket, has_ip, client_ip, ja4"
-            ")) AS l "
-            "LEFT JOIN ("
             "SELECT l_epoch, has_ip, client_ip, ja4, "
-            "toUInt8(maxIf(1, is_prev = 1)) AS has_p, "
-            "toInt64(maxIf(b_max_ms, is_prev = 1)) AS p_max_ms, "
-            "toUInt8(maxIf(1, is_prev = 0)) AS has_c, "
-            "toInt64(minIf(b_min_ms, is_prev = 0)) AS c_min_ms "
+            "maxIf(toUInt8(1), kind = 0) AS has_l, "
+            "minIf(b_min_ms, kind = 0) AS l_min_ms, "
+            "maxIf(b_max_ms, kind = 0) AS l_max_ms, "
+            "maxIf(toUInt8(1), kind = 1) AS has_p, "
+            "maxIf(b_max_ms, kind = 1) AS p_max_ms, "
+            "maxIf(toUInt8(1), kind = 2) AS has_c, "
+            "minIf(b_min_ms, kind = 2) AS c_min_ms "
             f"FROM ({' UNION ALL '.join(n_branches)}) "
-            "GROUP BY l_epoch, has_ip, client_ip, ja4"
-            ") AS n ON l.l_epoch = n.l_epoch AND l.has_ip = n.has_ip AND l.client_ip = n.client_ip AND l.ja4 = n.ja4"
+            "GROUP BY l_epoch, has_ip, client_ip, ja4)"
         )
         total_delta += _run_delta(fused_sql, fused_params, uses_live=True)
 
@@ -4163,6 +4286,7 @@ def sessions_endpoint(
     def _compute() -> dict[str, Any]:
         if (cached_inner := _sessions_memo.get_with_telemetry(memo_key)) is not None:
             return cached_inner
+        trace = HighScaleSections(service.service_id, "sessions")
         if svc_cfg is not None:
             outer_select = (
                 """
@@ -4309,14 +4433,18 @@ def sessions_endpoint(
                     settled_bounds = (
                         (settled_start, settled_end) if settled_start != int_start or settled_end != int_end else None
                     )
-                    cov_result = _fetch_session_rollup_coverage(
-                        service,
-                        int_start,
-                        int_end,
-                        include_settled=True,
-                        return_weight_mode=True,
-                        settled_bounds=settled_bounds,
-                        return_settled_snapshot=True,
+                    cov_result = trace.run(
+                        "rollup_coverage",
+                        lambda: _fetch_session_rollup_coverage(
+                            service,
+                            int_start,
+                            int_end,
+                            include_settled=True,
+                            return_weight_mode=True,
+                            settled_bounds=settled_bounds,
+                            return_settled_snapshot=True,
+                        ),
+                        source="projection",
                     )
                     if cov_result is None:
                         return None
@@ -4325,8 +4453,12 @@ def sessions_endpoint(
                     slots = _build_session_slots(
                         start_dt, end_dt, int_start, int_end, gap_buckets, settled_pairs, unsettled_spans
                     )
-                    joins_map = read_settled_session_bucket_joins(
-                        service.client, service.service_id, int_start, int_end
+                    joins_map = trace.run(
+                        "settled_joins",
+                        lambda: read_settled_session_bucket_joins(
+                            service.client, service.service_id, int_start, int_end
+                        ),
+                        source="projection",
                     )
                     settled_count, missing_settled = (
                         _count_missing_settled_rows(slots, joins_map) if joins_map is not None else (0, 0)
@@ -4345,23 +4477,27 @@ def sessions_endpoint(
                         and sort_dir.lower() == "desc"
                         and (page_params["offset"] + page_params["limit"]) <= _SUFFIX_MAX_NEEDED
                     ):
-                        suffix_res = _try_suffix_sessions_page(
-                            service,
-                            slots,
-                            joins_map,
-                            table=table,
-                            req_ts_sql=request_timestamp_expr,
-                            is_real_ch=is_real_ch,
-                            params=params,
-                            offset=page_params["offset"],
-                            limit=page_params["limit"],
-                            sort_by=sort_by,
-                            sort_dir=sort_dir,
-                            end_dt=end_dt,
-                            rollup_outer_select=rollup_outer_select_no_total,
-                            use_rollup_ja4=not filter_clauses,
-                            settled_snapshot=settled_snapshot,
-                            ja4_start_dt=start_dt,
+                        suffix_res = trace.run(
+                            "suffix_page",
+                            lambda: _try_suffix_sessions_page(
+                                service,
+                                slots,
+                                joins_map,
+                                table=table,
+                                req_ts_sql=request_timestamp_expr,
+                                is_real_ch=is_real_ch,
+                                params=params,
+                                offset=page_params["offset"],
+                                limit=page_params["limit"],
+                                sort_by=sort_by,
+                                sort_dir=sort_dir,
+                                end_dt=end_dt,
+                                rollup_outer_select=rollup_outer_select_no_total,
+                                use_rollup_ja4=not filter_clauses,
+                                settled_snapshot=settled_snapshot,
+                                ja4_start_dt=start_dt,
+                            ),
+                            source="mixed",
                         )
                         if suffix_res is not None:
                             used_session_rollup = True
@@ -4399,35 +4535,51 @@ def sessions_endpoint(
                     count_params = rollup_params
                     rollup_page_params = {**page_params, **rollup_extra}
                     if is_real_ch:
-                        keyed_rows = _keyed_sessions_page(
-                            service,
-                            sources,
-                            rollup_page_params,
-                            include_total_window=include_total_window,
-                            **keyed_page_args,
+                        keyed_rows = trace.run(
+                            "rollup_page",
+                            lambda: _keyed_sessions_page(
+                                service,
+                                sources,
+                                rollup_page_params,
+                                include_total_window=include_total_window,
+                                **keyed_page_args,
+                            ),
+                            source="mixed",
                         )
                         if keyed_rows is not None:
                             if joins_usable and joins_map is not None:
-                                boundary_total = _compute_boundary_total_sessions(
-                                    service,
-                                    slots,
-                                    joins_map,
-                                    table=table,
-                                    req_ts_sql=request_timestamp_expr,
-                                    is_real_ch=is_real_ch,
-                                    settled_snapshot=settled_snapshot,
+                                boundary_total = trace.run(
+                                    "boundary_totals",
+                                    lambda: _compute_boundary_total_sessions(
+                                        service,
+                                        slots,
+                                        joins_map,
+                                        table=table,
+                                        req_ts_sql=request_timestamp_expr,
+                                        is_real_ch=is_real_ch,
+                                        settled_snapshot=settled_snapshot,
+                                    ),
+                                    source="mixed",
                                 )
                             return keyed_rows
-                    page_out = service.client.execute(rollup_page_sql, rollup_page_params)
+                    page_out = trace.run(
+                        "rollup_page",
+                        lambda: service.client.execute(rollup_page_sql, rollup_page_params),
+                        source="mixed",
+                    )
                     if joins_usable and joins_map is not None:
-                        boundary_total = _compute_boundary_total_sessions(
-                            service,
-                            slots,
-                            joins_map,
-                            table=table,
-                            req_ts_sql=request_timestamp_expr,
-                            is_real_ch=is_real_ch,
-                            settled_snapshot=settled_snapshot,
+                        boundary_total = trace.run(
+                            "boundary_totals",
+                            lambda: _compute_boundary_total_sessions(
+                                service,
+                                slots,
+                                joins_map,
+                                table=table,
+                                req_ts_sql=request_timestamp_expr,
+                                is_real_ch=is_real_ch,
+                                settled_snapshot=settled_snapshot,
+                            ),
+                            source="mixed",
                         )
                     return page_out
 
@@ -4495,7 +4647,11 @@ def sessions_endpoint(
                             ja4_dict_sql, ja4_dict_params = _build_ja4_dict_rollup_sql(
                                 service.client, service.service_id, rollup_start, rollup_end
                             )
-                            ja4_rows = service.client.execute(ja4_dict_sql, ja4_dict_params)
+                            ja4_rows = trace.run(
+                                "ja4_dict",
+                                lambda: service.client.execute(ja4_dict_sql, ja4_dict_params),
+                                source="projection",
+                            )
                             seen_ipv6_true = False
                             seen_ipv6_observed = False
                             ja4_set = {""}
@@ -4514,7 +4670,11 @@ def sessions_endpoint(
                                 _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, False))
                         else:
                             ja4_dict_sql = _build_ja4_dict_facts_sql(table, eff_where)
-                            ja4_rows = service.client.execute(ja4_dict_sql, params)
+                            ja4_rows = trace.run(
+                                "ja4_dict",
+                                lambda: service.client.execute(ja4_dict_sql, params),
+                                source="fact",
+                            )
                             ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
                             has_ipv6 = any(int(r.get("has_ipv6") or 0) for r in ja4_rows)
                             skip_packed = any(int(r.get("has_fallback_ip") or 0) for r in ja4_rows)
@@ -4537,41 +4697,65 @@ def sessions_endpoint(
                     )
                     if packed is not None:
                         packed_sql, ja4_params = packed
-                        candidate_rows = service.client.execute(packed_sql, {**page_params, **ja4_params})
+                        candidate_rows = trace.run(
+                            "page",
+                            lambda: service.client.execute(packed_sql, {**page_params, **ja4_params}),
+                            source="fact",
+                        )
                         if not candidate_rows or int(candidate_rows[0].get("needs_fallback") or 0) == 0:
                             raw_page_rows = candidate_rows
                             packed_ja4_values = ja4_values
                 elif use_slim_index and cte is fast_cte and not filter_clauses:
                     raw_arm = _RawSessionArm(request_timestamp_expr, f"PREWHERE {eff_where}", "scan_start", "end_time")
-                    raw_page_rows = _keyed_sessions_page(
-                        service, _SessionPageSources(table, (raw_arm,)), page_params, **keyed_page_args
+                    raw_page_rows = trace.run(
+                        "page",
+                        lambda: _keyed_sessions_page(
+                            service, _SessionPageSources(table, (raw_arm,)), page_params, **keyed_page_args
+                        ),
+                        source="fact",
                     )
                 if raw_page_rows is None:
-                    raw_page_rows = service.client.execute(page_sql, page_params)
+                    raw_page_rows = trace.run(
+                        "page",
+                        lambda: service.client.execute(page_sql, page_params),
+                        source="fact",
+                    )
         else:
-            raw_page_rows = service.client.execute(page_sql, page_params)
+            raw_page_rows = trace.run(
+                "page",
+                lambda: service.client.execute(page_sql, page_params),
+                source="fact",
+            )
         rows = [dict(r) for r in raw_page_rows]
         if packed_ja4_values is not None:
             for row in rows:
                 row["ja4"] = packed_ja4_values[int(row.pop("jid"))]
                 row.pop("needs_fallback", None)
         if rows and "unique_urls" not in rows[0]:
-            _enrich_paginated_sessions(
-                service,
-                rows,
-                eff_where if (use_slim_index or (not use_index_fast and use_fast_prewhere)) else where,
-                params,
-                request_timestamp=request_timestamp_expr,
-                include_rtt=include_rtt,
-                table=table,
+            trace.run(
+                "enrich",
+                lambda: _enrich_paginated_sessions(
+                    service,
+                    rows,
+                    eff_where if (use_slim_index or (not use_index_fast and use_fast_prewhere)) else where,
+                    params,
+                    request_timestamp=request_timestamp_expr,
+                    include_rtt=include_rtt,
+                    table=table,
+                ),
+                source="fact",
             )
         if boundary_total is not None:
             total = boundary_total
         elif rows:
             total = int(rows[0]["total_sessions"])
         elif req.page > 1:
-            counted = service.client.execute(
-                "/* sessions:count */ " + count_cte + "SELECT count() AS total_sessions" + _FILTERED, count_params
+            counted = trace.run(
+                "count",
+                lambda: service.client.execute(
+                    "/* sessions:count */ " + count_cte + "SELECT count() AS total_sessions" + _FILTERED, count_params
+                ),
+                source="mixed" if used_session_rollup else "fact",
             )
             total = int(counted[0]["total_sessions"]) if counted else 0
         else:
@@ -4698,8 +4882,11 @@ def sessions_detail(
     tcp_rtt_expr = "ifNull(toFloat64(`_cf_tcp_rtt`), 0.0)" if is_v2 else "toFloat64OrZero(custom_fields['tcp_rtt'])"
     edge_expr = _V2_EDGE_STR_SQL if is_v2 else "custom_fields['edge']"
     asn_expr = "toInt32(`_cf_asn`)" if is_v2 else "toInt32OrNull(custom_fields['asn'])"
-    data = service.client.execute(
-        f"""
+    trace = HighScaleSections(service.service_id, "sessions")
+    data = trace.run(
+        "detail",
+        lambda: service.client.execute(
+            f"""
     /* sessions:detail */
     WITH {req_ts_sql} AS precise_timestamp
     SELECT
@@ -4736,9 +4923,11 @@ def sessions_detail(
         toInt32OrNull(cmcd['v']) AS cmcd_v
     FROM {table}
     WHERE """
-        + " AND ".join(clauses)
-        + f" ORDER BY timestamp ASC LIMIT {_DETAIL_LIMIT}",
-        params,
+            + " AND ".join(clauses)
+            + f" ORDER BY timestamp ASC LIMIT {_DETAIL_LIMIT}",
+            params,
+        ),
+        source="fact",
     )
     for row in data:
         if row.get("timestamp"):
