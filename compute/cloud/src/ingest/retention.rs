@@ -753,6 +753,11 @@ pub fn datasets(
         ),
         fos_usage_days,
     ));
+    out.push((
+        "session_segments".to_owned(),
+        super::session_segments::prefix(&scope),
+        service.log_retention_days,
+    ));
     out
 }
 
@@ -2758,11 +2763,16 @@ mod tests {
             .insert("fos_usage".into(), 19);
         let datasets = super::datasets(&service, &settings);
         let len = datasets.len();
-        assert!(len >= 2);
-        assert_eq!(datasets[len - 2].0, "meta:cron_runs");
-        assert_eq!(datasets[len - 1].0, "ops:fos_billing");
-        assert_eq!(datasets[len - 1].1, "pq/processed/ops/fos_billing/");
-        assert_eq!(datasets[len - 1].2, 19);
+        assert!(len >= 3);
+        assert_eq!(datasets[len - 3].0, "meta:cron_runs");
+        assert_eq!(datasets[len - 2].0, "ops:fos_billing");
+        assert_eq!(datasets[len - 2].1, "pq/processed/ops/fos_billing/");
+        assert_eq!(datasets[len - 2].2, 19);
+        assert_eq!(datasets[len - 1].0, "session_segments");
+        assert_eq!(
+            datasets[len - 1].1,
+            "pq/processed/request/session_segments/"
+        );
         let key = "pq/processed/ops/fos_billing/year=2026/month=10/day=31/hour=23/window=100-200-billing0123456789abcdef-n3.parquet";
         assert!(super::safe_key(key, "pq/"));
         let expected_end = time::Date::from_calendar_date(2026, time::Month::November, 1)
@@ -2772,7 +2782,7 @@ mod tests {
             .assume_utc()
             .unix_timestamp();
         assert_eq!(
-            super::folder_end(key, &datasets[len - 1].1),
+            super::folder_end(key, &datasets[len - 2].1),
             Some(expected_end)
         );
     }

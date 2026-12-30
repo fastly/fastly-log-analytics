@@ -59,6 +59,7 @@ pub fn dataset_root(service: &Service, dataset: &str) -> Option<String> {
     match dataset {
         "request" => Some(processed_prefix(service)),
         "cmcd_summary" => Some(format!("{}cmcd_summary/", processed_prefix(service))),
+        "session_segments" => Some(super::session_segments::prefix(&scope)),
         "rum" => Some(format!("{scope}processed/rum/")),
         _ => {
             let name = dataset.strip_prefix("ops:")?;
@@ -303,6 +304,16 @@ fn files_inner<R: Runtime>(
         .ok_or((503, "Signing key unavailable"))?;
     let dataset = param("dataset").unwrap_or("request");
     let root = dataset_root(service, dataset).ok_or((400, "Unknown dataset"))?;
+    if dataset == "session_segments" {
+        return session_segments_files(
+            runtime,
+            service,
+            (from, to),
+            &secret,
+            param("cursor"),
+            started,
+        );
+    }
     if dataset == "request" {
         let summary = match param("view") {
             None | Some("raw") => false,
@@ -740,6 +751,58 @@ fn files_inner<R: Runtime>(
 }
 
 const OPS_LIST_CACHE_TTL: Duration = Duration::from_secs(60);
+
+fn session_segments_files<R: Runtime>(
+    runtime: &R,
+    service: &Service,
+    (from, to): (i64, i64),
+    secret: &str,
+    cursor_param: Option<&str>,
+    started: Instant,
+) -> Api {
+    let start_hour = if let Some(value) = cursor_param {
+        let cursor = decode_cursor(secret.as_bytes(), value)?;
+        if cursor.from != from
+            || cursor.to != to
+            || cursor.dataset != "session_segments"
+            || cursor.view.as_deref() != Some("session_segments")
+        {
+            return Err((400, "Invalid cursor"));
+        }
+        cursor.after.as_deref().and_then(|s| s.parse::<i64>().ok())
+    } else {
+        None
+    };
+    let store = open(runtime, service, started)?;
+    let max_calls = runtime
+        .admin_remaining_calls()
+        .saturating_sub(2)
+        .min(MAX_LIST_CALLS);
+    if max_calls == 0 {
+        return Err((503, "Backend call budget exhausted; retry"));
+    }
+    let (files, next_hour) =
+        super::session_segments::list_hour_files(&store, from, to, start_hour, max_calls)
+            .map_err(failure)?;
+    let complete = next_hour.is_none();
+    let next_cursor = match next_hour {
+        None => Value::Null,
+        Some(hour) => json!(encode_cursor(
+            secret.as_bytes(),
+            &Cursor {
+                from,
+                to,
+                day: 0,
+                token: None,
+                dataset: "session_segments".to_owned(),
+                view: Some("session_segments".to_owned()),
+                after: Some(hour.to_string()),
+                table: None,
+            }
+        )?),
+    };
+    Ok(json!({ "files": files, "next_cursor": next_cursor, "complete": complete }))
+}
 
 fn ops_list_cache_key(service: &Service, dataset: &str, from: i64, to: i64) -> String {
     let raw = format!(
