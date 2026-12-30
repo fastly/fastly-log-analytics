@@ -29,6 +29,7 @@ const DAY_FALLBACK_MAX_PAGES = 64;
 /** `BUCKET_MS` and `MAX_METRIC_ENTRIES` of `compute/cloud/src/ingest/rum_summary.rs`. */
 const BUCKET_MS = 300_000;
 const MAX_METRIC_ENTRIES = 512;
+const QUARTER_MS = 900_000;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const MAX_PADDED_TREND_BUCKETS = 2000;
@@ -1253,38 +1254,53 @@ async function loadMergedRumSummary(
 
   const listFrom = new Date(Math.floor(fromMs / 1000) * 1000).toISOString();
   const listTo = new Date(Math.ceil(toMs / 1000) * 1000).toISOString();
-  const summaries = await fetchManifest(source.fetchJson, listFrom, listTo, params.signal, "rum", "summary");
-  if (!summaries.complete) return null;
   let rawManifest: Manifest | null = options?.rawManifest?.complete ? options.rawManifest : null;
   let rawPromise: Promise<Manifest> | null = rawManifest ? Promise.resolve(rawManifest) : null;
+  let rawController: AbortController | null = null;
+  let rawUsed = false;
   const loadRaw = async (): Promise<Manifest> => {
+    rawUsed = true;
     if (!rawPromise) {
       rawPromise = fetchManifest(source.fetchJson, listFrom, listTo, params.signal, "rum", "raw");
     }
     rawManifest = await rawPromise;
     return rawManifest;
   };
-
-  const summaryByKey = new Map(summaries.files.map((file) => [file.key, file]));
   const decoded = new Map<string, Promise<RumSummary | null>>();
-  const decode = ({ file }: WindowedFile) => {
-    let summary = decoded.get(file.key);
-    if (!summary) {
-      summary = fetchLanes.run("summary", () => {
-        params.signal?.throwIfAborted();
-        return source.fetchFile(file.key, params.signal, {
-          identity: wholeFileIdentity(source.cacheScope, file, "rum"),
-          expectedEtag: file.etag,
-        });
-      }).then(({ bytes }) => decodeRumSummary(bytes, beaconsOnly ? { beaconsOnly: true } : undefined));
-      decoded.set(file.key, summary);
-    }
-    return summary;
-  };
   const rowsRead = new Set<string>();
   const rows: Promise<RumSummary>[] = [];
   const cutShort = new Set<string>();
   try {
+    const nowMs = Date.now();
+    const openHourStartMs = Math.floor(nowMs / HOUR_MS) * HOUR_MS;
+    const overlapRaw =
+      !rawManifest &&
+      (fromMs % QUARTER_MS !== 0 || toMs % QUARTER_MS !== 0 || (fromMs <= nowMs && toMs > openHourStartMs));
+    const summaryPromise = fetchManifest(source.fetchJson, listFrom, listTo, params.signal, "rum", "summary");
+    if (overlapRaw) {
+      rawController = new AbortController();
+      const rawSignal = params.signal ? AbortSignal.any([params.signal, rawController.signal]) : rawController.signal;
+      rawPromise = fetchManifest(source.fetchJson, listFrom, listTo, rawSignal, "rum", "raw");
+      rawPromise.catch(() => {});
+    }
+    const summaries = await summaryPromise;
+    if (!summaries.complete) return null;
+
+    const summaryByKey = new Map(summaries.files.map((file) => [file.key, file]));
+    const decode = ({ file }: WindowedFile) => {
+      let summary = decoded.get(file.key);
+      if (!summary) {
+        summary = fetchLanes.run("summary", () => {
+          params.signal?.throwIfAborted();
+          return source.fetchFile(file.key, params.signal, {
+            identity: wholeFileIdentity(source.cacheScope, file, "rum"),
+            expectedEtag: file.etag,
+          });
+        }).then(({ bytes }) => decodeRumSummary(bytes, beaconsOnly ? { beaconsOnly: true } : undefined));
+        decoded.set(file.key, summary);
+      }
+      return summary;
+    };
     for (;;) {
       const available = [...summaryByKey.values()].filter((file) => !cutShort.has(file.key));
       const selected = selectRumSummaryFiles(available, fromMs, toMs);
@@ -1338,6 +1354,8 @@ async function loadMergedRumSummary(
     if (!(error instanceof MissingCloudFileError)) throw error;
     console.warn(`fla: RUM summary ${error.key} is listed but missing; reading raw Parquet`);
     return null;
+  } finally {
+    if (!rawUsed) rawController?.abort();
   }
 }
 

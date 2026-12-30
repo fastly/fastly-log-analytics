@@ -386,6 +386,94 @@ describe("RUM rows no summary covers", () => {
     expect(views).toEqual(["summary", "raw"]);
   });
 
+  it("overlaps dataset=rum view=raw with view=summary on unaligned or open-hour windows and skips it on closed aligned hours", async () => {
+    const summaryBytes = fixture("summary");
+    const openHourStart = Math.floor(Date.now() / HOUR) * HOUR;
+    const closedHourStart = openHourStart - HOUR;
+    const closedBundle: ManifestFile = {
+      ...listed(
+        `processed/rum/summary/${partition(closedHourStart)}/hour_bundle=${closedHourStart / 1000}-${openHourStart / 1000}-v1.parquet`,
+        closedHourStart,
+        openHourStart,
+      ),
+      kind: "hour",
+      size: summaryBytes.byteLength,
+      etag: '"rum-hb-closed"',
+    };
+
+    const runDeferred = async (
+      startMs: number,
+      endMs: number,
+      summaryComplete = true,
+      summaryFiles: ManifestFile[] = [],
+      holdRaw = false,
+    ) => {
+      const views: string[] = [];
+      let releaseSummary!: () => void;
+      let releaseRaw!: () => void;
+      let rawSignal: AbortSignal | undefined;
+      const summaryPending = new Promise<void>((resolve) => {
+        releaseSummary = resolve;
+      });
+      const rawPending = new Promise<void>((resolve) => {
+        releaseRaw = resolve;
+      });
+      const source: RumRollupSource = {
+        cacheScope: `rum-overlap:${startMs}:${endMs}:${summaryComplete}:${holdRaw}`,
+        async fetchJson(url, signal) {
+          const view = new URL(url, "http://localhost").searchParams.get("view") ?? "";
+          views.push(view);
+          if (view === "summary") {
+            await summaryPending;
+            return { files: summaryFiles, next_cursor: null, complete: summaryComplete };
+          }
+          rawSignal = signal;
+          if (holdRaw) await rawPending;
+          return { files: [], next_cursor: null, complete: true };
+        },
+        async fetchFile() {
+          return { bytes: summaryBytes.slice(0), cached: false };
+        },
+      };
+      const resultPromise = queryRumWireFromRollup(source, { start_time: startMs, end_time: endMs });
+      await Promise.resolve();
+      const viewsBeforeSummaryResolved = [...views];
+      releaseSummary();
+      let result: Awaited<typeof resultPromise> | undefined;
+      let error: unknown;
+      try {
+        result = await resultPromise;
+      } catch (err) {
+        error = err;
+      } finally {
+        releaseRaw();
+      }
+      return { viewsBeforeSummaryResolved, views, rawAborted: rawSignal?.aborted ?? false, result, error };
+    };
+
+    const closed = await runDeferred(closedHourStart, openHourStart, true, [closedBundle]);
+    expect(closed.error).toBeUndefined();
+    expect(closed.viewsBeforeSummaryResolved).toEqual(["summary"]);
+    expect(closed.views).toEqual(["summary"]);
+    expect(closed.result).not.toBeNull();
+
+    const unaligned = await runDeferred(closedHourStart, closedHourStart + WINDOW);
+    expect(unaligned.error).toBeUndefined();
+    expect(unaligned.viewsBeforeSummaryResolved).toEqual(["summary", "raw"]);
+    expect(unaligned.rawAborted).toBe(false);
+
+    const openAligned = await runDeferred(openHourStart, openHourStart + HOUR);
+    expect(openAligned.error).toBeUndefined();
+    expect(openAligned.viewsBeforeSummaryResolved).toEqual(["summary", "raw"]);
+    expect(openAligned.rawAborted).toBe(false);
+
+    const incompleteSummary = await runDeferred(openHourStart, openHourStart + HOUR, false, [], true);
+    expect(incompleteSummary.viewsBeforeSummaryResolved).toEqual(["summary", "raw"]);
+    expect(incompleteSummary.rawAborted).toBe(true);
+    expect(incompleteSummary.error).toBeInstanceOf(Error);
+    expect((incompleteSummary.error as Error).name).toBe("IncompleteManifestError");
+  });
+
   it("weights residual RUM rows by 1/sample_rate while keeping beacon/cid/msg HLLs unweighted", async () => {
     const vitals = parquetWriteBuffer({
       columnData: [
