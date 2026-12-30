@@ -2512,18 +2512,19 @@ def test_filter_empty_stale_batches_subquery_timeout_and_backoff(settings, monke
     try:
         monkeypatch.setattr(c, "_request", _timeout_then_ok)
         assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == set()
-        assert seen_settings == [{"max_execution_time": "120"}]
+        assert int(c._STALE_BATCH_SUBQUERY_TIMEOUT_S) <= 15
+        assert seen_settings == [{"max_execution_time": "10"}]
 
         # Within backoff window: does not fire another subquery scan.
         now = 150.0
         assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == set()
         assert len(seen_settings) == 1
 
-        # After backoff expires: retries with 120s timeout and caches empty results.
+        # After backoff expires: retries with 10s timeout and caches empty results.
         now = 221.0
         empty = c._filter_empty_stale_batches("svc_alpha", "request", versions)
         assert len(seen_settings) == 2
-        assert seen_settings[1] == {"max_execution_time": "120"}
+        assert seen_settings[1] == {"max_execution_time": "10"}
         assert empty == set(stale_bids[1:])
         assert ("svc_alpha", "request") not in c._stale_probe_retry_after
 
@@ -4434,3 +4435,82 @@ def test_filter_empty_stale_batches_uses_limit_and_keeps_unprobed_uncached_on_mu
     assert queries[1].endswith("LIMIT 251")
     # Unprobed batches past the short-circuit must never be cached as empty.
     assert all(("svc_alpha", "request", bid, 1) not in c._empty_stale_batches for bid in stale_bids[401:])
+
+
+@pytest.mark.no_postgres
+def test_filter_empty_stale_batches_short_circuited_slow_probe_backs_off(settings, monkeypatch) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(600)]
+    versions = dict.fromkeys(stale_bids, 1)
+    now = 100.0
+    monkeypatch.setattr(ch.time, "monotonic", lambda: now)
+    calls = 0
+
+    def _slow_hit_limit(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        nonlocal calls, now
+        calls += 1
+        now += 5.0
+        # Return 251 unmatched IDs to trigger hit_limit/short_circuited while keeping known_non_empty at 0.
+        return [{"batch_id": str(UUID(int=10_000 + i))} for i in range(251)]
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _slow_hit_limit)
+        empty = c._filter_empty_stale_batches(
+            "svc_alpha", "request", versions, non_stale_count=0, max_kept=ch.client._PUB_FENCE_MAX_IDS
+        )
+        assert empty == set()
+        assert calls == 1
+        assert c._stale_probe_retry_after[("svc_alpha", "request")] == pytest.approx(now + 50.0)
+        assert c._has_uncached_stale_batches("svc_alpha", "request", versions, non_stale_count=0) is False
+
+        now += 10.0
+        assert (
+            c._filter_empty_stale_batches(
+                "svc_alpha", "request", versions, non_stale_count=0, max_kept=ch.client._PUB_FENCE_MAX_IDS
+            )
+            == set()
+        )
+        assert calls == 1
+
+        now += 41.0
+        assert c._has_uncached_stale_batches("svc_alpha", "request", versions, non_stale_count=0) is True
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_filter_empty_stale_batches_stops_after_slow_chunk_and_backs_off(settings, monkeypatch) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(4724)]
+    versions = dict.fromkeys(stale_bids, 1)
+    now = 100.0
+    monkeypatch.setattr(ch.time, "monotonic", lambda: now)
+    chunk_sizes: list[int] = []
+
+    def _slow_chunk(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        nonlocal now
+        chunk_ids = json.loads(data["param_batch_ids"].replace("'", '"'))
+        chunk_sizes.append(len(chunk_ids))
+        now += 3.0
+        return []
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _slow_chunk)
+        first = c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert chunk_sizes == [2000]
+        assert first == set(stale_bids[:2000])
+        assert all(("svc_alpha", "request", bid, 1) not in c._empty_stale_batches for bid in stale_bids[2000:])
+        assert all(("svc_alpha", "request", bid) not in c._non_empty_stale_batches for bid in stale_bids[2000:])
+        assert c._stale_probe_retry_after[("svc_alpha", "request")] == pytest.approx(now + 30.0)
+
+        now += 10.0
+        assert c._filter_empty_stale_batches("svc_alpha", "request", versions) == set(stale_bids[:2000])
+        assert chunk_sizes == [2000]
+
+        now += 21.0
+        second = c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert chunk_sizes == [2000, 2000]
+        assert second == set(stale_bids[:4000])
+        assert all(("svc_alpha", "request", bid, 1) not in c._empty_stale_batches for bid in stale_bids[4000:])
+    finally:
+        c.close()

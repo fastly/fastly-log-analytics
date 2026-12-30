@@ -466,7 +466,7 @@ class ClickHouseClient:
     _STALE_BATCH_DIRECT_PROBE_THRESHOLD = 25
     # Stay well below ClickHouse Poco's 128 KiB HTML form field limit (39 bytes per UUID literal).
     _STALE_BATCH_ARRAY_CHUNK_SIZE = 2000
-    _STALE_BATCH_SUBQUERY_TIMEOUT_S = "120"
+    _STALE_BATCH_SUBQUERY_TIMEOUT_S = "10"
     _STALE_BATCH_TIMEOUT_BACKOFF_S = 120.0
     _STALE_BATCH_TIMEOUT_BACKOFF_MAX_S = 1800.0
     _STALE_BATCH_SLOW_SCAN_THRESHOLD_S = 2.0
@@ -650,6 +650,9 @@ class ClickHouseClient:
                 probe_started = time.monotonic()
                 try:
                     for start in range(0, len(valid_pairs), self._STALE_BATCH_ARRAY_CHUNK_SIZE):
+                        if start > 0 and time.monotonic() - probe_started >= self._STALE_BATCH_SLOW_SCAN_THRESHOLD_S:
+                            short_circuited = True
+                            break
                         remaining = (max_kept + 1 - non_stale_count - known_non_empty) if max_kept is not None else None
                         if remaining is not None and remaining <= 0:
                             short_circuited = True
@@ -718,7 +721,7 @@ class ClickHouseClient:
                     elapsed = finished - probe_started
                     with self._stale_batch_lock:
                         self._stale_probe_failures.pop(probe_key, None)
-                        if not short_circuited and elapsed >= self._STALE_BATCH_SLOW_SCAN_THRESHOLD_S:
+                        if elapsed >= self._STALE_BATCH_SLOW_SCAN_THRESHOLD_S:
                             backoff_s = min(
                                 self._STALE_BATCH_SLOW_BACKOFF_MAX_S,
                                 max(
