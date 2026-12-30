@@ -388,4 +388,123 @@ describe("engine.worker cache scope", () => {
       result: { ok: true },
     });
   });
+
+  it("seeds catalog recent cache from rollupManifest.rawManifests before answering when generation meets requirement", async () => {
+    const {
+      clearCatalogManifests,
+      fetchCatalogManifest,
+      observeCatalogCommit,
+    } = await import("./catalog-manifest");
+    clearCatalogManifests();
+    await import("./engine.worker");
+    const pageScope = JSON.stringify(["session-seed", "user-1"]);
+    const leading = {
+      from: "2026-12-29T04:38:00.000Z",
+      to: "2026-12-29T05:00:00.000Z",
+      manifest: { files: [], complete: true, catalogGeneration: 11 },
+    };
+    const loadSnapshot = vi.fn(async () => ({
+      files: [],
+      complete: true,
+      catalogGeneration: 12,
+    }));
+
+    host.onmessage!({
+      data: {
+        id: 40,
+        type: "catalogChanged",
+        cacheScope: pageScope,
+        serviceId: "svc-seed",
+        event: { type: "ready", generation: 11 },
+      },
+    });
+    await vi.waitFor(() => expect(observeManifestCommit).toHaveBeenCalledTimes(1));
+
+    let seededResult: unknown;
+    let staleSeedResult: unknown;
+    answerFromRollup.mockImplementationOnce(async (_path, _params, source) => {
+      const src = source as { fetchJson: Parameters<typeof fetchCatalogManifest>[0] };
+      observeCatalogCommit(src.fetchJson, { type: "ready", generation: 11 });
+      seededResult = await fetchCatalogManifest(
+        src.fetchJson,
+        leading.from,
+        leading.to,
+        undefined,
+        undefined,
+        "raw",
+        false,
+        loadSnapshot,
+      );
+      return { ok: true };
+    });
+
+    host.onmessage!({
+      data: {
+        id: 41,
+        type: "rollup",
+        path: "/api/network-health",
+        params: { sections: ["shielding_analysis"] },
+        serviceId: "svc-seed",
+        cacheScope: pageScope,
+        rollupManifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [], complete: true },
+          summaryFirst: true,
+          rawManifests: [leading],
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(host.postMessage).toHaveBeenCalledWith({
+        id: 41,
+        type: "rollupResult",
+        result: { ok: true },
+      }),
+    );
+    expect(loadSnapshot).not.toHaveBeenCalled();
+    expect(seededResult).toEqual(leading.manifest);
+
+    // A stale rawManifest behind the worker's required generation must not be seeded.
+    clearCatalogManifests();
+    answerFromRollup.mockImplementationOnce(async (_path, _params, source) => {
+      const src = source as { fetchJson: Parameters<typeof fetchCatalogManifest>[0] };
+      observeCatalogCommit(src.fetchJson, { type: "ready", generation: 12 });
+      staleSeedResult = await fetchCatalogManifest(
+        src.fetchJson,
+        leading.from,
+        leading.to,
+        undefined,
+        undefined,
+        "raw",
+        false,
+        loadSnapshot,
+      );
+      return { ok: true };
+    });
+    host.onmessage!({
+      data: {
+        id: 42,
+        type: "rollup",
+        path: "/api/network-health",
+        params: { sections: ["shielding_analysis"] },
+        serviceId: "svc-seed",
+        cacheScope: pageScope,
+        rollupManifest: {
+          raw: { files: [], complete: true },
+          summaries: { files: [], complete: true },
+          summaryFirst: true,
+          rawManifests: [leading],
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(host.postMessage).toHaveBeenCalledWith({
+        id: 42,
+        type: "rollupResult",
+        result: { ok: true },
+      }),
+    );
+    expect(loadSnapshot).toHaveBeenCalledTimes(1);
+    expect(staleSeedResult).toEqual({ files: [], complete: true, catalogGeneration: 12 });
+  });
 });

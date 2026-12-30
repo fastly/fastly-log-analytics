@@ -3226,4 +3226,95 @@ describe("forked catalog listing", () => {
       vi.useRealTimers();
     }
   });
+
+  it("preserves both disjoint windows across parallel stale-head fresh retries regardless of completion order", async () => {
+    for (const trailingFirst of [false, true]) {
+      vi.useFakeTimers();
+      vi.setSystemTime(T0 + 24 * H);
+      try {
+        vi.resetModules();
+        fakeManifestCacheStorage();
+        const {
+          clearManifestCache: clearFresh,
+          fetchManifest: fetchFresh,
+          observeManifestCommit: observeFresh,
+        } = await import("./manifest");
+        const { drainCatalogManifestStore: drainFresh } = await import("./catalog-manifest");
+        clearFresh();
+        const scope = `["stale-head-siblings-${trailingFirst ? "tf" : "lf"}","svc"]`;
+        const leadingFrom = iso(T0 + 38 * 60_000);
+        const leadingTo = iso(T0 + H);
+        const trailingFrom = iso(T0 + 23 * H);
+        const trailingTo = iso(T0 + 23 * H + 38 * 60_000);
+        const trailingFile = file(T0 + 23 * H + 5 * 60_000);
+
+        let releaseSecond!: () => void;
+        const secondGate = new Promise<void>((resolve) => {
+          releaseSecond = resolve;
+        });
+        let freshSeen = 0;
+        const calls: URLSearchParams[] = [];
+
+        const fetchJson = Object.assign(
+          vi.fn(async (url: string) => {
+            const params = new URL(url, "http://localhost").searchParams;
+            calls.push(params);
+            const isFresh = params.get("fresh") === "1";
+            const isTrailing = params.get("from") === trailingFrom;
+            if (isFresh) {
+              freshSeen += 1;
+              const isSlow = trailingFirst ? !isTrailing : isTrailing;
+              if (isSlow) await secondGate;
+            }
+            return {
+              files: isTrailing ? [trailingFile] : [],
+              next_cursor: null,
+              complete: true,
+              catalog_generation: isFresh || params.has("since_generation") ? 11 : 10,
+              ...(params.has("since_generation")
+                ? {
+                    base_generation: Number(params.get("since_generation")),
+                    changes: [],
+                    summary_partitions: [],
+                  }
+                : {}),
+            };
+          }),
+          { manifestCacheScope: () => scope },
+        );
+
+        observeFresh(fetchJson, { type: "ready", generation: 11 });
+        const pendingLeading = fetchFresh(fetchJson, leadingFrom, leadingTo);
+        const pendingTrailing = fetchFresh(fetchJson, trailingFrom, trailingTo);
+        for (let step = 0; step < 5 && freshSeen < 2; step++) {
+          for (let i = 0; i < 10; i++) await Promise.resolve();
+          if (freshSeen < 2) await vi.advanceTimersByTimeAsync(250);
+        }
+        expect(freshSeen).toBe(2);
+        await (trailingFirst ? pendingTrailing : pendingLeading);
+        await drainFresh();
+        releaseSecond();
+        await Promise.all([pendingLeading, pendingTrailing]);
+        await drainFresh();
+
+        // Simulate reload (empty in-memory caches, shared CacheStorage) and re-read leading.
+        vi.resetModules();
+        const {
+          fetchManifest: fetchReloaded,
+          observeManifestCommit: observeReloaded,
+        } = await import("./manifest");
+        calls.length = 0;
+        observeReloaded(fetchJson, { type: "ready", generation: 11 });
+        const leadingReloaded = await fetchReloaded(fetchJson, leadingFrom, leadingTo);
+        expect(leadingReloaded.files).toEqual([]);
+        expect(leadingReloaded.catalogGeneration).toBe(11);
+        expect(calls).toHaveLength(1);
+        expect(calls[0].get("since_generation")).toBe("11");
+        expect(calls[0].get("from")).toBe(leadingFrom);
+        expect(calls[0].get("to")).toBe(leadingTo);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  });
 });

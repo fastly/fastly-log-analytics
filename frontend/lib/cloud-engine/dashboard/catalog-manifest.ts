@@ -1407,6 +1407,7 @@ async function fetchCatalogManifestUncached(
   let activeDeltaBase = deltaBase;
   let usedCoveringDelta = false;
   let resynced = false;
+  let resetMemory = false;
   let result!: Manifest;
   let generation: number | undefined;
   for (let attempt = 0; ; attempt += 1) {
@@ -1453,6 +1454,7 @@ async function fetchCatalogManifestUncached(
       activeDeltaBase = undefined;
       usedCoveringDelta = false;
       resynced = true;
+      resetMemory = true;
       result = await loadSnapshot(budget, true, signal);
       if (!(result.complete || result.overLimit) || result.catalogGeneration === undefined)
         throw new Error("Catalog resync snapshot is incomplete or unversioned");
@@ -1496,23 +1498,41 @@ async function fetchCatalogManifestUncached(
     )
       return result;
     const current = selectBaseSnapshot(key, fromMs, toMs, summaries);
-    if (!current || generation >= current.generation || resynced) {
+    if (!current || generation >= current.generation || resetMemory) {
       for (const candidate of hydratedWindows) {
         if (!resynced) saveMemorySnapshot(key, candidate, false);
       }
+      if (resynced && !resetMemory) {
+        const existing = snapshots.get(key);
+        if (existing) {
+          const kept = existing.filter((s) => s.generation >= generation);
+          if (kept.length !== existing.length) {
+            if (kept.length) snapshots.set(key, kept);
+            else snapshots.delete(key);
+          }
+        }
+      }
       const snapshot = { from, to, generation, manifest: result };
-      saveMemorySnapshot(key, snapshot, resynced);
+      saveMemorySnapshot(key, snapshot, resetMemory);
       const prevPersisted = persistedMeta.get(key);
       const shouldPersist =
         persisted &&
-        (resynced ||
+        (resetMemory ||
           !prevPersisted ||
           generation > prevPersisted.generation ||
-          (generation === prevPersisted.generation && toMs >= prevPersisted.toMs));
+          (generation === prevPersisted.generation &&
+            (toMs >= prevPersisted.toMs || resynced)));
       if (shouldPersist) {
+        const allWindows = snapshots.get(key) ?? [snapshot];
+        const primary = allWindows.reduce((best, s) =>
+          s.generation > best.generation ||
+          (s.generation === best.generation && Date.parse(s.to) >= Date.parse(best.to))
+            ? s
+            : best,
+        );
         shared.persisting = result;
-        persistedMeta.set(key, { generation, toMs });
-        await queueStoreWork(() => persistManifestSnapshot(key, snapshot, snapshots.get(key)));
+        persistedMeta.set(key, { generation: primary.generation, toMs: Date.parse(primary.to) });
+        await queueStoreWork(() => persistManifestSnapshot(key, primary, allWindows));
         if (
           startEpoch !== epoch ||
           scope(fetchJson) !== identity ||

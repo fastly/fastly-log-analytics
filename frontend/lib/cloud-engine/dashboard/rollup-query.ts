@@ -15,6 +15,7 @@ import {
   IncompleteManifestError,
   readPersistedSummarySnapshot,
   type FetchJson,
+  type Manifest,
   type ManifestFile,
 } from "./manifest";
 import { projectedReader, wholeFileIdentity } from "./projected-read";
@@ -68,6 +69,12 @@ export type PrefetchedRollupManifest = {
    * omitted/empty when a catalog generation change occurred during discovery.
    */
   fetchedRawIntervals?: TimeInterval[];
+  /**
+   * Per-chunk raw listings carried across the worker boundary when `raw`
+   * advanced past `summaries`, so the worker can seed its `recent` cache
+   * without re-listing empty gaps against a stale HTTP cache.
+   */
+  rawManifests?: Array<{ from: string; to: string; manifest: Manifest }>;
 };
 
 const isoFloor = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString();
@@ -129,20 +136,22 @@ export async function fetchRawIntervals(
   fetchJson: FetchJson,
   intervals: readonly TimeInterval[],
   signal?: AbortSignal,
-): Promise<{ files: ManifestFile[]; intervals: TimeInterval[]; catalogGeneration?: number } | null> {
+): Promise<{
+  files: ManifestFile[];
+  intervals: TimeInterval[];
+  catalogGeneration?: number;
+  rawManifests?: Array<{ from: string; to: string; manifest: Manifest }>;
+} | null> {
   const chunks = splitIntervalsByDay(intervals);
   if (!chunks.length) return { files: [], intervals: [] };
   const results = await Promise.all(
     chunks.map(async (chunk) => {
       try {
-        const raw = await fetchManifest(
-          fetchJson,
-          isoFloor(chunk.startMs),
-          isoCeil(chunk.endMs),
-          signal,
-        );
+        const from = isoFloor(chunk.startMs);
+        const to = isoCeil(chunk.endMs);
+        const raw = await fetchManifest(fetchJson, from, to, signal);
         return raw.complete
-          ? { files: raw.files, chunk, catalogGeneration: raw.catalogGeneration }
+          ? { files: raw.files, chunk, catalogGeneration: raw.catalogGeneration, from, to, manifest: raw }
           : null;
       } catch (error) {
         if (error instanceof IncompleteManifestError) return null;
@@ -153,10 +162,12 @@ export async function fetchRawIntervals(
   if (results.some((entry) => entry === null)) return null;
   const rawByKey = new Map<string, ManifestFile>();
   const listedIntervals: TimeInterval[] = [];
+  const rawManifests: Array<{ from: string; to: string; manifest: Manifest }> = [];
   const generations = new Set<number>();
   for (const entry of results) {
     for (const file of entry!.files) rawByKey.set(file.key, file);
     listedIntervals.push(entry!.chunk);
+    rawManifests.push({ from: entry!.from, to: entry!.to, manifest: entry!.manifest });
     if (entry!.catalogGeneration !== undefined) generations.add(entry!.catalogGeneration);
   }
   if (generations.size > 1) {
@@ -166,6 +177,7 @@ export async function fetchRawIntervals(
   return {
     files: [...rawByKey.values()],
     intervals: mergeTimeIntervals(listedIntervals),
+    rawManifests,
     ...(catalogGeneration !== undefined ? { catalogGeneration } : {}),
   };
 }
@@ -238,11 +250,18 @@ export async function fetchSummaryFirstManifest(
     rawResult.catalogGeneration !== undefined &&
     summaryGeneration !== rawResult.catalogGeneration;
   const fetchedRawIntervals = generationChanged ? [] : rawResult.intervals;
+  const rawNotOlderThanSummary =
+    summaryGeneration === undefined ||
+    rawResult.catalogGeneration === undefined ||
+    rawResult.catalogGeneration >= summaryGeneration;
+  const rawManifests =
+    generationChanged && rawNotOlderThanSummary ? rawResult.rawManifests : undefined;
   return {
     raw: { files: filesOverlapping(rawResult.files, fromMs, toMs), complete: true },
     summaries: { files: summaryFiles, complete: true },
     summaryFirst: true,
     ...(fetchedRawIntervals.length ? { fetchedRawIntervals } : {}),
+    ...(rawManifests?.length ? { rawManifests } : {}),
     ...(options?.allowRawRecovery ? { allowRawRecovery: true } : {}),
   };
 }
