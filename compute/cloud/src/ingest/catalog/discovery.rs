@@ -2221,8 +2221,7 @@ fn forked_page_with_mode<R: Runtime>(
                 } else {
                     MIN_HOURS_PER_FORK
                 }
-            } else if load.unbundled_hours >= 2 && load.unbundled_summaries > RAW_FORK_SUMMARY_FLOOR
-            {
+            } else if load.unbundled_hours >= 2 && load.unbundled_summaries > FILES_PAGE as u64 {
                 MIN_RAW_HOURS_PER_FORK
             } else if total <= MIN_HOURS_PER_FORK {
                 let est_reads = load
@@ -2239,19 +2238,35 @@ fn forked_page_with_mode<R: Runtime>(
                 } else {
                     MIN_HOURS_PER_FORK
                 };
-                let probe_min = if load.oob_bundled_hours > 0
+                let probe_unbundled =
+                    load.unbundled_hours >= 2 && load.unbundled_summaries > RAW_FORK_SUMMARY_FLOOR;
+                let probe_oob = load.oob_bundled_hours > 0
                     && load
                         .unbundled_summaries
                         .saturating_add(load.oob_bundled_summaries)
-                        > RAW_FORK_SUMMARY_FLOOR
-                {
+                        > RAW_FORK_SUMMARY_FLOOR;
+                let probe_min = if probe_unbundled || probe_oob {
                     let heads: Vec<(i64, Reference)> = days
                         .iter()
                         .flat_map(|day| {
                             day.hours
                                 .iter()
                                 .filter(|(hour, _)| {
-                                    is_oob_bundled_empty_hour(day, from, to, summary_bounds, *hour)
+                                    let is_oob = is_oob_bundled_empty_hour(
+                                        day,
+                                        from,
+                                        to,
+                                        summary_bounds,
+                                        *hour,
+                                    );
+                                    (probe_oob && is_oob)
+                                        || (probe_unbundled
+                                            && !is_oob
+                                            && !hour_has_in_bounds_bundle(
+                                                day,
+                                                summary_bounds,
+                                                *hour,
+                                            ))
                                 })
                                 .cloned()
                         })
@@ -2264,6 +2279,9 @@ fn forked_page_with_mode<R: Runtime>(
                     MIN_HOURS_PER_FORK
                 };
                 est_min.min(probe_min)
+            } else if load.unbundled_hours >= 2 && load.unbundled_summaries > RAW_FORK_SUMMARY_FLOOR
+            {
+                MIN_RAW_HOURS_PER_FORK
             } else {
                 MIN_HOURS_PER_FORK
             }
@@ -9002,7 +9020,8 @@ mod tests {
         assert_eq!(got_f, want_files_b);
         assert_eq!(got_s, want_sums_b);
 
-        // (c) 22 bundled non-empty hours + 2 unbundled heavy hours (140 summaries > 128) still fans out.
+        // (c) 22 bundled non-empty hours + 2 single-block unbundled hours (140 summaries <= FILES_PAGE)
+        // probe to 2 forks matching est_reads instead of over-forking to MAX_HOUR_FORKS.
         let (rt_c, _, _) = build_bundled(&[(day0, 12..24, 12), (day1, 0..12, 10)], 70);
         let Start::Forks { tokens: tok_c, .. } = forked_page(
             &make_store(&rt_c, &svc),
@@ -9013,9 +9032,9 @@ mod tests {
             (from_b, to_b),
         )
         .unwrap() else {
-            panic!("expected Start::Forks when 2 unbundled hours exceed RAW_FORK_SUMMARY_FLOOR");
+            panic!("expected Start::Forks for 22 bundled + 2 unbundled hours");
         };
-        assert_eq!(tok_c.len(), MAX_HOUR_FORKS);
+        assert_eq!(tok_c.len(), 2);
     }
 
     #[test]
@@ -9432,14 +9451,402 @@ mod tests {
         let gets_c = rt_c.gets.borrow();
         assert_eq!(gets_c.len(), gets_c.iter().collect::<BTreeSet<_>>().len());
 
-        // (d) 2 genuinely unbundled hours exceeding RAW_FORK_SUMMARY_FLOOR still fork to 8.
+        // (d) 2 genuinely unbundled single-block hours (200 summaries <= FILES_PAGE) probe to 2 forks
+        // matching est_reads instead of over-forking to MAX_HOUR_FORKS.
         let (rt_d, _, _) = build(true, false, false, true);
         let Start::Forks { tokens: tok_d, .. } =
             forked_page(&make_store(&rt_d, &svc), from, to, false, true, (from, to)).unwrap()
         else {
             panic!("expected Start::Forks for 2 genuinely unbundled heavy hours");
         };
-        assert_eq!(tok_d.len(), MAX_HOUR_FORKS);
+        assert_eq!(tok_d.len(), 2);
+    }
+
+    #[test]
+    fn raw_fork_keeps_single_block_unbundled_dashboard_24h_inline_and_forks_large() {
+        use crate::shell::{CoreCacheEntry, CoreCacheError};
+        use std::cell::Cell;
+
+        struct CountingCacheRt {
+            now: u64,
+            kv: RefCell<BTreeMap<String, Value>>,
+            objects: RefCell<BTreeMap<String, Vec<u8>>>,
+            remaining: Cell<u32>,
+            gets: RefCell<Vec<String>>,
+            cache: RefCell<BTreeMap<String, Vec<u8>>>,
+        }
+        impl SetupStores for CountingCacheRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for CountingCacheRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                self.now
+            }
+            fn checks(&self, _: bool) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn versions(&self) -> Result<Value, String> {
+                Ok(json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                Ok(self.kv.borrow().get(key).map(|v| Record {
+                    generation: "1".into(),
+                    value: v.clone(),
+                }))
+            }
+            fn admin_get_fresh(&self, key: &str, _: &str) -> Result<Option<Record>, String> {
+                self.admin_get(key)
+            }
+            fn admin_cas(&self, _: &str, _: Option<&str>, _: &Value) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                let rem = self.remaining.get();
+                if rem == 0 {
+                    return Err("backend_budget_exhausted".into());
+                }
+                self.remaining.set(rem - 1);
+                let key = request.key.trim_start_matches('/');
+                match request.method {
+                    "GET" => {
+                        self.gets.borrow_mut().push(key.to_owned());
+                        match self.objects.borrow().get(key) {
+                            Some(body) => Ok(FosResponse {
+                                status: 200,
+                                body: body.clone(),
+                                cdn_cache: None,
+                                retry_after: None,
+                            }),
+                            None => Ok(FosResponse {
+                                status: 404,
+                                body: Vec::new(),
+                                cdn_cache: None,
+                                retry_after: None,
+                            }),
+                        }
+                    }
+                    "PUT" => {
+                        self.objects
+                            .borrow_mut()
+                            .insert(key.to_owned(), request.body.to_vec());
+                        Ok(FosResponse {
+                            status: 200,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        })
+                    }
+                    other => Err(format!("unexpected fos method: {other}")),
+                }
+            }
+            fn admin_fos_etag(
+                &self,
+                request: FosRequest<'_>,
+            ) -> Result<(FosResponse, Option<String>), String> {
+                use md5::{Digest, Md5};
+                let etag =
+                    (request.method == "PUT").then(|| hex::encode(Md5::digest(&request.body)));
+                let resp = self.admin_fos(request)?;
+                Ok((resp, etag))
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn core_cache_put(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                body: Vec<u8>,
+                _meta: Vec<u8>,
+            ) -> Result<(), CoreCacheError> {
+                self.cache.borrow_mut().insert(key.to_owned(), body);
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self
+                    .cache
+                    .borrow()
+                    .get(key)
+                    .map(|b| (b.clone(), Vec::new())))
+            }
+        }
+
+        let svc = test_service();
+        let day0 = day_start(BASE);
+        let day1 = day0 + 86_400;
+        let from = day0 + 23 * 3600;
+        let to = day1 + 24 * 3600;
+        let hashed_key = |seed: &str| {
+            format!(
+                "processed/_catalog/{}.json",
+                compute_common::crypto::sha256_hex(seed.as_bytes())
+            )
+        };
+        let build = |summaries_per_hour: usize, multi_block_hours: &[i64]| {
+            let mut objs = BTreeMap::new();
+            let mut head_days = BTreeMap::new();
+            let mut want_files = BTreeSet::new();
+            let mut want_summaries = BTreeSet::new();
+            for (day, hrs) in [(day0, 23..24i64), (day1, 0..24i64)] {
+                let mut hours = BTreeMap::new();
+                let mut summary_counts = BTreeMap::new();
+                for h in hrs {
+                    let hour = day + h * 3600;
+                    let idx_hr = (hour - from) / 3600;
+                    let is_multi = multi_block_hours.contains(&idx_hr);
+                    let f0 = format!(
+                        "processed/request/{}window={hour}-{}-r0-n1.parquet",
+                        crate::ingest::hour_dir(hour),
+                        hour + 1800
+                    );
+                    let f1 = format!(
+                        "processed/request/{}window={}-{}-r1-n1.parquet",
+                        crate::ingest::hour_dir(hour),
+                        hour + 1800,
+                        hour + 3600
+                    );
+                    want_files.insert(f0.clone());
+                    want_files.insert(f1.clone());
+                    let sums: Vec<Output> = (0..summaries_per_hour)
+                        .map(|i| {
+                            let a = hour + (i as i64) * 60;
+                            let k = format!(
+                                "processed/summary/request/{}summary={a}-{}-p1s{i}-n1.parquet",
+                                crate::ingest::hour_dir(hour),
+                                a + 60
+                            );
+                            want_summaries.insert(k.clone());
+                            Output {
+                                key: k,
+                                rows: 1,
+                                bytes: 128,
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    let head_ref = if is_multi {
+                        let prev_key = hashed_key(&format!("u24-p-{summaries_per_hour}-{idx_hr}"));
+                        let prev_blk = Block {
+                            version: VERSION,
+                            service_id: svc.service_id.clone(),
+                            generation: 1,
+                            hour,
+                            previous: None,
+                            files: vec![Output {
+                                key: f0,
+                                rows: 10,
+                                bytes: 1024,
+                                ..Default::default()
+                            }],
+                            summaries: sums[..summaries_per_hour / 2].to_vec(),
+                            replaces: Vec::new(),
+                            committed_at: BTreeMap::new(),
+                        };
+                        objs.insert(prev_key.clone(), serde_json::to_vec(&prev_blk).unwrap());
+                        let head_key = hashed_key(&format!("u24-h-{summaries_per_hour}-{idx_hr}"));
+                        let head_blk = Block {
+                            version: VERSION,
+                            service_id: svc.service_id.clone(),
+                            generation: 1,
+                            hour,
+                            previous: Some(Reference {
+                                key: prev_key,
+                                generation: 1,
+                            }),
+                            files: vec![Output {
+                                key: f1,
+                                rows: 10,
+                                bytes: 1024,
+                                ..Default::default()
+                            }],
+                            summaries: sums[summaries_per_hour / 2..].to_vec(),
+                            replaces: Vec::new(),
+                            committed_at: BTreeMap::new(),
+                        };
+                        objs.insert(head_key.clone(), serde_json::to_vec(&head_blk).unwrap());
+                        Reference {
+                            key: head_key,
+                            generation: 1,
+                        }
+                    } else {
+                        let head_key = hashed_key(&format!("u24-s-{summaries_per_hour}-{idx_hr}"));
+                        let head_blk = Block {
+                            version: VERSION,
+                            service_id: svc.service_id.clone(),
+                            generation: 1,
+                            hour,
+                            previous: None,
+                            files: vec![
+                                Output {
+                                    key: f0,
+                                    rows: 10,
+                                    bytes: 1024,
+                                    ..Default::default()
+                                },
+                                Output {
+                                    key: f1,
+                                    rows: 10,
+                                    bytes: 1024,
+                                    ..Default::default()
+                                },
+                            ],
+                            summaries: sums,
+                            replaces: Vec::new(),
+                            committed_at: BTreeMap::new(),
+                        };
+                        objs.insert(head_key.clone(), serde_json::to_vec(&head_blk).unwrap());
+                        Reference {
+                            key: head_key,
+                            generation: 1,
+                        }
+                    };
+                    hours.insert(hour, head_ref);
+                    summary_counts.insert(hour, summaries_per_hour as u64);
+                }
+                let dk = hashed_key(&format!(
+                    "u24-d-{summaries_per_hour}-{multi_block_hours:?}-{day}"
+                ));
+                let d = Day {
+                    version: VERSION,
+                    service_id: Some(svc.service_id.clone()),
+                    hours,
+                    summary_counts,
+                    ..Default::default()
+                };
+                objs.insert(dk.clone(), serde_json::to_vec(&d).unwrap());
+                head_days.insert(day, dk);
+            }
+            let head = Head {
+                version: VERSION,
+                generation: 1,
+                days: head_days,
+                recent: vec![super::super::Event {
+                    cursor: "1".into(),
+                    generation: 1,
+                    committed_at: None,
+                    manifest: None,
+                }],
+                ..Default::default()
+            };
+            let rt = CountingCacheRt {
+                now: (to + 3600) as u64,
+                kv: RefCell::new(BTreeMap::from([(
+                    WATERMARK_KEY.into(),
+                    json!({ "catalog": head }),
+                )])),
+                objects: RefCell::new(objs),
+                remaining: Cell::new(32),
+                gets: RefCell::new(Vec::new()),
+                cache: RefCell::new(BTreeMap::new()),
+            };
+            (rt, want_files, want_summaries)
+        };
+        fn make_store<'a>(rt: &'a CountingCacheRt, svc: &'a Service) -> Store<'a, CountingCacheRt> {
+            Store {
+                runtime: rt,
+                service: svc,
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+                started: Instant::now(),
+                vcpu_start: 0,
+            }
+        }
+
+        // 1) 25 single-block unbundled hours (50 raw files, 300 summaries <= FILES_PAGE) stay inline.
+        let (rt_inline, want_f, want_s) = build(12, &[]);
+        let Start::Page(page) = forked_page(
+            &make_store(&rt_inline, &svc),
+            from,
+            to,
+            false,
+            true,
+            (from, to),
+        )
+        .unwrap() else {
+            panic!(
+                "expected inline Start::Page for 25 single-block unbundled hours (300 summaries)"
+            );
+        };
+        assert!(page.next.is_none());
+        let got_f: BTreeSet<_> = page
+            .files
+            .iter()
+            .map(|v| v["key"].as_str().unwrap().to_owned())
+            .collect();
+        let got_s: BTreeSet<_> = page
+            .summaries
+            .iter()
+            .map(|v| v["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got_f, want_f);
+        assert_eq!(got_s, want_s);
+        let gets = rt_inline.gets.borrow();
+        assert_eq!(gets.len(), 2 + 25);
+        assert_eq!(gets.len(), gets.iter().collect::<BTreeSet<_>>().len());
+
+        // 2) Same 300 summaries with 2 multi-block hours forks into 3 shards (1h day0 + 2x day1), not 7.
+        let (rt_multi, _, _) = build(12, &[4, 19]);
+        let Start::Forks {
+            tokens: tok_multi, ..
+        } = forked_page(
+            &make_store(&rt_multi, &svc),
+            from,
+            to,
+            false,
+            true,
+            (from, to),
+        )
+        .unwrap()
+        else {
+            panic!("expected Start::Forks for 2 multi-block unbundled hours");
+        };
+        assert_eq!(tok_multi.len(), 3);
+
+        // 3) Single-block hours exceeding FILES_PAGE (25 * 25 = 625 > 500) still fork without probing.
+        let (rt_big, _, _) = build(25, &[]);
+        let Start::Forks {
+            tokens: tok_big, ..
+        } = forked_page(
+            &make_store(&rt_big, &svc),
+            from,
+            to,
+            false,
+            true,
+            (from, to),
+        )
+        .unwrap()
+        else {
+            panic!("expected Start::Forks when unbundled summaries exceed FILES_PAGE");
+        };
+        assert_eq!(tok_big.len(), 7);
+        assert_eq!(rt_big.gets.borrow().len(), 2); // 2 day indexes only; no head-block probing
     }
 
     #[test]
