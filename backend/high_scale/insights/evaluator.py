@@ -3503,7 +3503,8 @@ def _evaluate(
                         continue
                     emitted_fused.add(fkey)
                     spec = lead.fusion_spec
-                    assert spec is not None
+                    if spec is None:
+                        raise RuntimeError(f"missing fusion_spec for {lead.key}")
                     fused_sql = (
                         fused_fastly_error_and_rfd_sql(params=combined_params, **spec["kwargs"])
                         if fkey[0] == "fe_rfd"
