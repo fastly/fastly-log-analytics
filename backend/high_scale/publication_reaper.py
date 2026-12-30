@@ -46,6 +46,7 @@ from backend.core.clickhouse.constants import (
     REQUEST_FACTS_V2_TABLE,
     ROLLUP_HOUR_DIMENSIONS,
     agg_v2_dual_write_enabled,
+    effective_request_facts_v1_write_enabled,
     perf_dims_v2_dual_write_enabled,
     request_facts_v2_dual_write_enabled,
 )
@@ -229,8 +230,10 @@ def _is_timeout_error(exc: BaseException) -> bool:
 
 
 def _is_frozen_v1_table(table: str) -> bool:
-    return (table == "request_aggregates" and not agg_v1_write_enabled()) or (
-        table == "performance_minute_dimensions" and not perf_dims_v1_write_enabled()
+    return (
+        (table == "request_facts" and not effective_request_facts_v1_write_enabled())
+        or (table == "request_aggregates" and not agg_v1_write_enabled())
+        or (table == "performance_minute_dimensions" and not perf_dims_v1_write_enabled())
     )
 
 

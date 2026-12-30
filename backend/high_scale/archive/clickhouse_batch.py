@@ -39,6 +39,7 @@ from backend.core.clickhouse.constants import (
     PROMOTED_CF_KEYS,
     PUBLICATION_HEARTBEAT_S,
     REQUEST_FACTS_V2_TABLE,
+    effective_request_facts_v1_write_enabled,
     request_facts_v2_dual_write_enabled,
     weighted_rollups_write_enabled,
 )
@@ -961,6 +962,8 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_request_facts_v2_url_is_probe_column(client, active_log)
     _ensure_proj_probes_projection_dropped(client, active_log)
     _ensure_cmcd_default_columns(client, active_log)
+    if not effective_request_facts_v1_write_enabled():
+        return
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (
@@ -1453,6 +1456,57 @@ def _v1_request_rows_to_v2(v1_columns: Sequence[str], v1_rows: Sequence[tuple[An
     return out
 
 
+def _request_rows_for_v2(batch: HighScaleBatch, batch_uuid: str) -> list[tuple[Any, ...]]:
+    """Map raw ``request`` batch rows directly to typed ``request_facts_v2`` tuples."""
+    rows: list[tuple[Any, ...]] = []
+    for row in batch.rows:
+        if not isinstance(row, Mapping):
+            raise ValueError("high-scale batch rows must be mappings")
+        common = _common_values(batch, row, batch_uuid)
+        masks = capture_masks(row, verify_retrans=True)
+        cf = _extract_custom_fields(row, masks=masks)
+        promoted_by_col = {f"_cf_{k}": cf.pop(k, "") for k in PROMOTED_CF_KEYS}
+        if cf:
+            for ck in [k for k in cf if k.lower().startswith(("cmcd_", "cmcd.", "cmcd-"))]:
+                del cf[ck]
+        cf_v2 = dict(sorted(cf.items())) if len(cf) > 1 else cf
+        cmcd_map = _string_map(row, "cmcd")
+        cmcd_v2 = dict(sorted(cmcd_map.items())) if len(cmcd_map) > 1 else cmcd_map
+        event_ts = common[2]
+        if isinstance(event_ts, datetime) and event_ts.microsecond == 0:
+            ts_ms_raw = promoted_by_col.get("_cf_ts_ms", "") or cf.get("ts_ms", "")
+            parsed_ms = _parse_ch_i64_or_null(str(ts_ms_raw)) if ts_ms_raw else None
+            if parsed_ms is not None:
+                event_ts = recover_request_timestamp(event_ts, parsed_ms)
+        client_ip_raw = _required_string({"client_ip": row.get("client_ip") or row.get("ip")}, "client_ip", default="")
+        url = _required_string(row, "url", default="")
+        rows.append(
+            (
+                common[0],
+                common[1],
+                event_ts,
+                common[3],
+                common[4],
+                common[5],
+                common[6],
+                common[7],
+                common[8],
+                _required_string(row, "country", default=""),
+                _parse_ch_ipv6_or_null(client_ip_raw),
+                url,
+                is_url_probe(url),
+                cf_v2,
+                cmcd_v2,
+                masks[0],
+                *(
+                    _convert_v2_cf_value(col, str(promoted_by_col.get(col, cf.get(col.removeprefix("_cf_"), ""))))
+                    for col in _V2_CF_COLUMNS
+                ),
+            )
+        )
+    return rows
+
+
 def _decompress_zstd_chunk(payload: bytes) -> bytes:
     content_size = _zstd_content_size(payload)
     dctx = zstd.ZstdDecompressor()
@@ -1592,6 +1646,8 @@ class BaseClickHouseBatchAdapter:
                 mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=True)
             return mapped_rows
 
+        is_v2_primary = table == REQUEST_FACTS_V2_TABLE
+        is_request_table = table in ("request_facts", REQUEST_FACTS_V2_TABLE)
         expected = pre_encoded.row_count if pre_encoded is not None else len(batch.rows)
         batch_digest = pre_encoded.digest if pre_encoded is not None else None
         existing_rows = (
@@ -1603,7 +1659,10 @@ class BaseClickHouseBatchAdapter:
                     batch,
                     batch_uuid,
                     columns=columns,
-                    ts_bounds=(pre_encoded.min_ts, pre_encoded.max_ts),
+                    ts_bounds=(
+                        pre_encoded.min_ts,
+                        pre_encoded.max_ts + timedelta(milliseconds=999) if is_v2_primary else pre_encoded.max_ts,
+                    ),
                 )
                 if pre_encoded is not None
                 else self._count_rows(table, batch, batch_uuid, columns=columns, mapped_rows=_ensure_mapped())
@@ -1651,11 +1710,9 @@ class BaseClickHouseBatchAdapter:
                     expected_rows=expected,
                 )
                 self._client.delete_derived_batch_rows(table, batch_uuid, service_id=batch.service_id)
-            row_bytes_ema = self._get_request_facts_row_bytes_ema() if table == "request_facts" else None
+            row_bytes_ema = self._get_request_facts_row_bytes_ema() if is_request_table else None
             batch_row_bytes_estimate = (
-                _estimate_request_facts_row_bytes(batch.rows)
-                if table == "request_facts" and pre_encoded is None
-                else None
+                _estimate_request_facts_row_bytes(batch.rows) if is_request_table and pre_encoded is None else None
             )
             effective_rows, max_chunk_bytes = _insert_chunk_limits(
                 table,
@@ -1690,7 +1747,12 @@ class BaseClickHouseBatchAdapter:
                     insert_rb = getattr(self._client, "insert_rowbinary", None)
                     if not callable(insert_rb):
                         raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
-                    pending_pre: list[tuple[bytes, int]] = list(reversed(_pre_encoded_chunks(pre_encoded)))
+                    pre_chunks = (
+                        pre_encoded.rb_zstd_chunks_v2
+                        if is_v2_primary and isinstance(pre_encoded, PreEncodedRequestFacts)
+                        else _pre_encoded_chunks(pre_encoded)
+                    )
+                    pending_pre: list[tuple[bytes, int]] = list(reversed(pre_chunks))
                     n_promoted = len(PROMOTED_CF_COLUMNS)
 
                     if HIGH_SCALE_INSERT_CHUNK_CONCURRENCY > 1 and len(pending_pre) > 1:
@@ -1700,7 +1762,7 @@ class BaseClickHouseBatchAdapter:
 
                         def process_chunk(rb_zstd: bytes, chunk_rows: int) -> None:
                             nonlocal can_verify_by_summary, verified_written_rows, inserted_any
-                            if table == "request_facts":
+                            if is_request_table:
                                 uncomp_bytes = _zstd_content_size(rb_zstd)
                                 if uncomp_bytes is not None:
                                     with state_lock:
@@ -1729,11 +1791,18 @@ class BaseClickHouseBatchAdapter:
                                 except Exception as exc:
                                     with state_lock:
                                         can_verify_by_summary = False
-                                    if table == "request_facts" and _is_memory_limit_error(exc) and chunk_rows > 1:
+                                    if is_request_table and _is_memory_limit_error(exc) and chunk_rows > 1:
                                         raw_rb = _decompress_zstd_chunk(rb_zstd)
-                                        (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
-                                            raw_rb, chunk_rows, n_promoted
-                                        )
+                                        if is_v2_primary:
+                                            from backend.high_scale._native import PROMOTED_V2_TYPES
+
+                                            (left_rb, left_n), (right_rb, right_n) = _split_request_facts_v2_rowbinary(
+                                                raw_rb, chunk_rows, PROMOTED_V2_TYPES
+                                            )
+                                        else:
+                                            (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
+                                                raw_rb, chunk_rows, n_promoted
+                                            )
                                         logger.warning(
                                             "clickhouse.insert_chunk_split_oom",
                                             table=table,
@@ -1775,7 +1844,7 @@ class BaseClickHouseBatchAdapter:
                         compressor = zstd.ZstdCompressor(level=1)
                         while pending_pre:
                             rb_zstd, chunk_rows = pending_pre.pop()
-                            if table == "request_facts":
+                            if is_request_table:
                                 uncomp_bytes = _zstd_content_size(rb_zstd)
                                 if uncomp_bytes is not None:
                                     self._record_request_facts_row_bytes(uncomp_bytes, chunk_rows)
@@ -1791,11 +1860,18 @@ class BaseClickHouseBatchAdapter:
                                 )
                             except Exception as exc:
                                 can_verify_by_summary = False
-                                if table == "request_facts" and _is_memory_limit_error(exc) and chunk_rows > 1:
+                                if is_request_table and _is_memory_limit_error(exc) and chunk_rows > 1:
                                     raw_rb = _decompress_zstd_chunk(rb_zstd)
-                                    (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
-                                        raw_rb, chunk_rows, n_promoted
-                                    )
+                                    if is_v2_primary:
+                                        from backend.high_scale._native import PROMOTED_V2_TYPES
+
+                                        (left_rb, left_n), (right_rb, right_n) = _split_request_facts_v2_rowbinary(
+                                            raw_rb, chunk_rows, PROMOTED_V2_TYPES
+                                        )
+                                    else:
+                                        (left_rb, left_n), (right_rb, right_n) = _split_request_facts_rowbinary(
+                                            raw_rb, chunk_rows, n_promoted
+                                        )
                                     logger.warning(
                                         "clickhouse.insert_chunk_split_oom",
                                         table=table,
@@ -1948,7 +2024,14 @@ class BaseClickHouseBatchAdapter:
             if can_verify_by_summary and verified_written_rows == expected:
                 existing_rows = expected
             else:
-                ts_bounds = (ts_min, ts_max) if ts_min is not None and ts_max is not None else None
+                ts_bounds = (
+                    (
+                        ts_min,
+                        ts_max + timedelta(milliseconds=999) if is_v2_primary and pre_encoded is not None else ts_max,
+                    )
+                    if ts_min is not None and ts_max is not None
+                    else None
+                )
                 existing_rows = self._count_rows(
                     table,
                     batch,
@@ -3043,7 +3126,7 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         self._direct_cf_lock = threading.Lock()
         self._direct_cf_state: tuple[float, bool] | None = None
         self._whole_batch_lock = threading.Lock()
-        self._whole_batch_state: tuple[float, bool] | None = None
+        self._whole_batch_state: tuple[float, bool, bool] | None = None
         self._request_facts_v2_lock = threading.Lock()
         self._request_facts_v2_state: tuple[float, bool] | None = None
         self._cmcd_direct_lock = threading.Lock()
@@ -3155,20 +3238,22 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         return ready
 
     def _request_facts_stay_compact(self) -> bool:
+        v1_write = effective_request_facts_v1_write_enabled()
         with self._whole_batch_lock:
             if self._whole_batch_state is not None:
-                checked_at, ready = self._whole_batch_state
-                if ready or (_monotonic() - checked_at) < 30.0:
+                checked_at, ready, cached_v1 = self._whole_batch_state
+                if cached_v1 == v1_write and (ready or (_monotonic() - checked_at) < 30.0):
                     return ready
         execute = getattr(self._client, "execute", None)
         if execute is None:
             return False
         ready = False
         try:
+            tables_sql = "'request_facts', 'request_facts_v2'" if v1_write else "'request_facts_v2'"
             rows = (
                 execute(
                     "SELECT name, engine_full FROM system.tables "
-                    "WHERE database = currentDatabase() AND name IN ('request_facts', 'request_facts_v2')"
+                    f"WHERE database = currentDatabase() AND name IN ({tables_sql})"
                 )
                 or []
             )
@@ -3176,11 +3261,12 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
             for row in rows:
                 match = re.search(r"\bmin_bytes_for_wide_part\s*=\s*(\d+)", str(row.get("engine_full") or ""))
                 limits[str(row.get("name") or "")] = int(match.group(1)) if match else 0
-            ready = "request_facts" in limits and min(limits.values()) >= _WHOLE_BATCH_MIN_BYTES_FOR_WIDE_PART
+            required_table = "request_facts" if v1_write else REQUEST_FACTS_V2_TABLE
+            ready = required_table in limits and min(limits.values()) >= _WHOLE_BATCH_MIN_BYTES_FOR_WIDE_PART
         except Exception:
             logger.debug("request_facts part format check failed", exc_info=True)
         with self._whole_batch_lock:
-            self._whole_batch_state = (_monotonic(), ready)
+            self._whole_batch_state = (_monotonic(), ready, v1_write)
         return ready
 
     def request_facts_max_chunk_bytes(self) -> int:
@@ -3199,6 +3285,8 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
             return False
         if "MockTransport" in type(getattr(getattr(self._client, "_http", None), "_transport", None)).__name__:
             return False
+        if not effective_request_facts_v1_write_enabled():
+            return self._request_facts_v2_ready()
         return self._direct_cf_columns_ready()
 
     def insert(
@@ -3299,6 +3387,24 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 return table, cmcd_columns, None, False, direct_cmcd, False
             if batch.domain != "request" or not isinstance(pre_encoded, PreEncodedRequestFacts):
                 raise ValueError("pre-encoded RowBinary inserts only support request (PreEncodedRequestFacts) and cmcd")
+            if not effective_request_facts_v1_write_enabled():
+                if pre_encoded.row_count <= 0 or not pre_encoded.digest.startswith("sha256:"):
+                    raise ValueError("pre-encoded request_facts payload is invalid")
+                if not self._request_facts_v2_ready():
+                    raise RuntimeError(
+                        "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE is enabled but request_facts_v2 table is absent or incomplete"
+                    )
+                if (
+                    not pre_encoded.rb_zstd_chunks_v2
+                    or any(n <= 0 for _, n in pre_encoded.rb_zstd_chunks_v2)
+                    or sum(n for _, n in pre_encoded.rb_zstd_chunks_v2) != pre_encoded.row_count
+                ):
+                    raise ValueError("pre-encoded request_facts_v2 payload is missing or invalid")
+                if not callable(getattr(self._client, "insert_rowbinary", None)):
+                    raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+                columns = list(REQUEST_FACTS_V2_COLUMNS)
+                validate_insert_target(REQUEST_FACTS_V2_TABLE, columns)
+                return REQUEST_FACTS_V2_TABLE, columns, None, False, False, False
             if (
                 pre_encoded.row_count <= 0
                 or not pre_encoded.digest.startswith("sha256:")
@@ -3330,6 +3436,14 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
             return table, columns, v2_cols, True, False, v2_cols is not None
         if not batch.rows:
             raise ValueError("high-scale batch must contain at least one row")
+        if batch.domain == "request" and not effective_request_facts_v1_write_enabled():
+            if not self._request_facts_v2_ready():
+                raise RuntimeError(
+                    "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE is enabled but request_facts_v2 table is absent or incomplete"
+                )
+            columns = list(REQUEST_FACTS_V2_COLUMNS)
+            validate_insert_target(REQUEST_FACTS_V2_TABLE, columns)
+            return REQUEST_FACTS_V2_TABLE, columns, None, False, False, False
         direct_cf = batch.domain == "request" and self._direct_cf_columns_ready()
         direct_cmcd = batch.domain == "cmcd" and self._cmcd_direct_columns_ready()
         if direct_cf:
@@ -3413,8 +3527,12 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                             batch.service_id, batch_uuid, chunk
                         ),
                     )
-        mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=direct_cf, direct_cmcd=direct_cmcd)
-        v2_mapped_rows = _v1_request_rows_to_v2(columns, mapped_rows) if v2_dual_write else None
+        if table == REQUEST_FACTS_V2_TABLE:
+            mapped_rows = _request_rows_for_v2(batch, batch_uuid)
+            v2_mapped_rows = None
+        else:
+            mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=direct_cf, direct_cmcd=direct_cmcd)
+            v2_mapped_rows = _v1_request_rows_to_v2(columns, mapped_rows) if v2_dual_write else None
         batch = self._wrap_request_before_visible(batch)
         return _PreparedTableInsert(
             table=table,

@@ -1160,11 +1160,12 @@ def _build_ja4_dict_facts_sql(table: str, eff_where: str) -> str:
     else:
         v6_expr = "position(client_ip, ':') > 0 OR client_ip = '0.0.0.0'"
         fb_expr = "client_ip = '' OR client_ip = '::'"
+    filter_kw = "WHERE" if has_non_publication_subquery(eff_where) else "PREWHERE"
     return (
         "/* sessions:ja4_dict */ SELECT custom_fields['ja4'] AS ja4, "
         f"max(toUInt8({v6_expr})) AS has_ipv6, "
         f"max(toUInt8({fb_expr})) AS has_fallback_ip "
-        f"FROM {table} PREWHERE {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
+        f"FROM {table} {filter_kw} {eff_where} GROUP BY ja4 LIMIT {_MAX_PACKED_JA4 + 1}"
     )
 
 
@@ -1417,6 +1418,7 @@ def _build_packed_sessions_page_sql(
         needs_fallback_expr = f"toUInt8(bitShiftRight(pk, {j_bits}) = 0 OR bitAnd(pk, {j_mask}) = {unknown_jid})"
     empty_jid = ja4_values.index("") if "" in ja4_values else None
     any_ja4_expr = f"max(toUInt8(jid != {empty_jid})) OVER ()" if empty_jid is not None else "toUInt8(1)"
+    filter_kw = "WHERE" if has_non_publication_subquery(where) else "PREWHERE"
     sql = f"""/* sessions:page */
     WITH gap_buckets AS ({gap_buckets_with}
         SELECT{gap_buckets_select},
@@ -1424,7 +1426,7 @@ def _build_packed_sessions_page_sql(
             toInt64(toUnixTimestamp64Milli(max(event_timestamp))) AS b_max_ms,
             sum({_request_weight_expr(target)}) AS b_reqs
         FROM {target}
-        PREWHERE {where}
+        {filter_kw} {where}
         GROUP BY {gap_buckets_group}
     ),""" + _packed_sessions_ctes_sql(
         pair_key_select=pair_key_select,
@@ -2343,7 +2345,7 @@ _SESSIONS_SLIM_INDEX_FAST_CTE = """
             toUInt64(toUnixTimestamp64Milli({request_timestamp})) AS ts_ms,
             {sample_weight} AS _w
         FROM request_facts
-        PREWHERE {where}
+        {where_clause}
     ),
     gap_buckets AS (
         SELECT
@@ -4228,13 +4230,15 @@ def sessions_endpoint(
         else where
     )
     request_timestamp_expr = "event_timestamp" if (is_real_ch and not precise_bounds) else req_ts_sql
-    use_slim_index = is_real_ch and use_index_fast and not has_non_publication_subquery(eff_where)
+    use_slim_index = is_real_ch and use_index_fast
     use_fast_prewhere = is_real_ch and not has_non_publication_subquery(eff_where)
     sample_weight_expr = _request_weight_expr(table)
     if use_slim_index:
         fast_cte = _rewrite_sessions_sql_for_table(
             _SESSIONS_SLIM_INDEX_FAST_CTE.format(
-                where=eff_where, request_timestamp=request_timestamp_expr, sample_weight=sample_weight_expr
+                where_clause=f"PREWHERE {eff_where}" if use_fast_prewhere else f"WHERE {eff_where}",
+                request_timestamp=request_timestamp_expr,
+                sample_weight=sample_weight_expr,
             ),
             table,
         )
@@ -4722,7 +4726,10 @@ def sessions_endpoint(
                             raw_page_rows = candidate_rows
                             packed_ja4_values = ja4_values
                 elif use_slim_index and cte is fast_cte and not filter_clauses:
-                    raw_arm = _RawSessionArm(request_timestamp_expr, f"PREWHERE {eff_where}", "scan_start", "end_time")
+                    raw_filter_kw = "PREWHERE" if use_fast_prewhere else "WHERE"
+                    raw_arm = _RawSessionArm(
+                        request_timestamp_expr, f"{raw_filter_kw} {eff_where}", "scan_start", "end_time"
+                    )
                     raw_page_rows = trace.run(
                         "page",
                         lambda: _keyed_sessions_page(

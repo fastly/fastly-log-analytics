@@ -32,6 +32,11 @@ def perf_dims_v1_write_enabled() -> bool:
     return _env_flag_enabled_default_true("HIGH_SCALE_PERF_DIMS_V1_WRITE")
 
 
+def request_facts_v1_write_enabled() -> bool:
+    """True unless ``HIGH_SCALE_REQUEST_FACTS_V1_WRITE`` is explicitly disabled."""
+    return _env_flag_enabled_default_true("HIGH_SCALE_REQUEST_FACTS_V1_WRITE")
+
+
 def mock_mode_enabled(variable: str) -> bool:
     enabled = _env_flag_enabled(variable)
     if enabled and _env_flag_enabled("FLA_PRODUCTION"):

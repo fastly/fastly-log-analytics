@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -11,7 +12,10 @@ import pyarrow as pa
 
 from backend.core.catalog import get_materialized_catalog_cf_keys
 from backend.core.sql_validator import SAFE_IDENT_RE as _PARAM_NAME
-from backend.utils.runtime_modes import _env_flag_enabled
+from backend.utils.runtime_modes import _env_flag_enabled, request_facts_v1_write_enabled
+
+_logger = logging.getLogger(__name__)
+_rf_v1_off_warned_state: tuple[bool, bool] | None = None
 
 _SYSTEM_MATERIALIZED_CF_SPECS: dict[str, str] = {
     "_fla_encoding_captured_v1": "LowCardinality(String)",
@@ -132,6 +136,27 @@ def request_facts_v2_dual_write_enabled() -> bool:
 def request_facts_v2_read_enabled() -> bool:
     """True when ``request`` SQL reads target ``request_facts_v2``."""
     return _env_flag_enabled("HIGH_SCALE_REQUEST_FACTS_V2_READ")
+
+
+def effective_request_facts_v1_write_enabled() -> bool:
+    """Return False only when v1 writes are disabled and both v2 dual-write and v2 read are enabled."""
+    global _rf_v1_off_warned_state
+    if request_facts_v1_write_enabled():
+        _rf_v1_off_warned_state = None
+        return True
+    v2_write = request_facts_v2_dual_write_enabled()
+    v2_read = request_facts_v2_read_enabled()
+    if v2_write and v2_read:
+        _rf_v1_off_warned_state = None
+        return False
+    state = (v2_write, v2_read)
+    if _rf_v1_off_warned_state != state:
+        _rf_v1_off_warned_state = state
+        _logger.warning(
+            "HIGH_SCALE_REQUEST_FACTS_V1_WRITE=false ignored unless "
+            "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE and HIGH_SCALE_REQUEST_FACTS_V2_READ are both enabled"
+        )
+    return True
 
 
 def request_facts_read_table() -> str:
