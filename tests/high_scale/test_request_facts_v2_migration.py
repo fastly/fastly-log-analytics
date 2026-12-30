@@ -55,9 +55,21 @@ def _parse_create_table_columns(sql_text: str, table_name: str) -> tuple[list[st
     assert match is not None, f"CREATE TABLE block for {table_name} not found"
     cols: list[str] = []
     indexes: list[str] = []
+    proj_depth = 0
+    in_projection = False
     for raw_line in match.group(1).splitlines():
         line = raw_line.strip().rstrip(",")
         if not line or line.startswith("--"):
+            continue
+        if in_projection:
+            proj_depth += line.count("(") - line.count(")")
+            if proj_depth <= 0:
+                in_projection = False
+                proj_depth = 0
+            continue
+        if line.startswith("PROJECTION "):
+            proj_depth = line.count("(") - line.count(")")
+            in_projection = proj_depth > 0 or line.count("(") == 0
             continue
         if line.startswith("INDEX "):
             indexes.append(line.split()[1])

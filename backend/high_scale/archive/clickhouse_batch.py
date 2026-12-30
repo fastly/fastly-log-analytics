@@ -69,9 +69,11 @@ from backend.high_scale.request_facts_v2_migration import (
     _CF_NULLABLE_UINT32,
     _CF_NULLABLE_UINT64,
     _CF_UINT32_DEFAULT_ZERO,
+    PROJ_PROBES_NAME,
     REQUEST_FACTS_V2_COLUMN_TYPES,
     REQUEST_FACTS_V2_COLUMNS,
     URL_IS_PROBE_COLUMN,
+    ensure_proj_probes_projection,
     ensure_url_is_probe_column,
     is_url_probe,
 )
@@ -863,6 +865,15 @@ def _ensure_request_facts_v2_url_is_probe_column(client: HttpClickHouseClient, l
         log.warning("Failed to ensure request_facts_v2.%s column: %s", URL_IS_PROBE_COLUMN, exc)
 
 
+def _ensure_request_facts_v2_projections(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    """Add and asynchronously materialize ``request_facts_v2.proj_probes`` once ``url_is_probe`` exists."""
+    try:
+        if ensure_proj_probes_projection(client):
+            log.info("Added and scheduled materialization of %s on request_facts_v2", PROJ_PROBES_NAME)
+    except Exception as exc:
+        log.warning("Failed to add projection %s to request_facts_v2: %s", PROJ_PROBES_NAME, exc)
+
+
 _CMCD_DERIVED_COLUMN_SPECS: tuple[tuple[str, str], ...] = (
     ("_cmcd_sid", "String DEFAULT ''"),
     ("_cmcd_sid_h", "UInt64 DEFAULT 0"),
@@ -930,6 +941,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_r44_bloom_index_granularity(client, active_log)
     _ensure_stale_publication_state_index_dropped(client, active_log)
     _ensure_request_facts_v2_url_is_probe_column(client, active_log)
+    _ensure_request_facts_v2_projections(client, active_log)
     _ensure_cmcd_default_columns(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
