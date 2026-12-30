@@ -57,6 +57,7 @@ struct Fake {
     vcpu: Cell<u64>,
     heap_mib: Cell<Option<u32>>,
     linear_memory_high_water_bytes: Cell<Option<u64>>,
+    heap_on_sub_l4_pair: Cell<bool>,
     gets: Cell<u64>,
     fetched_partials: RefCell<Vec<String>>,
     puts: Cell<u64>,
@@ -76,6 +77,9 @@ impl Fake {
     fn new_execution(&self) {
         self.calls.set(0);
         self.vcpu.set(0);
+        if self.heap_on_sub_l4_pair.get() {
+            self.heap_mib.set(None);
+        }
     }
 
     fn charge(&self, vcpu: u64) -> Result<(), String> {
@@ -318,6 +322,9 @@ impl Runtime for Fake {
         self.gets.set(self.gets.get() + 1);
         if partial {
             self.fetched_partials.borrow_mut().push(key.into());
+        }
+        if self.heap_on_sub_l4_pair.get() && name.starts_with("partial=sub-L4-") {
+            self.heap_mib.set(Some(90));
         }
         match self.bucket.borrow().get(key) {
             Some(body) => ok(200, body.clone()),
@@ -2713,4 +2720,216 @@ fn future_dated_retire_entries_do_not_trigger_bundle_datasets_catch_up() {
         any_pending(&due_report),
         "expired retire entry on an unvisited dataset must flag more_pending: {due_report:?}"
     );
+}
+
+#[test]
+fn day_tree_l5_heap_stall_caps_without_livelock_and_preserves_hour_bundles() {
+    let fake = Fake::default();
+    let svc = service();
+    let day = BASE - BASE.rem_euclid(86_400);
+    let now = day + 86_400 + 2 * HOUR;
+    fake.now.set(now);
+    watermark(&fake, now);
+    let mut expected_hour_keys = std::collections::BTreeSet::new();
+    let mut hours = BTreeMap::new();
+    let mut hour_specs = Vec::new();
+    let mut all_files = Vec::new();
+    let mut all_summaries = Vec::new();
+    for h in 0..24i64 {
+        let hour = day + h * HOUR;
+        let summary = summary_body(hour, h as u32 + 1);
+        let window_key = summary::summary_key(WINDOWS, hour, hour + 60, "s0", 1);
+        let hour_key = bundle::hour_bundle_key(BUNDLES, hour, std::slice::from_ref(&window_key));
+        let hour_body = bundle::merge(&[summary.as_slice()], hour, bundle::Unit::Hour).unwrap();
+        let bytes = hour_body.len() as u64;
+        fake.bucket
+            .borrow_mut()
+            .insert(window_key.clone(), summary.clone());
+        fake.bucket.borrow_mut().insert(hour_key.clone(), hour_body);
+        all_summaries.push(Output {
+            key: window_key.clone(),
+            rows: 1,
+            bytes: summary.len() as u64,
+            ..Default::default()
+        });
+        all_files.push(Output {
+            key: ingest::processed_key("processed/request/", hour, hour + 60, "s0", 1),
+            rows: 1,
+            bytes: 1000,
+            ..Default::default()
+        });
+        hour_specs.push((hour, window_key, hour_key, bytes));
+    }
+    for _ in 0..50 {
+        fake.new_execution();
+        let record = fake.kv.borrow().get(ingest::WATERMARK_KEY).cloned();
+        let previous = record
+            .as_ref()
+            .map(|(_, value)| value.clone())
+            .unwrap_or_else(|| json!({}));
+        match catalog::prepare(
+            &store(&fake, &svc),
+            &previous,
+            "commit",
+            "schema",
+            &all_files,
+            &all_summaries,
+            &[],
+            &[],
+        ) {
+            Ok(mut value) => {
+                value["key"] = raw_key(now).into();
+                let generation = record.map_or(1, |(g, _)| g + 1);
+                fake.kv
+                    .borrow_mut()
+                    .insert(ingest::WATERMARK_KEY.into(), (generation, value));
+                break;
+            }
+            Err(error) if error == "catalog_prepare_pending" => {}
+            Err(error) => panic!("catalog prepare failed: {error}"),
+        }
+    }
+    for (hour, window_key, hour_key, bytes) in hour_specs {
+        fake.new_execution();
+        let coverage = catalog::bundles::Coverage {
+            file: Output {
+                key: hour_key.clone(),
+                rows: 1,
+                bytes,
+                ..Default::default()
+            },
+            start: hour,
+            end: hour + HOUR,
+            windows: std::collections::BTreeSet::from([window_key]),
+            hours: BTreeMap::new(),
+            hour_window_counts: BTreeMap::new(),
+            built_generation: catalog_head(&fake).generation,
+            summary_index: None,
+        };
+        let (outcome, _) =
+            catalog::bundles::publish_with_watermark(&store(&fake, &svc), &coverage, 1, None, None)
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            catalog::bundles::PublishOutcome::Published(_)
+        ));
+        hours.insert(hour.to_string(), json!(hour_key));
+        expected_hour_keys.insert(hour_key);
+    }
+    let head = catalog_head(&fake);
+    let mut catalog_hours = BTreeMap::new();
+    let mut files = BTreeMap::new();
+    for (hour, reference) in &head.hour_bundles {
+        let key = hours[&hour.to_string()].as_str().unwrap().to_owned();
+        catalog_hours.insert(hour.to_string(), json!([reference, key]));
+        files.insert(reference.key.clone(), json!(key));
+    }
+    fake.kv.borrow_mut().insert(
+        bundle::STATE_KEY.into(),
+        (
+            1,
+            json!({
+                "next_hour": day + 86_400,
+                "hours": hours,
+                "open_bundles": {},
+                "catalog_hours": catalog_hours,
+                "files": files,
+                "days": {},
+                "dirty": [day],
+                "revisit": null,
+                "revisited_at": now,
+                "healed": now,
+                "retire": {},
+                "committed": head.generation,
+            }),
+        ),
+    );
+    fake.fold_ms.set(230);
+    fake.heap_on_sub_l4_pair.set(true);
+
+    // Build L0..L4 (24 -> 12 -> 6 -> 3 -> 2) until reaching L5:s0 with heap=90.
+    let mut strike1 = None;
+    for _ in 0..160 {
+        let report = run(&fake, &svc);
+        if report
+            .stop_detail
+            .as_deref()
+            .is_some_and(|d| d.starts_with("day:tree_partial:L5:s0:folded=1:"))
+        {
+            strike1 = Some(report);
+            break;
+        }
+    }
+    let strike1 = strike1.expect("should reach day L5:s0 heap stall");
+    assert_eq!(strike1.stopped, Some("heap"));
+    assert!(strike1.more_pending);
+    assert_eq!(strike1.bytes_written, 0);
+    assert_eq!(strike1.deleted, 0);
+    assert!(
+        strike1
+            .stop_detail
+            .as_deref()
+            .is_some_and(|d| d.contains(":prior=0:heap=90:")),
+        "unexpected strike1 stop_detail: {:?}",
+        strike1.stop_detail
+    );
+
+    // Strike 2 must cap the unmergeable day, delete stale partial= nodes, remove day from dirty,
+    // keep state.days empty, and leave every exact hour_bundle= file intact.
+    let strike2 = run(&fake, &svc);
+    assert_eq!(strike2.stopped, Some("heap"));
+    assert!(
+        strike2.stop_detail.as_deref().is_some_and(|d| d
+            .starts_with("day:tree_partial:L5:s0:folded=1:")
+            && d.ends_with(":capped=1")),
+        "expected capped=1 on strike 2, got: {:?}",
+        strike2.stop_detail
+    );
+    assert!(
+        !strike2.more_pending,
+        "strike2={strike2:?} state={}",
+        bundle_state(&fake)
+    );
+    assert_eq!(strike2.days, 0);
+    assert!(strike2.deleted > 0);
+    assert!(
+        fake.keys("partial=").is_empty(),
+        "stale tree partials should be deleted: {:?}",
+        fake.keys("partial=")
+    );
+    let actual_hour_keys: std::collections::BTreeSet<String> =
+        fake.keys("hour_bundle=").into_iter().collect();
+    assert_eq!(actual_hour_keys, expected_hour_keys);
+    assert!(fake.keys("day_bundle=").is_empty());
+
+    let state = bundle_state(&fake);
+    assert!(
+        state["dirty"].as_array().is_some_and(Vec::is_empty),
+        "capped day must leave dirty: {state}"
+    );
+    assert!(
+        state["days"].as_object().is_some_and(|m| m.is_empty()),
+        "capped day must not populate state.days: {state}"
+    );
+    assert!(
+        state["day_capped"]
+            .as_object()
+            .is_some_and(|m| m.contains_key(&day.to_string())),
+        "day_capped missing day: {state}"
+    );
+
+    // Even if re-dirtied for the same hour set, subsequent runs skip cleanly with zero writes.
+    let (gen, mut val) = fake.kv.borrow()[bundle::STATE_KEY].clone();
+    val["dirty"] = json!([day]);
+    fake.kv
+        .borrow_mut()
+        .insert(bundle::STATE_KEY.into(), (gen + 1, val));
+    let gets_before = fake.gets.get();
+    let lists_before = fake.lists.get();
+    let strike3 = run(&fake, &svc);
+    assert!(!strike3.more_pending);
+    assert_eq!(strike3.bytes_written, 0);
+    assert_eq!(strike3.deleted, 0);
+    assert_eq!(fake.gets.get(), gets_before);
+    assert_eq!(fake.lists.get(), lists_before);
 }
