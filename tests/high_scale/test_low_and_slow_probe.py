@@ -73,24 +73,24 @@ def _sql_str(value: str) -> str:
     return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
 
 
-def _insert_v2_rows(db: Any, rows: list[dict[str, Any]]) -> None:
-    cols = ", ".join(
-        f"`{col}`" if col.startswith("_cf_") else col
-        for col in (
-            "service_id",
-            "event_id",
-            "event_timestamp",
-            "ingest_timestamp",
-            "batch_id",
-            "country",
-            "client_ip",
-            "url",
-            "_cf_status",
-        )
+def _insert_v2_rows(db: Any, rows: list[dict[str, Any]], *, include_url_is_probe: bool = True) -> None:
+    col_names = (
+        "service_id",
+        "event_id",
+        "event_timestamp",
+        "ingest_timestamp",
+        "batch_id",
+        "country",
+        "client_ip",
+        "url",
+        *(("url_is_probe",) if include_url_is_probe else ()),
+        "_cf_status",
     )
+    cols = ", ".join(f"`{col}`" if col.startswith("_cf_") else col for col in col_names)
     values_sql: list[str] = []
     for row in rows:
         ip_expr = "NULL" if row["client_ip"] is None else f"toIPv6OrNull({_sql_str(row['client_ip'])})"
+        probe_sql = f"{mig.is_url_probe(row['url'])}, " if include_url_is_probe else ""
         values_sql.append(
             "("
             f"{_sql_str(_SVC)}, "
@@ -101,6 +101,7 @@ def _insert_v2_rows(db: Any, rows: list[dict[str, Any]]) -> None:
             "'US', "
             f"{ip_expr}, "
             f"{_sql_str(row['url'])}, "
+            f"{probe_sql}"
             f"{row.get('status', 200)}"
             ")"
         )
@@ -134,8 +135,8 @@ def _extract_probe_needles(expr_sql: str) -> list[str]:
 
 def test_schema_and_migration_probe_needles_match_new_probes() -> None:
     v2_sql = (_SQL_ROOT / "request_facts_v2_schema.sql").read_text("utf-8")
-    assert mig.URL_IS_PROBE_COLUMN not in mig.REQUEST_FACTS_V2_COLUMNS
-    assert len(mig.REQUEST_FACTS_V2_COLUMNS) == 111
+    assert mig.URL_IS_PROBE_COLUMN in mig.REQUEST_FACTS_V2_COLUMNS
+    assert len(mig.REQUEST_FACTS_V2_COLUMNS) == 112
 
     cf_begin = v2_sql.index("-- CF_MATERIALIZED_BEGIN")
     cf_end = v2_sql.index("-- CF_MATERIALIZED_END")
@@ -144,11 +145,14 @@ def test_schema_and_migration_probe_needles_match_new_probes() -> None:
     assert not (cf_begin < col_match.start() < cf_end)
 
     col_def = col_match.group(1)
-    assert col_def.startswith("UInt8 MATERIALIZED toUInt8(multiSearchAnyCaseInsensitive(url, [")
-    assert col_def.endswith("CODEC(ZSTD(1))")
-    assert _extract_probe_needles(col_def) == NEW_PROBES
+    assert col_def == "UInt8 DEFAULT 0 CODEC(ZSTD(1))"
     assert _extract_probe_needles(mig.URL_IS_PROBE_EXPR_SQL) == NEW_PROBES
-    assert "ADD COLUMN IF NOT EXISTS url_is_probe UInt8 MATERIALIZED " in mig.URL_IS_PROBE_ADD_COLUMN_SQL
+    assert mig.URL_IS_PROBE_ADD_COLUMN_SQL == (
+        "ALTER TABLE request_facts_v2 ADD COLUMN IF NOT EXISTS url_is_probe UInt8 DEFAULT 0 CODEC(ZSTD(1))"
+    )
+    assert mig.URL_IS_PROBE_MODIFY_COLUMN_SQL == (
+        "ALTER TABLE request_facts_v2 MODIFY COLUMN url_is_probe UInt8 DEFAULT 0 CODEC(ZSTD(1))"
+    )
     assert mig.url_is_probe_expr_covers_needles(mig.URL_IS_PROBE_EXPR_SQL)
 
 
@@ -207,12 +211,27 @@ def test_sql_builder_gates_url_is_probe_to_v2_with_column_ready(insight_id: str)
     assert "url_is_probe" not in other_sql
 
 
-def test_chdb_rowbinary_insert_and_materialized_values() -> None:
+def test_chdb_rowbinary_insert_and_url_is_probe_parity() -> None:
     now = datetime.now(UTC).replace(microsecond=0)
     with _isolated_chdb() as db:
         probe_urls = [f"/prefix/{needle.upper()}/x" for needle in NEW_PROBES]
-        clean_urls = ["/", "/index.html", "/static/app.js", "/products/widget"]
-        all_urls = probe_urls + clean_urls
+        mixed_urls = [
+            "/".join(
+                "".join(ch.upper() if i % 2 == 0 else ch.lower() for i, ch in enumerate(needle)) for needle in (n,)
+            )
+            for n in NEW_PROBES
+        ]
+        clean_urls = [
+            "/",
+            "",
+            "/index.html",
+            "/static/app.js",
+            "/products/widget",
+            "/\u212aonfig",
+            "/\u017fhell",
+            "/\u0130dmin",
+        ]
+        all_urls = probe_urls + mixed_urls + clean_urls
         rows: list[tuple[Any, ...]] = []
         for idx, url in enumerate(all_urls):
             row: dict[str, Any] = {col: None for col in mig.REQUEST_FACTS_V2_COLUMNS}
@@ -230,12 +249,13 @@ def test_chdb_rowbinary_insert_and_materialized_values() -> None:
                     "country": "US",
                     "client_ip": "198.51.100.1",
                     "url": url,
+                    "url_is_probe": mig.is_url_probe(url),
                     "custom_fields": {},
                     "cmcd": {},
                     "capture_v1": 0,
                 }
             )
-            for col in mig.REQUEST_FACTS_V2_COLUMNS[15:]:
+            for col in mig.REQUEST_FACTS_V2_COLUMNS[16:]:
                 if col in ("_cf__fla_insight_capture_v1", "_cf__fla_encoding_captured_v1"):
                     row[col] = 0
                 elif col in mig._CF_LC_TO_STRING or col in mig._CF_KEEP_STRING or col in mig._CF_KEEP_LC:
@@ -257,59 +277,27 @@ def test_chdb_rowbinary_insert_and_materialized_values() -> None:
 
         client = _ChdbClient(db)
         assert mig.url_is_probe_column_ready(client)
-        got = {
-            r["url"]: int(r["url_is_probe"])
-            for r in client.execute(f"SELECT url, url_is_probe FROM {REQUEST_FACTS_V2_TABLE}")
-        }
-        for url in probe_urls:
-            assert got[url] == 1, f"expected url_is_probe=1 for {url}"
+        got_rows = client.execute(
+            f"SELECT url, url_is_probe, {mig.URL_IS_PROBE_EXPR_SQL} AS ch_probe FROM {REQUEST_FACTS_V2_TABLE}"
+        )
+        got = {r["url"]: int(r["url_is_probe"]) for r in got_rows}
+        for r in got_rows:
+            assert int(r["url_is_probe"]) == int(r["ch_probe"]), f"CH parity mismatch for {r['url']!r}"
+        for url in probe_urls + mixed_urls:
+            assert got[url] == 1, f"expected url_is_probe=1 for {url!r}"
         for url in clean_urls:
-            assert got[url] == 0, f"expected url_is_probe=0 for {url}"
+            assert got[url] == 0, f"expected url_is_probe=0 for {url!r}"
 
 
-def test_chdb_migration_adds_materializes_and_detects_probe_growth(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_chdb_migration_adds_and_upgrades_materialized_to_default_zero() -> None:
     now = datetime.now(UTC).replace(microsecond=0)
     ts = (now - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S.000")
     with _isolated_chdb(drop_url_is_probe=True) as db:
         client = _ChdbClient(db)
-        _insert_v2_rows(
-            db,
-            [
-                {"ts": ts, "batch_id": _B_VIS, "client_ip": "198.51.100.1", "url": "/ADMIN/login"},
-                {"ts": ts, "batch_id": _B_VIS, "client_ip": "198.51.100.1", "url": "/static/app.js"},
-                {"ts": ts, "batch_id": _B_VIS, "client_ip": "198.51.100.1", "url": "/secret-needle"},
-            ],
-        )
         assert not mig.url_is_probe_column_ready(client)
-
-        assert mig.ensure_url_is_probe_column(client, materialize=False)
-        assert not mig.ensure_url_is_probe_column(client, materialize=False)
+        assert mig.ensure_url_is_probe_column(client)
+        assert not mig.ensure_url_is_probe_column(client)
         assert mig.url_is_probe_column_ready(client)
-
-        lazy = {
-            r["url"]: int(r["url_is_probe"])
-            for r in client.execute(f"SELECT url, url_is_probe FROM {REQUEST_FACTS_V2_TABLE}")
-        }
-        assert lazy == {"/ADMIN/login": 1, "/static/app.js": 0, "/secret-needle": 0}
-
-        _insert_v2_rows(
-            db,
-            [{"ts": ts, "batch_id": _B_VIS, "client_ip": "198.51.100.2", "url": "/wp-login.php"}],
-        )
-        assert mig.ensure_url_is_probe_column(client, materialize=True)
-        assert not mig.ensure_url_is_probe_column(client, materialize=True)
-
-        grown = [*NEW_PROBES, "secret-needle"]
-        monkeypatch.setattr(mig, "NEW_PROBES", grown)
-        assert not mig.url_is_probe_column_ready(client)
-        assert mig.ensure_url_is_probe_column(client, materialize=True)
-        assert mig.url_is_probe_column_ready(client)
-        updated = {
-            r["url"]: int(r["url_is_probe"])
-            for r in client.execute(f"SELECT url, url_is_probe FROM {REQUEST_FACTS_V2_TABLE}")
-        }
-        assert updated["/secret-needle"] == 1
-        assert updated["/static/app.js"] == 0
 
         class _PendingMutationClient:
             def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -319,14 +307,59 @@ def test_chdb_migration_adds_materializes_and_detects_probe_growth(monkeypatch: 
 
         assert not mig.url_is_probe_column_ready(_PendingMutationClient())
 
+    with _isolated_chdb(drop_url_is_probe=True) as db:
+        client = _ChdbClient(db)
+        db.query(
+            f"ALTER TABLE {REQUEST_FACTS_V2_TABLE} ADD COLUMN url_is_probe UInt8 "
+            f"MATERIALIZED {mig.URL_IS_PROBE_EXPR_SQL} CODEC(ZSTD(1))"
+        )
+        db.query(
+            f"INSERT INTO {REQUEST_FACTS_V2_TABLE} "
+            "(service_id, event_id, event_timestamp, ingest_timestamp, batch_id, country, client_ip, url, `_cf_status`) VALUES "
+            f"('{_SVC}', toUUID('{uuid4()}'), toDateTime64('{ts}', 3, 'UTC'), toDateTime64('{ts}', 3, 'UTC'), "
+            f"toUUID('{_B_VIS}'), 'US', toIPv6OrNull('198.51.100.1'), '/ADMIN/login', 200), "
+            f"('{_SVC}', toUUID('{uuid4()}'), toDateTime64('{ts}', 3, 'UTC'), toDateTime64('{ts}', 3, 'UTC'), "
+            f"toUUID('{_B_VIS}'), 'US', toIPv6OrNull('198.51.100.2'), '/static/app.js', 200)"
+        )
+        assert mig.url_is_probe_column_ready(client)
+
+        alters: list[str] = []
+
+        class _RecordingClient:
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                if sql.startswith("ALTER "):
+                    alters.append(sql)
+                return client.execute(sql, params)
+
+        rec = _RecordingClient()
+        assert mig.ensure_url_is_probe_column(rec)
+        assert alters == [mig.URL_IS_PROBE_MODIFY_COLUMN_SQL]
+        assert not mig.ensure_url_is_probe_column(rec)
+        assert len(alters) == 1
+        assert mig.url_is_probe_column_ready(client)
+
+        col_meta = client.execute(
+            "SELECT type, default_kind, default_expression FROM system.columns "
+            f"WHERE database = currentDatabase() AND table = '{REQUEST_FACTS_V2_TABLE}' AND name = 'url_is_probe'"
+        )[0]
+        assert col_meta["type"] == "UInt8"
+        assert col_meta["default_kind"] == "DEFAULT"
+        assert col_meta["default_expression"] == "0"
+        preserved = {
+            r["url"]: int(r["url_is_probe"])
+            for r in client.execute(f"SELECT url, url_is_probe FROM {REQUEST_FACTS_V2_TABLE}")
+        }
+        assert preserved == {"/ADMIN/login": 1, "/static/app.js": 0}
+
 
 def test_chdb_ensure_url_is_probe_rejects_incompatible_existing_column() -> None:
-    with _isolated_chdb(drop_url_is_probe=True) as db:
-        db.query(f"ALTER TABLE {REQUEST_FACTS_V2_TABLE} ADD COLUMN url_is_probe UInt8 DEFAULT 0")
-        client = _ChdbClient(db)
-        assert not mig.url_is_probe_column_ready(client)
-        with pytest.raises(ValueError, match="incompatible definition"):
-            mig.ensure_url_is_probe_column(client)
+    for col_ddl in ("UInt8 DEFAULT 1", "String DEFAULT ''"):
+        with _isolated_chdb(drop_url_is_probe=True) as db:
+            db.query(f"ALTER TABLE {REQUEST_FACTS_V2_TABLE} ADD COLUMN url_is_probe {col_ddl}")
+            client = _ChdbClient(db)
+            assert not mig.url_is_probe_column_ready(client)
+            with pytest.raises(ValueError, match="incompatible definition"):
+                mig.ensure_url_is_probe_column(client)
 
 
 def test_chdb_parity_and_explain_for_low_and_slow_and_new_probe_urls() -> None:
@@ -461,7 +494,7 @@ def test_chdb_superset_url_is_probe_column_still_filters_removed_needles() -> No
             }
             for idx in range(5)
         ]
-        _insert_v2_rows(db, rows)
+        _insert_v2_rows(db, rows, include_url_is_probe=False)
         client = _ChdbClient(db)
         assert mig.url_is_probe_column_ready(client)
         assert client.execute(f"SELECT count() AS n FROM {REQUEST_FACTS_V2_TABLE} WHERE url_is_probe = 1")[0]["n"] == 5

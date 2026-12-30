@@ -68,6 +68,9 @@ from backend.high_scale.request_facts_v2_migration import (
     _CF_UINT32_DEFAULT_ZERO,
     REQUEST_FACTS_V2_COLUMN_TYPES,
     REQUEST_FACTS_V2_COLUMNS,
+    URL_IS_PROBE_COLUMN,
+    ensure_url_is_probe_column,
+    is_url_probe,
 )
 from backend.high_scale.sampling import canonical_sample_prob
 
@@ -792,6 +795,15 @@ def _ensure_stale_publication_state_index_dropped(client: HttpClickHouseClient, 
             log.warning("Failed to drop stale idx_publication_state index from %s: %s", table, exc)
 
 
+def _ensure_request_facts_v2_url_is_probe_column(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    """Upgrade legacy MATERIALIZED ``request_facts_v2.url_is_probe`` to direct ``DEFAULT 0``."""
+    try:
+        if ensure_url_is_probe_column(client):
+            log.info("Ensured request_facts_v2.%s is UInt8 DEFAULT 0", URL_IS_PROBE_COLUMN)
+    except Exception as exc:
+        log.warning("Failed to ensure request_facts_v2.%s column: %s", URL_IS_PROBE_COLUMN, exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
@@ -805,6 +817,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_map_basic_settings(client, active_log)
     _ensure_r44_bloom_index_granularity(client, active_log)
     _ensure_stale_publication_state_index_dropped(client, active_log)
+    _ensure_request_facts_v2_url_is_probe_column(client, active_log)
     cf_specs = {**_SYSTEM_MATERIALIZED_CF_SPECS, **get_materialized_cf_specs()}
     try:
         rows = (
@@ -1171,6 +1184,7 @@ def _split_request_facts_v2_rowbinary(
         pos = _skip_rb_str(raw_rb, pos)  # country
         pos += 1 if raw_rb[pos] else 17  # client_ip Nullable(IPv6)
         pos = _skip_rb_str(raw_rb, pos)  # url
+        pos += 1  # url_is_probe UInt8
         pos = _skip_rb_map(raw_rb, pos)  # custom_fields
         pos = _skip_rb_map(raw_rb, pos)  # cmcd
         pos += 4  # capture_v1
@@ -1205,7 +1219,7 @@ _V2_NULLABLE_U64 = frozenset(_CF_NULLABLE_UINT64)
 _V2_NULLABLE_I64 = frozenset(_CF_NULLABLE_INT64)
 _V2_NULLABLE_BOOL = frozenset(_CF_NULLABLE_BOOL)
 _V2_NULLABLE_F64 = frozenset(_CF_NULLABLE_FLOAT64)
-_V2_CF_COLUMNS = REQUEST_FACTS_V2_COLUMNS[15:]
+_V2_CF_COLUMNS = REQUEST_FACTS_V2_COLUMNS[16:]
 
 
 def _convert_v2_cf_value(col: str, raw: str) -> Any:
@@ -1283,6 +1297,7 @@ def _v1_request_rows_to_v2(v1_columns: Sequence[str], v1_rows: Sequence[tuple[An
                 row[i_ctry],
                 client_ip_v2,
                 row[i_url],
+                is_url_probe(row[i_url] if isinstance(row[i_url], str) else ""),
                 cf_v2,
                 cmcd_v2,
                 row[i_cap],
@@ -2885,7 +2900,7 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         try:
             rows = (
                 execute(
-                    "SELECT name, type FROM system.columns "
+                    "SELECT name, type, default_kind FROM system.columns "
                     "WHERE database = currentDatabase() AND table = 'request_facts_v2'"
                 )
                 or []
@@ -2895,9 +2910,13 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 for r in rows
                 if isinstance(r, Mapping) and r.get("name") and r.get("type")
             }
+            probe_row = next(
+                (r for r in rows if isinstance(r, Mapping) and r.get("name") == URL_IS_PROBE_COLUMN),
+                None,
+            )
             ready = all(
                 present.get(col) == expected_type for col, expected_type in REQUEST_FACTS_V2_COLUMN_TYPES.items()
-            )
+            ) and (probe_row is None or str(probe_row.get("default_kind") or "") != "MATERIALIZED")
         except Exception:
             ready = False
         with self._request_facts_v2_lock:

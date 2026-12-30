@@ -173,12 +173,12 @@ def test_request_aggregates_v2_encodes_identically_to_v1() -> None:
         encode_rowbinary("request_aggregates_v2", ["request_count"], [(-1,)])
 
 
-def test_request_facts_v2_encodes_all_111_columns_and_validates() -> None:
+def test_request_facts_v2_encodes_all_112_columns_and_validates() -> None:
     import ipaddress
 
     from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
 
-    assert len(REQUEST_FACTS_V2_COLUMNS) == 111
+    assert len(REQUEST_FACTS_V2_COLUMNS) == 112
     assert can_encode_rowbinary("request_facts_v2", REQUEST_FACTS_V2_COLUMNS)
     now = datetime(2026, 12, 22, 12, 0, 1, 234000, tzinfo=UTC)
     values_by_col: dict[str, object] = {
@@ -194,6 +194,7 @@ def test_request_facts_v2_encodes_all_111_columns_and_validates() -> None:
         "country": "US",
         "client_ip": ipaddress.IPv4Address("1.2.3.4"),
         "url": "/ok",
+        "url_is_probe": 0,
         "custom_fields": {"k": "v"},
         "cmcd": {"sid": "s1"},
         "capture_v1": 42,
@@ -293,6 +294,7 @@ def test_request_facts_v2_rowbinary_metro_uint32_roundtrip_chdb(tmp_path) -> Non
         "country": "US",
         "client_ip": ipaddress.IPv4Address("1.2.3.4"),
         "url": "/",
+        "url_is_probe": 0,
         "custom_fields": {"metro": "826047"},
         "cmcd": {},
         "capture_v1": 0,

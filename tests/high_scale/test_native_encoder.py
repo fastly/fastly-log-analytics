@@ -1760,3 +1760,144 @@ def test_phase_c_projections_full_parity_small_and_large_assets_capture_and_flag
             )
     finally:
         lib.hs_fast_handle_free(min_handle)
+
+
+def test_url_is_probe_v11_rust_python_and_chdb_parity() -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    import ctypes
+    import struct
+    import tempfile
+    import uuid as _uuid
+
+    from backend.high_scale import request_facts_v2_migration as mig
+    from backend.high_scale.archive.clickhouse_batch import _v1_request_rows_to_v2, prepare_schema_sql
+    from backend.repositories.insights.shaping import NEW_PROBES
+
+    if not native_available():
+        pytest.skip("libhs_fast not built")
+    assert _native.native_abi_version() >= 11
+
+    urls: list[str] = []
+    for needle in NEW_PROBES:
+        urls.append(f"/{needle}")
+        urls.append(f"/p/{needle.upper()}/x")
+        urls.append("".join(ch.upper() if i % 2 == 0 else ch.lower() for i, ch in enumerate(needle)))
+    urls.extend(
+        [
+            "",
+            "/",
+            "/index.html",
+            "/static/app.js",
+            "/products/widget",
+            "/admi",
+            "/\u212aonfig",
+            "/\u017fhell",
+            "/\u0130dmin",
+        ]
+    )
+    base_ts = "2026-12-29T12:00:00Z"
+    payload = (
+        b"\n".join(json.dumps({"timestamp": base_ts, "url": u, "status": 200}).encode("utf-8") for u in urls) + b"\n"
+    )
+    batch_uuid = str(_uuid.uuid4())
+    batch_uuid_bytes = _uuid.UUID(batch_uuid).bytes
+
+    with prepare_request_batch([("raw/p.log", "v1", payload)], service_id="svc-probe", transform_version="t1") as prep:
+        assert prep is not None
+        fin = finalize_request_batch(prep, (0,), batch_uuid, emit_v2=True)
+        assert fin is not None and fin.row_count == len(urls)
+        v2_raw = b"".join(
+            zstd.ZstdDecompressor().decompress(z, max_output_size=1_000_000) for z, _ in fin.rb_zstd_chunks_v2
+        )
+
+        # ABI v10 stays on the legacy 111-col wire format (1 byte shorter per row).
+        indices_arr = (ctypes.c_size_t * 1)(0)
+        out_ptr = ctypes.c_void_p()
+        out_len = ctypes.c_size_t()
+        assert (
+            prep._lib.hs_fast_finalize_request_batch_v10(
+                prep._handle,
+                prep._ptr,
+                indices_arr,
+                1,
+                batch_uuid_bytes,
+                None,
+                0,
+                None,
+                0,
+                0,
+                _native.FINALIZE_FLAG_EMIT_V2,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
+            == 0
+        )
+        env_v10 = _native._take_native_bytes(prep._lib, out_ptr, out_len)
+        (meta_len_10,) = struct.unpack_from("<I", env_v10, 0)
+        meta_10 = json.loads(env_v10[4 : 4 + meta_len_10])
+        off_10 = 4 + meta_len_10 + sum(int(e["zstd_len"]) for e in meta_10["chunks"])
+        v2_raw_v10_parts: list[bytes] = []
+        for e in meta_10["chunks_v2"]:
+            zlen = int(e["zstd_len"])
+            v2_raw_v10_parts.append(
+                zstd.ZstdDecompressor().decompress(env_v10[off_10 : off_10 + zlen], max_output_size=1_000_000)
+            )
+            off_10 += zlen
+        v2_raw_v10 = b"".join(v2_raw_v10_parts)
+        assert len(v2_raw) == len(v2_raw_v10) + len(urls)
+
+        # Guard: Python refuses emit_v2 on pre-v11 handles so ClickHouse never sees a 111-col stream.
+        old_abi = prep._abi_version
+        prep._abi_version = 10
+        try:
+            assert finalize_request_batch(prep, (0,), batch_uuid, emit_v2=True) is None
+        finally:
+            prep._abi_version = old_abi
+
+    py_dec = decode_source_object(
+        ArchiveSourceObject("svc-probe", "request", "raw/p.log", "c", len(payload), "v1"),
+        payload,
+        transform_version="t1",
+        domain="request",
+    )
+    v1_cols = [*_DOMAIN_COLUMNS["request"], *PROMOTED_CF_COLUMNS]
+    v2_cols = list(mig.REQUEST_FACTS_V2_COLUMNS)
+    py_v1_rows = _rows_for_domain(
+        HighScaleBatch("b-py", "svc-probe", "request", "1", py_dec.events), batch_uuid, direct_cf=True
+    )
+    py_v2_rb = encode_rowbinary("request_facts_v2", v2_cols, _v1_request_rows_to_v2(v1_cols, py_v1_rows))
+    assert py_v2_rb == v2_raw
+
+    sql_root = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
+    db_name = f"url_probe_v11_{_uuid.uuid4().hex[:10]}"
+    with chdb_session.Session() as db, tempfile.TemporaryDirectory() as tmp:
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            ddl = prepare_schema_sql((sql_root / "request_facts_v2_schema.sql").read_text("utf-8"), replicated=False)
+            db.query(ddl)
+            p2 = Path(tmp) / "v2.rb"
+            p2.write_bytes(v2_raw)
+            types_v2 = {
+                r["name"]: r["type"]
+                for r in json.loads(str(db.query("DESCRIBE TABLE request_facts_v2", "JSON")))["data"]
+            }
+            v2_sql_cols = ", ".join(f"`{c}`" for c in v2_cols)
+            schema_v2 = ", ".join(f"`{c}` {types_v2[c]}" for c in v2_cols)
+            db.query(
+                f"INSERT INTO request_facts_v2 ({v2_sql_cols}) "
+                f"SELECT {v2_sql_cols} FROM file('{p2}', 'RowBinary', '{schema_v2.replace(chr(39), chr(92) + chr(39))}')"
+            )
+            rows = json.loads(
+                str(
+                    db.query(
+                        f"SELECT url, url_is_probe, {mig.URL_IS_PROBE_EXPR_SQL} AS ch_probe FROM request_facts_v2",
+                        "JSON",
+                    )
+                )
+            )["data"]
+            assert len(rows) == len(urls)
+            for row in rows:
+                assert int(row["url_is_probe"]) == int(row["ch_probe"]), f"mismatch for {row['url']!r}"
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
