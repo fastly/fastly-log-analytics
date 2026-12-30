@@ -517,7 +517,7 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_minute_path()
     assert len(shapes) == len(set(shapes))
     fast_sql = next(c for c in agg_calls if "row_number()" in c)
     assert "CASE dimension" in fast_sql
-    assert any("GROUP BY value" in c and "LIMIT 10)" in c for c in agg_calls)
+    assert any("GROUP BY value" in c and c.endswith("LIMIT 10") for c in agg_calls)
     assert res["url"].request_count == 100
     assert len(res["url"].top_values) == 10
     assert len(res["country"].top_values) == 15
