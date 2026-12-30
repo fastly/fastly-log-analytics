@@ -6,11 +6,46 @@ import { parseAsString, useQueryState } from 'nuqs'
 import { client, unwrapClient, queryKeys } from '@/lib/api'
 import { showToastWithAction, formatCount } from '@/lib/utils'
 import { useSSE, useSyncStatus } from '@/hooks/useSSE'
-import { useEffectiveServiceId, useLogFieldsCatalog } from '@/hooks/useBootstrap'
+import { useEffectiveServiceId, useBootstrapSettled, useLogFieldsCatalog } from '@/hooks/useBootstrap'
+import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
 import type { components } from '@/types/api.generated'
 import type { CronClock } from './LogsCronTab'
 
 export type CronRun = components['schemas']['CronRunEntry']
+type CronRunsPayload = components['schemas']['CronRunsResponse'] & { service_id?: string | null }
+type CronSchedulePayload = components['schemas']['CronScheduleResponse']
+
+type ProvisionalEntry<T> = {
+  paramsKey: string
+  controller: AbortController
+  promise: Promise<T>
+}
+
+function isTerminalAuthError(err: unknown): boolean {
+  const e = err as { status?: number; response?: { status?: number } } | null
+  const status = e?.status ?? e?.response?.status
+  return status === 401 || status === 403
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
 
 export type CatalogMaps = {
   groups: Record<string, { label: string; description: string }>
@@ -69,8 +104,11 @@ function mergeRunningJobs(prev: CronRun[], entries: CronRun[]): CronRun[] {
  */
 export function useLogsPageState(initialTab?: string) {
   const activeServiceId = useEffectiveServiceId() ?? null
+  const bootstrapSettled = useBootstrapSettled()
+  const cloudMode = IS_CLOUD_MODE || isCloudMode()
   const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useQueryState('tab', parseAsString.withDefault(initialTab || 'cron'))
+  const provisionalCloudCron = cloudMode && !activeServiceId && !bootstrapSettled && activeTab === 'cron'
   const [isPurgeOpen, setIsPurgeOpen] = useState(false)
   const [taskFilter, setTaskFilter] = useQueryState('task', parseAsString.withDefault('all'))
   const [statusFilter, setStatusFilter] = useQueryState('status', parseAsString.withDefault('all'))
@@ -112,33 +150,104 @@ export function useLogsPageState(initialTab?: string) {
   }, [])
 
   const maxSeenIdRef = React.useRef<number | null>(null)
-  useEffect(() => {
-    maxSeenIdRef.current = null
-  }, [activeServiceId])
+  const prevServiceIdRef = React.useRef<string | null>(activeServiceId)
+  const provisionalCronRunsRef = React.useRef<ProvisionalEntry<CronRunsPayload> | null>(null)
+  const provisionalRecentRef = React.useRef<ProvisionalEntry<CronRunsPayload> | null>(null)
+  const provisionalScheduleRef = React.useRef<ProvisionalEntry<CronSchedulePayload> | null>(null)
+  const provisionalServicePromiseRef = React.useRef<Promise<string | null> | null>(null)
+
+  const abortProvisional = useCallback(() => {
+    provisionalCronRunsRef.current?.controller.abort()
+    provisionalRecentRef.current?.controller.abort()
+    provisionalScheduleRef.current?.controller.abort()
+    provisionalCronRunsRef.current = null
+    provisionalRecentRef.current = null
+    provisionalScheduleRef.current = null
+    provisionalServicePromiseRef.current = null
+  }, [])
+
+  useEffect(() => abortProvisional, [abortProvisional])
 
   const { data: status } = useSyncStatus()
   const shareCronLogsAsRecent = activeTab === 'cron' && taskFilter === 'all' && statusFilter === 'all'
   const cronPerPage = cronExpanded ? 500 : 50
   const baseCronLogsKey = queryKeys.admin.cronLogs(activeServiceId, taskFilter, statusFilter)
   const cronLogsQueryKey = cronExpanded ? [...baseCronLogsKey, cronPerPage] : baseCronLogsKey
+  const cronParamsKey = JSON.stringify([cronPerPage, taskFilter, statusFilter])
+  const baseProvisionalCronKey = queryKeys.admin.cronLogs(null, taskFilter, statusFilter)
+  const provisionalCronKey = cronExpanded ? [...baseProvisionalCronKey, cronPerPage] : baseProvisionalCronKey
+  const provisionalCronState = activeServiceId
+    ? queryClient.getQueryState<CronRunsPayload>(provisionalCronKey)
+    : undefined
+  const provisionalCronMatchesActive =
+    !!activeServiceId &&
+    typeof provisionalCronState?.data?.service_id === 'string' &&
+    provisionalCronState.data.service_id === activeServiceId
+  const provisionalRecentState = activeServiceId
+    ? queryClient.getQueryState<CronRunsPayload>(queryKeys.admin.cronLogsRecent(null))
+    : undefined
+  const provisionalRecentMatchesActive =
+    !!activeServiceId &&
+    typeof provisionalRecentState?.data?.service_id === 'string' &&
+    provisionalRecentState.data.service_id === activeServiceId
+  const provisionalScheduleState = activeServiceId
+    ? queryClient.getQueryState<CronSchedulePayload>(queryKeys.admin.cronSchedule(null))
+    : undefined
 
   const { data: cronLogs, isLoading: isLoadingCron, isFetching: isFetchingCron } = useQuery({
     queryKey: cronLogsQueryKey,
-    queryFn: ({ signal }) =>
-      unwrapClient(
-        client.GET('/api/cron-runs', {
-          signal,
-          params: {
-            query: {
-              page: 1,
-              per_page: cronPerPage,
-              task: taskFilter === 'all' ? undefined : taskFilter,
-              status: statusFilter === 'all' ? undefined : statusFilter,
+    initialData: provisionalCronMatchesActive ? provisionalCronState?.data : undefined,
+    initialDataUpdatedAt: provisionalCronMatchesActive ? provisionalCronState?.dataUpdatedAt : undefined,
+    queryFn: async ({ signal }) => {
+      const fetchRuns = (reqSignal: AbortSignal) =>
+        unwrapClient(
+          client.GET('/api/cron-runs', {
+            signal: reqSignal,
+            params: {
+              query: {
+                page: 1,
+                per_page: cronPerPage,
+                task: taskFilter === 'all' ? undefined : taskFilter,
+                status: statusFilter === 'all' ? undefined : statusFilter,
+              },
             },
-          },
-        }),
-      ),
-    enabled: !!activeServiceId && activeTab === 'cron',
+          }),
+        ) as Promise<CronRunsPayload>
+
+      if (!activeServiceId) {
+        provisionalCronRunsRef.current?.controller.abort()
+        const controller = new AbortController()
+        const promise = fetchRuns(controller.signal)
+        provisionalCronRunsRef.current = { paramsKey: cronParamsKey, controller, promise }
+        provisionalServicePromiseRef.current = promise.then(
+          (data) => (typeof data?.service_id === 'string' ? data.service_id : null),
+          () => null,
+        )
+        return raceWithAbort(promise, signal)
+      }
+
+      const pending = provisionalCronRunsRef.current
+      provisionalCronRunsRef.current = null
+      if (pending) {
+        if (pending.paramsKey !== cronParamsKey) {
+          pending.controller.abort()
+        } else {
+          try {
+            const data = await raceWithAbort(pending.promise, signal)
+            if (data?.service_id === activeServiceId) return data
+          } catch (err) {
+            if (signal.aborted) {
+              pending.controller.abort()
+              throw err
+            }
+            if (isTerminalAuthError(err)) throw err
+          }
+        }
+      }
+
+      return fetchRuns(signal)
+    },
+    enabled: (!!activeServiceId || provisionalCloudCron) && activeTab === 'cron',
     refetchInterval: 5 * 60_000,
     refetchIntervalInBackground: false,
     staleTime: 30_000,
@@ -146,20 +255,49 @@ export function useLogsPageState(initialTab?: string) {
 
   const { data: recentCronsQuery } = useQuery({
     queryKey: queryKeys.admin.cronLogsRecent(activeServiceId),
-    queryFn: ({ signal }) =>
-      unwrapClient(
-        client.GET('/api/cron-runs', {
-          signal,
-          params: {
-            query: {
-              page: 1,
-              per_page: 10,
-              since_id: maxSeenIdRef.current != null ? Math.max(0, maxSeenIdRef.current - 1) : undefined,
+    initialData: provisionalRecentMatchesActive ? provisionalRecentState?.data : undefined,
+    initialDataUpdatedAt: provisionalRecentMatchesActive ? provisionalRecentState?.dataUpdatedAt : undefined,
+    queryFn: async ({ signal }) => {
+      const fetchRecent = (reqSignal: AbortSignal) =>
+        unwrapClient(
+          client.GET('/api/cron-runs', {
+            signal: reqSignal,
+            params: {
+              query: {
+                page: 1,
+                per_page: 10,
+                since_id: maxSeenIdRef.current != null ? Math.max(0, maxSeenIdRef.current - 1) : undefined,
+              },
             },
-          },
-        }),
-      ),
-    enabled: !!activeServiceId && !shareCronLogsAsRecent,
+          }),
+        ) as Promise<CronRunsPayload>
+
+      if (!activeServiceId) {
+        provisionalRecentRef.current?.controller.abort()
+        const controller = new AbortController()
+        const promise = fetchRecent(controller.signal)
+        provisionalRecentRef.current = { paramsKey: 'recent', controller, promise }
+        return raceWithAbort(promise, signal)
+      }
+
+      const pending = provisionalRecentRef.current
+      provisionalRecentRef.current = null
+      if (pending) {
+        try {
+          const data = await raceWithAbort(pending.promise, signal)
+          if (data?.service_id === activeServiceId) return data
+        } catch (err) {
+          if (signal.aborted) {
+            pending.controller.abort()
+            throw err
+          }
+          if (isTerminalAuthError(err)) throw err
+        }
+      }
+
+      return fetchRecent(signal)
+    },
+    enabled: (!!activeServiceId || provisionalCloudCron) && !shareCronLogsAsRecent,
     refetchInterval: 5 * 60_000,
     refetchIntervalInBackground: false,
     staleTime: 15_000,
@@ -195,6 +333,36 @@ export function useLogsPageState(initialTab?: string) {
     setDisplayedJobs((prev) => mergeRunningJobs(prev, runningEntries))
   }
 
+  useEffect(() => {
+    const prev = prevServiceIdRef.current
+    prevServiceIdRef.current = activeServiceId
+    const resetTransientState = () => {
+      maxSeenIdRef.current = null
+      setDisplayedJobs([])
+      setSeenRunningEntries(undefined)
+    }
+    const clearNullCronCache = () => {
+      queryClient.removeQueries({ queryKey: queryKeys.admin.cronLogsFor(null) })
+      queryClient.removeQueries({ queryKey: queryKeys.admin.cronLogsRecent(null) })
+      queryClient.removeQueries({ queryKey: queryKeys.admin.cronSchedule(null) })
+    }
+
+    if ((prev && prev !== activeServiceId) || (!activeServiceId && bootstrapSettled)) {
+      abortProvisional()
+      clearNullCronCache()
+      resetTransientState()
+    } else if (!prev && activeServiceId) {
+      const provisionalEntries = queryClient.getQueriesData<CronRunsPayload>({
+        queryKey: queryKeys.admin.cronLogsFor(null),
+      })
+      const mismatched = provisionalEntries.some(
+        ([, data]) => data && data.service_id !== activeServiceId,
+      )
+      if (mismatched) resetTransientState()
+      clearNullCronCache()
+    }
+  }, [activeServiceId, bootstrapSettled, queryClient, abortProvisional])
+
   const removeDisplayedJob = useCallback((id: number) => {
     setDisplayedJobs((prev) => prev.filter((j) => j.id !== id))
   }, [])
@@ -229,8 +397,49 @@ export function useLogsPageState(initialTab?: string) {
 
   const { data: cronSchedule, isLoading: isLoadingSchedule } = useQuery({
     queryKey: queryKeys.admin.cronSchedule(activeServiceId),
-    queryFn: ({ signal }) => unwrapClient(client.GET('/api/cron-schedule', { signal })),
-    enabled: !!activeServiceId && activeTab === 'cron',
+    initialData:
+      provisionalCronMatchesActive && provisionalScheduleState?.data !== undefined
+        ? provisionalScheduleState.data
+        : undefined,
+    initialDataUpdatedAt:
+      provisionalCronMatchesActive && provisionalScheduleState?.data !== undefined
+        ? provisionalScheduleState.dataUpdatedAt
+        : undefined,
+    queryFn: async ({ signal }) => {
+      const fetchSchedule = (reqSignal: AbortSignal) =>
+        unwrapClient(client.GET('/api/cron-schedule', { signal: reqSignal })) as Promise<CronSchedulePayload>
+
+      if (!activeServiceId) {
+        provisionalScheduleRef.current?.controller.abort()
+        const controller = new AbortController()
+        const promise = fetchSchedule(controller.signal)
+        provisionalScheduleRef.current = { paramsKey: 'schedule', controller, promise }
+        return raceWithAbort(promise, signal)
+      }
+
+      const pending = provisionalScheduleRef.current
+      provisionalScheduleRef.current = null
+      const servicePromise = provisionalServicePromiseRef.current
+      provisionalServicePromiseRef.current = null
+      if (pending) {
+        try {
+          const [data, resolvedSid] = await raceWithAbort(
+            Promise.all([pending.promise, servicePromise ?? Promise.resolve(null)]),
+            signal,
+          )
+          if (resolvedSid === activeServiceId) return data
+        } catch (err) {
+          if (signal.aborted) {
+            pending.controller.abort()
+            throw err
+          }
+          if (isTerminalAuthError(err)) throw err
+        }
+      }
+
+      return fetchSchedule(signal)
+    },
+    enabled: (!!activeServiceId || provisionalCloudCron) && activeTab === 'cron',
     staleTime: 10_000,
     refetchInterval: 5 * 60_000,
     refetchIntervalInBackground: false,
@@ -337,6 +546,7 @@ export function useLogsPageState(initialTab?: string) {
 
   return {
     activeServiceId,
+    provisionalCloudCron,
     activeTab,
     handleTabChange,
     taskFilter,
