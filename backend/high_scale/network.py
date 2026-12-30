@@ -1888,8 +1888,18 @@ def _pad_and_merge_windows(
     return merged
 
 
+_SCATTER_TARGET_MULTIPLIER = 16
+_SCATTER_COLD_MAX_SLICE_S = 30
+
+
 def _scatter_time_slices(
-    start: datetime | None, end: datetime | None, *, max_slices: int = 16
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    max_slices: int = 16,
+    est_rows: float | None = None,
+    target_rows: int | None = None,
+    cap_cold: bool = True,
 ) -> list[tuple[int, int]]:
     """Return disjoint PK-ordered ``[lo, hi)`` slices spread deterministically across ``[start, end)``."""
     if start is None or end is None:
@@ -1903,16 +1913,132 @@ def _scatter_time_slices(
         return []
     scatter_stride = 16 if span_s <= 86400 else 64
     step_s = span_s // n_slices
+    frac: float | None = None
+    if est_rows is not None and math.isfinite(est_rows) and est_rows > 0:
+        eff_target = _SCATTER_SAMPLE * _SCATTER_TARGET_MULTIPLIER if target_rows is None else target_rows
+        frac = min(1.0, max(0.0, float(eff_target) / float(est_rows)))
     windows: list[tuple[int, int]] = []
     for i in range(n_slices):
         slot_lo = start_ts + i * step_s
         slot_hi = end_ts if i == n_slices - 1 else start_ts + (i + 1) * step_s
         slot_dur = slot_hi - slot_lo
-        w_dur = max(1, min(slot_dur, slot_dur // scatter_stride))
+        if frac is not None:
+            w_dur = max(1, min(slot_dur, int(math.ceil(slot_dur * frac))))
+        elif cap_cold:
+            w_dur = max(1, min(slot_dur, slot_dur // scatter_stride, _SCATTER_COLD_MAX_SLICE_S))
+        else:
+            w_dur = max(1, min(slot_dur, slot_dur // scatter_stride))
         slack = slot_dur - w_dur
         offset = ((i * 13) % 24) * slack // 24 if slack > 0 else 0
         windows.append((slot_lo + offset, slot_lo + offset + w_dur))
     return windows
+
+
+def _scatter_est_rows(
+    client: Any,
+    service_id: str,
+    start: datetime | None,
+    end: datetime | None,
+    *,
+    has_filters: bool = False,
+) -> float | None:
+    cached = _cached_window_rows(client, service_id, start, end)
+    if cached is not None and math.isfinite(cached) and cached >= 0:
+        if has_filters and cached > _SCATTER_SAMPLE * 2:
+            return None
+        return cached
+    if has_filters:
+        return None
+    est = _hs_estimated_window_rows(client, service_id, start, end, query_aggregates=False)
+    if est is not None and math.isfinite(est) and est > 0:
+        return est
+    return None
+
+
+def _run_network_quality_scatter(
+    service: HighScaleService,
+    start: datetime | None,
+    end: datetime | None,
+    filters: Any,
+    *,
+    table: str,
+) -> list[dict[str, Any]]:
+    is_real_ch = is_real_clickhouse_client(service.client)
+    filter_sql, filter_params = _filter_clause(service.service_id, filters, table=table)
+    rtt_expr = _rtt_expr(table)
+    ttfb_expr = _ttfb_expr(table)
+    base_where = _base_where(table)
+    rtt_prewhere_cond = _rtt_prewhere_cond(table)
+    ttfb_prewhere_cond = _ttfb_prewhere_cond(table)
+    params = {"service_id": service.service_id, "start": start, "end": end, **filter_params}
+    if not is_real_ch:
+        scatter_sql = _ch_fact_query(
+            f"{rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
+            "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state",
+            f"{_rtt_filter(table)}{filter_sql} AND {ttfb_expr} > 0",
+            order_by="cityHash64(event_id)",
+            limit=_SCATTER_SAMPLE,
+            table=table,
+        )
+        return service.client.execute(scatter_sql, params)
+
+    def _scatter_query(sample_clause: str, *, limit: int = _SCATTER_SAMPLE) -> str:
+        return (
+            f"SELECT {rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
+            "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state "
+            f"FROM {table} PREWHERE {base_where}{filter_sql}{sample_clause} "
+            f"AND {rtt_prewhere_cond} "
+            f"AND {ttfb_prewhere_cond} "
+            f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 LIMIT {limit}"
+        )
+
+    def _sliced_query(slices: list[tuple[int, int]]) -> str:
+        per_slice = max(1, (_SCATTER_SAMPLE + len(slices) - 1) // len(slices))
+        slice_expr = (
+            "multiIf("
+            + ", ".join(
+                f"event_timestamp >= toDateTime({s}, 'UTC') AND event_timestamp < toDateTime({e}, 'UTC'), {idx}"
+                for idx, (s, e) in enumerate(slices)
+            )
+            + f", {len(slices)})"
+        )
+        return (
+            "SELECT rtt_ms, ttfb_ms, cache_state FROM ("
+            f"SELECT {rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
+            "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state, "
+            f"{slice_expr} AS _sl "
+            f"FROM {table} PREWHERE {base_where}{filter_sql}{_pk_range_or_clause(slices)} "
+            f"AND {rtt_prewhere_cond} "
+            f"AND {ttfb_prewhere_cond} "
+            f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 "
+            f"LIMIT {per_slice} BY _sl) "
+            f"LIMIT {_SCATTER_SAMPLE}"
+        )
+
+    est_rows = _scatter_est_rows(service.client, service.service_id, start, end, has_filters=bool(filter_sql))
+    if est_rows is not None and est_rows <= _SCATTER_SAMPLE * 2:
+        return service.client.execute(_scatter_query(""), params)
+
+    slices = _scatter_time_slices(start, end, est_rows=est_rows)
+    if slices:
+        fast_rows = service.client.execute(_sliced_query(slices), params)
+        if len(fast_rows) >= _SCATTER_SAMPLE:
+            return fast_rows
+        if est_rows is not None:
+            baseline_slices = _scatter_time_slices(start, end, cap_cold=False)
+            cur_width = sum(hi - lo for lo, hi in slices)
+            base_width = sum(hi - lo for lo, hi in baseline_slices)
+            if base_width > cur_width:
+                wide_rows = service.client.execute(_sliced_query(baseline_slices), params)
+                if len(wide_rows) >= 50:
+                    return wide_rows if len(wide_rows) >= len(fast_rows) else fast_rows
+                if len(fast_rows) >= 50:
+                    return fast_rows
+            elif len(fast_rows) >= 50:
+                return fast_rows
+        elif len(fast_rows) >= 50:
+            return fast_rows
+    return service.client.execute(_scatter_query(""), params)
 
 
 def _network_time_sample_clause(
@@ -5192,6 +5318,8 @@ def network_quality(
     v2_plan: _NetworkV2Plan = _NET_UNSET,
     hourly_plan_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = None,
     window_rows_fn: Callable[[], float | None] | None = None,
+    scatter_fut: Future[list[dict[str, Any]]] | None = None,
+    scatter_trace: HighScaleSections | None = None,
 ) -> NetworkQualityResponse:
     start, end = parse_time_window(start_time, end_time, utc=True)
     region_country = getattr(req, "region_country", "US") or "US"
@@ -5253,11 +5381,9 @@ def network_quality(
                 return cached_inner
             filter_sql, filter_params = _filter_clause(service.service_id, getattr(req, "filters", None), table=table)
             rtt_expr = _rtt_expr(table)
-            ttfb_expr = _ttfb_expr(table)
             asn_expr = _asn_expr(table)
             base_where = _base_where(table)
             rtt_prewhere_cond = _rtt_prewhere_cond(table)
-            ttfb_prewhere_cond = _ttfb_prewhere_cond(table)
             params = {
                 "service_id": service.service_id,
                 "start": start,
@@ -5478,57 +5604,8 @@ def network_quality(
             def _region_bars_only() -> list[dict[str, Any]]:
                 return service.client.execute(_build_region_sql(region_hash, region_scale), params)
 
-            scatter_sql = _ch_fact_query(
-                f"{rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
-                "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state",
-                f"{rtt_where} AND {ttfb_expr} > 0",
-                order_by="cityHash64(event_id)",
-                limit=_SCATTER_SAMPLE,
-                table=table,
-            )
-
             def _run_scatter() -> list[dict[str, Any]]:
-                if is_real_ch:
-
-                    def _scatter_query(sample_clause: str, *, limit: int = _SCATTER_SAMPLE) -> str:
-                        return (
-                            f"SELECT {rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
-                            "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state "
-                            f"FROM {table} PREWHERE {base_where}{filter_sql}{sample_clause} "
-                            f"AND {rtt_prewhere_cond} "
-                            f"AND {ttfb_prewhere_cond} "
-                            f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 LIMIT {limit}"
-                        )
-
-                    slices = _scatter_time_slices(start, end)
-                    if slices:
-                        per_slice = max(1, (_SCATTER_SAMPLE + len(slices) - 1) // len(slices))
-                        slice_expr = (
-                            "multiIf("
-                            + ", ".join(
-                                f"event_timestamp >= toDateTime({s}, 'UTC') "
-                                f"AND event_timestamp < toDateTime({e}, 'UTC'), {idx}"
-                                for idx, (s, e) in enumerate(slices)
-                            )
-                            + f", {len(slices)})"
-                        )
-                        sliced_sql = (
-                            "SELECT rtt_ms, ttfb_ms, cache_state FROM ("
-                            f"SELECT {rtt_expr} / 1000.0 AS rtt_ms, {ttfb_expr} * 1000.0 AS ttfb_ms, "
-                            "if(custom_fields['cache'] = '', 'UNKNOWN', custom_fields['cache']) AS cache_state, "
-                            f"{slice_expr} AS _sl "
-                            f"FROM {table} PREWHERE {base_where}{filter_sql}{_pk_range_or_clause(slices)} "
-                            f"AND {rtt_prewhere_cond} "
-                            f"AND {ttfb_prewhere_cond} "
-                            f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 "
-                            f"LIMIT {per_slice} BY _sl) "
-                            f"LIMIT {_SCATTER_SAMPLE}"
-                        )
-                        fast_rows = service.client.execute(sliced_sql, params)
-                        if len(fast_rows) >= 50:
-                            return fast_rows
-                    return service.client.execute(_scatter_query(""), params)
-                return service.client.execute(scatter_sql, params)
+                return _run_network_quality_scatter(service, start, end, getattr(req, "filters", None), table=table)
 
             if use_v2_quality:
 
@@ -5692,13 +5769,13 @@ def network_quality(
                         _finish_top_asn(None)
                         _finish_pop_rollup(None)
 
+                q_v2_tasks: list[tuple[str, Callable[[], Any]]] = [("rollup_bars", _rollup_v2_bars_only)]
+                if scatter_fut is None:
+                    q_v2_tasks.append(("scatter", _run_scatter))
                 q_res_v2: dict[str, Any] = trace.run_parallel(
-                    [
-                        ("rollup_bars", _rollup_v2_bars_only),
-                        ("scatter", _run_scatter),
-                    ],
+                    q_v2_tasks,
                     source="projection",
-                    max_workers=2,
+                    max_workers=len(q_v2_tasks),
                     thread_name_prefix="hs-net-quality-v2",
                 )
                 v2_bars, _ = q_res_v2["rollup_bars"]
@@ -5706,16 +5783,18 @@ def network_quality(
                 by_asn = v2_bars["asn"]
                 by_pop = v2_bars["pop"]
                 by_region = v2_bars["region"]
-                scatter_rows = q_res_v2["scatter"]
+                scatter_rows = scatter_fut.result() if scatter_fut is not None else q_res_v2["scatter"]
             elif is_real_ch and not filter_sql and v2_cov_status != "incomplete":
+                q_mixed_tasks: list[tuple[str, Callable[[], Any]]] = [
+                    ("rollup_bars", _rollup_bars_only),
+                    ("region_bars", _region_bars_only),
+                ]
+                if scatter_fut is None:
+                    q_mixed_tasks.append(("scatter", _run_scatter))
                 q_res_mixed: dict[str, Any] = trace.run_parallel(
-                    [
-                        ("rollup_bars", _rollup_bars_only),
-                        ("region_bars", _region_bars_only),
-                        ("scatter", _run_scatter),
-                    ],
+                    q_mixed_tasks,
                     source="projection",
-                    max_workers=3,
+                    max_workers=len(q_mixed_tasks),
                     thread_name_prefix="hs-net-quality",
                 )
                 rollup_bars, _ = q_res_mixed["rollup_bars"]
@@ -5799,21 +5878,21 @@ def network_quality(
                 ]
                 by_region.sort(key=lambda row: row["reqs"], reverse=True)
                 by_region = by_region[:25]
-                scatter_rows = q_res_mixed["scatter"]
+                scatter_rows = scatter_fut.result() if scatter_fut is not None else q_res_mixed["scatter"]
             else:
                 q_tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = [
                     *((name, partial(_bar, expr, extra)) for name, expr, extra in _quality_bar_specs(table)),
-                    ("scatter", _run_scatter),
                 ]
+                if scatter_fut is None:
+                    q_tasks.append(("scatter", _run_scatter))
                 q_res: dict[str, list[dict[str, Any]]] = trace.run_parallel(
                     q_tasks,
                     source="fact",
                     max_workers=len(q_tasks),
                     thread_name_prefix="hs-net-quality",
                 )
-                by_country, by_asn, by_region, by_pop, scatter_rows = (
-                    q_res[k] for k in ("country", "asn", "region", "pop", "scatter")
-                )
+                by_country, by_asn, by_region, by_pop = (q_res[k] for k in ("country", "asn", "region", "pop"))
+                scatter_rows = scatter_fut.result() if scatter_fut is not None else q_res["scatter"]
             for row in by_country:
                 row["label"] = COUNTRY_MAP.get(row["value"], row["label"])
             if by_asn:
@@ -5823,9 +5902,12 @@ def network_quality(
                 for row in by_asn:
                     if row["value"].isdigit():
                         row["label"] = labels[int(row["value"])]
+            section_timings = trace.timings()
+            if scatter_trace is not None:
+                section_timings.extend(scatter_trace.timings())
             payload = {
                 "available": True,
-                "section_timings": trace.timings(),
+                "section_timings": section_timings,
                 "by_country": by_country,
                 "by_asn": by_asn,
                 "by_region": by_region,
@@ -7092,164 +7174,219 @@ def network_bundle(
             if (bundle_start is not None and bundle_end is not None)
             else parse_time_window(start_time, end_time, utc=True)
         )
-        bundle_v2_plan = (
-            _resolve_network_v2_plan(service.client, service.service_id, eff_start, eff_end)
-            if (bundle_unfiltered and eff_start is not None and eff_end is not None)
-            else _NetworkV2Plan("unavailable")
+        q_memo_key: str | None = None
+        if is_real_ch and want_quality and bundle_start is not None and bundle_end is not None:
+            q_memo_key = service_digest_key(
+                service.service_id,
+                {
+                    "ep": "hs_network_quality",
+                    "cid": client_cache_token(service.client),
+                    "s": normalize_cache_bound(bundle_start),
+                    "e": normalize_cache_bound(bundle_end),
+                    "f": serialize_filters_for_key(getattr(req, "filters", None) or {}),
+                    "rc": str(getattr(q_req, "region_country", "US") or "US"),
+                    "rt": request_facts_read_table(),
+                },
+            )
+        prefetch_v2_plan = bundle_unfiltered and eff_start is not None and eff_end is not None
+        prefetch_scatter = (
+            prefetch_v2_plan
+            and want_quality
+            and bundle_start is not None
+            and bundle_end is not None
+            and (q_memo_key is None or _network_memo.get_with_telemetry(q_memo_key) is None)
         )
-        bundle_can_stitch = bundle_v2_plan.can_stitch_v2
-        pop_rollup_fut: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = (
-            Future() if (share_pop_rollup and not bundle_can_stitch and bundle_v2_plan.status != "incomplete") else None
+        scatter_trace: HighScaleSections | None = (
+            HighScaleSections(service.service_id, "network.quality") if prefetch_scatter else None
         )
-        pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = (
-            Future()
-            if (share_pop_rollup and want_transport and not bundle_can_stitch and bundle_v2_plan.status != "incomplete")
-            else None
-        )
-        top_asn_fut: Future[list[int] | None] | None = (
-            Future() if (is_real_ch and want_quality and want_health and not getattr(req, "filters", None)) else None
-        )
-        active_minutes_lock = threading.Lock()
-        active_minutes_slot: list[Future[str]] = []
+        scatter_fut: Future[list[dict[str, Any]]] | None = None
+        pool_workers = 5 if prefetch_scatter else 4
+        with ThreadPoolExecutor(max_workers=pool_workers, thread_name_prefix="hs-net-bundle") as pool:
+            if prefetch_v2_plan:
+                v2_plan_fut = pool.submit(
+                    contextvars.copy_context().run,
+                    _resolve_network_v2_plan,
+                    service.client,
+                    service.service_id,
+                    eff_start,
+                    eff_end,
+                )
+                if scatter_trace is not None:
+                    q_table = request_facts_read_table()
+                    scatter_fut = scatter_trace.submit(
+                        pool,
+                        "scatter",
+                        lambda: _run_network_quality_scatter(
+                            service, bundle_start, bundle_end, req.filters, table=q_table
+                        ),
+                        source="fact",
+                    )
+                bundle_v2_plan = v2_plan_fut.result()
+            else:
+                bundle_v2_plan = _NetworkV2Plan("unavailable")
+            bundle_can_stitch = bundle_v2_plan.can_stitch_v2
+            pop_rollup_fut: Future[dict[str, tuple[int, int, Any, Any]] | None] | None = (
+                Future()
+                if (share_pop_rollup and not bundle_can_stitch and bundle_v2_plan.status != "incomplete")
+                else None
+            )
+            pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = (
+                Future()
+                if (
+                    share_pop_rollup
+                    and want_transport
+                    and not bundle_can_stitch
+                    and bundle_v2_plan.status != "incomplete"
+                )
+                else None
+            )
+            top_asn_fut: Future[list[int] | None] | None = (
+                Future()
+                if (is_real_ch and want_quality and want_health and not getattr(req, "filters", None))
+                else None
+            )
+            active_minutes_lock = threading.Lock()
+            active_minutes_slot: list[Future[str]] = []
 
-        def _shared_active_minutes() -> str:
-            with active_minutes_lock:
-                if active_minutes_slot:
-                    fut = active_minutes_slot[0]
-                    owner = False
-                else:
-                    fut = Future()
-                    active_minutes_slot.append(fut)
-                    owner = True
-            if not owner:
-                return fut.result()
-            try:
-                res = _hs_active_minute_pk_clause(service.client, service.service_id, bundle_start, bundle_end)
-            except Exception as exc:
-                fut.set_exception(exc)
-                raise
-            fut.set_result(res)
-            return res
+            def _shared_active_minutes() -> str:
+                with active_minutes_lock:
+                    if active_minutes_slot:
+                        fut = active_minutes_slot[0]
+                        owner = False
+                    else:
+                        fut = Future()
+                        active_minutes_slot.append(fut)
+                        owner = True
+                if not owner:
+                    return fut.result()
+                try:
+                    res = _hs_active_minute_pk_clause(service.client, service.service_id, bundle_start, bundle_end)
+                except Exception as exc:
+                    fut.set_exception(exc)
+                    raise
+                fut.set_result(res)
+                return res
 
-        window_rows_lock = threading.Lock()
-        window_rows_slot: list[Future[float | None]] = []
+            window_rows_lock = threading.Lock()
+            window_rows_slot: list[Future[float | None]] = []
 
-        def _shared_window_rows() -> float | None:
-            if eff_start is None or eff_end is None:
-                return None
-            with window_rows_lock:
-                if window_rows_slot:
-                    fut = window_rows_slot[0]
-                    owner = False
-                else:
-                    fut = Future()
-                    window_rows_slot.append(fut)
-                    owner = True
-            if not owner:
-                return fut.result()
-            try:
-                res = _hs_window_rows_from_aggregates(service.client, service.service_id, eff_start, eff_end)
-            except Exception as exc:
-                fut.set_exception(exc)
-                raise
-            fut.set_result(res)
-            return res
+            def _shared_window_rows() -> float | None:
+                if eff_start is None or eff_end is None:
+                    return None
+                with window_rows_lock:
+                    if window_rows_slot:
+                        fut = window_rows_slot[0]
+                        owner = False
+                    else:
+                        fut = Future()
+                        window_rows_slot.append(fut)
+                        owner = True
+                if not owner:
+                    return fut.result()
+                try:
+                    res = _hs_window_rows_from_aggregates(service.client, service.service_id, eff_start, eff_end)
+                except Exception as exc:
+                    fut.set_exception(exc)
+                    raise
+                fut.set_result(res)
+                return res
 
-        hourly_plan_lock = threading.Lock()
-        hourly_plan_slots: dict[tuple[tuple[datetime, datetime], ...], Future[_NetworkHourlyPlan | None]] = {}
+            hourly_plan_lock = threading.Lock()
+            hourly_plan_slots: dict[tuple[tuple[datetime, datetime], ...], Future[_NetworkHourlyPlan | None]] = {}
 
-        def _shared_hourly_plan(gap_spans: tuple[tuple[datetime, datetime], ...] = ()) -> _NetworkHourlyPlan | None:
-            key = tuple(gap_spans)
-            with hourly_plan_lock:
-                existing = hourly_plan_slots.get(key)
-                if existing is not None:
-                    fut = existing
-                    owner = False
-                else:
-                    fut = Future()
-                    hourly_plan_slots[key] = fut
-                    owner = True
-            if not owner:
-                return fut.result()
-            try:
-                res = _resolve_network_hourly_plan(service.client, service.service_id, eff_start, eff_end, key)
-            except Exception as exc:
-                fut.set_exception(exc)
-                raise
-            fut.set_result(res)
-            return res
+            def _shared_hourly_plan(gap_spans: tuple[tuple[datetime, datetime], ...] = ()) -> _NetworkHourlyPlan | None:
+                key = tuple(gap_spans)
+                with hourly_plan_lock:
+                    existing = hourly_plan_slots.get(key)
+                    if existing is not None:
+                        fut = existing
+                        owner = False
+                    else:
+                        fut = Future()
+                        hourly_plan_slots[key] = fut
+                        owner = True
+                if not owner:
+                    return fut.result()
+                try:
+                    res = _resolve_network_hourly_plan(service.client, service.service_id, eff_start, eff_end, key)
+                except Exception as exc:
+                    fut.set_exception(exc)
+                    raise
+                fut.set_result(res)
+                return res
 
-        shared_active_fn: Callable[[], str] | None = (
-            _shared_active_minutes if (is_real_ch and want_quality and want_transport) else None
-        )
-        shared_v2_plan: _NetworkV2Plan = bundle_v2_plan if bundle_unfiltered else _NET_UNSET
-        shared_hourly_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = (
-            _shared_hourly_plan if (bundle_unfiltered and eff_start is not None and eff_end is not None) else None
-        )
-        shared_window_rows_fn: Callable[[], float | None] | None = (
-            _shared_window_rows if (bundle_unfiltered and eff_start is not None and eff_end is not None) else None
-        )
-        bundle_specs: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
-            (
-                "health",
-                want_health,
-                lambda: network_health(
-                    service,
-                    req,
-                    start_time,
-                    end_time,
-                    top_asn_fut=top_asn_fut,
-                    v2_plan=shared_v2_plan,
-                    hourly_plan_fn=shared_hourly_fn,
-                    window_rows_fn=shared_window_rows_fn,
+            shared_active_fn: Callable[[], str] | None = (
+                _shared_active_minutes if (is_real_ch and want_quality and want_transport) else None
+            )
+            shared_v2_plan: _NetworkV2Plan = bundle_v2_plan if bundle_unfiltered else _NET_UNSET
+            shared_hourly_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = (
+                _shared_hourly_plan if (bundle_unfiltered and eff_start is not None and eff_end is not None) else None
+            )
+            shared_window_rows_fn: Callable[[], float | None] | None = (
+                _shared_window_rows if (bundle_unfiltered and eff_start is not None and eff_end is not None) else None
+            )
+            bundle_specs: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
+                (
+                    "health",
+                    want_health,
+                    lambda: network_health(
+                        service,
+                        req,
+                        start_time,
+                        end_time,
+                        top_asn_fut=top_asn_fut,
+                        v2_plan=shared_v2_plan,
+                        hourly_plan_fn=shared_hourly_fn,
+                        window_rows_fn=shared_window_rows_fn,
+                    ),
                 ),
-            ),
-            (
-                "quality",
-                want_quality,
-                lambda: network_quality(
-                    service,
-                    q_req,
-                    start_time,
-                    end_time,
-                    pop_rollup_sink=pop_rollup_fut,
-                    top_asn_sink=top_asn_fut,
-                    active_minutes_fn=shared_active_fn,
-                    v2_plan=shared_v2_plan,
-                    hourly_plan_fn=shared_hourly_fn,
-                    window_rows_fn=shared_window_rows_fn,
+                (
+                    "quality",
+                    want_quality,
+                    lambda: network_quality(
+                        service,
+                        q_req,
+                        start_time,
+                        end_time,
+                        pop_rollup_sink=pop_rollup_fut,
+                        top_asn_sink=top_asn_fut,
+                        active_minutes_fn=shared_active_fn,
+                        v2_plan=shared_v2_plan,
+                        hourly_plan_fn=shared_hourly_fn,
+                        window_rows_fn=shared_window_rows_fn,
+                        scatter_fut=scatter_fut,
+                        scatter_trace=scatter_trace,
+                    ),
                 ),
-            ),
-            (
-                "pop",
-                want_pop,
-                lambda: get_pop_health(
-                    service,
-                    _range_value(start_time),
-                    _range_value(end_time),
-                    filters=req.filters,
-                    pop_rollup_fut=pop_rollup_fut,
-                    pop_fact_fut=pop_fact_fut,
-                    v2_plan=shared_v2_plan,
-                    hourly_plan_fn=shared_hourly_fn,
+                (
+                    "pop",
+                    want_pop,
+                    lambda: get_pop_health(
+                        service,
+                        _range_value(start_time),
+                        _range_value(end_time),
+                        filters=req.filters,
+                        pop_rollup_fut=pop_rollup_fut,
+                        pop_fact_fut=pop_fact_fut,
+                        v2_plan=shared_v2_plan,
+                        hourly_plan_fn=shared_hourly_fn,
+                    ),
                 ),
-            ),
-            (
-                "transport",
-                want_transport,
-                lambda: get_transport_metrics(
-                    service,
-                    start_time,
-                    end_time,
-                    req.filters,
-                    pop_fact_sink=pop_fact_fut,
-                    active_minutes_fn=shared_active_fn,
-                    v2_plan=shared_v2_plan,
-                    hourly_plan_fn=shared_hourly_fn,
+                (
+                    "transport",
+                    want_transport,
+                    lambda: get_transport_metrics(
+                        service,
+                        start_time,
+                        end_time,
+                        req.filters,
+                        pop_fact_sink=pop_fact_fut,
+                        active_minutes_fn=shared_active_fn,
+                        v2_plan=shared_v2_plan,
+                        hourly_plan_fn=shared_hourly_fn,
+                    ),
                 ),
-            ),
-        )
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="hs-net-bundle") as pool:
+            )
             futs = [(k, pool.submit(contextvars.copy_context().run, fn)) for k, want, fn in bundle_specs if want]
             res = {k: fut.result() for k, fut in futs}
         health_resp, quality_resp, pop_response, transport_resp = (
