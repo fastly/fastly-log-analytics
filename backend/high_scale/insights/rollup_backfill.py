@@ -55,6 +55,7 @@ REPAIR_MARKER_WRITTEN_AT_DDL = (
 )
 # Keep superseded repair generations briefly so a slower reader with a pinned marker cannot lose its slice.
 _STALE_GEN_GRACE_MS = 10 * 60 * 1000
+_REPAIR_PROBE_SHAPE = "waf"
 _SERVICE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PLAN_SETTINGS: dict[str, str] = {"max_execution_time": "120"}
 
@@ -905,15 +906,18 @@ def cleanup_stale_repair_generations(
     # exact per-batch join alongside multi-gen hours.
     single_gen_hours = {h: next(iter(gens)) for h, gens in hour_max_gens.items() if len(gens) == 1}
     suspect_hours = {h for h, gens in hour_max_gens.items() if len(gens) > 1}
+    waf_present_hours: set[int] = set()
     if single_gen_hours:
         single_dts = [datetime.fromtimestamp(h, tz=UTC) for h in single_gen_hours]
         s_filter, s_params = _cleanup_hour_filter(single_dts, start, end, column="bucket_start")
+        # Probe the 1-row-per-batch shape first so binary search on (service_id, shape, bucket_start)
+        # avoids full-table generic exclusion search; fall back only for hours absent from that shape.
         min_rows = (
             _execute_with_optional_settings(
                 client,
                 "SELECT toUInt32(toUnixTimestamp(bucket_start)) AS hour_ts, min(repair_generation) AS min_g "
                 f"FROM {ROLLUP_REPAIR_TABLE} "
-                f"PREWHERE service_id={{service_id:String}} AND {s_filter} "
+                f"PREWHERE service_id={{service_id:String}} AND shape='{_REPAIR_PROBE_SHAPE}' AND {s_filter} "
                 "GROUP BY bucket_start",
                 {"service_id": service_id, **s_params},
                 _PLAN_SETTINGS,
@@ -922,18 +926,48 @@ def cleanup_stale_repair_generations(
         )
         for row in min_rows:
             hour_ts = int(str(row["hour_ts"]))
+            waf_present_hours.add(hour_ts)
             expected_gen = single_gen_hours.get(hour_ts)
             if expected_gen is not None and int(str(row["min_g"])) < expected_gen:
                 suspect_hours.add(hour_ts)
+        missing_waf_single = [h for h in single_gen_hours if h not in waf_present_hours]
+        if missing_waf_single:
+            m_dts = [datetime.fromtimestamp(h, tz=UTC) for h in missing_waf_single]
+            m_filter, m_params = _cleanup_hour_filter(m_dts, start, end, column="bucket_start")
+            fallback_min_rows = (
+                _execute_with_optional_settings(
+                    client,
+                    "SELECT toUInt32(toUnixTimestamp(bucket_start)) AS hour_ts, min(repair_generation) AS min_g "
+                    f"FROM {ROLLUP_REPAIR_TABLE} "
+                    f"PREWHERE service_id={{service_id:String}} AND {m_filter} "
+                    "GROUP BY bucket_start",
+                    {"service_id": service_id, **m_params},
+                    _PLAN_SETTINGS,
+                )
+                or []
+            )
+            for row in fallback_min_rows:
+                hour_ts = int(str(row["hour_ts"]))
+                expected_gen = single_gen_hours.get(hour_ts)
+                if expected_gen is not None and int(str(row["min_g"])) < expected_gen:
+                    suspect_hours.add(hour_ts)
 
-    repair_batches_pruned = 0
-    if suspect_hours:
-        suspect_dts = [datetime.fromtimestamp(h, tz=UTC) for h in suspect_hours]
+    def _prune_suspect_hours(
+        hours: set[int],
+        *,
+        shape_clause: str,
+        remaining_chunks: int,
+    ) -> tuple[int, int]:
+        if not hours or remaining_chunks <= 0:
+            return 0, remaining_chunks
+        suspect_dts = [datetime.fromtimestamp(h, tz=UTC) for h in hours]
         e_filter, e_params = _cleanup_hour_filter(suspect_dts, start, end, column="bucket_start")
         r_filter, _ = _cleanup_hour_filter(suspect_dts, start, end, column="r.bucket_start")
         repair_eligible_sql = _eligible_markers_sql(bucket_filter_sql=e_filter)
+        pruned = 0
         cursor: tuple[int, str] | None = None
-        for _ in range(max_chunks):
+        while remaining_chunks > 0:
+            remaining_chunks -= 1
             cursor_clause = ""
             query_params: dict[str, Any] = {
                 "service_id": service_id,
@@ -959,12 +993,12 @@ def cleanup_stale_repair_generations(
                     f"FROM {ROLLUP_REPAIR_TABLE} AS r "
                     "INNER JOIN eligible AS e "
                     "ON r.bucket_start = e.bucket_start AND r.batch_id = e.batch_id "
-                    f"WHERE r.service_id={{service_id:String}} AND {r_filter} "
+                    f"PREWHERE r.service_id={{service_id:String}}{shape_clause} AND {r_filter} "
+                    f"WHERE r.repair_generation < e.max_gen "
                     f"{cursor_clause}"
                     "AND (r.bucket_start, r.batch_id, r.repair_generation) NOT IN ("
                     "SELECT bucket_start, batch_id, max_gen FROM eligible"
                     ") "
-                    "AND r.repair_generation < e.max_gen "
                     "GROUP BY r.bucket_start, r.batch_id "
                     "ORDER BY r.bucket_start, r.batch_id "
                     "LIMIT {limit:UInt64}",
@@ -983,11 +1017,45 @@ def cleanup_stale_repair_generations(
             if chunk_repairs:
                 repair_sql, repair_params = _stale_delete_sql(ROLLUP_REPAIR_TABLE, service_id, chunk_repairs)
                 _execute_with_optional_settings(client, repair_sql, repair_params, _PLAN_SETTINGS)
-                repair_batches_pruned += len(chunk_repairs)
+                pruned += len(chunk_repairs)
             if len(repair_rows) < max_batches:
                 break
             last_row = repair_rows[-1]
             cursor = (int(str(last_row["hour_ts"])), str(UUID(str(last_row["batch_id"]))))
+        return pruned, remaining_chunks
+
+    repair_batches_pruned = 0
+    if suspect_hours:
+        unchecked_suspect = suspect_hours - set(single_gen_hours)
+        if unchecked_suspect:
+            u_dts = [datetime.fromtimestamp(h, tz=UTC) for h in unchecked_suspect]
+            u_filter, u_params = _cleanup_hour_filter(u_dts, start, end, column="bucket_start")
+            waf_rows = (
+                _execute_with_optional_settings(
+                    client,
+                    "SELECT DISTINCT toUInt32(toUnixTimestamp(bucket_start)) AS hour_ts "
+                    f"FROM {ROLLUP_REPAIR_TABLE} "
+                    f"PREWHERE service_id={{service_id:String}} AND shape='{_REPAIR_PROBE_SHAPE}' AND {u_filter}",
+                    {"service_id": service_id, **u_params},
+                    _PLAN_SETTINGS,
+                )
+                or []
+            )
+            for row in waf_rows:
+                waf_present_hours.add(int(str(row["hour_ts"])))
+        waf_suspect = suspect_hours & waf_present_hours
+        fallback_suspect = suspect_hours - waf_present_hours
+        pruned_waf, remaining_chunks = _prune_suspect_hours(
+            waf_suspect,
+            shape_clause=f" AND r.shape='{_REPAIR_PROBE_SHAPE}'",
+            remaining_chunks=max_chunks,
+        )
+        pruned_fallback, _ = _prune_suspect_hours(
+            fallback_suspect,
+            shape_clause="",
+            remaining_chunks=remaining_chunks,
+        )
+        repair_batches_pruned = pruned_waf + pruned_fallback
 
     marker_batches_pruned = 0
     sorted_markers = sorted(stale_markers)

@@ -798,7 +798,9 @@ def test_cleanup_stale_repair_generations_single_gen_prunes_clean_hours_and_catc
                 for q, _ in client.calls
                 if "min(repair_generation) AS min_g " in q and "FROM request_insight_hourly_v2_repair " in q
             ]
-            assert len(min_queries) == 1 and "batch_id" not in min_queries[0], client.calls
+            # url_cache-only fixtures probe shape='waf' first, then fall back for missing hours.
+            assert len(min_queries) == 2 and all("batch_id" not in q for q in min_queries), client.calls
+            assert "shape='waf'" in min_queries[0] and "shape='waf'" not in min_queries[1]
             join_queries = [q for q, _ in client.calls if "LIMIT {limit:UInt64}" in q]
             assert len(join_queries) == 1
             assert "NOT IN (SELECT bucket_start, batch_id, max_gen FROM eligible)" in join_queries[0]
@@ -847,6 +849,293 @@ def test_cleanup_stale_repair_generations_single_gen_prunes_clean_hours_and_catc
             assert report3 == rollup_backfill.RepairCleanupReport(service_id=_SVC, eligible_batches=2)
             assert any("min(repair_generation) AS min_g " in q for q, _ in client.calls)
             assert not any("LIMIT {limit:UInt64}" in q for q, _ in client.calls)
+
+
+def test_cleanup_stale_repair_generations_uses_waf_probe_without_fallback(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    now = datetime(2026, 12, 29, 15, 0, tzinfo=UTC)
+    old_ms = int(now.timestamp() * 1000) - 20 * 60 * 1000
+    b_clean = "00000000-0000-0000-0000-000000000701"
+    b_stale_merged = "00000000-0000-0000-0000-000000000702"
+    b_multi_a = "00000000-0000-0000-0000-000000000703"
+    b_multi_b = "00000000-0000-0000-0000-000000000704"
+
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            db = f"r36_waf_a{analyzer}_n{nulls}"
+            session = chs.Session(str(tmp_path / db))
+            request.addfinalizer(session.close)
+            session.query(f"CREATE DATABASE {db}")
+            session.query(f"USE {db}")
+            _create_tables(session)
+            client = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+
+            for bid in (b_clean, b_stale_merged, b_multi_a, b_multi_b):
+                session.query(
+                    "INSERT INTO high_scale_batch_publications VALUES "
+                    f"('{bid}', '{_SVC}', 'request', 1, 'd', 1, 1, 1, 'visible', 1)"
+                )
+
+            rows = [
+                ("2026-12-29 10:00:00", b_clean, "/a", "HIT", 10, "c1"),
+                ("2026-12-29 12:00:00", b_stale_merged, "/c", "HIT", 15, "cs"),
+                ("2026-12-29 12:00:00", b_stale_merged, "/c", "MISS", 30, "cn"),
+                ("2026-12-29 13:00:00", b_multi_a, "/ma", "HIT", 40, "c4"),
+                ("2026-12-29 13:00:00", b_multi_b, "/mb", "HIT", 40, "c4s"),
+                ("2026-12-29 13:00:00", b_multi_b, "/mb", "MISS", 45, "c5"),
+            ]
+            values: list[str] = []
+            for ts, bid, url, cache, gen, cs in rows:
+                for shape in ("waf", "url_cache"):
+                    values.append(f"('{_SVC}','{ts}','{shape}','{bid}','visible','{url}','{cache}',1.0,1,{gen},'{cs}')")
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair "
+                "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, "
+                "request_count, row_count, repair_generation, source_checksum) VALUES " + ",".join(values)
+            )
+            session.query(
+                "INSERT INTO request_insight_hourly_v2_repair_marker "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+                f"('{_SVC}','2026-12-29 10:00:00','{b_clean}',10,'c1',{old_ms}),"
+                f"('{_SVC}','2026-12-29 12:00:00','{b_stale_merged}',30,'cn',{old_ms}),"
+                f"('{_SVC}','2026-12-29 13:00:00','{b_multi_a}',40,'c4',{old_ms}),"
+                f"('{_SVC}','2026-12-29 13:00:00','{b_multi_b}',45,'c5',{old_ms})"
+            )
+
+            eff_sql = (
+                "SELECT shape, url, cf_cache, sum(request_count) AS rc "
+                "FROM request_insight_hourly_v2_effective "
+                "WHERE service_id={service_id:String} GROUP BY shape, url, cf_cache"
+            )
+            before_eff = _norm_rows(client.execute(eff_sql, {"service_id": _SVC}))
+
+            client.calls.clear()
+            report = rollup_backfill.cleanup_stale_repair_generations(client, _SVC, now=now)
+            assert report == rollup_backfill.RepairCleanupReport(
+                service_id=_SVC,
+                eligible_batches=4,
+                repair_batches_pruned=2,
+                marker_batches_pruned=0,
+            ), (analyzer, nulls, report)
+
+            min_queries = [
+                q
+                for q, _ in client.calls
+                if "min(repair_generation) AS min_g " in q and "FROM request_insight_hourly_v2_repair " in q
+            ]
+            join_queries = [q for q, _ in client.calls if "LIMIT {limit:UInt64}" in q]
+            assert len(min_queries) == 1 and "shape='waf'" in min_queries[0]
+            assert len(join_queries) == 1 and "r.shape='waf'" in join_queries[0]
+            _wait_mutations(session, db)
+
+            assert _norm_rows(client.execute(eff_sql, {"service_id": _SVC})) == before_eff
+            remaining = {
+                (str(r["shape"]), str(r["batch_id"]), int(r["repair_generation"]))
+                for r in client.execute(
+                    "SELECT shape, toString(batch_id) AS batch_id, repair_generation "
+                    "FROM request_insight_hourly_v2_repair WHERE service_id={service_id:String}",
+                    {"service_id": _SVC},
+                )
+            }
+            assert remaining == {
+                ("waf", b_clean, 10),
+                ("url_cache", b_clean, 10),
+                ("waf", b_stale_merged, 30),
+                ("url_cache", b_stale_merged, 30),
+                ("waf", b_multi_a, 40),
+                ("url_cache", b_multi_a, 40),
+                ("waf", b_multi_b, 45),
+                ("url_cache", b_multi_b, 45),
+            }, (analyzer, nulls, remaining)
+
+
+def test_hoisted_publication_fence_single_subquery_and_chdb_parity(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> None:
+    from datetime import timedelta
+
+    from backend.high_scale.insights import batches
+    from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+    b_start = datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    w_end = datetime(2026, 12, 20, 14, 0, tzinfo=UTC)
+    b_span = (b_start, w_start)
+    w_span = (w_start, datetime(2026, 12, 20, 13, 0, tzinfo=UTC))
+    b_settled = ((int(datetime(2026, 12, 20, 8, 0, tzinfo=UTC).timestamp()), 100),)
+    b_unsettled = ((int(datetime(2026, 12, 20, 9, 0, tzinfo=UTC).timestamp()), int(w_start.timestamp())),)
+    w_settled = ((int(w_start.timestamp()), 200),)
+    w_unsettled: tuple[tuple[int, int], ...] = ()
+
+    for builder, active, present in (
+        (batches._build_url_cache, {"cache_collapse", "cacheability_regression"}, {"url", "cache"}),
+        (batches._build_geo, {"new_country_traffic", "city_surges"}, {"country", "city", "region"}),
+        (batches._build_misc, {"cache_hit_cliff", "method_drift"}, {"cache", "method"}),
+        (batches._build_asn, {"asn_concentration", "new_asn_traffic"}, {"asn"}),
+    ):
+        sql, src = builder(
+            active,
+            present=present,
+            rollup_span=b_span,
+            window_rollup_span=w_span,
+            settled_hours=b_settled,
+            unsettled_spans=b_unsettled,
+            window_settled_hours=w_settled,
+            window_unsettled_spans=w_unsettled,
+            filter_clause="",
+            baseline_hours=4.0,
+            window_hours=2.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=w_end,
+        )
+        assert src == "mixed"
+        assert sql.count("high_scale_batch_publications") == 1, sql
+    eff_sql = rollup.scoped_effective_rollup_from_sql(
+        "geo",
+        "rollup_start",
+        "rollup_end",
+        columns=("country", "cf_city", "cf_region", "request_count"),
+        settled_hours=b_settled,
+        unsettled_spans=b_unsettled,
+    )
+    assert eff_sql.count("high_scale_batch_publications") == 1, eff_sql
+
+    session = chs.Session(str(tmp_path / "r36_hoist_fence"))
+    request.addfinalizer(session.close)
+    session.query("CREATE DATABASE r36_hoist_fence")
+    session.query("USE r36_hoist_fence")
+    for stmt in clickhouse_single_node_ddl():
+        session.query(stmt)
+
+    b_vis_clean = "00000000-0000-0000-0000-000000000801"
+    b_vis_rep = "00000000-0000-0000-0000-000000000802"
+    b_pending = "00000000-0000-0000-0000-000000000803"
+    session.query(
+        "INSERT INTO high_scale_batch_publications "
+        "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) VALUES "
+        f"('{b_vis_clean}','{_SVC}','request',1,'d',1,1,1,'visible',1),"
+        f"('{b_vis_rep}','{_SVC}','request',1,'d',1,1,1,'visible',2),"
+        f"('{b_pending}','{_SVC}','request',1,'d',1,1,1,'pending',3)"
+    )
+    # Settled hour 08:00 (already fenced, no batch_id).
+    session.query(
+        "INSERT INTO request_insight_hourly_settled_v1 "
+        "(service_id, bucket_start, shape, url, country, cf_city, cf_region, cf_cache, generation, request_count, row_count) VALUES "
+        f"('{_SVC}','2026-12-20 08:00:00','url_cache','/collapse','','','','HIT',100,15.0,15),"
+        f"('{_SVC}','2026-12-20 08:00:00','geo','','US','Austin','TX','',100,10.0,10)"
+    )
+    # Unsettled baseline 09:00: clean visible + repaired visible + pending-in-publications.
+    session.query(
+        "INSERT INTO request_insight_hourly_v2 "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, country, cf_city, cf_region, cf_cache, request_count, row_count) VALUES "
+        f"('{_SVC}','2026-12-20 09:00:00','url_cache','{b_vis_clean}','visible','/collapse','','','','HIT',15.0,15),"
+        f"('{_SVC}','2026-12-20 09:00:00','url_cache','{b_vis_rep}','visible','/collapse','','','','MISS',99.0,99),"
+        f"('{_SVC}','2026-12-20 09:00:00','url_cache','{b_pending}','visible','/pending','','','','HIT',50.0,50),"
+        f"('{_SVC}','2026-12-20 09:00:00','geo','{b_vis_clean}','visible','','US','Austin','TX','',10.0,10),"
+        f"('{_SVC}','2026-12-20 09:00:00','geo','{b_vis_rep}','visible','','DE','Berlin','BE','',99.0,99),"
+        f"('{_SVC}','2026-12-20 09:00:00','geo','{b_pending}','visible','','FR','Paris','IDF','',50.0,50)"
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair "
+        "(service_id, bucket_start, shape, batch_id, publication_state, url, country, cf_city, cf_region, cf_cache, request_count, row_count, repair_generation, source_checksum) VALUES "
+        f"('{_SVC}','2026-12-20 09:00:00','url_cache','{b_vis_rep}','visible','/collapse','','','','HIT',5.0,5,1,'s1'),"
+        f"('{_SVC}','2026-12-20 09:00:00','url_cache','{b_vis_rep}','visible','/collapse','','','','HIT',10.0,10,2,'s2'),"
+        f"('{_SVC}','2026-12-20 09:00:00','url_cache','{b_pending}','visible','/pending','','','','HIT',40.0,40,2,'sp'),"
+        f"('{_SVC}','2026-12-20 09:00:00','geo','{b_vis_rep}','visible','','US','Austin','TX','',5.0,5,1,'s1'),"
+        f"('{_SVC}','2026-12-20 09:00:00','geo','{b_vis_rep}','visible','','JP','Tokyo','13','',6.0,6,2,'s2'),"
+        f"('{_SVC}','2026-12-20 09:00:00','geo','{b_pending}','visible','','ES','Madrid','MD','',40.0,40,2,'sp')"
+    )
+    session.query(
+        "INSERT INTO request_insight_hourly_v2_repair_marker "
+        "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+        f"('{_SVC}','2026-12-20 09:00:00','{b_vis_rep}',1,'s1',1000),"
+        f"('{_SVC}','2026-12-20 09:00:00','{b_vis_rep}',2,'s2',2000),"
+        f"('{_SVC}','2026-12-20 09:00:00','{b_pending}',2,'sp',2000)"
+    )
+    # Raw window rows 13:00 (visible + pending).
+    raw_rows: list[str] = []
+    for i in range(10):
+        ts = (w_start + timedelta(hours=1, minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
+        eid = f"10000000-0000-0000-0000-{i:012d}"
+        raw_rows.append(
+            f"('{_SVC}','{b_vis_clean}','visible','{eid}','{ts}','/collapse','US',"
+            "{'cache':'MISS','city':'Austin','region':'TX','status':'200'})"
+        )
+    for i in range(8):
+        ts = (w_start + timedelta(hours=1, minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
+        eid = f"20000000-0000-0000-0000-{i:012d}"
+        raw_rows.append(
+            f"('{_SVC}','{b_vis_clean}','visible','{eid}','{ts}','/new','CA',"
+            "{'cache':'HIT','city':'Toronto','region':'ON','status':'200'})"
+        )
+    for i in range(12):
+        ts = (w_start + timedelta(hours=1, minutes=i)).strftime("%Y-%m-%d %H:%M:%S")
+        eid = f"30000000-0000-0000-0000-{i:012d}"
+        raw_rows.append(
+            f"('{_SVC}','{b_pending}','visible','{eid}','{ts}','/pending','IT',"
+            "{'cache':'MISS','city':'Rome','region':'LAZ','status':'200'})"
+        )
+    session.query(
+        "INSERT INTO request_facts "
+        "(service_id, batch_id, publication_state, event_id, event_timestamp, url, country, custom_fields) VALUES "
+        + ",".join(raw_rows)
+    )
+    params = {
+        "service_id": _SVC,
+        "baseline_start": b_start,
+        "window_start": w_start,
+        "window_end": w_end,
+        "rollup_start": b_span[0],
+        "rollup_end": b_span[1],
+        "baseline_hours": 4.0,
+        "window_hours": 2.0,
+    }
+    uc_sql, _ = batches._build_url_cache(
+        {"cache_collapse", "cacheability_regression"},
+        present={"url", "cache"},
+        rollup_span=b_span,
+        settled_hours=b_settled,
+        unsettled_spans=b_unsettled,
+        filter_clause="",
+        baseline_hours=4.0,
+        window_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    geo_sql, _ = batches._build_geo(
+        {"new_country_traffic", "new_city_traffic"},
+        present={"country", "city", "region"},
+        rollup_span=b_span,
+        settled_hours=b_settled,
+        unsettled_spans=b_unsettled,
+        filter_clause="",
+        baseline_hours=4.0,
+        window_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    for analyzer in (0, 1):
+        for nulls in (0, 1):
+            client = _ChdbClient(session, analyzer=analyzer, join_use_nulls=nulls)
+            uc_rows = client.execute(uc_sql, params)
+            assert len(uc_rows) == 1, (analyzer, nulls, uc_rows)
+            assert uc_rows[0]["url"] == "/collapse"
+            assert int(float(uc_rows[0]["c_b_total"])) == 40
+            assert int(float(uc_rows[0]["c_w_total"])) == 10
+            assert float(uc_rows[0]["c_b_rate"]) == 1.0
+            assert float(uc_rows[0]["c_w_rate"]) == 0.0
+
+            geo_rows = client.execute(geo_sql, params)
+            assert {
+                (int(r["g_city"]), str(r["country"]), str(r["city"]), int(float(r["w_cnt"]))) for r in geo_rows
+            } == {
+                (1, "CA", "", 8),
+                (0, "CA", "Toronto", 8),
+            }, (analyzer, nulls, geo_rows)
 
 
 def test_repair_marker_written_at_auto_migration_eligibility_and_multi_chunk_drain(

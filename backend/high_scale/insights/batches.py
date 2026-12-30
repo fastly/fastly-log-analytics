@@ -26,9 +26,9 @@ from backend.repositories.insights.shaping import AUTH_PATHS
 
 from .rollup import (
     _rollup_hour_sample_clause_and_weight,
+    _scoped_effective_rollup_branches,
     _to_rollup,
     rollup_needed_columns,
-    scoped_effective_rollup_from_sql,
 )
 from .sql_queries import (
     _BEACON_MODE,
@@ -438,23 +438,14 @@ def _base_cte(
                 else " AND (event_timestamp < {w_rollup_start:DateTime64(3)} OR event_timestamp >= {w_rollup_end:DateTime64(3)})"
             )
         pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
-        raw_where_parts = ([batch_fence] if batch_fence else []) + extra_where_parts
-        mixed_raw_where = f" WHERE {' AND '.join(raw_where_parts)}" if raw_where_parts else ""
-        raw = (
-            f"SELECT {raw_proj}, "
-            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
-            f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
-            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-            "AND event_timestamp < {window_end:DateTime64(3)}"
-            f"{''.join(exclude_clauses)}{baseline_sample}"
-            f"{mixed_raw_where}"
-        )
-        branches = [branch_wrapper(raw, "raw") if branch_wrapper is not None else raw]
         rf_where = _to_rollup(rf).removeprefix(" AND ")
         rf_where_sql = f" WHERE {rf_where}" if rf_where else ""
         needed_cols = rollup_needed_columns(rollup_proj, rf_where)
+        b_settled_sql = ""
+        b_unsettled_sql = ""
+        b_rollup_weight = "request_count AS n"
         if use_b_rollup and rollup_shape is not None:
-            rollup_sample_clause, rollup_weight = _rollup_hour_sample_clause_and_weight(
+            rollup_sample_clause, b_rollup_weight = _rollup_hour_sample_clause_and_weight(
                 rollup_span,
                 sampled=sample_rollup_hours and window_start is not None,
                 baseline_hours=baseline_hours,
@@ -464,7 +455,7 @@ def _base_cte(
                 if len(b_spans_sec) > 1 and not settled_hours
                 else rollup_sample_clause
             )
-            b_eff = scoped_effective_rollup_from_sql(
+            b_settled_sql, b_unsettled_sql, _ = _scoped_effective_rollup_branches(
                 rollup_shape,
                 "rollup_start",
                 "rollup_end",
@@ -472,19 +463,17 @@ def _base_cte(
                 extra_prewhere=b_extra_pre,
                 settled_hours=settled_hours,
                 unsettled_spans=unsettled_spans,
+                include_batch_fence=False,
             )
-            b_branch = (
-                f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {rollup_weight} "
-                f"FROM {b_eff}{rf_where_sql}"
-            )
-            branches.append(branch_wrapper(b_branch, "b_rollup") if branch_wrapper is not None else b_branch)
+        w_settled_sql = ""
+        w_unsettled_sql = ""
         if use_w_rollup and rollup_shape is not None:
             w_extra_pre = (
                 f" AND {_pk_range_or_expr(w_spans_sec, column='bucket_start')}"
                 if len(w_spans_sec) > 1 and not window_settled_hours
                 else ""
             )
-            w_eff = scoped_effective_rollup_from_sql(
+            w_settled_sql, w_unsettled_sql, _ = _scoped_effective_rollup_branches(
                 rollup_shape,
                 "w_rollup_start",
                 "w_rollup_end",
@@ -492,12 +481,79 @@ def _base_cte(
                 extra_prewhere=w_extra_pre,
                 settled_hours=window_settled_hours,
                 unsettled_spans=window_unsettled_spans,
+                include_batch_fence=False,
             )
-            w_branch = (
+        has_unsettled_rollup = bool(b_unsettled_sql or w_unsettled_sql)
+        if has_unsettled_rollup and batch_fence:
+            mixed_raw_where = f" WHERE {' AND '.join(extra_where_parts)}" if extra_where_parts else ""
+            raw = (
+                f"SELECT {raw_proj}, "
+                "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+                f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight}, batch_id "
+                f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+                "AND event_timestamp < {window_end:DateTime64(3)}"
+                f"{''.join(exclude_clauses)}{baseline_sample}"
+                f"{mixed_raw_where}"
+            )
+            fenced_branches = [raw]
+            if b_unsettled_sql:
+                fenced_branches.append(
+                    f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {b_rollup_weight}, batch_id "
+                    f"FROM ({b_unsettled_sql}) AS eff{rf_where_sql}"
+                )
+            if w_unsettled_sql:
+                fenced_branches.append(
+                    f"SELECT {rollup_proj}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n, batch_id "
+                    f"FROM ({w_unsettled_sql}) AS eff{rf_where_sql}"
+                )
+            outer_cols_sql = ", ".join([*(alias for alias, _ in projections), "is_b", "is_w", "n"])
+            fenced_union = f"SELECT {outer_cols_sql} FROM ({' UNION ALL '.join(fenced_branches)}) WHERE {batch_fence}"
+            branches = [branch_wrapper(fenced_union, "raw") if branch_wrapper is not None else fenced_union]
+        else:
+            raw_where_parts = ([batch_fence] if batch_fence else []) + extra_where_parts
+            mixed_raw_where = f" WHERE {' AND '.join(raw_where_parts)}" if raw_where_parts else ""
+            raw = (
+                f"SELECT {raw_proj}, "
+                "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+                f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
+                f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+                "AND event_timestamp < {window_end:DateTime64(3)}"
+                f"{''.join(exclude_clauses)}{baseline_sample}"
+                f"{mixed_raw_where}"
+            )
+            branches = [branch_wrapper(raw, "raw") if branch_wrapper is not None else raw]
+            if b_unsettled_sql:
+                b_unsettled_branch = (
+                    f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {b_rollup_weight} "
+                    f"FROM ({b_unsettled_sql}) AS eff{rf_where_sql}"
+                )
+                branches.append(
+                    branch_wrapper(b_unsettled_branch, "b_rollup") if branch_wrapper is not None else b_unsettled_branch
+                )
+            if w_unsettled_sql:
+                w_unsettled_branch = (
+                    f"SELECT {rollup_proj}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
+                    f"FROM ({w_unsettled_sql}) AS eff{rf_where_sql}"
+                )
+                branches.append(
+                    branch_wrapper(w_unsettled_branch, "w_rollup") if branch_wrapper is not None else w_unsettled_branch
+                )
+        if b_settled_sql:
+            b_settled_branch = (
+                f"SELECT {rollup_proj}, toUInt8(1) AS is_b, toUInt8(0) AS is_w, {b_rollup_weight} "
+                f"FROM ({b_settled_sql}) AS eff{rf_where_sql}"
+            )
+            branches.append(
+                branch_wrapper(b_settled_branch, "b_rollup") if branch_wrapper is not None else b_settled_branch
+            )
+        if w_settled_sql:
+            w_settled_branch = (
                 f"SELECT {rollup_proj}, toUInt8(0) AS is_b, toUInt8(1) AS is_w, request_count AS n "
-                f"FROM {w_eff}{rf_where_sql}"
+                f"FROM ({w_settled_sql}) AS eff{rf_where_sql}"
             )
-            branches.append(branch_wrapper(w_branch, "w_rollup") if branch_wrapper is not None else w_branch)
+            branches.append(
+                branch_wrapper(w_settled_branch, "w_rollup") if branch_wrapper is not None else w_settled_branch
+            )
         return f"/* insight:batch_{name} */ WITH base AS ({' UNION ALL '.join(branches)})", "mixed"
 
     lower = "{window_start:DateTime64(3)}" if window_only else "{baseline_start:DateTime64(3)}"
