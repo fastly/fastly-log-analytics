@@ -31,7 +31,7 @@ import {
 import type { FilteredFileResult } from "./filtered-cache";
 import { Hll } from "./hll";
 import { readColumns } from "./parquet";
-import type { ParquetQuerySchema } from "./parquet-projection";
+import { wholeReadLimits, type ParquetQuerySchema } from "./parquet-projection";
 import { dashboardScanColumns, projectedReader, wholeFileIdentity, type ProjectionSource } from "./projected-read";
 import { canonicalSampleProb } from "./sampling";
 import {
@@ -2470,14 +2470,22 @@ async function collectAggregator(
   // columns, so it fetches those column chunks rather than the whole file.
   const projectionColumns = dashboardScanColumns(fields, options.filters ?? [], readFields);
   const coverageProjection = projectionColumns
-    ? [...projectionColumns, ...(sourceCoverageFields.length ? ["_fla_source_fields_v1"] : [])]
+    ? [
+        ...projectionColumns,
+        ...(sourceCoverageFields.length || buildFullRollup ? ["_fla_source_fields_v1"] : []),
+      ]
     : null;
-  const scanColumns =
-    (!fullCards || hasFilters || edgeOnly || searchQuery !== undefined) && source.fetchRange
-      ? coverageProjection
-      : null;
+  const selectiveScan = !fullCards || hasFilters || edgeOnly || searchQuery !== undefined;
+  const scanColumns = source.fetchRange ? coverageProjection : null;
   const readProjected = scanColumns
-    ? projectedReader(source, scanColumns, signal)
+    ? projectedReader(
+        source,
+        scanColumns,
+        signal,
+        undefined,
+        "request",
+        selectiveScan ? undefined : { preferRanges: true },
+      )
     : null;
   // A file straddling the range edge (the closed hour a relative range starts
   // in) is read only in the row groups its footer says reach into the range.
@@ -3182,12 +3190,16 @@ async function collectAggregator(
       ) {
         access?.release?.();
         // A whole file the browser already holds costs no transfer.
+        const isCompactFallback =
+          !selectiveScan && spansRowGroups(file) && file.size > wholeReadLimits.anyUpToBytes;
         const reader =
           entry.clipIntervals && edgeColumns && source.fetchRange
             ? getClippedReader(entry.clipIntervals)
             : useEdgeReader
               ? readEdge
-              : readProjected;
+              : selectiveScan || isCompactFallback
+                ? readProjected
+                : null;
         const projected =
           reader && (!entry.local || !wholeReadable(file))
             ? await reader(file)

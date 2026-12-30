@@ -3518,4 +3518,224 @@ describe("unfiltered dashboard summary-first discovery", () => {
     expect(clipFetchFile.mock.calls.map(([key]) => key)).not.toContain(bridgeFile.key);
     expect(clipRanges).toBeGreaterThan(0);
   });
+
+  it("projects unfiltered full-card request compacts above wholeReadLimits with _fla_source_fields_v1 and keeps small/cached reads whole", async () => {
+    clearDashboardMemo();
+    const hourStart = Date.parse("2026-10-29T10:00:00Z");
+    const hourEnd = hourStart + 3_600_000;
+    const n = 1200;
+    const at = (i: number) => hourStart + Math.floor(i / 200) * 600_000 + (i % 200) * 3000;
+    let seed = 29;
+    const hex = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed.toString(16).padStart(8, "0");
+    }).join("");
+    const marker = fixtureSourceMarker(["status", "cache", "resp_bytes", "edge", "url", "country", "waf_sig"]);
+    const compactBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 200,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: n }, (_, i) => new Date(at(i))) },
+        { name: "status", type: "INT32", data: Array.from({ length: n }, (_, i) => (i % 9 === 0 ? 404 : 200)) },
+        { name: "cache", type: "STRING", data: Array.from({ length: n }, (_, i) => (i % 3 === 0 ? "MISS" : "HIT")) },
+        { name: "resp_bytes", type: "INT64", data: Array.from({ length: n }, (_, i) => BigInt(150 + (i % 11))) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: n }, (_, i) => i % 4 !== 0) },
+        { name: "url", type: "STRING", data: Array.from({ length: n }, () => `/${hex(12)}`) },
+        { name: "country", type: "STRING", data: Array.from({ length: n }, (_, i) => (i % 2 === 0 ? "US" : "GB")) },
+        { name: "waf_sig", type: "STRING", data: Array.from({ length: n }, (_, i) => (i % 5 === 0 ? "sig-a" : "sig-b")) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array.from({ length: n }, () => marker) },
+        { name: "unused_wide", type: "STRING", data: Array.from({ length: n }, () => hex(64)) },
+      ],
+    });
+    expect(compactBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(compactBuf.byteLength).toBeLessThan(6 * 1024 * 1024);
+    const compactFile = {
+      key: `processed/request/year=2026/month=10/day=29/hour=10/compact=${hourStart / 1000}-${hourEnd / 1000}-c6-n${n}-deadbeefcafe0020.parquet`,
+      start: new Date(hourStart).toISOString(),
+      end: new Date(hourEnd).toISOString(),
+      size: compactBuf.byteLength,
+      rows: n,
+      etag: '"full-card-compact-1"',
+    };
+    const http = async (file: { key: string }) => ({
+      kind: "http" as const,
+      url: `https://fla.example/api/file/${file.key}`,
+      cached: false,
+    });
+    const options = {
+      from: new Date(hourStart).toISOString(),
+      to: new Date(hourEnd).toISOString(),
+      concurrency: 1,
+    };
+
+    const unprojectedRollups = new Map<string, unknown>();
+    const unprojected = await runDashboard(
+      {
+        ...fixtureSource(
+          [{ files: [compactFile], next_cursor: null, complete: true }],
+          { [compactFile.key]: compactBuf },
+        ),
+        openParquet: http,
+        readRollup: async () => null,
+        writeRollup: async (key, rollup) => {
+          unprojectedRollups.set(key, rollup);
+        },
+      },
+      options,
+    );
+    clearDashboardMemo();
+
+    const projectedRollups = new Map<string, unknown>();
+    const baseProj = fixtureSource(
+      [{ files: [compactFile], next_cursor: null, complete: true }],
+      { [compactFile.key]: compactBuf },
+    );
+    const projFetchFile = vi.spyOn(baseProj, "fetchFile");
+    const projRanges: [number, number][] = [];
+    const projected = await runDashboard(
+      {
+        ...baseProj,
+        openParquet: http,
+        fetchRange: async (_file, start, end) => {
+          projRanges.push([start, end]);
+          return compactBuf.slice(start, end);
+        },
+        readRollup: async () => null,
+        writeRollup: async (key, rollup) => {
+          projectedRollups.set(key, rollup);
+        },
+      },
+      options,
+    );
+    expect(projected.totalRequests).toBe(n);
+    expect(projFetchFile).not.toHaveBeenCalled();
+    expect(projRanges.length).toBeGreaterThan(0);
+    const projBytes = projRanges.reduce((sum, [start, end]) => sum + end - start, 0);
+    expect(projBytes).toBeLessThan(compactBuf.byteLength);
+    const { stats: _pStats, ...projAnswer } = projected;
+    const { stats: _uStats, ...unprojAnswer } = unprojected;
+    expect(projAnswer).toEqual(unprojAnswer);
+    const projRollup = projectedRollups.get(compactFile.key) as { sourceFields?: string[] } | undefined;
+    const unprojRollup = unprojectedRollups.get(compactFile.key) as { sourceFields?: string[] } | undefined;
+    expect(projRollup?.sourceFields).toBeDefined();
+    expect(projRollup?.sourceFields?.sort()).toEqual(unprojRollup?.sourceFields?.sort());
+    expect(projRollup?.sourceFields).toEqual(
+      expect.arrayContaining(["status", "cache", "edge", "url", "country", "waf_sig"]),
+    );
+
+    // Tiny 2-min windows (both <=256 KiB and >256 KiB), <=256 KiB compacts, and cached-whole compacts skip footer probes.
+    const smallBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(hourStart + 1000), new Date(hourStart + 2000)] },
+        { name: "status", type: "INT32", data: [200, 200] },
+        { name: "cache", type: "STRING", data: ["HIT", "HIT"] },
+        { name: "resp_bytes", type: "INT64", data: [BigInt(100), BigInt(100)] },
+        { name: "edge", type: "BOOLEAN", data: [true, true] },
+        { name: "url", type: "STRING", data: ["/a", "/b"] },
+      ],
+    });
+    expect(smallBuf.byteLength).toBeLessThan(256 * 1024);
+    const twoMinSmall = {
+      key: `processed/request/year=2026/month=10/day=29/hour=10/window=${hourStart / 1000}-${hourStart / 1000 + 120}-n2-s1.parquet`,
+      start: new Date(hourStart).toISOString(),
+      end: new Date(hourStart + 120_000).toISOString(),
+      size: smallBuf.byteLength,
+      rows: 2,
+      etag: '"win-small"',
+    };
+    const twoMinLarge = {
+      ...compactFile,
+      key: `processed/request/year=2026/month=10/day=29/hour=10/window=${hourStart / 1000}-${hourStart / 1000 + 120}-n${n}-s2.parquet`,
+      end: new Date(hourStart + 120_000).toISOString(),
+      etag: '"win-large"',
+    };
+    const smallCompact = {
+      ...twoMinSmall,
+      key: `processed/request/year=2026/month=10/day=29/hour=10/compact=${hourStart / 1000}-${hourEnd / 1000}-c6-n2-small.parquet`,
+      end: new Date(hourEnd).toISOString(),
+      etag: '"compact-small"',
+    };
+    for (const [label, file, buf, hasFile] of [
+      ["2-min <=256 KiB", twoMinSmall, smallBuf, false],
+      ["2-min >256 KiB", twoMinLarge, compactBuf, false],
+      ["compact <=256 KiB", smallCompact, smallBuf, false],
+      ["cached-whole compact", compactFile, compactBuf, true],
+    ] as const) {
+      clearDashboardMemo();
+      const base = fixtureSource(
+        [{ files: [file], next_cursor: null, complete: true }],
+        { [file.key]: buf },
+      );
+      const fetchFile = vi.spyOn(base, "fetchFile");
+      const fetchRange = vi.fn(async (_f: unknown, start: number, end: number) => buf.slice(start, end));
+      const res = await runDashboard(
+        {
+          ...base,
+          openParquet: http,
+          fetchRange,
+          hasFile: async () => hasFile,
+        },
+        options,
+      );
+      expect(res.totalRequests, label).toBe(file.rows);
+      expect(fetchFile, label).toHaveBeenCalledTimes(1);
+      expect(fetchRange, label).not.toHaveBeenCalled();
+    }
+
+    // Wide coverageProjection (>60% across >=5 row groups) tail-stitches in 2 range calls instead of 6+ 206s.
+    clearDashboardMemo();
+    const wideBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 200,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: n }, (_, i) => new Date(at(i))) },
+        { name: "status", type: "INT32", data: Array.from({ length: n }, () => 200) },
+        { name: "cache", type: "STRING", data: Array.from({ length: n }, () => "HIT") },
+        { name: "resp_bytes", type: "INT64", data: Array.from({ length: n }, () => BigInt(100)) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: n }, () => true) },
+        { name: "url", type: "STRING", data: Array.from({ length: n }, () => `/${hex(44)}`) },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array.from({ length: n }, () => marker) },
+        { name: "unused_gap", type: "STRING", data: Array.from({ length: n }, () => hex(24)) },
+      ],
+    });
+    expect(wideBuf.byteLength).toBeGreaterThan(256 * 1024);
+    const wideFile = {
+      ...compactFile,
+      key: `processed/request/year=2026/month=10/day=29/hour=10/compact=${hourStart / 1000}-${hourEnd / 1000}-c6-n${n}-deadbeefcafe0021.parquet`,
+      size: wideBuf.byteLength,
+      etag: '"full-card-wide-1"',
+    };
+    const wideUnproj = await runDashboard(
+      {
+        ...fixtureSource([{ files: [wideFile], next_cursor: null, complete: true }], { [wideFile.key]: wideBuf }),
+        openParquet: http,
+      },
+      options,
+    );
+    clearDashboardMemo();
+    const wideBase = fixtureSource(
+      [{ files: [wideFile], next_cursor: null, complete: true }],
+      { [wideFile.key]: wideBuf },
+    );
+    const wideFetchFile = vi.spyOn(wideBase, "fetchFile");
+    const wideRanges: [number, number][] = [];
+    const wideProj = await runDashboard(
+      {
+        ...wideBase,
+        openParquet: http,
+        fetchRange: async (_file, start, end) => {
+          wideRanges.push([start, end]);
+          return wideBuf.slice(start, end);
+        },
+      },
+      options,
+    );
+    expect(wideFetchFile).not.toHaveBeenCalled();
+    expect(wideRanges).toHaveLength(2);
+    expect(wideRanges.reduce((sum, [start, end]) => sum + end - start, 0)).toBe(wideBuf.byteLength);
+    const { stats: _wpStats, ...wideProjAnswer } = wideProj;
+    const { stats: _wuStats, ...wideUnprojAnswer } = wideUnproj;
+    expect(wideProjAnswer).toEqual(wideUnprojAnswer);
+  });
 });
