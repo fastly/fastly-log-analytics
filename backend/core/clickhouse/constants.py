@@ -712,8 +712,10 @@ _QUERY_SETTINGS = frozenset(
     {
         "additional_table_filters",
         "date_time_input_format",
+        "join_algorithm",
         "max_execution_time",
         "max_bytes_before_external_group_by",
+        "max_bytes_before_external_join",
         "max_result_rows",
         "result_overflow_mode",
         "max_rows_to_read",
@@ -728,6 +730,40 @@ _QUERY_SETTINGS = frozenset(
         "log_comment",
     }
 )
+_ALLOWED_JOIN_ALGORITHMS = frozenset(
+    {
+        "auto",
+        "default",
+        "full_sorting_merge",
+        "grace_hash",
+        "hash",
+        "partial_merge",
+    }
+)
+_MAX_EXTERNAL_JOIN_BYTES = 64 * 1024 * 1024 * 1024
+_INT_SETTING_RE = re.compile(r"^[0-9]+$")
+
+
+def _validate_join_algorithm(value: str) -> str:
+    if not isinstance(value, str) or value not in _ALLOWED_JOIN_ALGORITHMS:
+        allowed = ", ".join(sorted(_ALLOWED_JOIN_ALGORITHMS))
+        raise ValueError(f"ClickHouse query setting 'join_algorithm' must be one of: {allowed}")
+    return value
+
+
+def _validate_max_bytes_before_external_join(value: str) -> int:
+    if not isinstance(value, str) or not _INT_SETTING_RE.fullmatch(value):
+        raise ValueError(
+            "ClickHouse query setting 'max_bytes_before_external_join' must be a non-negative integer byte count"
+        )
+    parsed = int(value)
+    if parsed > _MAX_EXTERNAL_JOIN_BYTES:
+        raise ValueError(
+            f"ClickHouse query setting 'max_bytes_before_external_join' must be <= {_MAX_EXTERNAL_JOIN_BYTES}"
+        )
+    return parsed
+
+
 _PARAM_ESCAPES = {
     ord("\\"): "\\\\",
     ord("\n"): "\\n",
@@ -876,9 +912,13 @@ __all__ = [
     "PAYLOAD_COLUMNS",
     "PublicationResult",
     "ReplayResult",
+    "_ALLOWED_JOIN_ALGORITHMS",
     "_DDL_PASSWORD",
+    "_MAX_EXTERNAL_JOIN_BYTES",
     "_PARAM_ESCAPES",
     "_PARAM_NAME",
     "_QUERY_SETTINGS",
     "_construct",
+    "_validate_join_algorithm",
+    "_validate_max_bytes_before_external_join",
 ]

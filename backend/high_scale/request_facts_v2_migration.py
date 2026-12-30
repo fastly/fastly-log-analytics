@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, Protocol, cast
+from uuid import UUID
 
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import REQUEST_TIMESTAMP_SQL, clickhouse_string_literal
@@ -29,6 +30,8 @@ SOURCE_TABLE = "request_facts"
 TARGET_TABLE = "request_facts_v2"
 # Stay inside the 30-day TTL on both request_facts and request_facts_v2.
 MAX_BACKFILL_AGE_DAYS = 29
+# Keep each INSERT ... SELECT under ClickHouse's 512 MiB default insert memory cap (~4.4 KiB/row live peak).
+MAX_INSERT_CHUNK_ROWS = 100_000
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 ChunkSize = Literal["hour", "day"]
@@ -772,20 +775,90 @@ def _inspect_chunk(
     )
 
 
+def _list_missing_batches(
+    client: _MigrationClient,
+    chunk_start: datetime,
+    chunk_end: datetime,
+    service_id: str | None,
+) -> list[tuple[str, int]]:
+    where = _where_clause(service_id)
+    sql = (
+        "SELECT toString(src.batch_id) AS batch_id, src.row_count AS row_count "
+        "FROM ("
+        f"SELECT batch_id, count() AS row_count FROM {SOURCE_TABLE} WHERE {where} GROUP BY batch_id"
+        ") AS src "
+        "LEFT ANY JOIN ("
+        f"SELECT DISTINCT batch_id, toUInt8(1) AS present FROM {TARGET_TABLE} WHERE {where}"
+        ") AS existing ON src.batch_id = existing.batch_id "
+        "WHERE coalesce(existing.present, 0) = 0 "
+        "ORDER BY row_count DESC, batch_id ASC"
+    )
+    rows = _execute_raw(client, sql, _range_params(chunk_start, chunk_end, service_id))
+    batches: list[tuple[str, int]] = []
+    for row in rows:
+        raw_bid = row.get("batch_id")
+        if raw_bid is None:
+            raise ValueError("missing 'batch_id' column in ClickHouse response")
+        canonical_bid = str(UUID(str(raw_bid)))
+        row_count = _require_uint(row, "row_count")
+        if row_count > 0:
+            batches.append((canonical_bid, row_count))
+    return batches
+
+
+def _pack_batch_chunks(
+    batches: Sequence[tuple[str, int]],
+    max_rows: int = MAX_INSERT_CHUNK_ROWS,
+) -> list[list[str]]:
+    if max_rows <= 0:
+        raise ValueError("max_rows must be positive")
+    ordered = sorted(
+        ((bid, count) for bid, count in batches if count > 0),
+        key=lambda item: (-item[1], item[0]),
+    )
+    chunks: list[list[str]] = []
+    bins: list[tuple[list[str], int]] = []
+    for bid, count in ordered:
+        if count > max_rows:
+            # Keep oversized single batches isolated so retries remain idempotent per batch_id.
+            chunks.append([bid])
+            continue
+        placed = False
+        for idx, (bin_bids, bin_rows) in enumerate(bins):
+            if bin_rows + count <= max_rows:
+                bin_bids.append(bid)
+                bins[idx] = (bin_bids, bin_rows + count)
+                placed = True
+                break
+        if not placed:
+            bins.append(([bid], count))
+    chunks.extend(bin_bids for bin_bids, _ in bins)
+    return chunks
+
+
 def _insert_chunk(
     client: _MigrationClient,
     chunk_start: datetime,
     chunk_end: datetime,
     service_id: str | None,
+    batch_ids: Sequence[str],
 ) -> None:
+    if not batch_ids:
+        return
+    canonical_ids = [str(UUID(bid)) for bid in batch_ids]
+    if len(canonical_ids) == 1:
+        batch_pred = f"batch_id = toUUID('{canonical_ids[0]}')"
+    else:
+        uuid_list = ", ".join(f"toUUID('{bid}')" for bid in canonical_ids)
+        batch_pred = f"batch_id IN ({uuid_list})"
     where = _where_clause(service_id)
     sql = (
         f"INSERT INTO {TARGET_TABLE} ({_TARGET_COLUMNS_SQL}) "
         f"SELECT {_INSERT_SELECT_SQL} "
         f"FROM {SOURCE_TABLE} "
-        f"WHERE {where} "
+        f"WHERE {where} AND {batch_pred} "
         "AND batch_id NOT IN ("
-        f"SELECT DISTINCT batch_id FROM {TARGET_TABLE} WHERE {where}"
+        f"SELECT DISTINCT batch_id FROM {TARGET_TABLE} WHERE {where} AND {batch_pred}"
         ")"
     )
     _execute_raw(client, sql, _range_params(chunk_start, chunk_end, service_id))
@@ -950,8 +1023,10 @@ def backfill_request_facts_v2(
         candidate_rows = max(0, source_rows - skipped_rows)
         applied = False
         if apply and candidate_rows > 0:
-            _insert_chunk(client, chunk_start, chunk_end, sid)
-            applied = True
+            missing_batches = _list_missing_batches(client, chunk_start, chunk_end, sid)
+            for batch_chunk in _pack_batch_chunks(missing_batches, max_rows=MAX_INSERT_CHUNK_ROWS):
+                _insert_chunk(client, chunk_start, chunk_end, sid, batch_chunk)
+                applied = True
         chunk_reports.append(
             ChunkReport(
                 chunk_start=chunk_start,

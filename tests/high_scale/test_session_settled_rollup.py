@@ -537,6 +537,7 @@ def test_digest_passes_external_group_by_settings_and_backfill_isolates_bucket_e
             "max_execution_time": "120",
             "max_threads": "2",
             "max_bytes_before_external_group_by": "134217728",
+            "join_algorithm": "full_sorting_merge",
         }
 
         # backfill_settled_sessions(apply=True) skips digest scans for clean sealed buckets by default.

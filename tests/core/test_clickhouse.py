@@ -3829,3 +3829,24 @@ def test_large_execute_sql_uses_raw_post_body_with_url_params(settings) -> None:
             empty_client.execute(large_sql, {"service_id": "svc-1"})
     finally:
         empty_client.close()
+
+
+@pytest.mark.no_postgres
+def test_join_algorithm_and_external_join_settings_allowlisted_and_validated() -> None:
+    from backend.core.clickhouse import constants as ch_const
+
+    assert "join_algorithm" in ch_const._QUERY_SETTINGS
+    assert "max_bytes_before_external_join" in ch_const._QUERY_SETTINGS
+    for alg in ("full_sorting_merge", "grace_hash", "hash", "partial_merge", "auto", "default"):
+        assert ch_const._validate_join_algorithm(alg) == alg
+    for bad_alg in ("", "full_sorting_merge,hash", "HASH", "direct", "hash; DROP TABLE x", 123):
+        with pytest.raises(ValueError, match="join_algorithm"):
+            ch_const._validate_join_algorithm(bad_alg)  # type: ignore[arg-type]
+
+    assert ch_const._validate_max_bytes_before_external_join("0") == 0
+    assert ch_const._validate_max_bytes_before_external_join("134217728") == 134217728
+    max_allowed = 64 * 1024 * 1024 * 1024
+    assert ch_const._validate_max_bytes_before_external_join(str(max_allowed)) == max_allowed
+    for bad_bytes in ("", "-1", "1.5", "abc", str(max_allowed + 1), 1024):
+        with pytest.raises(ValueError, match="max_bytes_before_external_join"):
+            ch_const._validate_max_bytes_before_external_join(bad_bytes)  # type: ignore[arg-type]

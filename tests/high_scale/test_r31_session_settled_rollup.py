@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -573,3 +574,134 @@ def test_compact_uses_lightweight_after_check_and_aborts_on_races() -> None:
         assert _count_batch_state_checks(client.calls) == 1
         m_mixed = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b_mixed)
         assert m_mixed is not None and m_mixed.source_w_requests == pytest.approx(3.5)
+
+
+def test_compute_prev_continued_sessions_uses_full_sorting_merge_and_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert session_settled_rollup._ROLLUP_QUERY_SETTINGS["join_algorithm"] == "full_sorting_merge"
+
+    prev_b = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    cur_b = prev_b + timedelta(minutes=30)
+    prev_ms = int(prev_b.timestamp() * 1000)
+    cur_ms = int(cur_b.timestamp() * 1000)
+    seen_settings: list[dict[str, str] | None] = []
+
+    class _CaptureSettingsClient:
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            seen_settings.append(settings)
+            return [{"cont": 2}]
+
+        def insert_rows(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    monkeypatch.setenv("CLICKHOUSE_ROLLUP_MAX_THREADS", "1")
+    assert (
+        session_settled_rollup._compute_prev_continued_sessions(
+            _CaptureSettingsClient(), _SERVICE_ID, prev_b, 1, cur_b, 2
+        )
+        == 2
+    )
+    assert seen_settings == [
+        {
+            "max_execution_time": "120",
+            "max_threads": "1",
+            "max_bytes_before_external_group_by": "134217728",
+            "join_algorithm": "full_sorting_merge",
+        }
+    ]
+
+    with _isolated_chdb() as (db, _):
+        db.query(
+            f"INSERT INTO {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
+            "(service_id, gap_bucket, has_ip, client_ip, ja4, generation, b_min_ms, b_max_ms, b_reqs, w_b_reqs) VALUES "
+            f"('{_SERVICE_ID}', toDateTime({int(prev_b.timestamp())}, 'UTC'), 0, toIPv6('::'), '', 10, {prev_ms}, {prev_ms + 1_750_000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(prev_b.timestamp())}, 'UTC'), 0, toIPv6('::'), 'j-noip', 10, {prev_ms}, {prev_ms + 1_750_000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(prev_b.timestamp())}, 'UTC'), 1, toIPv6('::ffff:198.51.100.1'), '', 10, {prev_ms}, {prev_ms + 1_799_000}, 2, 2.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(prev_b.timestamp())}, 'UTC'), 1, toIPv6('2001:db8::1'), 't13d', 10, {prev_ms}, {prev_ms}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(prev_b.timestamp())}, 'UTC'), 1, toIPv6('2001:db8::2'), 't13d', 10, {prev_ms}, {prev_ms + 1_799_000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(cur_b.timestamp())}, 'UTC'), 0, toIPv6('::'), '', 20, {cur_ms + 100_000}, {cur_ms + 100_000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(cur_b.timestamp())}, 'UTC'), 0, toIPv6('::'), 'j-noip', 20, {cur_ms + 1_800_000}, {cur_ms + 1_800_000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(cur_b.timestamp())}, 'UTC'), 1, toIPv6('::ffff:198.51.100.1'), '', 20, {cur_ms + 1_799_000}, {cur_ms + 1_799_000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(cur_b.timestamp())}, 'UTC'), 1, toIPv6('2001:db8::1'), 't13d', 20, {cur_ms + 1_000}, {cur_ms + 1_000}, 1, 1.0), "
+            f"('{_SERVICE_ID}', toDateTime({int(cur_b.timestamp())}, 'UTC'), 1, toIPv6('2001:db8::2'), 't13d', 20, {cur_ms + 1_799_000}, {cur_ms + 1_799_000}, 1, 1.0)"
+        )
+        db.query(f"OPTIMIZE TABLE {SESSION_GAP_BUCKETS_SETTLED_TABLE} FINAL")
+
+        captured_sql: list[str] = []
+
+        def _make_settings_client(extra_settings: dict[str, str]):
+            class _DirectChdb:
+                def execute(
+                    self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+                ) -> list[dict[str, Any]]:
+                    captured_sql.append(sql)
+                    merged = {**(settings or {}), **extra_settings}
+                    settings_sql = ", ".join(f"{k}='{v}'" if not v.isdigit() else f"{k}={v}" for k, v in merged.items())
+                    bound = _bind_params(sql, params)
+                    raw = db.query(f"{bound} SETTINGS {settings_sql}", "JSONEachRow").bytes().decode("utf-8").strip()
+                    return [json.loads(line) for line in raw.splitlines() if line]
+
+                def insert_rows(self, *_a: Any, **_kw: Any) -> None:
+                    return None
+
+            return _DirectChdb()
+
+        expected = 3
+        for alg in ("hash", "full_sorting_merge", "grace_hash", "partial_merge"):
+            for az in (0, 1):
+                for nulls in (0, 1):
+                    got = session_settled_rollup._compute_prev_continued_sessions(
+                        _make_settings_client(
+                            {"join_algorithm": alg, "enable_analyzer": str(az), "join_use_nulls": str(nulls)}
+                        ),
+                        _SERVICE_ID,
+                        prev_b,
+                        10,
+                        cur_b,
+                        20,
+                    )
+                    assert got == expected, f"mismatch for alg={alg} az={az} nulls={nulls}: {got} != {expected}"
+
+        plan_sql = _bind_params(
+            f"EXPLAIN actions=1 {captured_sql[0]} SETTINGS max_threads=1, join_algorithm='full_sorting_merge'",
+            {"service_id": _SERVICE_ID, "prev_b": prev_b, "prev_gen": 10, "cur_b": cur_b, "cur_gen": 20},
+        )
+        plan = db.query(plan_sql, "TSV").bytes().decode("utf-8")
+        assert "FullSortingMergeJoin" in plan
+        assert "Read type: InOrder" in plan
+
+        db.query(
+            "CREATE TABLE null_client_ip_settled ("
+            "service_id LowCardinality(String), gap_bucket DateTime('UTC'), generation UInt64, "
+            "has_ip UInt8, client_ip Nullable(IPv6), ja4 LowCardinality(String), b_min_ms Int64, b_max_ms Int64"
+            ") ENGINE = MergeTree ORDER BY (service_id, gap_bucket, generation, has_ip, client_ip, ja4) "
+            "SETTINGS allow_nullable_key = 1"
+        )
+        db.query(
+            "INSERT INTO null_client_ip_settled VALUES "
+            f"('{_SERVICE_ID}', toDateTime({int(prev_b.timestamp())}, 'UTC'), 10, 0, NULL, '', {prev_ms}, {prev_ms + 1_750_000}), "
+            f"('{_SERVICE_ID}', toDateTime({int(prev_b.timestamp())}, 'UTC'), 10, 1, toIPv6('::ffff:1.2.3.4'), '', {prev_ms}, {prev_ms + 1_750_000}), "
+            f"('{_SERVICE_ID}', toDateTime({int(cur_b.timestamp())}, 'UTC'), 20, 0, NULL, '', {cur_ms + 100_000}, {cur_ms + 100_000}), "
+            f"('{_SERVICE_ID}', toDateTime({int(cur_b.timestamp())}, 'UTC'), 20, 1, toIPv6('::ffff:1.2.3.4'), '', {cur_ms + 100_000}, {cur_ms + 100_000})"
+        )
+        null_sql = _bind_params(
+            captured_sql[0].replace(SESSION_GAP_BUCKETS_SETTLED_TABLE, "null_client_ip_settled"),
+            {"service_id": _SERVICE_ID, "prev_b": prev_b, "prev_gen": 10, "cur_b": cur_b, "cur_gen": 20},
+        )
+        for alg in ("hash", "full_sorting_merge", "grace_hash", "partial_merge"):
+            for az in (0, 1):
+                for nulls in (0, 1):
+                    out = (
+                        db.query(
+                            f"{null_sql} SETTINGS max_threads=1, join_algorithm='{alg}', "
+                            f"enable_analyzer={az}, join_use_nulls={nulls}",
+                            "TSV",
+                        )
+                        .bytes()
+                        .decode("utf-8")
+                        .strip()
+                    )
+                    assert int(out) == 1, f"nullable mismatch for alg={alg} az={az} nulls={nulls}: {out}"

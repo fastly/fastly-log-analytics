@@ -31,6 +31,7 @@ from backend.core.clickhouse.constants import (
     SESSION_GAP_BUCKETS_SETTLED_MARKER_TABLE,
     SESSION_GAP_BUCKETS_SETTLED_TABLE,
     SESSION_GAP_BUCKETS_TABLE,
+    _validate_join_algorithm,
     request_aggregates_read_table,
 )
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
@@ -81,7 +82,13 @@ _DIGEST_PREFIX_V1 = "sha256:"
 _DIGEST_PREFIX_V2 = "sha256-v2:"
 _CURRENT_DIGEST_VERSION = 2
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
+_DEFAULT_JOIN_ALGORITHM = "full_sorting_merge"
+# Settled buckets are sorted by (service_id, gap_bucket, generation, has_ip, client_ip, ja4),
+# so full_sorting_merge streams the adjacent-bucket join in order with flat memory.
+_ROLLUP_QUERY_SETTINGS: dict[str, str] = {
+    **_rollup_query_settings(),
+    "join_algorithm": _validate_join_algorithm(_DEFAULT_JOIN_ALGORITHM),
+}
 
 
 class _SettledSessionClient(Protocol):
@@ -144,7 +151,13 @@ def _execute_with_optional_settings(
     params: dict[str, Any],
     settings: Mapping[str, str],
 ) -> list[dict[str, Any]]:
-    resolved = _rollup_query_settings() if settings is _ROLLUP_QUERY_SETTINGS else dict(settings)
+    if settings is _ROLLUP_QUERY_SETTINGS:
+        resolved = {
+            **_rollup_query_settings(),
+            "join_algorithm": _validate_join_algorithm(settings["join_algorithm"]),
+        }
+    else:
+        resolved = dict(settings)
     if "settings" in inspect.signature(client.execute).parameters:
         return client.execute(sql, params, settings=resolved)
     return client.execute(sql, params)
