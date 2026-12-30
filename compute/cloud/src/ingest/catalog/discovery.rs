@@ -474,6 +474,14 @@ fn strong_file_etag(file: &Output) -> Option<String> {
 }
 
 pub fn entry(file: &Output, generation: u64) -> Value {
+    entry_with_summary_index(file, generation, None)
+}
+
+pub fn entry_with_summary_index(
+    file: &Output,
+    generation: u64,
+    summary_index: Option<&bundles::SummaryIndex>,
+) -> Value {
     let (start, end) = bounds(file).unwrap_or((i64::MIN / 1000, i64::MAX / 1000));
     let mut value = json!({
         "key": file.key, "start": rfc3339(start), "end": rfc3339(end),
@@ -511,6 +519,9 @@ pub fn entry(file: &Output, generation: u64) -> Value {
         .into();
         value["sources"] = name.count.into();
         value["span"] = json!([rfc3339(start), rfc3339(end)]);
+    }
+    if let Some(index) = summary_index.filter(|idx| idx.is_valid_for(file.bytes)) {
+        value["summary_index"] = json!(index);
     }
     value
 }
@@ -1343,10 +1354,15 @@ fn walk_with_cached_days<R: Runtime>(
                 state.day_hours = coverage.hours;
                 state.day_hour_counts = coverage.hour_window_counts;
                 if !state.day_bundle_listed {
+                    let value = entry_with_summary_index(
+                        &coverage.file,
+                        state.generation,
+                        coverage.summary_index.as_ref(),
+                    );
                     if summary {
-                        files.push(entry(&coverage.file, state.generation));
+                        files.push(value);
                     } else {
-                        summaries.push(entry(&coverage.file, state.generation));
+                        summaries.push(value);
                     }
                 }
             }
@@ -1436,10 +1452,15 @@ fn walk_with_cached_days<R: Runtime>(
                         covered_by_hour_or_open = true;
                         state.covered_windows = coverage.windows;
                         if !day_covered {
+                            let value = entry_with_summary_index(
+                                &coverage.file,
+                                state.generation,
+                                coverage.summary_index.as_ref(),
+                            );
                             if summary {
-                                files.push(entry(&coverage.file, state.generation));
+                                files.push(value);
                             } else {
-                                summaries.push(entry(&coverage.file, state.generation));
+                                summaries.push(value);
                             }
                         }
                     }
@@ -1513,10 +1534,15 @@ fn walk_with_cached_days<R: Runtime>(
                                 .all(|k| file_bounds(k).is_some_and(|(a, b)| a >= q && b <= q_end));
                         if sub_fits {
                             state.covered_windows.extend(coverage.windows);
+                            let value = entry_with_summary_index(
+                                &coverage.file,
+                                state.generation,
+                                coverage.summary_index.as_ref(),
+                            );
                             if summary {
-                                files.push(entry(&coverage.file, state.generation));
+                                files.push(value);
                             } else {
-                                summaries.push(entry(&coverage.file, state.generation));
+                                summaries.push(value);
                             }
                         }
                         state.sub_done |= 1 << q_idx;
@@ -2711,6 +2737,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let block_key = "processed/_catalog/block-1.json".to_owned();
         let block = Block {
@@ -3033,6 +3060,7 @@ mod tests {
                 hours: BTreeMap::new(),
                 hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
+                summary_index: None,
             };
             let h1_block_key = "processed/_catalog/block-h1.json".to_owned();
             let h1_block = Block {
@@ -3254,6 +3282,7 @@ mod tests {
                 hours: BTreeMap::new(),
                 hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
+                summary_index: None,
             };
             let day = day_start(hour0);
             let day_key = "processed/_catalog/day-e1a-hb.json".to_owned();
@@ -4238,6 +4267,7 @@ mod tests {
                 hours: index.hours.clone(),
                 hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
+                summary_index: None,
             };
             let (day_key, coverage_key) = (
                 format!("processed/_catalog/day-{day}.json"),
@@ -4442,6 +4472,7 @@ mod tests {
                 hours: BTreeMap::new(),
                 hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
+                summary_index: None,
             };
             let cov_key = format!("processed/_catalog/cov-{h}.json");
             objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
@@ -4608,6 +4639,7 @@ mod tests {
                 hours: BTreeMap::new(),
                 hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
+                summary_index: None,
             };
             let cov_key = format!("processed/_catalog/hb-{h:02}.json");
             objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
@@ -5348,6 +5380,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: 1,
+                    summary_index: None,
                 };
                 let cov_key = format!("processed/_catalog/hb-{day}-{h:02}.json");
                 objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
@@ -5527,6 +5560,7 @@ mod tests {
                 hours: db_hours,
                 hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
+                summary_index: None,
             };
             objs.insert(db_key.clone(), serde_json::to_vec(&db_cov).unwrap());
             bundled_objects.extend(objs);
@@ -5719,6 +5753,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: generation,
+                    summary_index: None,
                 };
                 let cov_key = format!("processed/_catalog/hb-{day}-{h:02}.json");
                 objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
@@ -5770,6 +5805,7 @@ mod tests {
                     hours: hour_bundles.clone(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: generation,
+                    summary_index: None,
                 };
                 objects.insert(db_key.clone(), serde_json::to_vec(&db_cov).unwrap());
                 (
@@ -6132,6 +6168,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: 1,
+                    summary_index: None,
                 };
                 let cov_key = format!("processed/_catalog/hb-{h:02}.json");
                 objects.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
@@ -6210,6 +6247,7 @@ mod tests {
                 hours: hour_bundles.clone(),
                 hour_window_counts: db_counts,
                 built_generation: 1,
+                summary_index: None,
             };
             let db_key = "processed/_catalog/db.json".to_owned();
             objects.insert(db_key.clone(), serde_json::to_vec(&db_cov).unwrap());
@@ -6633,6 +6671,7 @@ mod tests {
                         hours: BTreeMap::new(),
                         hour_window_counts: BTreeMap::new(),
                         built_generation: generation,
+                        summary_index: None,
                     };
                     let cov_bytes = serde_json::to_vec(&cov).unwrap();
                     let cov_key = format!(
@@ -6736,6 +6775,7 @@ mod tests {
                         hours: day_hb,
                         hour_window_counts: db_counts,
                         built_generation: generation,
+                        summary_index: None,
                     };
                     let db_bytes = serde_json::to_vec(&db_cov).unwrap();
                     let db_key = format!(
@@ -7283,6 +7323,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let h0_cov_bytes = serde_json::to_vec(&h0_cov).unwrap();
         let h0_cov_key = format!(
@@ -7345,6 +7386,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let h1_cov_v1_bytes = serde_json::to_vec(&h1_cov_v1).unwrap();
         let h1_cov_v1_key = format!(
@@ -7505,6 +7547,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 2,
+            summary_index: None,
         };
         let h1_cov_v2_bytes = serde_json::to_vec(&h1_cov_v2).unwrap();
         let h1_cov_v2_key = format!(
@@ -8272,6 +8315,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: 3,
+                    summary_index: None,
                 };
                 m_objs.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
                 m_hb.insert(
@@ -8824,6 +8868,7 @@ mod tests {
                             hours: BTreeMap::new(),
                             hour_window_counts: BTreeMap::new(),
                             built_generation: 1,
+                            summary_index: None,
                         };
                         objs.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
                         head_hb.insert(
@@ -9222,6 +9267,7 @@ mod tests {
                             hours: BTreeMap::new(),
                             hour_window_counts: BTreeMap::new(),
                             built_generation: 1,
+                            summary_index: None,
                         };
                         objs.insert(cov_key.clone(), serde_json::to_vec(&cov).unwrap());
                         head_hb.insert(
@@ -9479,6 +9525,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: 1,
+                    summary_index: None,
                 };
                 let c_bytes = serde_json::to_vec(&cov).unwrap();
                 let c_key = format!(
@@ -9713,6 +9760,47 @@ mod tests {
     }
 
     #[test]
+    fn entry_with_summary_index_emits_only_valid_indices() {
+        let key = format!(
+            "processed/summary_bundle/request/sha256={}/year=2027/month=01/day=15/hour_bundle=08-c1-n1-h11.parquet",
+            "a".repeat(64)
+        );
+        let file = Output {
+            key: key.clone(),
+            bytes: 500,
+            rows: 10,
+            md5: "0123456789abcdef0123456789abcdef".into(),
+            metadata: None,
+        };
+        let valid = bundles::SummaryIndex {
+            footer_len: 100,
+            rg: vec![vec!["overview".into()]],
+            rg_bytes: vec![(4, 392)],
+            ins_source: Some(vec!["!sampling:unsampled_v2".into()]),
+        };
+        let emitted = entry_with_summary_index(&file, 7, Some(&valid));
+        assert_eq!(emitted["summary_index"], json!(valid));
+
+        let stale = bundles::SummaryIndex {
+            footer_len: 100,
+            rg: vec![vec!["overview".into()]],
+            rg_bytes: vec![(4, 400)],
+            ins_source: None,
+        };
+        assert!(entry_with_summary_index(&file, 7, Some(&stale))
+            .get("summary_index")
+            .is_none());
+
+        let partial = Output {
+            key: "processed/summary_bundle/request/year=2027/month=01/day=15/hour=08/partial=c1-n1-h0000000000000001.parquet".into(),
+            ..file
+        };
+        assert!(entry_with_summary_index(&partial, 7, Some(&valid))
+            .get("summary_index")
+            .is_none());
+    }
+
+    #[test]
     fn straddling_hour_with_hour_bundle_emits_wholly_inside_sub_bundles_only() {
         use crate::ingest::bundle::{hour_bundle_key, quarter_bundle_key};
         let day = BASE - BASE.rem_euclid(86_400);
@@ -9809,6 +9897,7 @@ mod tests {
                 hours: BTreeMap::new(),
                 hour_window_counts: BTreeMap::new(),
                 built_generation: 1,
+                summary_index: None,
             };
             let hc_bytes = serde_json::to_vec(&hcov).unwrap();
             let hc_key = format!(
@@ -9842,6 +9931,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: 1,
+                    summary_index: None,
                 };
                 let c_bytes = serde_json::to_vec(&cov).unwrap();
                 let c_key = format!(

@@ -1536,6 +1536,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     .saturating_sub(write_started_raw);
                 self.report.bytes_written += body.len() as u64;
                 if let Some(mut coverage) = coverage {
+                    let summary_index = super::merge::extract_summary_index(&body);
                     let hash = compute_common::crypto::sha256_hex(&body);
                     let relative = final_key
                         .strip_prefix(&self.bundles)
@@ -1550,6 +1551,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         md5,
                         metadata: None,
                     };
+                    coverage.summary_index = summary_index;
                     self.publication = Some(coverage);
                 } else {
                     self.store.put(final_key, body)?;
@@ -2209,6 +2211,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let head_size = body.len() as u64;
             if is_final {
                 if let Some(mut coverage) = job.coverage {
+                    let summary_index = super::merge::extract_summary_index(&body);
                     let hash = compute_common::crypto::sha256_hex(&body);
                     let relative = key
                         .strip_prefix(&self.bundles)
@@ -2223,6 +2226,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         md5,
                         metadata: None,
                     };
+                    coverage.summary_index = summary_index;
                     self.publication = Some(coverage);
                 } else {
                     self.store.put(&key, body)?;
@@ -2335,6 +2339,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     .saturating_sub(write_started_raw);
                 self.report.bytes_written += body.len() as u64;
                 if self.catalog.version == crate::ingest::catalog::VERSION {
+                    let summary_index = super::merge::extract_summary_index(&body);
                     let hash = compute_common::crypto::sha256_hex(&body);
                     let relative = open_key
                         .strip_prefix(&self.bundles)
@@ -2358,6 +2363,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         hours: BTreeMap::new(),
                         hour_window_counts: BTreeMap::new(),
                         built_generation: self.catalog.generation,
+                        summary_index,
                     });
                 } else {
                     let bytes = body.len() as u64;
@@ -2607,6 +2613,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: self.catalog.generation,
+                    summary_index: None,
                 }
             });
             let step = self.build_with_sizes_inner::<A>(
@@ -3059,6 +3066,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 hours: BTreeMap::new(),
                 hour_window_counts: BTreeMap::new(),
                 built_generation: self.catalog.generation,
+                summary_index: None,
             }
         });
         let bytes_before = self.report.bytes_written;
@@ -3474,6 +3482,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                                         hours: committed_hours,
                                         hour_window_counts,
                                         built_generation: self.catalog.generation,
+                                        summary_index: existing.summary_index,
                                     });
                                 if let Some(map) = day_partials.as_deref_mut() {
                                     map.remove(&day);
@@ -3582,6 +3591,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         hours: committed_hours,
                         hour_window_counts,
                         built_generation: self.catalog.generation,
+                        summary_index: None,
                     }
                 }),
             },
@@ -3745,6 +3755,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     hours: existing.hours,
                     hour_window_counts,
                     built_generation: self.catalog.generation,
+                    summary_index: existing.summary_index,
                 });
                 return Ok(Step::Pending);
             }
@@ -12781,6 +12792,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: 5,
+                    summary_index: None,
                 };
                 rt.objects
                     .borrow_mut()
@@ -12794,6 +12806,7 @@ mod tests {
                     hours: BTreeMap::new(),
                     hour_window_counts: BTreeMap::new(),
                     built_generation: 5,
+                    summary_index: None,
                 };
                 rt.objects
                     .borrow_mut()
@@ -13967,6 +13980,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let hour_cov_body = serde_json::to_vec(&hour_cov).unwrap();
         let hour_cov_key = format!(
@@ -13995,6 +14009,7 @@ mod tests {
             hours: BTreeMap::from([(h0, hour_ref.clone())]),
             hour_window_counts: BTreeMap::new(),
             built_generation: 2,
+            summary_index: None,
         };
         let legacy_day_body = serde_json::to_vec(&legacy_day_cov).unwrap();
         let legacy_day_cov_key = format!(

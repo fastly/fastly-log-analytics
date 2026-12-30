@@ -7832,6 +7832,7 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 2 + step_i - 1,
+            summary_index: None,
         };
         match bundles::publish(&store, &cov, 0).unwrap() {
             PublishOutcome::Published(h) => {
@@ -8001,6 +8002,7 @@ fn dr_summary_bundle_publish_and_drop_missing_preserve_manifest_days_and_reset_f
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 10 + step_i,
+            summary_index: None,
         };
         assert!(matches!(
             bundles::publish(&store, &cov, 0).unwrap(),
