@@ -1106,7 +1106,6 @@ impl<'a> Cols<'a> {
         into: &mut [Cell],
         cols: &[(C, Op)],
         i: usize,
-        repack_merged: bool,
         scratch: &mut MergeScratch,
     ) {
         for (cell, (c, op)) in into.iter_mut().zip(cols) {
@@ -1144,22 +1143,7 @@ impl<'a> Cols<'a> {
                         };
                         if let Some(mut hist) = Hist::from_bytes_for_merge(bytes) {
                             hist.merge_bytes_with(blob, &mut scratch.hist);
-                            *cell = if repack_merged {
-                                hist.to_bytes()
-                                    .map_or(Cell::Null, |encoded| Cell::PackedHist(encoded.into()))
-                            } else {
-                                Cell::H(Box::new(hist))
-                            };
-                        }
-                    }
-                    (Cell::H(a), Merge) => {
-                        if let Some(blob) = self.bin(*c, i) {
-                            a.merge_bytes_with(blob, &mut scratch.hist);
-                            if repack_merged {
-                                *cell = a
-                                    .to_bytes()
-                                    .map_or(Cell::Null, |encoded| Cell::PackedHist(encoded.into()));
-                            }
+                            *cell = Cell::H(Box::new(hist));
                         }
                     }
                     (Cell::H(a), _) => {
@@ -1465,15 +1449,16 @@ impl GroupAcc {
             map.clear();
             return true;
         }
-        let entries: Vec<(&String, &[Cell])> = map.iter().map(|(k, c)| (k, c.as_slice())).collect();
+        let drained: Vec<(String, Vec<Cell>)> = map.drain().collect();
+        let entries: Vec<(&String, &[Cell])> =
+            drained.iter().map(|(k, c)| (k, c.as_slice())).collect();
         let selected = Self::url_selection_flags(&entries, keep, min_requests, mode);
-        let drop_keys: std::collections::HashSet<String> = entries
-            .into_iter()
-            .zip(selected)
-            .filter(|&((_, _), keep_flag)| !keep_flag)
-            .map(|((k, _), _)| k.clone())
-            .collect();
-        map.retain(|k, _| !drop_keys.contains(k));
+        drop(entries);
+        for (entry, keep_flag) in drained.into_iter().zip(selected) {
+            if keep_flag {
+                map.insert(entry.0, entry.1);
+            }
+        }
         true
     }
 
@@ -1533,28 +1518,52 @@ impl GroupAcc {
         map: &mut FastMap<String, Vec<Cell>>,
         per_status: usize,
     ) -> bool {
-        let mut by_status: FastMap<String, Vec<(i64, String)>> = FastMap::default();
-        for (k, cells) in map.iter() {
-            let max_h = int(cells.get(FILTERED_SEC_VALUE_MAX_IDX).unwrap_or(&Cell::Null));
-            by_status
-                .entry(Self::json_pair_first(k).into_owned())
-                .or_default()
-                .push((max_h, k.clone()));
-        }
-        let mut drop_keys = std::collections::HashSet::new();
-        for mut list in by_status.into_values() {
-            if list.len() <= per_status {
-                continue;
-            }
-            list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for (_, k) in list.into_iter().skip(per_status) {
-                drop_keys.insert(k);
-            }
-        }
-        if drop_keys.is_empty() {
+        if map.len() <= per_status {
             return false;
         }
-        map.retain(|k, _| !drop_keys.contains(k));
+        let mut counts: FastMap<std::borrow::Cow<'_, str>, usize> = FastMap::default();
+        let mut needs_prune = false;
+        for k in map.keys() {
+            let count = counts.entry(Self::json_pair_first(k)).or_insert(0);
+            *count += 1;
+            if *count > per_status {
+                needs_prune = true;
+            }
+        }
+        if !needs_prune {
+            return false;
+        }
+        drop(counts);
+        let drained: Vec<(String, Vec<Cell>)> = map.drain().collect();
+        let mut keep = vec![true; drained.len()];
+        {
+            let mut by_status: FastMap<std::borrow::Cow<'_, str>, Vec<(i64, usize)>> =
+                FastMap::default();
+            for (idx, (k, cells)) in drained.iter().enumerate() {
+                let max_h = int(cells.get(FILTERED_SEC_VALUE_MAX_IDX).unwrap_or(&Cell::Null));
+                by_status
+                    .entry(Self::json_pair_first(k))
+                    .or_default()
+                    .push((max_h, idx));
+            }
+            for mut list in by_status.into_values() {
+                if list.len() <= per_status {
+                    continue;
+                }
+                list.sort_unstable_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| drained[a.1].0.cmp(&drained[b.1].0))
+                });
+                for (_, idx) in list.into_iter().skip(per_status) {
+                    keep[idx] = false;
+                }
+            }
+        }
+        for (entry, keep_flag) in drained.into_iter().zip(keep) {
+            if keep_flag {
+                map.insert(entry.0, entry.1);
+            }
+        }
         true
     }
 
@@ -1859,37 +1868,35 @@ const MAX_INS_SOURCE_META_BYTES: usize = 16 * 1024;
 /// Consumer-grouped row-group sections for the `GROUPS` + `sample` tail of a bundle:
 /// groups read exclusively by one page share a row group to avoid extra 111-column footers,
 /// while distinct consumers (`origin`, `urls`, `value`, `shield_routes`, `filtered_rollups`,
-/// `filtered_value`, `filtered_net` + `filtered_net_series`, `filtered_origin` +
-/// `filtered_origin` + `filtered_origin_series` + `filtered_perf` + `filtered_perf_series` +
-/// `filtered_sec`,
-/// `ins_source`, `asset_urls`) stay
-/// isolated. Ordered for `OPT3d`: `write()`
-/// splits at index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at
-/// `len - 1` (`asset_urls`) after `SLICE_GROUPS`/`sessions`.
+/// `filtered_value`, `filtered_net` + `filtered_net_series`,
+/// `filtered_origin` + `filtered_origin_series`, `filtered_perf` + `filtered_perf_series`,
+/// `filtered_sec`, `ins_source`, `asset_urls`, `series1`) stay isolated.
+/// Ordered so `/performance` (`overview`/`FIELD_GROUPS`/`ins_source`/`urls`), `/origin`
+/// (`FIELD_GROUPS`/`ins_source`/`urls`/`origin`/`series5`/`dims`), `/network`
+/// (`series5`/`dims`/`shield_routes`/`NETWORK_GROUPS`), and `shielding-preflight`
+/// (`series5`/`dims`/`shield_routes`) avoid bridging unrelated sections. `write()` splits at
+/// index 2 (`value`, `BIN_ASSET_GROUPS`) before `overview`/`FIELD_GROUPS` and at `len - 2`
+/// (`asset_urls`, `series1`) after `SLICE_GROUPS`/`sessions`.
 const GROUP_SECTIONS: &[&[&str]] = &[
     &["value"],
     BIN_ASSET_GROUPS,
     &["ins_source"],
-    &["series5"],
-    &["shield_routes"],
-    &["dims"],
     &["urls"],
     &["origin"],
-    &[MINUTE_GROUP],
+    &["series5"],
+    &["dims"],
+    &["shield_routes"],
     NETWORK_GROUPS,
     INSIGHTS_GROUPS,
     &["filtered_rollups"],
     &["filtered_value"],
     &["filtered_net", "filtered_net_series"],
-    &[
-        "filtered_origin",
-        "filtered_origin_series",
-        "filtered_perf",
-        "filtered_perf_series",
-        "filtered_sec",
-    ],
+    &["filtered_origin", "filtered_origin_series"],
+    &["filtered_perf", "filtered_perf_series"],
+    &["filtered_sec"],
     SECURITY_GROUPS,
     &["asset_urls"],
+    &[MINUTE_GROUP],
 ];
 
 #[derive(Clone, Copy)]
@@ -2293,7 +2300,6 @@ impl Acc {
         bundle: &str,
         scratch: &mut MergeScratch,
     ) {
-        let repack_merged = self.step == HOUR_S * 1000 && self.hist_memory_pressure;
         let f_str = cols.s(C::FieldName, i).unwrap_or_default();
         let v_str = cols.s(C::Value, i).unwrap_or_default();
         match bundle {
@@ -2308,7 +2314,7 @@ impl Acc {
                     .overview
                     .entry(hour)
                     .or_insert_with(|| (vec![Cell::Null; OV_COLS.len()], Hll::default(), false));
-                cols.merge_into(&mut entry.0, OV_COLS, i, repack_merged, scratch);
+                cols.merge_into(&mut entry.0, OV_COLS, i, scratch);
                 if let Some(blob) = cols.bin(C::IpSketch, i) {
                     entry.1.merge_bytes_with(blob, &mut scratch.hll);
                 }
@@ -2320,7 +2326,7 @@ impl Acc {
                     .minutes
                     .entry(minute)
                     .or_insert_with(|| vec![Cell::Null; TS_COLS.len()]);
-                cols.merge_into(entry, TS_COLS, i, repack_merged, scratch);
+                cols.merge_into(entry, TS_COLS, i, scratch);
             }
             "field_totals" => {
                 let acc = self.field_acc(f_str);
@@ -2357,7 +2363,7 @@ impl Acc {
                 let key = (ip.to_owned(), cols.s(C::Ja4, i).map(str::to_owned));
                 self.sessions_pruned = false;
                 match self.sessions.get_mut(&key) {
-                    Some(cells) => cols.merge_into(cells, SESSION_COLS, i, repack_merged, scratch),
+                    Some(cells) => cols.merge_into(cells, SESSION_COLS, i, scratch),
                     None => {
                         self.sessions.insert(key, cols.cells(SESSION_COLS, i));
                     }
@@ -2397,7 +2403,7 @@ impl Acc {
                     return;
                 };
                 match slice.minutes.get_mut(&minute) {
-                    Some(cells) => cols.merge_into(cells, TS_COLS, i, repack_merged, scratch),
+                    Some(cells) => cols.merge_into(cells, TS_COLS, i, scratch),
                     None => {
                         slice.minutes.insert(minute, cols.cells(TS_COLS, i));
                     }
@@ -2441,9 +2447,7 @@ impl Acc {
                     };
                     match map.get_mut(v_str) {
                         Some(rows) => match rows.get_mut(&bucket) {
-                            Some(cells) => {
-                                cols.merge_into(cells, group.cols, i, repack_merged, scratch)
-                            }
+                            Some(cells) => cols.merge_into(cells, group.cols, i, scratch),
                             None => {
                                 rows.insert(bucket, cols.cells(group.cols, i));
                             }
@@ -2460,9 +2464,7 @@ impl Acc {
                         unreachable!("untimed group must hold untimed rows");
                     };
                     match map.get_mut(v_str) {
-                        Some(cells) => {
-                            cols.merge_into(cells, group.cols, i, repack_merged, scratch)
-                        }
+                        Some(cells) => cols.merge_into(cells, group.cols, i, scratch),
                         None => {
                             map.insert(v_str.to_owned(), cols.cells(group.cols, i));
                         }
@@ -2729,6 +2731,9 @@ impl Acc {
             -1,
         )?;
         let mut out = Out::new();
+        let mut blob_buf = Vec::new();
+        let mut blob_spans: Vec<Option<(usize, usize)>> = Vec::new();
+        let mut hll_buf = Vec::new();
         let mut layout_rg: Vec<&'static [&'static str]> = Vec::new();
         let flush_group = |out: &mut Out,
                            groups: &'static [&'static str],
@@ -2736,7 +2741,7 @@ impl Acc {
                            layout_rg: &mut Vec<&'static [&'static str]>|
          -> Result<(), String> {
             if !out.is_empty() {
-                let batch = std::mem::replace(out, Out::new()).finish()?;
+                let batch = out.finish_batch()?;
                 writer.write_row_group(&batch)?;
                 layout_rg.push(groups);
             }
@@ -2752,21 +2757,33 @@ impl Acc {
             }
             Ok(())
         };
-        let row = |out: &mut Out, head: &[(C, V<'_>)], cols: &[(C, Op)], cells: &[Cell]| {
-            if cells.len() <= 32 && head.len() + cols.len() <= 40 {
-                const NONE_BLOB: Option<Vec<u8>> = None;
-                let mut blobs = [NONE_BLOB; 32];
-                for (slot, cell) in blobs.iter_mut().zip(cells) {
-                    match cell {
-                        Cell::H(h) => *slot = h.to_bytes(),
-                        Cell::Sketch(s) => *slot = Some(s.to_bytes()),
-                        _ => {}
+        let row = |out: &mut Out,
+                   head: &[(C, V<'_>)],
+                   cols: &[(C, Op)],
+                   cells: &[Cell],
+                   blob_buf: &mut Vec<u8>,
+                   blob_spans: &mut Vec<Option<(usize, usize)>>| {
+            blob_buf.clear();
+            let encode_cell = |cell: &Cell, buf: &mut Vec<u8>| -> Option<(usize, usize)> {
+                let start = buf.len();
+                match cell {
+                    Cell::H(h) => h.encode_into(buf).then_some((start, buf.len())),
+                    Cell::Sketch(s) => {
+                        s.encode_into(buf);
+                        Some((start, buf.len()))
                     }
+                    _ => None,
                 }
-                let mut values = [(C::Bundle, V::Null); 40];
+            };
+            if cells.len() <= 40 && head.len() + cols.len() <= 48 {
+                let mut spans = [None; 40];
+                for (slot, cell) in spans.iter_mut().zip(cells) {
+                    *slot = encode_cell(cell, blob_buf);
+                }
+                let mut values = [(C::Bundle, V::Null); 48];
                 let mut n = head.len();
                 values[..n].copy_from_slice(head);
-                for (((c, _), cell), blob) in cols.iter().zip(cells).zip(&blobs) {
+                for (((c, _), cell), span) in cols.iter().zip(cells).zip(&spans) {
                     values[n] = (
                         *c,
                         match cell {
@@ -2775,7 +2792,9 @@ impl Acc {
                             Cell::F(f) => V::F(*f),
                             Cell::S(s) => V::S(s),
                             Cell::PackedHist(bytes) => V::Bin(bytes),
-                            Cell::H(_) | Cell::Sketch(_) => blob.as_deref().map_or(V::Null, V::Bin),
+                            Cell::H(_) | Cell::Sketch(_) => {
+                                span.map_or(V::Null, |(s, e)| V::Bin(&blob_buf[s..e]))
+                            }
                         },
                     );
                     n += 1;
@@ -2783,49 +2802,43 @@ impl Acc {
                 out.push(&values[..n]);
                 return;
             }
-            let blobs: Vec<Option<Vec<u8>>> = cells
-                .iter()
-                .map(|cell| match cell {
-                    Cell::H(h) => h.to_bytes(),
-                    Cell::Sketch(s) => Some(s.to_bytes()),
-                    _ => None,
-                })
-                .collect();
+            blob_spans.clear();
+            blob_spans.extend(cells.iter().map(|cell| encode_cell(cell, blob_buf)));
             let mut values: Vec<(C, V<'_>)> = Vec::with_capacity(head.len() + cols.len());
             values.extend_from_slice(head);
-            values.extend(
-                cols.iter()
-                    .zip(cells)
-                    .zip(&blobs)
-                    .map(|(((c, _), cell), blob)| {
-                        (
-                            *c,
-                            match cell {
-                                Cell::Null => V::Null,
-                                Cell::I(i) => V::I(*i),
-                                Cell::F(f) => V::F(*f),
-                                Cell::S(s) => V::S(s),
-                                Cell::PackedHist(bytes) => V::Bin(bytes),
-                                Cell::H(_) | Cell::Sketch(_) => {
-                                    blob.as_deref().map_or(V::Null, V::Bin)
-                                }
-                            },
-                        )
-                    }),
-            );
+            values.extend(cols.iter().zip(cells).zip(blob_spans.iter()).map(
+                |(((c, _), cell), span)| {
+                    (
+                        *c,
+                        match cell {
+                            Cell::Null => V::Null,
+                            Cell::I(i) => V::I(*i),
+                            Cell::F(f) => V::F(*f),
+                            Cell::S(s) => V::S(s),
+                            Cell::PackedHist(bytes) => V::Bin(bytes),
+                            Cell::H(_) | Cell::Sketch(_) => {
+                                span.map_or(V::Null, |(s, e)| V::Bin(&blob_buf[s..e]))
+                            }
+                        },
+                    )
+                },
+            ));
             out.push(&values);
         };
         fn ordered(names: Vec<String>, known: &[&str]) -> Vec<String> {
-            let mut out: Vec<String> = known
-                .iter()
-                .filter(|k| names.iter().any(|n| n == *k))
-                .map(|k| (*k).to_owned())
-                .collect();
-            let mut rest: Vec<String> = names
-                .into_iter()
-                .filter(|n| !known.contains(&n.as_str()))
-                .collect();
+            let mut known_items: Vec<(usize, String)> = Vec::new();
+            let mut rest: Vec<String> = Vec::new();
+            for name in names {
+                if let Some(pos) = known.iter().position(|k| *k == name.as_str()) {
+                    known_items.push((pos, name));
+                } else {
+                    rest.push(name);
+                }
+            }
+            known_items.sort_unstable_by_key(|(pos, _)| *pos);
             rest.sort_unstable();
+            let mut out = Vec::with_capacity(known_items.len() + rest.len());
+            out.extend(known_items.into_iter().map(|(_, name)| name));
             out.extend(rest);
             out
         }
@@ -2835,6 +2848,8 @@ impl Acc {
         let empty_sources = self.empty_sources;
         let mut flush_sections = |sections: &[&'static [&'static str]],
                                   out: &mut Out,
+                                  blob_buf: &mut Vec<u8>,
+                                  blob_spans: &mut Vec<Option<(usize, usize)>>,
                                   writer: &mut crate::ingest::convert::SummaryBatchWriter,
                                   layout_rg: &mut Vec<&'static [&'static str]>,
                                   ins_source_fields: &mut Option<Vec<String>>|
@@ -2855,6 +2870,8 @@ impl Acc {
                                 ],
                                 SAMPLE_COLS,
                                 &cells,
+                                blob_buf,
+                                blob_spans,
                             );
                             flush_if_full(out, section_groups, writer, layout_rg)?;
                         }
@@ -2992,6 +3009,8 @@ impl Acc {
                                         ],
                                         group.cols,
                                         cells,
+                                        blob_buf,
+                                        blob_spans,
                                     );
                                     flush_if_full(out, section_groups, writer, layout_rg)?;
                                 }
@@ -3021,6 +3040,8 @@ impl Acc {
                                             ],
                                             group.cols,
                                             cells,
+                                            blob_buf,
+                                            blob_spans,
                                         );
                                         flush_if_full(out, section_groups, writer, layout_rg)?;
                                     }
@@ -3035,23 +3056,26 @@ impl Acc {
             Ok(())
         };
         let (pre_overview, rest_sections) = GROUP_SECTIONS.split_at(2);
-        let (mid_sections, post_session) = rest_sections.split_at(rest_sections.len() - 1);
+        let (mid_sections, post_session) = rest_sections.split_at(rest_sections.len() - 2);
         flush_sections(
             pre_overview,
             &mut out,
+            &mut blob_buf,
+            &mut blob_spans,
             &mut writer,
             &mut layout_rg,
             &mut ins_source_fields,
         )?;
         for (hour, (cells, hll, capped)) in std::mem::take(&mut self.overview) {
             let observed = fin.then(|| hll.count());
-            let blob = hll.to_bytes();
+            hll_buf.clear();
+            hll.encode_into(&mut hll_buf);
             row(
                 &mut out,
                 &[
                     (C::Bundle, V::S("overview")),
                     (C::Bucket, V::I(hour)),
-                    (C::IpSketch, V::Bin(&blob)),
+                    (C::IpSketch, V::Bin(&hll_buf)),
                     (
                         C::IpCountObserved,
                         observed.map_or(V::Null, |o| V::I(o as i64)),
@@ -3063,6 +3087,8 @@ impl Acc {
                 ],
                 OV_COLS,
                 &cells,
+                &mut blob_buf,
+                &mut blob_spans,
             );
             flush_if_full(
                 &mut out,
@@ -3077,6 +3103,8 @@ impl Acc {
                 &[(C::Bundle, V::S("time_series")), (C::Bucket, V::I(minute))],
                 TS_COLS,
                 &cells,
+                &mut blob_buf,
+                &mut blob_spans,
             );
             flush_if_full(
                 &mut out,
@@ -3156,13 +3184,15 @@ impl Acc {
             for (value, v) in ranked.iter().take(sketched) {
                 let Some(hll) = &v.sketch else { continue };
                 let observed = fin.then(|| hll.count());
+                hll_buf.clear();
+                hll.encode_into(&mut hll_buf);
                 out.push(&[
                     (C::Bundle, V::S("all_fields_ip")),
                     (C::Bucket, V::I(bucket)),
                     (C::FieldName, V::S(&field)),
                     (C::Value, V::S(value)),
                     (C::Count, V::F(v.ip_rows)),
-                    (C::IpSketch, V::Bin(&hll.to_bytes())),
+                    (C::IpSketch, V::Bin(&hll_buf)),
                     (
                         C::IpCountObserved,
                         observed.map_or(V::Null, |o| V::I(o as i64)),
@@ -3180,6 +3210,8 @@ impl Acc {
         flush_sections(
             mid_sections,
             &mut out,
+            &mut blob_buf,
+            &mut blob_spans,
             &mut writer,
             &mut layout_rg,
             &mut ins_source_fields,
@@ -3200,14 +3232,15 @@ impl Acc {
             values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             for (value, slice) in values {
                 let head = [(C::Pivot, V::S(&pivot)), (C::PivotValue, V::S(&value))];
-                let blob = slice.ips.to_bytes();
+                hll_buf.clear();
+                slice.ips.encode_into(&mut hll_buf);
                 out.push(&[
                     (C::Bundle, V::S("slice_overview")),
                     (C::Bucket, V::I(bucket)),
                     head[0],
                     head[1],
                     (C::Requests, V::F(slice.requests)),
-                    (C::IpSketch, V::Bin(&blob)),
+                    (C::IpSketch, V::Bin(&hll_buf)),
                 ]);
                 flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
                 for (minute, cells) in slice.minutes {
@@ -3221,6 +3254,8 @@ impl Acc {
                         ],
                         TS_COLS,
                         &cells,
+                        &mut blob_buf,
+                        &mut blob_spans,
                     );
                     flush_if_full(&mut out, SLICE_GROUPS, &mut writer, &mut layout_rg)?;
                 }
@@ -3280,6 +3315,8 @@ impl Acc {
                 ],
                 SESSION_COLS,
                 &cells,
+                &mut blob_buf,
+                &mut blob_spans,
             );
             flush_if_full(&mut out, &["sessions"], &mut writer, &mut layout_rg)?;
         }
@@ -3287,6 +3324,8 @@ impl Acc {
         flush_sections(
             post_session,
             &mut out,
+            &mut blob_buf,
+            &mut blob_spans,
             &mut writer,
             &mut layout_rg,
             &mut ins_source_fields,
@@ -3961,7 +4000,7 @@ mod layout_tests {
         let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
         let rgs = parse_layout_rgs(&meta).expect("flp_summary_layout");
         assert_eq!(rgs.len(), meta.metadata().num_row_groups());
-        assert_eq!(rgs.len(), 20);
+        assert_eq!(rgs.len(), 22);
         assert!(
             footer < 256 * 1024,
             "footer {footer} exceeds 256 KiB FOOTER_PROBE_BYTES"
@@ -3995,20 +4034,34 @@ mod layout_tests {
             filtered_net_rg,
             &vec!["filtered_net".to_owned(), "filtered_net_series".to_owned()]
         );
-        let filtered_status_rg = rgs
+        let filtered_origin_rg = rgs
             .iter()
             .find(|names| names.iter().any(|n| n == "filtered_origin"))
-            .expect("filtered_origin/filtered_perf rg");
+            .expect("filtered_origin rg");
         assert_eq!(
-            filtered_status_rg,
+            filtered_origin_rg,
             &vec![
                 "filtered_origin".to_owned(),
                 "filtered_origin_series".to_owned(),
-                "filtered_perf".to_owned(),
-                "filtered_perf_series".to_owned(),
-                "filtered_sec".to_owned(),
             ]
         );
+        let filtered_perf_rg = rgs
+            .iter()
+            .find(|names| names.iter().any(|n| n == "filtered_perf"))
+            .expect("filtered_perf rg");
+        assert_eq!(
+            filtered_perf_rg,
+            &vec![
+                "filtered_perf".to_owned(),
+                "filtered_perf_series".to_owned(),
+            ]
+        );
+        let filtered_sec_rg = rgs
+            .iter()
+            .find(|names| names.iter().any(|n| n == "filtered_sec"))
+            .expect("filtered_sec rg");
+        assert_eq!(filtered_sec_rg, &vec!["filtered_sec".to_owned()]);
+        assert_eq!(rgs.last(), Some(&vec!["series1".to_owned()]));
 
         let specs = [
             Spec {
@@ -4019,6 +4072,7 @@ mod layout_tests {
                     "quality",
                     "transport",
                     "sample",
+                    "shield_routes",
                     "dim_totals",
                     "ins_source",
                 ],
@@ -4051,9 +4105,14 @@ mod layout_tests {
                     "sample_key",
                     "rtt_hist",
                     "ttfb_hist",
+                    "overhead_hist",
                 ],
                 only: &[
                     ("label", &["dims", "series5", "quality"]),
+                    (
+                        "requests",
+                        &["dims", "series5", "quality", "transport", "shield_routes"],
+                    ),
                     ("count", &["transport"]),
                     ("status_5xx", &["dims", "series5", "transport"]),
                     ("cache_hits", &["dims"]),
@@ -4078,6 +4137,7 @@ mod layout_tests {
                     ("sample_key", &["sample"]),
                     ("rtt_hist", &["dims", "series5", "quality", "transport"]),
                     ("ttfb_hist", &["dims"]),
+                    ("overhead_hist", &["shield_routes"]),
                 ],
             },
             Spec {
@@ -4537,25 +4597,7 @@ mod layout_tests {
                         "filtered_sec",
                         "asset_urls",
                     ] {
-                        let shared_status_rg = (spec.name == "filtered-origin"
-                            && matches!(
-                                forbidden,
-                                "filtered_perf" | "filtered_perf_series" | "filtered_sec"
-                            ))
-                            || (spec.name == "filtered-perf"
-                                && matches!(
-                                    forbidden,
-                                    "filtered_origin" | "filtered_origin_series" | "filtered_sec"
-                                ))
-                            || (spec.name == "filtered-sec"
-                                && matches!(
-                                    forbidden,
-                                    "filtered_origin"
-                                        | "filtered_origin_series"
-                                        | "filtered_perf"
-                                        | "filtered_perf_series"
-                                ));
-                        if !spec.groups.contains(&forbidden) && !shared_status_rg {
+                        if !spec.groups.contains(&forbidden) {
                             assert!(
                                 !dragged.contains(forbidden),
                                 "{} dragged unwanted group {forbidden}: {dragged:?}",
@@ -4647,17 +4689,48 @@ mod layout_tests {
             idxs.dedup();
             idxs.windows(2).filter(|w| w[1] > w[0] + 1).count() + 1
         };
-        assert_eq!(contiguous_runs("/origin"), 2);
-        assert_eq!(contiguous_runs("/network"), 3);
-        assert_eq!(contiguous_runs("/insights"), 2);
+        assert_eq!(rg_index_of("origin"), rg_index_of("urls") + 1);
+        assert_eq!(rg_index_of("series5"), rg_index_of("origin") + 1);
+        assert_eq!(rg_index_of("dims"), rg_index_of("series5") + 1);
+        assert_eq!(rg_index_of("shield_routes"), rg_index_of("dims") + 1);
+        assert_eq!(rg_index_of("transport"), rg_index_of("shield_routes") + 1);
+        assert_eq!(rg_index_of("series1"), rg_index_of("asset_urls") + 1);
+        assert_eq!(rg_index_of("ins_source"), rg_index_of("all_fields") + 1);
+        assert_eq!(rg_index_of("urls"), rg_index_of("ins_source") + 1);
+        assert_eq!(contiguous_runs("/origin"), 1);
+        assert_eq!(contiguous_runs("/network"), 2);
+        assert_eq!(contiguous_runs("/performance"), 2);
+        assert_eq!(contiguous_runs("/insights"), 3);
         assert_eq!(contiguous_runs("/dashboard"), 1);
         assert_eq!(contiguous_runs("/assets"), 1);
-        assert_eq!(contiguous_runs("/fastly-value-tab"), 2);
+        assert_eq!(contiguous_runs("/fastly-value-tab"), 3);
         assert_eq!(contiguous_runs("/security"), 1);
         assert_eq!(contiguous_runs("shielding-preflight"), 1);
         assert_eq!(contiguous_runs("filtered-origin"), 1);
         assert_eq!(contiguous_runs("filtered-perf"), 1);
         assert_eq!(contiguous_runs("filtered-sec"), 1);
+    }
+
+    #[test]
+    fn retain_header_ip_per_status_returns_false_under_cap_and_preserves_ties() {
+        let mut map = FastMap::default();
+        let row = |max_h: i64| {
+            let mut cells = vec![Cell::Null; FILTERED_SEC_COLS.len()];
+            cells[FILTERED_SEC_VALUE_MAX_IDX] = Cell::I(max_h);
+            cells
+        };
+        map.insert(r#"["200","198.51.100.1"]"#.to_owned(), row(100));
+        map.insert(r#"["200","198.51.100.2"]"#.to_owned(), row(100));
+        assert!(!GroupAcc::retain_header_ip_per_status(&mut map, 2));
+        assert_eq!(map.len(), 2);
+
+        map.insert(r#"["200","198.51.100.3"]"#.to_owned(), row(200));
+        map.insert(r#"["404","203.0.113.1"]"#.to_owned(), row(50));
+        assert!(GroupAcc::retain_header_ip_per_status(&mut map, 2));
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key(r#"["200","198.51.100.3"]"#));
+        assert!(map.contains_key(r#"["200","198.51.100.1"]"#));
+        assert!(map.contains_key(r#"["404","203.0.113.1"]"#));
     }
 
     #[test]
