@@ -3364,7 +3364,12 @@ def _evaluate(
                     return _on_error(exc), None
                 return _finish_batch_with_meta(raw_rows)
 
-            if cand_key in ("batch_url_perf_candidates", "batch_latency_dim_window"):
+            if cand_key in (
+                "batch_url_perf_candidates",
+                "batch_latency_dim_window",
+                "batch_ip_outlier_candidates",
+                "batch_ip_abuse_candidates",
+            ):
                 cand_active_ids[cand_key] = set(active_ids)
             return _QueryUnit(
                 key=f"batch_{batch.name}",
@@ -3856,11 +3861,46 @@ def _evaluate(
                     use_cf=use_cf,
                     table=table,
                 )
+            io_unit = next((u for u in c_units if u.cand_key == "batch_ip_outlier_candidates"), None)
+            ia_unit = next((u for u in c_units if u.cand_key == "batch_ip_abuse_candidates"), None)
+            fused_io_ia_sql = ""
+            if (
+                is_v2
+                and row_sample_stride > 1
+                and window_sample_stride(window_hours) > 1
+                and ip_outlier_window_sample_plan is None
+                and io_unit is not None
+                and ia_unit is not None
+                and _has_compatible_mux_params(io_unit)
+                and _has_compatible_mux_params(ia_unit)
+                and cand_active_ids.get("batch_ip_outlier_candidates")
+                and cand_active_ids.get("batch_ip_abuse_candidates")
+            ):
+                from .batches import _build_ip_outlier_and_abuse_candidates_fused
+
+                fused_io_ia_sql = rewrite_materialized_cf(
+                    _build_ip_outlier_and_abuse_candidates_fused(
+                        cand_active_ids["batch_ip_outlier_candidates"],
+                        cand_active_ids["batch_ip_abuse_candidates"],
+                        filter_clause=filter_clause,
+                        window_hours=window_hours,
+                        window_start=window_start,
+                        window_end=now,
+                        row_sample_stride=row_sample_stride,
+                    ),
+                    params,
+                    use_cf=use_cf,
+                    table=table,
+                )
             branches: list[str] = []
             if fused_lat_url_sql:
                 branches.append(fused_lat_url_sql)
+            if fused_io_ia_sql:
+                branches.append(fused_io_ia_sql)
             for unit in c_units:
                 if fused_lat_url_sql and unit.cand_key in ("batch_latency_dim_window", "batch_url_perf_candidates"):
+                    continue
+                if fused_io_ia_sql and unit.cand_key in ("batch_ip_outlier_candidates", "batch_ip_abuse_candidates"):
                     continue
                 branches.append(
                     f"SELECT '{unit.cand_key}' AS _q, formatRow('JSONEachRow', *) AS _r "

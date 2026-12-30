@@ -154,7 +154,7 @@ def test_ip_outlier_3phase_high_stride_and_overflow_prewhere(monkeypatch: pytest
         window_sample_plan=expected_w_plan,
     )
     ip_expr = batches._column_expr("ip", "request_facts_v2")
-    assert f"cityHash64({ip_expr}) % 500 = 0" in cand_sql
+    assert "cityHash64(assumeNotNull(client_ip)) % 500 = 0" in cand_sql
     assert " * 4 AS rs_w_total" not in cand_sql
     assert "countIf(_rs_val > 0) AS rs_w_total" in cand_sql
 

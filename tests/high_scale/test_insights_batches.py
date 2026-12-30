@@ -4284,7 +4284,7 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
     # 1. batch_ip_outlier: max(conn_requests) >= 50 and ip_not_empty in PREWHERE when stride == 1 (v1 and v2).
     for flag, ip_pred, conn_expr in (
         ("false", "client_ip != ''", "toInt64OrNull(custom_fields['conn_requests'])"),
-        ("true", "isNotNull(client_ip)", "toInt64(`_cf_conn_requests`)"),
+        ("true", "isNotNull(client_ip)", "`_cf_conn_requests`"),
     ):
         monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", flag)
         cand_sql = _build_ip_outlier_candidates(
@@ -4297,7 +4297,7 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
         assert f"AND ({ip_pred})" in cand_pre
         assert ip_pred not in cand_rest.split(" GROUP BY ", 1)[0]
         assert "(ca_w_total >= 5 AND max_reqs >= 50)" in cand_sql
-        assert conn_expr in cand_sql and cand_sql.count(conn_expr) == 1
+        assert f"{conn_expr} AS _ca_val" in cand_sql and cand_sql.count(f"{conn_expr} AS _ca_val") == 1
         assert "maxIf(_ca_val, _ca_val > 0) AS max_reqs" in cand_sql
 
         fb_sql, _ = _build_ip_outlier(

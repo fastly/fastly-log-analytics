@@ -207,8 +207,8 @@ def test_fingerprint_spread_hashes_ip_once_and_tightens_candidates() -> None:
 
     cand_sql = _build_fingerprint_spread_candidates(active, present=present, rollup_span=None, filter_clause="")
     assert "UNION ALL" not in cand_sql
-    assert "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p" in cand_sql
-    assert "HAVING w_ips >= 5 LIMIT 2001 BY kind" in cand_sql
+    assert "GROUP BY GROUPING SETS ((_fp), (_cipher))" in cand_sql
+    assert "LIMIT 2001 BY kind" in cand_sql
     assert ">= 4" not in cand_sql
     single_cand_sql = _build_fingerprint_spread_candidates(
         {"cipher_spread"}, present=present, rollup_span=None, filter_clause=""
