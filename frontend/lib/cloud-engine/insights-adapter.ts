@@ -757,14 +757,14 @@ export async function dispatchInsightsWithFallback(
             )
           : null;
       if (!budgetError || !budgetError.detail) throw error;
-      const detail = budget && budgetError.detail.unit === "bytes"
-        ? {
-          unit: "bytes" as const,
-          needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + budgetError.detail.needed,
-          limit: FOLLOWUP_PROJECTION_BYTES,
-        }
-        : budgetError.detail;
-      const skipped = insightsOverBudget({ ...body, detectors: ["low_and_slow"] }, detail);
+      const detail = budgetError.detail;
+      const skipped = insightsOverBudget(
+        { ...body, detectors: ["low_and_slow"] },
+        detail,
+        budget && detail.unit === "bytes" && detail.limit < FOLLOWUP_PROJECTION_BYTES
+          ? { remaining: true, totalBudgetBytes: FOLLOWUP_PROJECTION_BYTES }
+          : undefined,
+      );
       return merge(skipped);
     }
   } finally {
@@ -870,24 +870,49 @@ async function insightsFollowUpOverBudget(
   type FollowUpQueueEntry = {
     ids: string[];
     windowOnly: boolean;
+    windowScoped: boolean;
     fallbackChunks?: FollowUpQueueEntry[];
   };
   const colInfoFor = (ids: readonly string[]) => {
     const cols = insightScanColumns([], ids);
-    return { key: cols.join(","), count: cols.length, set: new Set(cols) };
+    const set = new Set(cols);
+    return {
+      key: cols.join(","),
+      count: cols.length,
+      set,
+      hasIpOrUrl: set.has("ip") || set.has("url"),
+    };
   };
-  const splitRawByColumns = (chunk: { ids: string[] }): FollowUpQueueEntry[] => {
-    if (chunk.ids.length <= 1) return [{ ids: chunk.ids, windowOnly: false }];
-    const byCols = new Map<string, { ids: string[]; count: number }>();
+  const sortWindowScopedEntries = (entries: readonly FollowUpQueueEntry[]): FollowUpQueueEntry[] =>
+    [...entries].sort((a, b) => {
+      const ca = colInfoFor(a.ids);
+      const cb = colInfoFor(b.ids);
+      if (ca.hasIpOrUrl !== cb.hasIpOrUrl) return ca.hasIpOrUrl ? 1 : -1;
+      return ca.count - cb.count;
+    });
+  const sortRawEntries = (entries: readonly FollowUpQueueEntry[]): FollowUpQueueEntry[] =>
+    [...entries].sort((a, b) => {
+      const ca = colInfoFor(a.ids);
+      const cb = colInfoFor(b.ids);
+      if (ca.count !== cb.count) return ca.count - cb.count;
+      if (ca.hasIpOrUrl !== cb.hasIpOrUrl) return ca.hasIpOrUrl ? 1 : -1;
+      return 0;
+    });
+  const splitByColumns = (
+    chunk: { ids: string[] },
+    windowOnly: boolean,
+    windowScoped: boolean,
+  ): FollowUpQueueEntry[] => {
+    if (chunk.ids.length <= 1) return [{ ids: chunk.ids, windowOnly, windowScoped }];
+    const byCols = new Map<string, { ids: string[]; count: number; hasIpOrUrl: boolean }>();
     for (const id of chunk.ids) {
-      const { key, count } = colInfoFor([id]);
+      const { key, count, hasIpOrUrl } = colInfoFor([id]);
       const group = byCols.get(key);
       if (group) group.ids.push(id);
-      else byCols.set(key, { ids: [id], count });
+      else byCols.set(key, { ids: [id], count, hasIpOrUrl });
     }
-    return [...byCols.values()]
-      .sort((a, b) => a.count - b.count)
-      .map(({ ids }) => ({ ids, windowOnly: false }));
+    const entries = [...byCols.values()].map(({ ids }) => ({ ids, windowOnly, windowScoped }));
+    return windowScoped ? sortWindowScopedEntries(entries) : sortRawEntries(entries);
   };
   const evaluated: FollowUpEnvelope[] = [];
   const skipped: ReturnType<typeof insightsOverBudget>[] = [];
@@ -897,6 +922,7 @@ async function insightsFollowUpOverBudget(
     ? { remaining: (followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES) - (followUpBudget?.measured ?? 0), measured: 0 }
     : undefined;
   const initialDetail = error.detail;
+  const LIGHT_WINDOW_FIRST_MAX_COLS = 4 + 4; // 4 base metadata cols (timestamp, ts_ms, sample_prob, _fla_source_fields_v1) + 4 detector cols
   const runQueue = async (
     queue: FollowUpQueueEntry[],
     activeBaseline: RollupResult | null,
@@ -906,9 +932,16 @@ async function insightsFollowUpOverBudget(
     while (queue.length > 0) {
       const chunk = queue.shift()!;
       let detail = initialDetail;
+      let overBudgetOptions: { budgetExhausted?: boolean; remaining?: boolean; totalBudgetBytes?: number } | undefined;
       let read: DuckDBReadContext | undefined;
       if (budget && budget.remaining <= 0) {
-        skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
+        skipped.push(
+          insightsOverBudget(
+            { ...sharedBody, detectors: chunk.ids } as OverBudgetBody,
+            { unit: "bytes", needed: 0, limit: 0 },
+            { budgetExhausted: true, totalBudgetBytes: FOLLOWUP_PROJECTION_BYTES },
+          ),
+        );
         continue;
       }
       let chunkBaseline: RollupResult | null = null;
@@ -926,8 +959,8 @@ async function insightsFollowUpOverBudget(
         }
         if (eligibleIds.length > 0 && ineligibleIds.length > 0) {
           queue.unshift(
-            { ids: eligibleIds, windowOnly: isWindowOnlyInsightsDetectors(eligibleIds) },
-            { ids: ineligibleIds, windowOnly: false },
+            { ids: eligibleIds, windowOnly: isWindowOnlyInsightsDetectors(eligibleIds), windowScoped: true },
+            { ids: ineligibleIds, windowOnly: false, windowScoped: false },
           );
           continue;
         }
@@ -944,10 +977,31 @@ async function insightsFollowUpOverBudget(
       );
       if (supersetFailure) {
         if (chunk.fallbackChunks && chunk.fallbackChunks.length > 1 && supersetFailure.detail.unit !== "files") {
-          queue.unshift(...chunk.fallbackChunks);
+          const merged = [...chunk.fallbackChunks, ...queue];
+          queue.splice(
+            0,
+            queue.length,
+            ...sortWindowScopedEntries(merged.filter((e) => e.windowScoped)),
+            ...sortRawEntries(merged.filter((e) => !e.windowScoped)),
+          );
           continue;
         }
-        skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, supersetFailure.detail));
+        const supersetDetail = budget && supersetFailure.detail.unit === "bytes"
+          ? {
+              unit: "bytes" as const,
+              needed: supersetFailure.detail.needed,
+              limit: Math.max(0, Math.min(supersetFailure.detail.limit, budget.remaining)),
+            }
+          : supersetFailure.detail;
+        skipped.push(
+          insightsOverBudget(
+            { ...sharedBody, detectors: chunk.ids } as OverBudgetBody,
+            supersetDetail,
+            budget && supersetDetail.unit === "bytes" && supersetDetail.limit < FOLLOWUP_PROJECTION_BYTES
+              ? { remaining: true, totalBudgetBytes: FOLLOWUP_PROJECTION_BYTES }
+              : undefined,
+          ),
+        );
         continue;
       }
       let chargeBudget = true;
@@ -996,17 +1050,19 @@ async function insightsFollowUpOverBudget(
           if (chunkError instanceof CloudBudgetError && chunkError.detail) {
             failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail: chunkError.detail });
           }
-          queue.unshift(...chunk.fallbackChunks);
+          const merged = [...chunk.fallbackChunks, ...queue];
+          queue.splice(
+            0,
+            queue.length,
+            ...sortWindowScopedEntries(merged.filter((e) => e.windowScoped)),
+            ...sortRawEntries(merged.filter((e) => !e.windowScoped)),
+          );
           continue;
         }
-        // What this scan needs on top of the scans already read, against the whole follow-up budget.
-        detail = budget && budgetError.detail?.unit === "bytes"
-          ? {
-            unit: "bytes",
-            needed: FOLLOWUP_PROJECTION_BYTES - budget.remaining + budgetError.detail.needed,
-            limit: FOLLOWUP_PROJECTION_BYTES,
-          }
-          : budgetError.detail ?? detail;
+        detail = budgetError.detail ?? detail;
+        if (budget && detail.unit === "bytes" && detail.limit < FOLLOWUP_PROJECTION_BYTES) {
+          overBudgetOptions = { remaining: true, totalBudgetBytes: FOLLOWUP_PROJECTION_BYTES };
+        }
         if (chunkError instanceof CloudBudgetError && detail) {
           failedColSets.push({ windowScoped: chunkWindowScoped, cols: chunkCols, detail });
         }
@@ -1014,17 +1070,39 @@ async function insightsFollowUpOverBudget(
         read?.release?.();
         if (budget && chargeBudget) budget.remaining -= budget.measured;
       }
-      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail));
+      skipped.push(insightsOverBudget({ ...sharedBody, detectors: chunk.ids } as OverBudgetBody, detail, overBudgetOptions));
     }
   };
-  const prelimWindowChunks: FollowUpQueueEntry[] = preliminaryChunks.filter((c) => c.windowOnly);
+  const expandChunk = (chunk: { ids: string[] }, windowOnly: boolean, windowScoped: boolean): FollowUpQueueEntry => {
+    const sub = splitByColumns(chunk, windowOnly, windowScoped);
+    return sub.length > 1
+      ? { ids: chunk.ids, windowOnly, windowScoped, fallbackChunks: sub }
+      : { ids: chunk.ids, windowOnly, windowScoped };
+  };
+  const prelimWindowChunks = preliminaryChunks.filter((c) => c.windowOnly);
   const runWindowFirst = Boolean(baselinePromise && !canReusePreloaded && prelimWindowChunks.length > 0);
+  const ranWindowIds = new Set<string>();
   if (runWindowFirst) {
-    const windowQueue: FollowUpQueueEntry[] =
-      prelimWindowChunks.length > 1 && preliminaryChunks.some((c) => !c.windowOnly)
-        ? [{ ids: prelimWindowChunks.flatMap((c) => c.ids), windowOnly: true, fallbackChunks: prelimWindowChunks }]
-        : [...prelimWindowChunks];
-    await runQueue(windowQueue, null, null, null);
+    const lightPrelim = sortWindowScopedEntries(
+      prelimWindowChunks
+        .filter((c) => colInfoFor(c.ids).count <= LIGHT_WINDOW_FIRST_MAX_COLS)
+        .map((c) => expandChunk(c, true, true)),
+    );
+    if (lightPrelim.length > 0) {
+      const canCoalesceLight = lightPrelim.length > 1 && lightPrelim.every((c) => !colInfoFor(c.ids).hasIpOrUrl);
+      const windowQueue: FollowUpQueueEntry[] = canCoalesceLight
+        ? [{
+            ids: lightPrelim.flatMap((c) => c.ids),
+            windowOnly: true,
+            windowScoped: true,
+            fallbackChunks: lightPrelim,
+          }]
+        : lightPrelim;
+      for (const entry of lightPrelim) {
+        for (const id of entry.ids) ranWindowIds.add(id);
+      }
+      await runQueue(windowQueue, null, null, null);
+    }
   }
   const baselineOutcome = baselinePromise ? await baselinePromise : { ok: true as const, value: null };
   if (!baselineOutcome.ok) throw baselineOutcome.error;
@@ -1044,29 +1122,42 @@ async function insightsFollowUpOverBudget(
         hasBaseline: true,
       })
     : insightFollowUpChunks(detectorIds, { hasBaseline: false });
-  const windowChunks: FollowUpQueueEntry[] = chunks.filter((c) => c.windowOnly);
-  const summaryChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && c.summaryCovered);
-  const rawChunks: FollowUpQueueEntry[] = chunks.filter((c) => !c.windowOnly && !c.summaryCovered);
+  const unrunWindowChunks = chunks
+    .filter((c) => c.windowOnly)
+    .map((c) => ({ ...c, ids: c.ids.filter((id) => !ranWindowIds.has(id)) }))
+    .filter((c) => c.ids.length > 0);
+  const summaryChunks = chunks.filter((c) => !c.windowOnly && c.summaryCovered);
+  const rawChunks = chunks.filter((c) => !c.windowOnly && !c.summaryCovered);
   const queue: FollowUpQueueEntry[] = [];
   if (chunks.length > 1) {
-    if (!runWindowFirst) {
-      if (windowChunks.length > 1 && (summaryChunks.length > 0 || rawChunks.length > 0)) {
-        queue.push({ ids: windowChunks.flatMap((c) => c.ids), windowOnly: true, fallbackChunks: windowChunks });
-      } else {
-        queue.push(...windowChunks);
-      }
+    const windowScopedEntries: FollowUpQueueEntry[] = [];
+    if (unrunWindowChunks.length > 1 && (summaryChunks.length > 0 || rawChunks.length > 0)) {
+      windowScopedEntries.push({
+        ids: unrunWindowChunks.flatMap((c) => c.ids),
+        windowOnly: true,
+        windowScoped: true,
+        fallbackChunks: sortWindowScopedEntries(unrunWindowChunks.map((c) => expandChunk(c, true, true))),
+      });
+    } else {
+      windowScopedEntries.push(...unrunWindowChunks.map((c) => expandChunk(c, true, true)));
     }
     if (summaryChunks.length > 1) {
-      queue.push({ ids: summaryChunks.flatMap((c) => c.ids), windowOnly: false, fallbackChunks: summaryChunks });
+      windowScopedEntries.push({
+        ids: summaryChunks.flatMap((c) => c.ids),
+        windowOnly: false,
+        windowScoped: true,
+        fallbackChunks: sortWindowScopedEntries(summaryChunks.map((c) => expandChunk(c, false, true))),
+      });
     } else {
-      queue.push(...summaryChunks);
+      windowScopedEntries.push(...summaryChunks.map((c) => expandChunk(c, false, true)));
     }
-    for (const raw of rawChunks) {
-      const sub = splitRawByColumns(raw);
-      queue.push(sub.length > 1 ? { ids: raw.ids, windowOnly: false, fallbackChunks: sub } : raw);
-    }
-  } else if (chunks.length === 1 && !chunks[0].windowOnly && !chunks[0].summaryCovered) {
-    const sub = splitRawByColumns(chunks[0]);
+    queue.push(
+      ...sortWindowScopedEntries(windowScopedEntries),
+      ...sortRawEntries(rawChunks.map((raw) => expandChunk(raw, false, false))),
+    );
+  } else if (chunks.length === 1) {
+    const only = chunks[0];
+    const sub = splitByColumns(only, only.windowOnly, only.windowOnly || only.summaryCovered);
     if (sub.length > 1) queue.push(...sub);
   }
   const initialUsedBaseline = baselineClassification !== null && baselineClassification.ineligible.length === 0;

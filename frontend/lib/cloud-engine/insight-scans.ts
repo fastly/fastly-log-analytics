@@ -830,14 +830,21 @@ export async function queryCloudInsights(
  * budget: each requested detector comes back as a finished card
  * saying it was not evaluated and why, so the rest of the page still renders.
  */
-export function insightsOverBudget(body: InsightsRequest & { end_time?: string }, detail: CloudBudgetDetail) {
+export function insightsOverBudget(
+  body: InsightsRequest & { end_time?: string },
+  detail: CloudBudgetDetail,
+  options?: { budgetExhausted?: boolean; remaining?: boolean; totalBudgetBytes?: number },
+) {
   const { windowHours, baselineHours, end, windowStart, start } = resolveInsightWindow({
     ...body, clamp_end: body.clamp_end ?? body.end_time,
   });
   const ids = body.detectors ?? [];
-  const summary = `Not evaluated: this range needs ${formatBudgetNeed(detail)
-  } of raw logs but the browser scan budget is ${formatBudgetAmount(detail.unit, detail.limit)
-  }; choose a shorter window or baseline.`;
+  const summary = options?.budgetExhausted
+    ? `Not evaluated: the ${formatBudgetAmount("bytes", options.totalBudgetBytes ?? detail.limit)
+      } browser scan budget was exhausted by earlier scans; choose a shorter window or baseline.`
+    : `Not evaluated: this range needs ${formatBudgetNeed(detail)
+      } of raw logs but the ${options?.remaining ? "remaining " : ""}browser scan budget is ${
+      formatBudgetAmount(detail.unit, detail.limit)}; choose a shorter window or baseline.`;
   const notEvaluated = { reason: "scan_budget" as const, ...detail };
   const cards: InsightCard[] = INSIGHT_DEFINITIONS.filter((d) => ids.includes(d.id)).map((d) => ({
     id: d.id, title: d.title, description: d.description, category: d.category,

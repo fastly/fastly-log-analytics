@@ -15,11 +15,14 @@ vi.mock("./metadata-cache", () => ({
   fetchCloudMetadata: vi.fn(async () => new Response(JSON.stringify({ earliest_log_at: null }), { status: 200 })),
 }));
 
+import type { DuckDBReadContext } from "./dashboard/duckdb";
 import { emptyAgg, SHIELD_ROUTE_PROOF, type RollupResult } from "./dashboard/rollup-query";
 import { CloudBudgetError } from "./range-loader";
 import { POSITIVE_STATUS_COVERAGE, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import {
   dispatchInsightsRequest,
+  dispatchInsightsWithFallback,
+  FOLLOWUP_PROJECTION_BYTES,
   handleInsightsWorkOom,
   prepareInsightsWorkScan,
   recordInsightBaseline,
@@ -549,5 +552,489 @@ describe("insights-adapter sampled baseline guard and windowScoped failure domin
     expect(body.unevaluated_detectors).toEqual([
       expect.objectContaining({ id: "shield_path_degradation", reason: "scan_budget" }),
     ]);
+  });
+
+  it("reports each starved card's own byte need and remaining budget without inflating by spent bytes", async () => {
+    const mib = 1024 * 1024;
+    const baseline = makeRollupResult({
+      present: new Set([
+        UNSAMPLED_INSIGHT_COVERAGE,
+        "ins_source/cache",
+        "ins_source/p_type",
+        "ins_source/asn",
+        "ins_source/ddos_detected",
+        "ins_source/ip",
+        "ins_source/url",
+        "all_fields/cache",
+        "all_fields/p_type",
+        "all_fields/asn",
+        "all_fields/ddos_detected",
+      ]),
+      fields: new Map([
+        ["p_type", new Map([["residential", 100]])],
+        ["asn", new Map([["13335", 100]])],
+      ]),
+      fieldTotals: new Map([["p_type", 100]]),
+      uncutGroups: new Set(["all_fields/cache", "all_fields/p_type", "all_fields/asn", "all_fields/ddos_detected"]),
+      weightsExact: true,
+    });
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 6,
+        baseline_hours: 24,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: ["cache_hit_cliff", "proxy_surge"],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => baseline,
+      prepareCloudScan: async (scanReq, _insightBaseline, _epoch, followUpBudget) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        if (body.detectors.length === 2) {
+          throw new CloudBudgetError("combined over budget", {
+            unit: "bytes",
+            needed: 19 * mib,
+            limit: FOLLOWUP_PROJECTION_BYTES,
+          });
+        }
+        if (body.detectors[0] === "proxy_surge") {
+          if (followUpBudget) followUpBudget.measured = 15.75 * mib;
+          return scanReq;
+        }
+        const remaining = followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES;
+        throw new CloudBudgetError("cache over remaining", {
+          unit: "bytes",
+          needed: 0.5 * mib,
+          limit: remaining,
+        });
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-21T06:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-20T06:00:00.000Z",
+            baseline_end: "2026-12-21T06:00:00.000Z",
+            window_hours: 6,
+            baseline_hours: 24,
+            window_total_requests: 100,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await prepareInsightsWorkScan(req, "/api/insights", undefined, 0, deps);
+    expect("response" in out).toBe(true);
+    const body = (await (out as { response: Response }).response.json()) as {
+      insights: Array<{ id: string; summary: string; not_evaluated?: { reason: string; unit: string; needed: number; limit: number } }>;
+      unevaluated_detectors: Array<{ id: string; reason: string; unit: string; needed: number; limit: number }>;
+    };
+    const cache = body.insights.find((c) => c.id === "cache_hit_cliff")!;
+    expect(cache.not_evaluated).toEqual({
+      reason: "scan_budget",
+      unit: "bytes",
+      needed: 0.5 * mib,
+      limit: 0.25 * mib,
+    });
+    expect(cache.summary).toContain("0.5 MiB");
+    expect(cache.summary).toContain("0.3 MiB");
+    expect(cache.summary).not.toContain("16.3 MiB");
+    expect(cache.summary).toContain("remaining browser scan budget");
+  });
+
+  it("reports exhausted budget accurately instead of reusing the combined batch's byte requirement", async () => {
+    const mib = 1024 * 1024;
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 6,
+        baseline_hours: 24,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: ["cache_hit_cliff", "proxy_surge"],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => null,
+      prepareCloudScan: async (scanReq, _insightBaseline, _epoch, followUpBudget) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        if (body.detectors.length === 2) {
+          throw new CloudBudgetError("combined over budget", {
+            unit: "bytes",
+            needed: 24 * mib,
+            limit: FOLLOWUP_PROJECTION_BYTES,
+          });
+        }
+        if (followUpBudget) followUpBudget.measured = FOLLOWUP_PROJECTION_BYTES;
+        return scanReq;
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-21T06:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-20T06:00:00.000Z",
+            baseline_end: "2026-12-21T06:00:00.000Z",
+            window_hours: 6,
+            baseline_hours: 24,
+            window_total_requests: 100,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await prepareInsightsWorkScan(req, "/api/insights", undefined, 0, deps);
+    expect("response" in out).toBe(true);
+    const body = (await (out as { response: Response }).response.json()) as {
+      insights: Array<{ id: string; summary: string; not_evaluated?: { reason: string; unit: string; needed: number; limit: number } }>;
+    };
+    const cache = body.insights.find((c) => c.id === "cache_hit_cliff")!;
+    expect(cache.not_evaluated).toEqual({
+      reason: "scan_budget",
+      unit: "bytes",
+      needed: 0,
+      limit: 0,
+    });
+    expect(cache.summary).toContain("exhausted");
+    expect(cache.summary).not.toContain("24.0 MiB");
+  });
+
+  it("does not inflate low_and_slow fallback byte requirements in dispatchInsightsWithFallback", async () => {
+    const mib = 1024 * 1024;
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 6,
+        baseline_hours: 24,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: ["low_and_slow"],
+      }),
+    });
+    recordInsightBaseline(req, makeRollupResult({ present: new Set([UNSAMPLED_INSIGHT_COVERAGE]), weightsExact: true }));
+    const budget = { remaining: FOLLOWUP_PROJECTION_BYTES, measured: 10 * mib };
+    const read = {
+      assertCurrent: () => {},
+      release: () => {},
+      getPresentColumns: async () => new Set<string>(),
+      getCustomColumnTypes: () => new Map(),
+      executeSql: async () => [],
+      forEachRow: async () => {},
+      querySql: async () => [],
+      getFileMeta: () => new Map(),
+    } as unknown as DuckDBReadContext;
+    const res = await dispatchInsightsWithFallback(
+      req,
+      undefined,
+      read,
+      0,
+      makeDeps({
+        dispatchInsightsRead: async () =>
+          new Response(
+            JSON.stringify({
+              window_start: "2026-12-21T06:00:00.000Z",
+              window_end: "2026-12-21T12:00:00.000Z",
+              baseline_start: "2026-12-20T06:00:00.000Z",
+              baseline_end: "2026-12-21T06:00:00.000Z",
+              window_hours: 6,
+              baseline_hours: 24,
+              window_total_requests: 100,
+              insights: [{ id: "low_and_slow", title: "Low", description: "", category: "security", severity: "info", summary: "deferred", items: [], placeholder: true }],
+              deferred_detectors: ["low_and_slow"],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          ),
+        prepareCloudScan: async (_scanReq, _baseline, _epoch, fb) => {
+          throw new CloudBudgetError("low over remaining", {
+            unit: "bytes",
+            needed: 10 * mib,
+            limit: fb?.remaining ?? FOLLOWUP_PROJECTION_BYTES,
+          });
+        },
+      }),
+      budget,
+    );
+    const body = (await res!.json()) as {
+      insights: Array<{ id: string; not_evaluated?: { reason: string; unit: string; needed: number; limit: number } }>;
+    };
+    expect(body.insights[0].not_evaluated).toEqual({
+      reason: "scan_budget",
+      unit: "bytes",
+      needed: 10 * mib,
+      limit: 6 * mib,
+    });
+  });
+
+  it("defers heavy window-only chunks during runWindowFirst so they cannot starve lightweight summary detectors", async () => {
+    const mib = 1024 * 1024;
+    const baseline = makeRollupResult({
+      present: new Set([
+        UNSAMPLED_INSIGHT_COVERAGE,
+        "ins_source/cache",
+        "ins_source/p_type",
+        "ins_source/asn",
+        "all_fields/cache",
+        "all_fields/p_type",
+        "all_fields/asn",
+      ]),
+      fields: new Map([
+        ["p_type", new Map([["residential", 100]])],
+        ["asn", new Map([["13335", 100]])],
+      ]),
+      fieldTotals: new Map([["p_type", 100]]),
+      uncutGroups: new Set(["all_fields/cache", "all_fields/p_type", "all_fields/asn"]),
+      weightsExact: true,
+    });
+    const scanOrder: string[][] = [];
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 6,
+        baseline_hours: 24,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: [
+          "origin_retries",
+          "cache_ttl_mismatch",
+          "image_optimization_opportunities",
+          "impossible_distance",
+          "ddos_detection_events",
+          "cache_hit_cliff",
+          "proxy_surge",
+          "asn_concentration",
+        ],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => baseline,
+      prepareCloudScan: async (scanReq, _insightBaseline, _epoch, followUpBudget) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        scanOrder.push(body.detectors);
+        const isHeavy = body.detectors.some((id) =>
+          id === "impossible_distance" || id === "image_optimization_opportunities" || id === "origin_retries",
+        );
+        const needed = isHeavy ? 15.8 * mib : 0.1 * mib;
+        const limit = followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES;
+        if (needed > limit) {
+          throw new CloudBudgetError("over remaining", { unit: "bytes", needed, limit });
+        }
+        if (followUpBudget) followUpBudget.measured = needed;
+        return scanReq;
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-21T06:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-20T06:00:00.000Z",
+            baseline_end: "2026-12-21T06:00:00.000Z",
+            window_hours: 6,
+            baseline_hours: 24,
+            window_total_requests: 100,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await handleInsightsWorkOom(req, new Error("Out of Memory Error"), undefined, 0, undefined, deps);
+    expect(out).not.toBeNull();
+    const body = (await out!.json()) as {
+      insights: Array<{ id: string; not_evaluated?: { reason: string } }>;
+    };
+    expect(scanOrder[0]).toEqual(["ddos_detection_events"]);
+    for (const id of ["ddos_detection_events", "cache_hit_cliff", "proxy_surge", "asn_concentration"]) {
+      expect(body.insights.find((c) => c.id === id)?.not_evaluated, id).toBeUndefined();
+    }
+  });
+
+  it("sub-splits a multi-detector summary chunk by column count so cache_hit_cliff survives an ottfb budget overflow", async () => {
+    const mib = 1024 * 1024;
+    const baseline = makeRollupResult({
+      present: new Set([
+        UNSAMPLED_INSIGHT_COVERAGE,
+        "ins_source/cache",
+        "ins_source/transport",
+        "ins_source/ottfb",
+        "ins_source/oconnect_ms",
+        "all_fields/cache",
+        "all_fields/transport",
+        "ins_lat/ottfb",
+        "ins_lat/timeout_split",
+      ]),
+      groups: new Map([
+        ["ins_lat", new Map([["ottfb", new Map()], ["timeout_split", new Map()]])],
+      ]),
+      uncutGroups: new Set(["all_fields/cache", "all_fields/transport"]),
+      weightsExact: true,
+    });
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 6,
+        baseline_hours: 24,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: ["cache_hit_cliff", "http3_fallback", "origin_latency_spike", "timeout_split"],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => baseline,
+      prepareCloudScan: async (scanReq, _insightBaseline, _epoch, followUpBudget) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        if (body.detectors.includes("origin_latency_spike")) {
+          throw new CloudBudgetError("ottfb over budget", {
+            unit: "bytes",
+            needed: 20 * mib,
+            limit: followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES,
+          });
+        }
+        return scanReq;
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-21T06:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-20T06:00:00.000Z",
+            baseline_end: "2026-12-21T06:00:00.000Z",
+            window_hours: 6,
+            baseline_hours: 24,
+            window_total_requests: 100,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await prepareInsightsWorkScan(req, "/api/insights", undefined, 0, deps);
+    expect("response" in out).toBe(true);
+    const body = (await (out as { response: Response }).response.json()) as {
+      insights: Array<{ id: string; not_evaluated?: { reason: string; needed: number; limit: number } }>;
+    };
+    expect(body.insights.find((c) => c.id === "cache_hit_cliff")?.not_evaluated).toBeUndefined();
+    expect(body.insights.find((c) => c.id === "http3_fallback")?.not_evaluated).toBeUndefined();
+    expect(body.insights.find((c) => c.id === "origin_latency_spike")?.not_evaluated).toMatchObject({
+      reason: "scan_budget",
+      needed: 20 * mib,
+      limit: FOLLOWUP_PROJECTION_BYTES,
+    });
+  });
+
+  it("orders lightweight rawChunks ahead of heavy ip/url rawChunks so small detectors are not starved", async () => {
+    const mib = 1024 * 1024;
+    const req = new Request("http://localhost/api/insights", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-fla-insights-followup": "1" },
+      body: JSON.stringify({
+        window_size_hrs: 6,
+        baseline_hours: 24,
+        end_time: "2026-12-21T12:00:00.000Z",
+        earliest_log_at: "2026-12-10T00:00:00.000Z",
+        detectors: ["low_and_slow", "waf_signal_spikes", "origin_error_rate"],
+      }),
+    });
+    const deps = makeDeps({
+      rollupAnswer: async () => null,
+      prepareCloudScan: async (scanReq, _insightBaseline, _epoch, followUpBudget) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        if (body.detectors.length === 3) {
+          throw new CloudBudgetError("combined over budget", {
+            unit: "bytes",
+            needed: 28 * mib,
+            limit: FOLLOWUP_PROJECTION_BYTES,
+          });
+        }
+        const needed = body.detectors.includes("low_and_slow") ? 15.75 * mib : 0.25 * mib;
+        const limit = followUpBudget?.remaining ?? FOLLOWUP_PROJECTION_BYTES;
+        if (needed > limit) {
+          throw new CloudBudgetError("over remaining", { unit: "bytes", needed, limit });
+        }
+        if (followUpBudget) followUpBudget.measured = needed;
+        return scanReq;
+      },
+      dispatchInsightsRead: async (scanReq) => {
+        const body = (await scanReq.clone().json()) as { detectors: string[] };
+        return new Response(
+          JSON.stringify({
+            window_start: "2026-12-21T06:00:00.000Z",
+            window_end: "2026-12-21T12:00:00.000Z",
+            baseline_start: "2026-12-20T06:00:00.000Z",
+            baseline_end: "2026-12-21T06:00:00.000Z",
+            window_hours: 6,
+            baseline_hours: 24,
+            window_total_requests: 100,
+            insights: body.detectors.map((id) => ({
+              id,
+              title: id,
+              description: "",
+              category: "edge",
+              severity: "clean",
+              summary: "ok",
+              items: [],
+            })),
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const out = await prepareInsightsWorkScan(req, "/api/insights", undefined, 0, deps);
+    expect("response" in out).toBe(true);
+    const body = (await (out as { response: Response }).response.json()) as {
+      insights: Array<{ id: string; not_evaluated?: { reason: string; needed: number; limit: number } }>;
+    };
+    expect(body.insights.find((c) => c.id === "waf_signal_spikes")?.not_evaluated).toBeUndefined();
+    expect(body.insights.find((c) => c.id === "origin_error_rate")?.not_evaluated).toBeUndefined();
+    expect(body.insights.find((c) => c.id === "low_and_slow")?.not_evaluated).toEqual({
+      reason: "scan_budget",
+      unit: "bytes",
+      needed: 15.75 * mib,
+      limit: 15.5 * mib,
+    });
   });
 });
