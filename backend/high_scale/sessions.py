@@ -1175,7 +1175,11 @@ def _build_ja4_dict_rollup_sql(
     end_utc: datetime,
 ) -> tuple[str, dict[str, Any]]:
     from backend.high_scale.aggregate_query import (
+        _CLEAN_PAIRS_REF,
         _hourly_edge_time_clause,
+        _hourly_rollup_plan_cte,
+        _hourly_rollup_v2_sql,
+        _resolve_hourly_rollup_plan,
         can_use_hourly_rollup,
         hourly_rollup_params,
         hourly_rollup_sql,
@@ -1186,17 +1190,29 @@ def _build_ja4_dict_rollup_sql(
     dim_where = "dimension IN ('ja4', 'is_ipv6')"
     hourly_bounds = can_use_hourly_rollup(client, "request", start_utc, end_utc)
     query_params: dict[str, Any] = {"service_id": service_id, "start": start_utc, "end": end_utc}
+    cte_prefix = ""
     if hourly_bounds is not None:
         h_start, h_end = hourly_bounds
         query_params.update(hourly_rollup_params(h_start, h_end))
         edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
-        source_sql = hourly_rollup_sql(
-            client,
-            service_id,
-            select="dimension, value, sum(request_count) AS request_count",
-            where=dim_where,
-            group_by="dimension, value",
-        )
+        plan = _resolve_hourly_rollup_plan(client, service_id, h_start, h_end)
+        if plan is not None:
+            cte_prefix = _hourly_rollup_plan_cte(plan)
+            source_sql = _hourly_rollup_v2_sql(
+                select="dimension, value, sum(request_count) AS request_count",
+                where=dim_where,
+                group_by="dimension, value",
+                plan=plan,
+                clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
+            )
+        else:
+            source_sql = hourly_rollup_sql(
+                client,
+                service_id,
+                select="dimension, value, sum(request_count) AS request_count",
+                where=dim_where,
+                group_by="dimension, value",
+            )
         if edge_clause is not None:
             source_sql += (
                 f" UNION ALL SELECT dimension, value, request_count FROM {agg_table} "
@@ -1210,7 +1226,7 @@ def _build_ja4_dict_rollup_sql(
             f"AND {agg_fence}"
         )
     sql = (
-        "/* sessions:ja4_dict */ "
+        f"/* sessions:ja4_dict */ {cte_prefix}"
         "SELECT ja4, has_ipv6, ipv6_observed FROM ("
         "SELECT "
         "if(dimension = 'ja4', value, '') AS ja4, "
@@ -3545,21 +3561,21 @@ def _compute_boundary_total_sessions(
             bucket_lits = ", ".join(f"toDateTime({ep}, 'UTC')" for ep in l_epochs)
             live_pred = f"gap_bucket IN ({bucket_lits})"
         if len(needed_epochs) == len(triples):
-            need_term = "toInt64(countIf(has_l = 1))"
+            need_term = "toInt64(count())"
         elif not needed_epochs:
             need_term = "toInt64(0)"
         elif len(needed_epochs) == 1:
-            need_term = f"toInt64(countIf(has_l = 1 AND l_epoch = toInt64({needed_epochs[0]})))"
+            need_term = f"toInt64(countIf(l_epoch = toInt64({needed_epochs[0]})))"
         else:
             needed_lits = ", ".join(f"toInt64({ep})" for ep in needed_epochs)
-            need_term = f"toInt64(countIf(has_l = 1 AND l_epoch IN ({needed_lits})))"
+            need_term = f"toInt64(countIf(l_epoch IN ({needed_lits})))"
 
         p_settled: dict[tuple[int, int], str | None] = {}
         c_settled: dict[tuple[int, int], str | None] = {}
         s_ep = "toInt64(toUnixTimestamp(gap_bucket))"
-        # Single GROUP BY over raw live rows and neighbor branches avoids both the inner live GROUP BY and LEFT JOIN hash table.
+        # Single GROUP BY with bitmask presence (1=live, 2=prev, 4=cur) avoids extra aggregate state and LEFT JOIN hash table.
         n_branches: list[str] = [
-            f"SELECT {s_ep} AS l_epoch, toUInt8(0) AS kind, has_ip, client_ip, ja4, "
+            f"SELECT {s_ep} AS l_epoch, toUInt8(1) AS mask_bit, has_ip, client_ip, ja4, "
             "toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms "
             f"FROM {SESSION_GAP_BUCKETS_TABLE} "
             f"WHERE service_id={{service_id:String}} AND {live_pred} "
@@ -3584,7 +3600,7 @@ def _compute_boundary_total_sessions(
                 )
                 fused_params.update(p_params)
                 n_branches.append(
-                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(1) AS kind, "
+                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(2) AS mask_bit, "
                     "has_ip, client_ip, toString(ja4) AS ja4, "
                     f"toInt64(0) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms FROM ({p_sql})"
                 )
@@ -3604,7 +3620,7 @@ def _compute_boundary_total_sessions(
                 )
                 fused_params.update(c_params)
                 n_branches.append(
-                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(2) AS kind, "
+                    f"SELECT toInt64({l_epoch}) AS l_epoch, toUInt8(4) AS mask_bit, "
                     "has_ip, client_ip, toString(ja4) AS ja4, "
                     f"toInt64(b_min_ms) AS b_min_ms, toInt64(0) AS b_max_ms FROM ({c_sql})"
                 )
@@ -3622,7 +3638,7 @@ def _compute_boundary_total_sessions(
                 p_target_sql = f"{s_ep} + {_GAP_BUCKET_SECONDS}"
                 p_bound_sql = f"b_max_ms >= {s_ep} * 1000"
             n_branches.append(
-                f"SELECT {p_target_sql} AS l_epoch, toUInt8(1) AS kind, "
+                f"SELECT {p_target_sql} AS l_epoch, toUInt8(2) AS mask_bit, "
                 "has_ip, client_ip, toString(ja4) AS ja4, "
                 "toInt64(0) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms "
                 f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
@@ -3638,7 +3654,7 @@ def _compute_boundary_total_sessions(
                 c_target_sql = f"{s_ep} - {_GAP_BUCKET_SECONDS}"
                 c_bound_sql = f"b_min_ms < ({s_ep} + {_GAP_BUCKET_SECONDS}) * 1000"
             n_branches.append(
-                f"SELECT {c_target_sql} AS l_epoch, toUInt8(2) AS kind, "
+                f"SELECT {c_target_sql} AS l_epoch, toUInt8(4) AS mask_bit, "
                 "has_ip, client_ip, toString(ja4) AS ja4, "
                 "toInt64(b_min_ms) AS b_min_ms, toInt64(0) AS b_max_ms "
                 f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
@@ -3649,16 +3665,17 @@ def _compute_boundary_total_sessions(
             p_cond = f"b_max_ms >= {s_ep} * 1000"
             c_cond = f"b_min_ms < ({s_ep} + {_GAP_BUCKET_SECONDS}) * 1000"
             n_branches.append(
-                "SELECT tgt.1 AS l_epoch, tgt.2 AS kind, has_ip, client_ip, toString(ja4) AS ja4, "
-                "if(tgt.2 = 2, toInt64(b_min_ms), toInt64(0)) AS b_min_ms, "
-                "if(tgt.2 = 1, toInt64(b_max_ms), toInt64(0)) AS b_max_ms "
+                "SELECT tgt.1 AS l_epoch, tgt.2 AS mask_bit, has_ip, client_ip, toString(ja4) AS ja4, "
+                "if(tgt.2 = 4, toInt64(b_min_ms), toInt64(0)) AS b_min_ms, "
+                "if(tgt.2 = 2, toInt64(b_max_ms), toInt64(0)) AS b_max_ms "
                 "FROM ("
-                "SELECT gap_bucket, has_ip, client_ip, ja4, b_min_ms, b_max_ms, "
-                "arrayJoin(arrayConcat("
-                f"if({p_cond}, [({s_ep} + {_GAP_BUCKET_SECONDS}, toUInt8(1))], "
-                "CAST([], 'Array(Tuple(Int64, UInt8))')), "
-                f"if({c_cond}, [({s_ep} - {_GAP_BUCKET_SECONDS}, toUInt8(2))], "
-                "CAST([], 'Array(Tuple(Int64, UInt8))'))"
+                f"WITH {s_ep} AS _ep "
+                "SELECT _ep, has_ip, client_ip, ja4, b_min_ms, b_max_ms, "
+                "arrayJoin(multiIf("
+                f"b_max_ms >= _ep * 1000 AND b_min_ms < (_ep + {_GAP_BUCKET_SECONDS}) * 1000, "
+                f"[(_ep + {_GAP_BUCKET_SECONDS}, toUInt8(2)), (_ep - {_GAP_BUCKET_SECONDS}, toUInt8(4))], "
+                f"b_max_ms >= _ep * 1000, [(_ep + {_GAP_BUCKET_SECONDS}, toUInt8(2))], "
+                f"[(_ep - {_GAP_BUCKET_SECONDS}, toUInt8(4))]"
                 ")) AS tgt "
                 f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
                 f"WHERE service_id={{service_id:String}} AND {_settled_pair_pred(both_pairs)} "
@@ -3668,19 +3685,18 @@ def _compute_boundary_total_sessions(
         fused_sql = (
             "/* sessions:boundary_totals */ "
             f"SELECT {need_term} "
-            f"- toInt64(countIf(has_l = 1 AND has_p = 1 AND intDiv(l_min_ms, 1000) - intDiv(p_max_ms, 1000) <= {_GAP_BUCKET_SECONDS})) "
-            f"- toInt64(countIf(has_l = 1 AND has_c = 1 AND intDiv(c_min_ms, 1000) - intDiv(l_max_ms, 1000) <= {_GAP_BUCKET_SECONDS})) AS delta "
+            f"- toInt64(countIf(bitAnd(mask, 2) != 0 AND intDiv(l_min_ms, 1000) - intDiv(p_max_ms, 1000) <= {_GAP_BUCKET_SECONDS})) "
+            f"- toInt64(countIf(bitAnd(mask, 4) != 0 AND intDiv(c_min_ms, 1000) - intDiv(l_max_ms, 1000) <= {_GAP_BUCKET_SECONDS})) AS delta "
             "FROM ("
             "SELECT l_epoch, has_ip, client_ip, ja4, "
-            "maxIf(toUInt8(1), kind = 0) AS has_l, "
-            "minIf(b_min_ms, kind = 0) AS l_min_ms, "
-            "maxIf(b_max_ms, kind = 0) AS l_max_ms, "
-            "maxIf(toUInt8(1), kind = 1) AS has_p, "
-            "maxIf(b_max_ms, kind = 1) AS p_max_ms, "
-            "maxIf(toUInt8(1), kind = 2) AS has_c, "
-            "minIf(b_min_ms, kind = 2) AS c_min_ms "
+            "groupBitOr(mask_bit) AS mask, "
+            "minIf(b_min_ms, mask_bit = 1) AS l_min_ms, "
+            "maxIf(b_max_ms, mask_bit = 1) AS l_max_ms, "
+            "maxIf(b_max_ms, mask_bit = 2) AS p_max_ms, "
+            "minIf(b_min_ms, mask_bit = 4) AS c_min_ms "
             f"FROM ({' UNION ALL '.join(n_branches)}) "
-            "GROUP BY l_epoch, has_ip, client_ip, ja4)"
+            "GROUP BY l_epoch, has_ip, client_ip, ja4 "
+            "HAVING bitAnd(mask, 1) != 0)"
         )
         total_delta += _run_delta(fused_sql, fused_params, uses_live=True)
 

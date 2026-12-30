@@ -614,30 +614,43 @@ def _fetch_raw_gap_probe(
         one_min = timedelta(minutes=1)
         for idx in range(0, len(whole_minutes), GAP_PROBE_CHUNK_MINUTES):
             chunk = whole_minutes[idx : idx + GAP_PROBE_CHUNK_MINUTES]
-            chunk_sub = sub_spans if idx == 0 else ()
-            chunk_spans: tuple[tuple[datetime, datetime], ...] = (
-                *((chunk[0], chunk[-1] + one_min),),
-                *chunk_sub,
-            )
-            whole_pred = _minute_in_pred_sql("event_timestamp", chunk)
-            if chunk_sub:
-                pred_sql = f"({whole_pred} OR {_span_pred_sql('event_timestamp', chunk_sub, dt64=True)})"
+            chunk_spans: tuple[tuple[datetime, datetime], ...] = ((chunk[0], chunk[-1] + one_min),)
+            probe_plan.append((chunk_spans, _minute_in_pred_sql("event_timestamp", chunk), chunk, ()))
+        if sub_spans:
+            if len(probe_plan) == 1:
+                only_spans, only_pred, only_whole, _ = probe_plan[0]
+                merged_pred = f"({only_pred} OR {_span_pred_sql('event_timestamp', sub_spans, dt64=True)})"
+                probe_plan[0] = ((*only_spans, *sub_spans), merged_pred, only_whole, sub_spans)
             else:
-                pred_sql = whole_pred
-            probe_plan.append((chunk_spans, pred_sql, chunk, chunk_sub))
+                probe_plan.append((sub_spans, _span_pred_sql("event_timestamp", sub_spans, dt64=True), (), sub_spans))
     elif sub_spans:
         probe_plan.append((sub_spans, _span_pred_sql("event_timestamp", sub_spans, dt64=True), (), sub_spans))
     else:
         return {"events": 0, "presence_bits": 0, "non_empty_minutes": [], "edge_events": 0}
 
-    total_events = 0
-    total_pres = 0
-    total_edge_events = 0
-    non_empty_set: set[int] = set()
-    for chunk_spans, chunk_pred, chunk_whole, chunk_sub in probe_plan:
+    branch_sqls: list[str] = []
+    union_params: dict[str, Any] = {}
+    is_union = len(probe_plan) > 1
+    for branch_idx, (chunk_spans, chunk_pred, chunk_whole, chunk_sub) in enumerate(probe_plan):
         from_table, asn_expr, prewhere_clause, where, params, use_mat = _raw_span_scope(
             service, req, chunk_spans, live_ch=live_ch, pred_sql=chunk_pred
         )
+        if is_union:
+            start_key = f"gp_s_{branch_idx}"
+            end_key = f"gp_e_{branch_idx}"
+            prewhere_clause = prewhere_clause.replace(
+                "{start:DateTime64(3)}", f"{{{start_key}:DateTime64(3)}}"
+            ).replace("{end:DateTime64(3)}", f"{{{end_key}:DateTime64(3)}}")
+            where = where.replace("{start:DateTime64(3)}", f"{{{start_key}:DateTime64(3)}}").replace(
+                "{end:DateTime64(3)}", f"{{{end_key}:DateTime64(3)}}"
+            )
+            for k, v in params.items():
+                if k not in ("start", "end"):
+                    union_params[k] = v
+            union_params[start_key] = params["start"]
+            union_params[end_key] = params["end"]
+        else:
+            union_params = params
         events_sql = _events_sql(
             ("ts", "sid", "cid", "ot", "sf", "st", "country", "asn", "bl", "br", "mtp", "tb", "bs", "su"),
             from_table=from_table,
@@ -663,8 +676,8 @@ def _fetch_raw_gap_probe(
                 f"arraySort(groupUniqArray({MAX_GAP_MINUTES})"
                 "(toUInt32(toUnixTimestamp(toStartOfMinute(ts))))) AS non_empty_minutes"
             )
-        sql = (
-            "/* cmcd_rollup:gap_probe */ SELECT "
+        branch_sqls.append(
+            "SELECT "
             "count() AS events, "
             "toUInt32("
             "if(countIf(bl IS NOT NULL) > 0, 1, 0) + "
@@ -683,20 +696,28 @@ def _fetch_raw_gap_probe(
             ") AS presence_bits, "
             f"{', '.join(extra_selects)} FROM ({events_sql})"
         )
-        rows = service.client.execute(sql, params)
-        if not rows:
-            continue
-        row = rows[0]
-        total_events += int(row.get("events") or 0)
-        total_pres |= int(row.get("presence_bits") or 0)
-        total_edge_events += int(row.get("edge_events") or 0)
-        for item in row.get("non_empty_minutes") or ():
-            if not isinstance(item, bool) and isinstance(item, int):
-                non_empty_set.add(item)
+    if is_union:
+        sql = (
+            "/* cmcd_rollup:gap_probe */ SELECT "
+            "toUInt64(sum(events)) AS events, "
+            "toUInt32(groupBitOr(presence_bits)) AS presence_bits, "
+            "toUInt64(sum(edge_events)) AS edge_events, "
+            "arraySort(groupUniqArrayArray(non_empty_minutes)) AS non_empty_minutes "
+            f"FROM ({' UNION ALL '.join(branch_sqls)})"
+        )
+    else:
+        sql = f"/* cmcd_rollup:gap_probe */ {branch_sqls[0]}"
+    rows = service.client.execute(sql, union_params)
+    if not rows:
+        return {"events": 0, "presence_bits": 0, "non_empty_minutes": [], "edge_events": 0}
+    row = rows[0]
+    non_empty_set = {
+        item for item in (row.get("non_empty_minutes") or ()) if not isinstance(item, bool) and isinstance(item, int)
+    }
     return {
-        "events": total_events,
-        "presence_bits": total_pres,
-        "edge_events": total_edge_events,
+        "events": int(row.get("events") or 0),
+        "presence_bits": int(row.get("presence_bits") or 0),
+        "edge_events": int(row.get("edge_events") or 0),
         "non_empty_minutes": sorted(non_empty_set),
     }
 
