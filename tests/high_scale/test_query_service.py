@@ -1196,6 +1196,47 @@ class PredicateClient:
     def stamp(value: datetime) -> str:
         return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
 
+    @staticmethod
+    def _translate_grouped_top_sql(sql: str) -> str:
+        match = re.fullmatch(
+            r"SELECT dimension, tupleElement\(_top_item, 2\) AS value, "
+            r"if\(tupleElement\(_top_item, 1\) = 0, 0\.0, -toFloat64\(tupleElement\(_top_item, 1\)\)\) "
+            r"AS aggregate_count, dim_total FROM "
+            r"\(SELECT dimension, sum\(item_count\) AS dim_total, (.+?) AS _top_items FROM \((.+)\) "
+            r"GROUP BY dimension\) ARRAY JOIN _top_items AS _top_item "
+            r"ORDER BY dimension ASC, aggregate_count DESC, value ASC",
+            sql,
+        )
+        if match is None:
+            return sql
+        top_expr, inner_sql = match.groups()
+        uniform = re.fullmatch(r"groupArraySorted\((\d+)\)\(\(-item_count, value\)\)", top_expr)
+        if uniform is not None:
+            limit_expr = uniform.group(1)
+        else:
+            parts = re.findall(
+                r"groupArraySortedIf\((\d+)\)\(\(-item_count, value\), (dimension=:\w+|dimension IN \([^)]+\))\)",
+                top_expr,
+            )
+            rebuilt = (
+                "arrayConcat("
+                + ", ".join(f"groupArraySortedIf({lim})((-item_count, value), {cond})" for lim, cond in parts)
+                + ")"
+            )
+            if not parts or rebuilt != top_expr:
+                raise AssertionError(f"Unsupported grouped top expression in PredicateClient: {top_expr}")
+            when_sql = " ".join(f"WHEN {cond} THEN {lim}" for lim, cond in parts)
+            limit_expr = f"CASE {when_sql} ELSE 0 END"
+        return (
+            "SELECT dimension, value, if(item_count = 0, 0.0, item_count) AS aggregate_count, dim_total FROM ("
+            "SELECT dimension, value, item_count, "
+            "sum(item_count) OVER (PARTITION BY dimension) AS dim_total, "
+            "row_number() OVER (PARTITION BY dimension ORDER BY item_count DESC, value ASC) AS _rn "
+            f"FROM ({inner_sql})"
+            f") WHERE _rn <= {limit_expr} "
+            "ORDER BY dimension ASC, aggregate_count DESC, value ASC"
+        )
+
     def execute(self, sql: str, params: dict | None = None) -> list[dict]:
         with self._lock:
             self.calls.append(sql)
@@ -1207,6 +1248,7 @@ class PredicateClient:
             sql = sql.replace(
                 "toStartOfInterval(bucket_start, INTERVAL :bucket_seconds SECOND)", "toStartOfMinute(bucket_start)"
             ).replace("LIMIT 10 BY dimension", "")
+            sql = self._translate_grouped_top_sql(sql)
             if sql.startswith("(SELECT "):
                 # SQLite needs a derived table for each independently ordered, limited branch.
                 sql = "SELECT * FROM " + sql.replace(") UNION ALL (SELECT ", ") UNION ALL SELECT * FROM (SELECT ")

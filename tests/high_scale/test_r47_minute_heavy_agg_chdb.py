@@ -475,3 +475,43 @@ def test_rolling_1h_minute_fast_dims_parity_and_conn_requests_edges(
         assert "PREWHERE " in pass1_sql and ">= {ph_seed:Float64} WHERE " in pass1_sql
         assert ip_resp.request_count == 490
         assert ip_resp.top_values == (("198.51.100.12", 170), ("198.51.100.11", 160), ("198.51.100.10", 150))
+
+
+def test_minute_grouped_top_query_handles_uint64_cmcd_metric() -> None:
+    from chdb.session import Session
+
+    ddl = (_SQL_DIR / "cmcd_aggregate_schema.sql").read_text(encoding="utf-8")
+    ddl = re.sub(r"ReplicatedMergeTree\([^)]+\)", "MergeTree()", ddl)
+    start = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 25, 10, 5, tzinfo=UTC)
+    wm = ServingWatermark(_SVC, "cmcd", 1, start, end, None, None, None, True)
+    with Session() as db:
+        db.query("SET max_threads=1; SET session_timezone='UTC'; " + ddl)
+        db.query(f"""
+            CREATE TABLE high_scale_batch_publications (
+                service_id String, domain String, generation String, batch_id UUID,
+                publication_state Enum8('pending' = 1, 'visible' = 2), manifest_version UInt64
+            ) ENGINE = ReplacingMergeTree(manifest_version)
+              ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES ('{_SVC}', 'cmcd_aggregate', '1', '{_BID_VIS}', 'visible', 1);
+            INSERT INTO cmcd_aggregates VALUES
+                ('{_SVC}', '2026-12-25 10:01:00', 'cmcd_session', 's1', 5, 1, '{_BID_VIS}', 'visible'),
+                ('{_SVC}', '2026-12-25 10:01:00', 'cmcd_session', 's0', 0, 1, '{_BID_VIS}', 'visible'),
+                ('{_SVC}', '2026-12-25 10:01:00', 'cmcd_object_type', 'v', 3, 1, '{_BID_VIS}', 'visible');
+        """)
+        client = _ChdbClient(db)
+        res = aq.query_clickhouse_aggregates_batch(
+            client,
+            service_id=_SVC,
+            domain="cmcd",
+            dimensions=["cmcd_session", "cmcd_object_type"],
+            start=start,
+            end=end,
+            watermark=wm,
+            limits={"cmcd_session": 5, "cmcd_object_type": 2},
+        )
+    assert any("groupArraySortedIf(" in sql for sql, _ in client.calls)
+    assert res["cmcd_session"].request_count == 5
+    assert res["cmcd_session"].top_values == (("s1", 5), ("s0", 0))
+    assert res["cmcd_object_type"].request_count == 3
+    assert res["cmcd_object_type"].top_values == (("v", 3),)
