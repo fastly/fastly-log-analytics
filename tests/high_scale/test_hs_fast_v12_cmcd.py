@@ -619,7 +619,7 @@ def test_cmcd_v12_abi_guard_and_fail_closed_adapter() -> None:
     assert "_cmcd_sid" not in prep_py_mat.columns
 
 
-def test_cmcd_client_insert_rowbinary_wire(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cmcd_client_insert_rowbinary_wire() -> None:
     seen: list[tuple[str, str | None, bytes]] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -639,12 +639,6 @@ def test_cmcd_client_insert_rowbinary_wire(monkeypatch: pytest.MonkeyPatch) -> N
     client = ch_client_mod.ClickHouseClient(settings, transport=httpx.MockTransport(_handler))
     try:
         cols_22 = [*_base_cmcd_cols(), *CMCD_DERIVED_COLUMNS]
-        # constants.py is owned by a sibling; patch locally until *MATERIALIZED_CMCD_COLS is added to CLICKHOUSE_HIGH_SCALE_COLUMNS.
-        monkeypatch.setitem(
-            ch_client_mod.CLICKHOUSE_TABLE_COLUMNS,
-            "cmcd_projection_facts",
-            ch_client_mod.CLICKHOUSE_TABLE_COLUMNS["cmcd_projection_facts"] | set(CMCD_DERIVED_COLUMNS),
-        )
         written = client.insert_rowbinary("cmcd_projection_facts", cols_22, b"payload", 1, compressed=True)
         assert written == 1
         assert len(seen) == 1
@@ -652,5 +646,9 @@ def test_cmcd_client_insert_rowbinary_wire(monkeypatch: pytest.MonkeyPatch) -> N
         assert sql == f"INSERT INTO `cmcd_projection_facts` ({', '.join(f'`{c}`' for c in cols_22)}) FORMAT RowBinary"
         assert encoding == "zstd"
         assert body == b"payload"
+        with pytest.raises(ValueError, match="join_algorithm"):
+            client.execute("SELECT 1", settings={"join_algorithm": "invalid_algo"})
+        with pytest.raises(ValueError, match="max_bytes_before_external_join"):
+            client.execute("SELECT 1", settings={"max_bytes_before_external_join": "not-an-int"})
     finally:
         client.close()
