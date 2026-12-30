@@ -2964,6 +2964,7 @@ fn bundle_stage<R: Runtime>(
                     }
                 };
                 passes += 1;
+                let idle_before = pass_cache.idle_datasets.len();
                 pass_cache.record_worker_idle(&next);
                 pass_cache.open_checks = next.open_checks;
                 pass_cache.open_partials = next.open_partials;
@@ -3020,7 +3021,9 @@ fn bundle_stage<R: Runtime>(
                         }
                     }
                 }
-                if !progressed {
+                // A worker pass that newly marks a sibling idle unblocks the stalled dataset to
+                // run with a fresh budget on the next pass (bounded by the 3 dataset slots).
+                if !progressed && pass_cache.idle_datasets.len() == idle_before {
                     break;
                 }
             }
@@ -4633,6 +4636,288 @@ mod tests {
             bodies[1]["last_pending"],
             json!({"request": true, "cmcd_summary": false})
         );
+    }
+
+    #[test]
+    fn bundle_stage_retries_when_worker_pass_newly_idles_sibling_dataset() {
+        struct IdleRetryRt {
+            base: TestRt,
+            remaining: std::cell::Cell<u32>,
+            objects: BTreeMap<String, Vec<u8>>,
+            worker_bodies: RefCell<Vec<Value>>,
+            replies: RefCell<std::collections::VecDeque<Value>>,
+        }
+        impl IdleRetryRt {
+            fn spend(&self) -> Result<(), String> {
+                let left = self
+                    .remaining
+                    .get()
+                    .checked_sub(1)
+                    .ok_or("backend_budget_exhausted")?;
+                self.remaining.set(left);
+                Ok(())
+            }
+        }
+        impl crate::setup::SetupStores for IdleRetryRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for IdleRetryRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(32)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.spend()?;
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.spend()?;
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.spend()?;
+                let key = request.key.trim_start_matches('/');
+                if request.method == "GET" && !request.query.contains("list-type=2") {
+                    return Ok(match self.objects.get(key) {
+                        Some(body) => crate::admin::FosResponse {
+                            status: 200,
+                            body: body.clone(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        None => crate::admin::FosResponse {
+                            status: 404,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                    });
+                }
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body: b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn worker_dispatch(
+                &self,
+                requests: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                self.worker_bodies.borrow_mut().push(requests[0].1.clone());
+                vec![Ok(self.replies.borrow_mut().pop_front().unwrap())]
+            }
+        }
+
+        let now = 1_700_000_000i64;
+        let hour = now - now.rem_euclid(3600) - 3600;
+        let day = hour - hour.rem_euclid(86_400);
+        let dt = time::OffsetDateTime::from_unix_timestamp(hour + 4800).unwrap();
+        let raw_key = format!(
+            "raw/request/year={:04}/month={:02}/day={:02}/hour={:02}/minute={:02}/a.gz",
+            dt.year(),
+            u8::from(dt.month()),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+        );
+        let mk_blk = |prev: Option<crate::ingest::catalog::Reference>| {
+            serde_json::to_vec(&crate::ingest::catalog::Block {
+                version: crate::ingest::catalog::VERSION,
+                service_id: "svc1".into(),
+                generation: 1,
+                hour,
+                previous: prev,
+                files: Vec::new(),
+                summaries: Vec::new(),
+                replaces: Vec::new(),
+                committed_at: BTreeMap::new(),
+            })
+            .unwrap()
+        };
+        let mut objects = BTreeMap::new();
+        for i in (1..=12).rev() {
+            let prev = (i < 12).then(|| crate::ingest::catalog::Reference {
+                key: format!("processed/_catalog/blk-{}.json", i + 1),
+                generation: 1,
+            });
+            objects.insert(format!("processed/_catalog/blk-{i}.json"), mk_blk(prev));
+        }
+        objects.insert(
+            "processed/_catalog/d1.json".into(),
+            serde_json::to_vec(&crate::ingest::catalog::Day {
+                version: crate::ingest::catalog::VERSION,
+                service_id: Some("svc1".into()),
+                hours: BTreeMap::from([(
+                    hour,
+                    crate::ingest::catalog::Reference {
+                        key: "processed/_catalog/blk-1.json".into(),
+                        generation: 1,
+                    },
+                )]),
+                summary_counts: BTreeMap::from([(hour, 3)]),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let rt = IdleRetryRt {
+            base: TestRt::default(),
+            remaining: std::cell::Cell::new(22),
+            objects,
+            worker_bodies: RefCell::new(Vec::new()),
+            replies: RefCell::new(std::collections::VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 200,
+                    "reports": {
+                        "request": { "Ok": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 1,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "more_pending": true, "stopped": "vcpu", "backend_calls": 2,
+                        }},
+                        "cmcd": { "Ok": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "more_pending": false, "backend_calls": 1,
+                        }},
+                        "rum": null,
+                        "cmcd_first": true,
+                        "attempted_datasets": ["request"],
+                    },
+                }),
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 20,
+                    "reports": {
+                        "request": { "Ok": {
+                            "hours": 1, "days": 0, "partials": 0, "sources": 1,
+                            "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
+                            "more_pending": false, "backend_calls": 2,
+                        }},
+                        "cmcd": null,
+                        "rum": null,
+                        "cmcd_first": false,
+                    },
+                }),
+            ])),
+        };
+        let head = crate::ingest::catalog::Head {
+            version: crate::ingest::catalog::VERSION,
+            generation: 1,
+            recent: vec![crate::ingest::catalog::Event {
+                cursor: String::new(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            days: BTreeMap::from([(day, "processed/_catalog/d1.json".into())]),
+            ..Default::default()
+        };
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({ "key": raw_key, "catalog": head }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::CMCD_STATE_KEY.into(),
+            json!({
+                "led": 50,
+                "next_hour": hour + 7200,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "healed": hour,
+                "retire": {},
+            }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::STATE_KEY.into(),
+            json!({
+                "led": 0,
+                "next_hour": hour,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "healed": hour,
+                "retire": {},
+                "inventory": {
+                    "hour": hour,
+                    "generation": 1,
+                    "current": { "key": "processed/_catalog/blk-1.json", "generation": 1 },
+                    "windows": [],
+                    "closed": true,
+                },
+            }),
+        );
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "cmcd": {"enabled": true},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut metrics = Vec::new();
+        let mut usage_rows = Vec::new();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows, false).unwrap();
+        assert_eq!(row.details.as_ref().unwrap()["passes"], 3);
+        assert_eq!(row.files, 1);
+        assert!(!row.more_pending);
     }
 
     #[test]

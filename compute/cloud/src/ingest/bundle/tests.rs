@@ -5737,6 +5737,7 @@ impl TreeHour {
             sizes,
             &BTreeMap::new(),
             failed_partials,
+            None,
             false,
             None,
         )?;
