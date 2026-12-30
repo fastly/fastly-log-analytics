@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const STATE_EPOCH: u8 = 2;
+pub const STATE_EPOCH: u8 = 3;
 pub const STATE_KEY: &str = "ingest:compact_state";
 pub const RUM_TABLES: [&str; 2] = [super::rum::ERRORS, super::rum::VITALS];
 /// Surrogate key tagging closed-hour Core Cache listings for one RUM table so compaction
@@ -398,6 +398,18 @@ pub struct Report {
     pub bloom_written: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub sources_skipped: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub session_seg_built: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub session_seg_already_built: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub session_seg_skipped: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub session_seg_deferred: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_seg_skip_reasons: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_seg_defer_reasons: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_check_at: Option<u64>,
 }
@@ -1169,9 +1181,11 @@ fn execute_compact_run<R: Runtime>(
         if run.state.state_epoch == 0 && run.state.clean_target == Some(MAX_COMPACT_BYTES) {
             run.state.group_limit = 0;
             run.state.skip.retain(|key| !key.contains("/window="));
-            run.state.clean_days.clear();
-            run.state.clean_hours.clear();
         }
+        // Clear scan-skip caches once so installs that marked days/hours clean before
+        // multi-hour session_segments building backfill missing closed hours.
+        run.state.clean_days.clear();
+        run.state.clean_hours.clear();
         if run.state.job.is_none() {
             run.state.catalog_objects.clear();
             run.state.catalog_carry.clear();
@@ -1402,36 +1416,8 @@ fn execute_compact_run<R: Runtime>(
         && run.state.job.is_none()
         && run.report.errors.is_empty()
         && !run.session_seg_candidates.is_empty()
-        && run.within_limits()
-        && run.remaining() > run.tail + 8
     {
-        let mut candidates = std::mem::take(&mut run.session_seg_candidates);
-        candidates.sort_unstable_by_key(|(h, _)| std::cmp::Reverse(*h));
-        if let Some((hour_s, hour_objs)) = candidates.into_iter().next() {
-            match super::session_segments::maybe_build_hour(
-                store,
-                run.cdn_key,
-                hour_s,
-                &hour_objs,
-                run.tail + 2,
-            ) {
-                super::session_segments::HourBuildResult::Built { digest16 }
-                | super::session_segments::HourBuildResult::AlreadyBuilt { digest16 } => {
-                    run.state.session_seg_built.insert(hour_s, digest16);
-                    run.changed = true;
-                }
-                super::session_segments::HourBuildResult::Skipped { digest16 } => {
-                    run.state
-                        .session_seg_built
-                        .insert(hour_s, format!("skip:{digest16}"));
-                    run.changed = true;
-                }
-                super::session_segments::HourBuildResult::Deferred => {}
-            }
-            while run.state.session_seg_built.len() > super::session_segments::MAX_BUILT_HOURS {
-                run.state.session_seg_built.pop_first();
-            }
-        }
+        build_session_segments(run);
     }
     run.state.lease_until = 0;
     run.state.lease_id = None;
@@ -1606,6 +1592,121 @@ fn execute_compact_run<R: Runtime>(
         }
     }
     Ok(std::mem::take(&mut run.report))
+}
+
+const MAX_CONSECUTIVE_SEG_IO_DEFERS: u32 = 2;
+
+fn record_seg_defer<R: Runtime>(
+    run: &mut Run<'_, '_, R>,
+    hour_s: i64,
+    reason: super::session_segments::DeferReason,
+) {
+    run.report.session_seg_deferred += 1;
+    *run.report
+        .session_seg_defer_reasons
+        .entry(reason.as_str().to_owned())
+        .or_insert(0) += 1;
+    let day = day_start(hour_s);
+    if run.state.clean_hours.remove(&hour_s).is_some() {
+        run.changed = true;
+    }
+    if run.state.clean_days.remove(&day).is_some() {
+        run.changed = true;
+    }
+}
+
+fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
+    let mut candidates = std::mem::take(&mut run.session_seg_candidates);
+    if candidates.is_empty() {
+        return;
+    }
+    candidates.sort_unstable_by_key(|(h, _)| std::cmp::Reverse(*h));
+    let mut settled_progress = false;
+    let mut deferred_any = false;
+    let mut consecutive_io_defers = 0u32;
+    let mut stop_reason: Option<super::session_segments::DeferReason> = None;
+
+    for (hour_s, hour_objs) in candidates {
+        if let Some(reason) = stop_reason {
+            record_seg_defer(run, hour_s, reason);
+            deferred_any = true;
+            continue;
+        }
+        if run.remaining() <= run.tail + 8 {
+            let reason = super::session_segments::DeferReason::Calls;
+            stop_reason = Some(reason);
+            record_seg_defer(run, hour_s, reason);
+            deferred_any = true;
+            continue;
+        }
+        if let Some(limit) = run.exceeded() {
+            let reason = match limit {
+                "wall_limit" => super::session_segments::DeferReason::Wall,
+                "vcpu_limit" => super::session_segments::DeferReason::Vcpu,
+                _ => super::session_segments::DeferReason::Heap,
+            };
+            stop_reason = Some(reason);
+            record_seg_defer(run, hour_s, reason);
+            deferred_any = true;
+            continue;
+        }
+        match super::session_segments::maybe_build_hour(
+            run.store,
+            run.cdn_key,
+            hour_s,
+            &hour_objs,
+            run.tail + 2,
+        ) {
+            super::session_segments::HourBuildResult::Built { digest16 } => {
+                run.state.session_seg_built.insert(hour_s, digest16);
+                run.report.session_seg_built += 1;
+                run.changed = true;
+                settled_progress = true;
+                consecutive_io_defers = 0;
+            }
+            super::session_segments::HourBuildResult::AlreadyBuilt { digest16 } => {
+                run.state.session_seg_built.insert(hour_s, digest16);
+                run.report.session_seg_already_built += 1;
+                run.changed = true;
+                settled_progress = true;
+                consecutive_io_defers = 0;
+            }
+            super::session_segments::HourBuildResult::Skipped { digest16, reason } => {
+                run.state
+                    .session_seg_built
+                    .insert(hour_s, format!("skip:{digest16}"));
+                run.report.session_seg_skipped += 1;
+                *run.report
+                    .session_seg_skip_reasons
+                    .entry(reason.as_str().to_owned())
+                    .or_insert(0) += 1;
+                run.changed = true;
+                settled_progress = true;
+                consecutive_io_defers = 0;
+            }
+            super::session_segments::HourBuildResult::Deferred { reason } => {
+                record_seg_defer(run, hour_s, reason);
+                deferred_any = true;
+                if reason == super::session_segments::DeferReason::Calls {
+                    // One large hour exceeding remaining calls shouldn't block smaller hours.
+                    consecutive_io_defers = 0;
+                } else if reason.is_resource_limit() {
+                    stop_reason = Some(reason);
+                } else {
+                    consecutive_io_defers += 1;
+                    if consecutive_io_defers >= MAX_CONSECUTIVE_SEG_IO_DEFERS {
+                        stop_reason = Some(reason);
+                    }
+                }
+            }
+        }
+        while run.state.session_seg_built.len() > super::session_segments::MAX_BUILT_HOURS {
+            run.state.session_seg_built.pop_first();
+        }
+    }
+    if deferred_any && settled_progress {
+        run.report.more_pending = true;
+    }
 }
 
 fn without_written_ms(mut value: Value) -> Value {
@@ -2461,7 +2562,8 @@ impl<R: Runtime> Run<'_, '_, R> {
                     {
                         if (hour + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
                             <= self.now as i64
-                            && self.state.catalog_cursor.is_none()
+                            && (self.state.catalog_cursor.is_none()
+                                || self.state.catalog_open_day != Some(day))
                         {
                             let hour_objs =
                                 super::session_segments::hour_objects(&day_objects, hour);
@@ -2545,35 +2647,33 @@ impl<R: Runtime> Run<'_, '_, R> {
                             && self.state.heap_byte_limit == 0
                             && self.state.split_sources_once == 0
                         {
-                            if self.state.catalog_cursor.is_none() {
-                                for h_idx in 0..24i64 {
-                                    let hr = day + h_idx * 3600;
-                                    if (hr + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
-                                        > self.now as i64
-                                        || self
-                                            .session_seg_candidates
-                                            .iter()
-                                            .any(|(seen, _)| *seen == hr)
-                                    {
-                                        continue;
-                                    }
-                                    let hour_objs =
-                                        super::session_segments::hour_objects(&day_objects, hr);
-                                    if !hour_objs.is_empty() {
-                                        let full_digest =
-                                            super::session_segments::source_digest(&hour_objs);
-                                        let d16 = super::session_segments::digest16(&full_digest);
-                                        let skip_tag = format!("skip:{d16}");
-                                        if !matches!(
-                                            self.state
-                                                .session_seg_built
-                                                .get(&hr)
-                                                .map(String::as_str),
-                                            Some(existing)
-                                                if existing == d16 || existing == skip_tag
-                                        ) {
-                                            self.session_seg_candidates.push((hr, hour_objs));
-                                        }
+                            for h_idx in 0..24i64 {
+                                let hr = day + h_idx * 3600;
+                                if (hr + 3600).saturating_add(REQUEST_CLOSE_AGE_S as i64)
+                                    > self.now as i64
+                                    || self
+                                        .session_seg_candidates
+                                        .iter()
+                                        .any(|(seen, _)| *seen == hr)
+                                {
+                                    continue;
+                                }
+                                let hour_objs =
+                                    super::session_segments::hour_objects(&day_objects, hr);
+                                if !hour_objs.is_empty() {
+                                    let full_digest =
+                                        super::session_segments::source_digest(&hour_objs);
+                                    let d16 = super::session_segments::digest16(&full_digest);
+                                    let skip_tag = format!("skip:{d16}");
+                                    if !matches!(
+                                        self.state
+                                            .session_seg_built
+                                            .get(&hr)
+                                            .map(String::as_str),
+                                        Some(existing)
+                                            if existing == d16 || existing == skip_tag
+                                    ) {
+                                        self.session_seg_candidates.push((hr, hour_objs));
                                     }
                                 }
                             }
@@ -7645,5 +7745,532 @@ mod tests {
                 "manifest footer_len on {label}"
             );
         }
+    }
+
+    #[test]
+    fn report_round_trips_session_segment_telemetry() {
+        let empty = serde_json::to_value(Report::default()).unwrap();
+        assert!(empty.get("session_seg_built").is_none());
+        assert!(empty.get("session_seg_skip_reasons").is_none());
+        assert!(empty.get("session_seg_defer_reasons").is_none());
+
+        let report = Report {
+            session_seg_built: 4,
+            session_seg_already_built: 1,
+            session_seg_skipped: 2,
+            session_seg_deferred: 3,
+            session_seg_skip_reasons: [("files".into(), 1), ("memory".into(), 1)]
+                .into_iter()
+                .collect(),
+            session_seg_defer_reasons: [("vcpu".into(), 2), ("calls".into(), 1)]
+                .into_iter()
+                .collect(),
+            ..Report::default()
+        };
+        let value = serde_json::to_value(&report).unwrap();
+        let decoded: Report = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.session_seg_built, 4);
+        assert_eq!(decoded.session_seg_already_built, 1);
+        assert_eq!(decoded.session_seg_skipped, 2);
+        assert_eq!(decoded.session_seg_deferred, 3);
+        assert_eq!(decoded.session_seg_skip_reasons.get("files"), Some(&1));
+        assert_eq!(decoded.session_seg_defer_reasons.get("vcpu"), Some(&2));
+    }
+
+    fn test_session_parquet(hour_s: i64, ip_addr: &str) -> Vec<u8> {
+        use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+        use parquet::arrow::ArrowWriter;
+        use std::sync::Arc;
+        let batch = RecordBatch::try_from_iter([
+            (
+                "ts_ms",
+                Arc::new(Int64Array::from(vec![hour_s * 1_000])) as ArrayRef,
+            ),
+            ("ip", Arc::new(StringArray::from(vec![ip_addr])) as ArrayRef),
+        ])
+        .unwrap();
+        let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.into_inner().unwrap()
+    }
+
+    struct SegCompactRt {
+        base: TestRt,
+        remaining_calls: Cell<u32>,
+        vcpu_ms: Cell<u64>,
+        puts: Cell<u32>,
+        bump_vcpu_after_puts: Cell<Option<(u32, u64)>>,
+    }
+
+    impl SegCompactRt {
+        fn new(now: u64) -> Self {
+            Self {
+                base: TestRt::new(now),
+                remaining_calls: Cell::new(100),
+                vcpu_ms: Cell::new(0),
+                puts: Cell::new(0),
+                bump_vcpu_after_puts: Cell::new(None),
+            }
+        }
+    }
+
+    impl crate::setup::SetupStores for SegCompactRt {
+        fn config_present(&self, name: &str) -> Result<bool, String> {
+            self.base.config_present(name)
+        }
+        fn secret_present(&self, name: &str) -> Result<bool, String> {
+            self.base.secret_present(name)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.base.state_linked()
+        }
+    }
+
+    impl Runtime for SegCompactRt {
+        fn config(&self, name: &str) -> Result<Option<String>, String> {
+            self.base.config(name)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.base.secret(name)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.base.random()
+        }
+        fn now(&self) -> u64 {
+            self.base.now()
+        }
+        fn checks(&self, detail: bool) -> Result<Value, String> {
+            self.base.checks(detail)
+        }
+        fn versions(&self) -> Result<Value, String> {
+            self.base.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            self.base.compute_service_id()
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            self.base.compute_service_version()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+            self.base.admin_get(key)
+        }
+        fn admin_get_fresh(
+            &self,
+            key: &str,
+            token: &str,
+        ) -> Result<Option<crate::admin::Record>, String> {
+            self.base.admin_get_fresh(key, token)
+        }
+        fn admin_cas(
+            &self,
+            key: &str,
+            generation: Option<&str>,
+            value: &Value,
+        ) -> Result<bool, String> {
+            self.base.admin_cas(key, generation, value)
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.remaining_calls.get()
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.vcpu_ms.get()
+        }
+        fn admin_fos(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<crate::admin::FosResponse, String> {
+            self.base.admin_fos(request)
+        }
+        fn admin_fos_etag(
+            &self,
+            request: crate::admin::FosRequest<'_>,
+        ) -> Result<(crate::admin::FosResponse, Option<String>), String> {
+            if request.method == "PUT" {
+                let key = request.key.trim_start_matches('/').to_owned();
+                let etag = {
+                    use md5::{Digest, Md5};
+                    hex::encode(Md5::digest(&request.body))
+                };
+                self.base.fos.borrow_mut().insert(key, request.body);
+                let puts = self.puts.get() + 1;
+                self.puts.set(puts);
+                if let Some((after, next_vcpu)) = self.bump_vcpu_after_puts.get() {
+                    if puts >= after {
+                        self.vcpu_ms.set(next_vcpu);
+                    }
+                }
+                return Ok((
+                    crate::admin::FosResponse {
+                        status: 200,
+                        body: Vec::new(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    },
+                    Some(etag),
+                ));
+            }
+            self.base.admin_fos_etag(request)
+        }
+        fn admin_cdn_get(
+            &self,
+            service_id: &str,
+            key: &str,
+            cdn_key: &str,
+            max_bytes: usize,
+            timeout: std::time::Duration,
+        ) -> Result<crate::admin::FosResponse, String> {
+            self.base
+                .admin_cdn_get(service_id, key, cdn_key, max_bytes, timeout)
+        }
+    }
+
+    #[test]
+    fn build_session_segments_builds_multiple_hours_and_defers_on_budget() {
+        let day = 1_767_225_600i64; // 2026-01-01T00:00:00Z
+        let (h0, h1, h2) = (day, day + 3600, day + 7200);
+        let now = (day + 86_400 + 3600) as u64;
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let make_run_state = |hours: &[i64]| State {
+            state_epoch: STATE_EPOCH,
+            clean_days: [(day, "day-key".into())].into_iter().collect(),
+            clean_hours: hours.iter().map(|&h| (h, 1u64)).collect(),
+            ..State::default()
+        };
+        let seed_hour = |rt: &SegCompactRt, h: i64, ip: &str| {
+            let body = test_session_parquet(h, ip);
+            let key = super::super::processed_key(&root, h, h + 60, "abcdef012345s0", 1);
+            rt.base.fos.borrow_mut().insert(key.clone(), body.clone());
+            Object {
+                key,
+                size: body.len() as u64,
+                last_modified: None,
+            }
+        };
+
+        // Case A: plenty of budget builds all 3 closed hours in one pass.
+        let rt = SegCompactRt::new(now);
+        let candidates = vec![
+            (h0, vec![seed_hour(&rt, h0, "192.0.2.1")]),
+            (h1, vec![seed_hour(&rt, h1, "192.0.2.2")]),
+            (h2, vec![seed_hour(&rt, h2, "192.0.2.3")]),
+        ];
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root: root.clone(),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now,
+            state: make_run_state(&[h0, h1, h2]),
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+            session_seg_candidates: candidates,
+            lease_held: false,
+            lease_secs: 70,
+        };
+        build_session_segments(&mut run);
+        assert_eq!(run.report.session_seg_built, 3);
+        assert_eq!(run.report.session_seg_skipped, 0);
+        assert_eq!(run.report.session_seg_deferred, 0);
+        assert!(!run.report.more_pending);
+        assert_eq!(run.state.session_seg_built.len(), 3);
+        assert!(run.state.clean_days.contains_key(&day));
+
+        // Case B: vCPU limit trips after 1 built hour -> defers remaining and drops clean caches.
+        let rt = SegCompactRt::new(now);
+        rt.bump_vcpu_after_puts.set(Some((1, VCPU_STOP_MS - 100)));
+        let candidates = vec![
+            (h0, vec![seed_hour(&rt, h0, "192.0.2.1")]),
+            (h1, vec![seed_hour(&rt, h1, "192.0.2.2")]),
+            (h2, vec![seed_hour(&rt, h2, "192.0.2.3")]),
+        ];
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root: root.clone(),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now,
+            state: make_run_state(&[h0, h1, h2]),
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+            session_seg_candidates: candidates,
+            lease_held: false,
+            lease_secs: 70,
+        };
+        build_session_segments(&mut run);
+        assert_eq!(run.report.session_seg_built, 1);
+        assert_eq!(run.report.session_seg_deferred, 2);
+        assert_eq!(run.report.session_seg_defer_reasons.get("vcpu"), Some(&2));
+        assert!(run.report.more_pending);
+        assert!(run.state.session_seg_built.contains_key(&h2));
+        assert!(!run.state.session_seg_built.contains_key(&h1));
+        assert!(!run.state.session_seg_built.contains_key(&h0));
+        assert!(run.state.clean_hours.contains_key(&h2));
+        assert!(!run.state.clean_hours.contains_key(&h1));
+        assert!(!run.state.clean_hours.contains_key(&h0));
+        assert!(!run.state.clean_days.contains_key(&day));
+
+        // Case C: one hour skipped (files) and one large hour deferred (calls) don't block a small hour.
+        let rt = SegCompactRt::new(now);
+        rt.remaining_calls.set(15);
+        let h3 = day + 3 * 3600;
+        let too_many: Vec<Object> = (0..65)
+            .map(|i| Object {
+                key: format!("{root}f-{i}.parquet"),
+                size: 16,
+                last_modified: None,
+            })
+            .collect();
+        let big_calls: Vec<Object> = (0..20)
+            .map(|i| Object {
+                key: format!("{root}c-{i}.parquet"),
+                size: 16,
+                last_modified: None,
+            })
+            .collect();
+        let candidates = vec![
+            (h0, vec![seed_hour(&rt, h0, "192.0.2.1")]),
+            (h1, big_calls),
+            (h2, too_many),
+            (h3, vec![seed_hour(&rt, h3, "192.0.2.4")]),
+        ];
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root,
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now,
+            state: make_run_state(&[h0, h1, h2, h3]),
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+            session_seg_candidates: candidates,
+            lease_held: false,
+            lease_secs: 70,
+        };
+        build_session_segments(&mut run);
+        assert_eq!(run.report.session_seg_built, 2);
+        assert_eq!(run.report.session_seg_skipped, 1);
+        assert_eq!(run.report.session_seg_skip_reasons.get("files"), Some(&1));
+        assert_eq!(run.report.session_seg_deferred, 1);
+        assert_eq!(run.report.session_seg_defer_reasons.get("calls"), Some(&1));
+        assert!(run.report.more_pending);
+        assert!(run.state.session_seg_built[&h2].starts_with("skip:"));
+        assert!(run.state.session_seg_built.contains_key(&h3));
+        assert!(run.state.session_seg_built.contains_key(&h0));
+        assert!(!run.state.session_seg_built.contains_key(&h1));
+        assert!(!run.state.clean_days.contains_key(&day));
+    }
+
+    #[test]
+    fn scan_queues_closed_day_hours_with_active_catalog_cursor() {
+        let day = 1_767_225_600i64; // 2026-01-01T00:00:00Z
+        let now = (day + 86_400 + 3600) as u64;
+        let rt = TestRt::new(now);
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let day_sources = vec![
+            super::super::processed_key(&root, day, day + 60, "abcdef012345s0", 5),
+            super::super::processed_key(&root, day + 2 * 3600, day + 3 * 3600, "abcdef012345s0", 5),
+        ];
+        let day_compact_key = compact::compact_key(
+            &format!("{root}{}", day_dir(day)),
+            day as u64,
+            (day + 3 * 3600) as u64,
+            &day_sources,
+            10,
+        );
+        let day_obj = Object {
+            key: day_compact_key,
+            size: 1024,
+            last_modified: None,
+        };
+        let already_digest = super::super::session_segments::digest16(
+            &super::super::session_segments::source_digest(std::slice::from_ref(&day_obj)),
+        )
+        .to_owned();
+        let cursor_key = format!(
+            "{}processed/_catalog/cursor-{}.json",
+            super::super::scope(&svc),
+            "0".repeat(64)
+        );
+        let state = State {
+            state_epoch: STATE_EPOCH,
+            clean_target: Some(MAX_COMPACT_BYTES),
+            catalog_cursor: Some(cursor_key),
+            catalog_open_day: None,
+            catalog_objects: vec![day_obj],
+            catalog_day_keys: [(day, "day-key".into())].into_iter().collect(),
+            session_seg_built: [(day + 3600, already_digest)].into_iter().collect(),
+            ..State::default()
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root,
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now,
+            state,
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
+            lease_held: false,
+            lease_secs: 70,
+        };
+        let pending = run.scan(None).unwrap();
+        assert!(pending.is_empty());
+        let queued_hours: Vec<i64> = run.session_seg_candidates.iter().map(|(h, _)| *h).collect();
+        assert_eq!(queued_hours, vec![day, day + 2 * 3600]);
+    }
+
+    #[test]
+    fn state_epoch_upgrade_clears_stale_clean_caches_preserving_session_seg_built() {
+        let day = 1_767_225_600i64;
+        let now = (day + 86_400 + 3600) as u64;
+        let rt = TestRt::new(now);
+        let svc = test_service();
+        rt.kv.borrow_mut().insert(
+            WATERMARK_KEY.into(),
+            (
+                1,
+                serde_json::json!({
+                    "catalog": {
+                        "version": super::super::catalog::VERSION,
+                        "generation": 0,
+                        "compaction_due": false,
+                        "next_compaction_check": now - 60,
+                    }
+                }),
+            ),
+        );
+        let state = State {
+            state_epoch: 2,
+            clean_target: Some(MAX_COMPACT_BYTES),
+            clean_days: [(day, "day-key".into())].into_iter().collect(),
+            clean_hours: [(day, 1u64)].into_iter().collect(),
+            session_seg_built: [(day, "0123456789abcdef".into())].into_iter().collect(),
+            ..State::default()
+        };
+        rt.kv
+            .borrow_mut()
+            .insert(STATE_KEY.into(), (1, serde_json::to_value(&state).unwrap()));
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let report =
+            compact_pass(&store, "ck", MAX_COMPACT_BYTES, 0, None, Dataset::Request).unwrap();
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        let saved: State = serde_json::from_value(rt.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert_eq!(saved.state_epoch, STATE_EPOCH);
+        assert!(saved.clean_days.is_empty());
+        assert!(saved.clean_hours.is_empty());
+        assert_eq!(
+            saved.session_seg_built.get(&day).map(String::as_str),
+            Some("0123456789abcdef")
+        );
     }
 }
