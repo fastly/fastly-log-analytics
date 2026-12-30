@@ -20,7 +20,11 @@ from backend.core import json_compat
 from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
 from backend.core.clickhouse.params import _parameter
 from backend.core.insight_definitions import insight_result_limit
-from backend.high_scale._common import clickhouse_string_literal, visible_fact_clauses
+from backend.high_scale._common import (
+    REQUEST_FACTS_V2_CLIENT_IP_SQL,
+    clickhouse_string_literal,
+    visible_fact_clauses,
+)
 from backend.high_scale.capture import capture_mask
 from backend.repositories.insights.shaping import AUTH_PATHS
 
@@ -258,6 +262,11 @@ def _ip_v6_in_subquery(arr_sql: str, *, parse_ipv6: bool = False) -> str:
     # Subquery materializes one constant Set; inline arrayFilter(arrayMap(toIPv6OrNull, ...)) rebuilds per block.
     elems = f"arrayMap(x -> toIPv6(x), {arr_sql})" if parse_ipv6 else arr_sql
     return f"client_ip IN (SELECT arrayJoin({elems}))"
+
+
+def _v2_nonnull_ip_format_sql(expr: str) -> str:
+    # Format native non-null IPv6 keys back to the canonical v1/v2 IP string only after GROUP BY/LIMIT.
+    return REQUEST_FACTS_V2_CLIENT_IP_SQL.replace("ifNull(IPv6NumToString(client_ip), '')", f"IPv6NumToString({expr})")
 
 
 def _ip_candidate_in_clause(
@@ -2593,18 +2602,20 @@ def _build_ip_outlier_candidates(
     ip_expr = _column_expr("ip", table)
     ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     stride = max(1, row_sample_stride)
-    ip_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ip_not_empty
+    ip_hash_expr = "assumeNotNull(client_ip)" if is_v2 else ip_expr
+    ip_pre = f"{ip_not_empty} AND cityHash64({ip_hash_expr}) % {stride} = 0" if stride > 1 else ip_not_empty
     has_rs = "request_size_anomaly" in active
     has_ca = "connection_abuse" in active
     w_stride = _window_sample_stride(window_hours)
     w_scale = "" if window_sample_plan is not None else (f" * {w_stride}" if w_stride > 1 else "")
     w_plan_windows = list(window_sample_plan[0]) if window_sample_plan is not None else []
     non_empty_parts: list[str] = []
-    inner_cols = [f"{ip_expr} AS k"]
-    sel_parts = ["k"]
+    inner_cols = ["assumeNotNull(client_ip) AS _ip_raw" if is_v2 else f"{ip_expr} AS k"]
+    sel_parts = ["_ip_raw" if is_v2 else "k"]
+    outer_sel_parts = [f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS k"] if is_v2 else []
     having_parts: list[str] = []
     if has_rs:
-        req_expr = _column_expr("req_header_bytes", table)
+        req_expr = "`_cf_req_header_bytes`" if is_v2 else _column_expr("req_header_bytes", table)
         non_empty_parts.append(
             "isNotNull(`_cf_req_header_bytes`)" if is_v2 else "custom_fields['req_header_bytes'] != ''"
         )
@@ -2616,9 +2627,10 @@ def _build_ip_outlier_candidates(
                 f"countIf(_rs_val > 0){w_scale} AS rs_w_total",
             ]
         )
+        outer_sel_parts.extend(["max_bytes", "avg_bytes", "rs_w_total"])
         having_parts.append("rs_w_total >= 3")
     if has_ca:
-        conn_expr = _column_expr("conn_requests", table)
+        conn_expr = "`_cf_conn_requests`" if is_v2 else _column_expr("conn_requests", table)
         non_empty_parts.append("isNotNull(`_cf_conn_requests`)" if is_v2 else "custom_fields['conn_requests'] != ''")
         inner_cols.append(f"{conn_expr} AS _ca_val")
         sel_parts.extend(
@@ -2628,6 +2640,7 @@ def _build_ip_outlier_candidates(
                 f"countIf(_ca_val > 0){w_scale} AS ca_w_total",
             ]
         )
+        outer_sel_parts.extend(["max_reqs", "avg_reqs", "ca_w_total"])
         having_parts.append("(ca_w_total >= 5 AND max_reqs >= 50)")
     non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
@@ -2641,6 +2654,19 @@ def _build_ip_outlier_candidates(
             window_end=window_end,
         )
     )
+    if is_v2:
+        where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        return (
+            f"/* insight:batch_ip_outlier_candidates */ SELECT {', '.join(outer_sel_parts)} "
+            f"FROM (SELECT {', '.join(sel_parts)} "
+            f"FROM (SELECT {', '.join(inner_cols)} FROM {table} PREWHERE {pk_scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} AND {non_empty} AND ({ip_pre})"
+            f"{where_sql}) "
+            f"GROUP BY _ip_raw HAVING {' OR '.join(having_parts)} "
+            f"LIMIT {_IP_OUTLIER_CANDIDATE_LIMIT + 1})"
+        )
     where_parts = (
         ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else []) + [non_empty]
     )
@@ -3180,9 +3206,9 @@ def _ip_abuse_lowcard_prewhere(active: set[str], *, is_v2: bool = False) -> str:
             f"{status_col} = {statuses[0]}" if len(statuses) == 1 else f"{status_col} IN ({', '.join(statuses)})"
         )
     if "session_harvesting" in active:
-        parts.append("custom_fields['edge_sid'] != ''")
+        parts.append("`_cf_edge_sid` != ''" if is_v2 else "custom_fields['edge_sid'] != ''")
     if "orphaned_deep_crawl" in active:
-        parts.append("custom_fields['referer'] IN ('', '-')")
+        parts.append("`_cf_referer` IN ('', '-')" if is_v2 else "custom_fields['referer'] IN ('', '-')")
     return " OR ".join(parts)
 
 
@@ -3200,9 +3226,10 @@ def _ip_abuse_materialized_prefilter(
             status_pred = "`_cf_status` IN (401, 403)" if is_v2 else "custom_fields['status'] IN ('401', '403')"
             parts.append(f"{status_pred} AND {_AUTH_URL_PRED}")
     if "session_harvesting" in active:
-        parts.append("custom_fields['edge_sid'] != ''")
+        parts.append("`_cf_edge_sid` != ''" if is_v2 else "custom_fields['edge_sid'] != ''")
     if "orphaned_deep_crawl" in active:
-        parts.append(f"{_DEEP_URL_PATH} AND custom_fields['referer'] IN ('', '-')")
+        ref_col = "`_cf_referer`" if is_v2 else "custom_fields['referer']"
+        parts.append(f"{_DEEP_URL_PATH} AND {ref_col} IN ('', '-')")
     return " OR ".join(parts)
 
 
@@ -3228,16 +3255,20 @@ def _ip_abuse_candidate_exprs(
             )
         )
     if "session_harvesting" in active:
+        edge_sid_col = "`_cf_edge_sid`" if is_v2 else COLUMNS["edge_sid"]
         out.append(
             (
                 "session_harvesting",
                 "c_sh",
-                f"uniqCombinedIf({COLUMNS['edge_sid']}, {COLUMNS['edge_sid']} != '') >= {sh_min}",
+                f"uniqCombinedIf({edge_sid_col}, {edge_sid_col} != '') >= {sh_min}",
             )
         )
     if "orphaned_deep_crawl" in active:
+        ref_col = "`_cf_referer`" if is_v2 else COLUMNS["referer"]
         deep_pred = (
-            _DEEP_RAW_POSSIBLE if exact_referer_capture else f"{_DEEP_URL_PATH} AND {COLUMNS['referer']} IN ('', '-')"
+            _DEEP_RAW_POSSIBLE.replace(COLUMNS["referer"], ref_col)
+            if exact_referer_capture
+            else f"{_DEEP_URL_PATH} AND {ref_col} IN ('', '-')"
         )
         cond = f"countIf({deep_pred}){w_scale} >= 50"
         if w_stride == 1 and not exact_referer_capture:
@@ -3277,7 +3308,8 @@ def _build_ip_abuse_candidates(
     stride = max(1, row_sample_stride)
     lowcard_pre = _ip_abuse_lowcard_prewhere(active, is_v2=is_v2)
     if stride > 1:
-        ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0"
+        ip_hash_expr = "assumeNotNull(client_ip)" if is_v2 else ip_expr
+        ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_hash_expr}) % {stride} = 0"
         # Filter 1-byte LowCardinality columns before hashing client_ip across every row.
         lowcard_pre = f"({lowcard_pre}) AND {ip_hash_pre}" if lowcard_pre else ip_hash_pre
     if w_stride == 1 and window_start is not None and window_end is not None:
@@ -3302,11 +3334,113 @@ def _build_ip_abuse_candidates(
     )
     cand_exprs = _ip_abuse_candidate_exprs(active, w_stride=w_stride, exact_referer_capture=False, is_v2=is_v2)
     flag_proj = ", ".join(f"({expr}) AS {alias}" for _, alias, expr in cand_exprs)
-    having_aliases = " OR ".join(alias for _, alias, _ in cand_exprs)
+    aliases = [alias for _, alias, _ in cand_exprs]
+    having_aliases = " OR ".join(aliases)
+    if is_v2:
+        inner_sel = (
+            f"assumeNotNull(client_ip) AS _ip_raw, {flag_proj}" if flag_proj else "assumeNotNull(client_ip) AS _ip_raw"
+        )
+        outer_sel = (
+            f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS k, {', '.join(aliases)}"
+            if aliases
+            else f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS k"
+        )
+        return (
+            f"/* insight:batch_ip_abuse_candidates */ SELECT {outer_sel} "
+            f"FROM (SELECT {inner_sel} {ip_abuse_win_from} "
+            f"GROUP BY _ip_raw HAVING {having_aliases} LIMIT {_IP_ABUSE_CANDIDATE_LIMIT + 1})"
+        )
     sel_cols = f"{ip_expr} AS k, {flag_proj}" if flag_proj else f"{ip_expr} AS k"
     return (
         f"/* insight:batch_ip_abuse_candidates */ SELECT {sel_cols} {ip_abuse_win_from} "
         f"GROUP BY {ip_expr} HAVING {having_aliases} LIMIT {_IP_ABUSE_CANDIDATE_LIMIT + 1}"
+    )
+
+
+def _build_ip_outlier_and_abuse_candidates_fused(
+    io_active: set[str],
+    ia_active: set[str],
+    *,
+    filter_clause: str,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+) -> str:
+    """Single v2 window scan serving ``batch_ip_outlier_candidates`` and ``batch_ip_abuse_candidates`` when unstratified."""
+    table = request_facts_read_table()
+    if table != REQUEST_FACTS_V2_TABLE:
+        raise ValueError("fused ip_outlier/ip_abuse candidate scan requires request_facts_v2")
+    w_stride = _window_sample_stride(window_hours)
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    stride = max(1, row_sample_stride)
+    has_rs = "request_size_anomaly" in io_active
+    has_ca = "connection_abuse" in io_active
+    io_non_empty_parts: list[str] = []
+    agg_cols = ["assumeNotNull(client_ip) AS _ip_raw"]
+    io_having_parts: list[str] = []
+    io_row_fields: list[str] = [f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS k"]
+    if has_rs:
+        io_non_empty_parts.append("isNotNull(`_cf_req_header_bytes`)")
+        agg_cols.extend(
+            [
+                "maxIf(`_cf_req_header_bytes`, `_cf_req_header_bytes` > 0) AS max_bytes",
+                "avgIf(`_cf_req_header_bytes`, `_cf_req_header_bytes` > 0) AS avg_bytes",
+                f"countIf(`_cf_req_header_bytes` > 0){w_scale} AS rs_w_total",
+            ]
+        )
+        io_having_parts.append("rs_w_total >= 3")
+        io_row_fields.extend(["max_bytes AS max_bytes", "avg_bytes AS avg_bytes", "rs_w_total AS rs_w_total"])
+    if has_ca:
+        io_non_empty_parts.append("isNotNull(`_cf_conn_requests`)")
+        agg_cols.extend(
+            [
+                "maxIf(`_cf_conn_requests`, `_cf_conn_requests` > 0) AS max_reqs",
+                "avgIf(`_cf_conn_requests`, `_cf_conn_requests` > 0) AS avg_reqs",
+                f"countIf(`_cf_conn_requests` > 0){w_scale} AS ca_w_total",
+            ]
+        )
+        io_having_parts.append("(ca_w_total >= 5 AND max_reqs >= 50)")
+        io_row_fields.extend(["max_reqs AS max_reqs", "avg_reqs AS avg_reqs", "ca_w_total AS ca_w_total"])
+    ia_lowcard_pre = _ip_abuse_lowcard_prewhere(ia_active, is_v2=True)
+    cand_exprs = _ip_abuse_candidate_exprs(ia_active, w_stride=w_stride, exact_referer_capture=False, is_v2=True)
+    ia_aliases = [alias for _, alias, _ in cand_exprs]
+    ia_row_fields = [f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS k", *(f"{a} AS {a}" for a in ia_aliases)]
+    agg_cols.extend(f"({expr}) AS {alias}" for _, alias, expr in cand_exprs)
+    io_having = " OR ".join(io_having_parts)
+    ia_having = " OR ".join(ia_aliases)
+    agg_cols.extend([f"({io_having}) AS _is_io", f"({ia_having}) AS _is_ia"])
+    pre_or_parts = [*io_non_empty_parts, *([ia_lowcard_pre] if ia_lowcard_pre else [])]
+    pre_or = pre_or_parts[0] if len(pre_or_parts) == 1 else f"({' OR '.join(pre_or_parts)})"
+    ip_hash_pre = f" AND cityHash64(assumeNotNull(client_ip)) % {stride} = 0" if stride > 1 else ""
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    win_sample = build_pk_time_sample_clause(
+        w_stride=w_stride,
+        window_only=True,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+    where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    return (
+        "SELECT if(_tag = 1, 'batch_ip_outlier_candidates', 'batch_ip_abuse_candidates') AS _q, "
+        f"if(_tag = 1, formatRow('JSONEachRow', {', '.join(io_row_fields)}), "
+        f"formatRow('JSONEachRow', {', '.join(ia_row_fields)})) AS _r "
+        "FROM ("
+        "SELECT *, _tag, row_number() OVER (PARTITION BY _tag) AS _rn "
+        "FROM ("
+        f"SELECT {', '.join(agg_cols)} "
+        f"FROM {table} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
+        f"AND isNotNull(client_ip){ip_hash_pre} AND {pre_or}"
+        f"{where_sql} "
+        "GROUP BY _ip_raw "
+        "HAVING _is_io OR _is_ia"
+        ") "
+        "ARRAY JOIN arrayFilter(x -> x != 0, [if(_is_io, toUInt8(1), toUInt8(0)), if(_is_ia, toUInt8(2), toUInt8(0))]) AS _tag"
+        ") "
+        f"WHERE _rn <= if(_tag = 1, {_IP_OUTLIER_CANDIDATE_LIMIT + 1}, {_IP_ABUSE_CANDIDATE_LIMIT + 1})"
     )
 
 
@@ -3888,9 +4022,9 @@ def _build_network_asn_candidates(
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     w_count = f"count(){w_scale}"
-    asn_str = "ifNull(toString(`_cf_asn`), '')" if is_v2 else "custom_fields['asn']"
+    asn_str = "`_cf_asn`" if is_v2 else "custom_fields['asn']"
     asn_not_empty = "isNotNull(`_cf_asn`)" if is_v2 else "custom_fields['asn'] != ''"
-    metro_col = _column_expr("metro", table)
+    metro_col = "`_cf_metro`" if is_v2 else _column_expr("metro", table)
     metro_not_empty = "isNotNull(`_cf_metro`)" if is_v2 else f"{metro_col} != ''"
     has_nah = "network_asn_health" in active
     has_amp = "asn_metro_performance" in active
@@ -3899,14 +4033,13 @@ def _build_network_asn_candidates(
     if is_v2:
         nah_cond = "isNotNull(`_cf_asn`)"
         amp_cond = (
-            f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
-            "AND isNotNull(`_cf_tcp_rtt`) AND toFloat64(`_cf_tcp_rtt`) > 0"
+            f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) AND `_cf_tcp_rtt` > 0"
         )
-        mdd_cond = "isNotNull(`_cf_metro`) AND isNotNull(`_cf_delivery_rate`) AND toFloat64(`_cf_delivery_rate`) > 0"
+        mdd_cond = "isNotNull(`_cf_metro`) AND `_cf_delivery_rate` > 0"
         ploss_expr = "`_cf_ploss`"
-        rtt_var_expr = "toFloat64(`_cf_rtt_var`)"
-        retrans_expr = "toFloat64(`_cf_retrans`)"
-        tcp_rtt_expr = "toFloat64(`_cf_tcp_rtt`)"
+        rtt_var_expr = "`_cf_rtt_var`"
+        retrans_expr = "`_cf_retrans`"
+        tcp_rtt_expr = "`_cf_tcp_rtt`"
     else:
         nah_cond = "custom_fields['asn'] != '' AND toInt64OrNull(custom_fields['asn']) IS NOT NULL"
         amp_cond = (
@@ -3929,15 +4062,17 @@ def _build_network_asn_candidates(
                 window_end=window_end,
                 table=table,
             )
+            inner_k = "ifNull(toString(k_raw), '')" if is_v2 else "k_raw"
             branch = (
-                f"SELECT 'nah_asn' AS kind, {asn_str} AS k, '' AS k2, {w_count} AS w_total, "
-                f"avg({ploss_expr}) AS w_ploss, quantile(0.95)({rtt_var_expr}) AS w_jitter, "
-                f"avg({retrans_expr}) AS w_retrans, "
+                f"SELECT 'nah_asn' AS kind, {inner_k} AS k, '' AS k2, w_total, w_ploss, w_jitter, w_retrans, "
                 "CAST(NULL AS Nullable(Float64)) AS amp_w_med, "
                 "CAST(NULL AS Nullable(Float64)) AS mdd_w_med "
-                f"{nah_win_from} GROUP BY {asn_str} HAVING w_total >= 50 "
+                f"FROM (SELECT {asn_str} AS k_raw, {w_count} AS w_total, "
+                f"avg({ploss_expr}) AS w_ploss, quantile(0.95)({rtt_var_expr}) AS w_jitter, "
+                f"avg({retrans_expr}) AS w_retrans "
+                f"{nah_win_from} GROUP BY k_raw HAVING w_total >= 50 "
                 "AND (coalesce(w_ploss, 0) >= 0.02 OR ifNull(w_jitter, 0) >= 20000 OR coalesce(w_retrans, 0) >= 0.5) "
-                f"LIMIT {_CANDIDATE_LIMIT + 1}"
+                f"LIMIT {_CANDIDATE_LIMIT + 1})"
             )
         elif has_amp:
             amp_win_from = _window_from(
@@ -3948,15 +4083,18 @@ def _build_network_asn_candidates(
                 window_end=window_end,
                 table=table,
             )
+            inner_k = "ifNull(toString(k_raw), '')" if is_v2 else "k_raw"
+            inner_k2 = "ifNull(toString(k2_raw), '')" if is_v2 else "k2_raw"
             branch = (
-                f"SELECT 'amp' AS kind, {asn_str} AS k, {metro_col} AS k2, {w_count} AS w_total, "
+                f"SELECT 'amp' AS kind, {inner_k} AS k, {inner_k2} AS k2, w_total, "
                 "CAST(NULL AS Nullable(Float64)) AS w_ploss, "
                 "CAST(NULL AS Nullable(Float64)) AS w_jitter, "
                 "CAST(NULL AS Nullable(Float64)) AS w_retrans, "
-                f"quantile(0.50)({tcp_rtt_expr}) / 1000.0 AS amp_w_med, "
-                "CAST(NULL AS Nullable(Float64)) AS mdd_w_med "
-                f"{amp_win_from} GROUP BY {asn_str}, {metro_col} HAVING w_total >= 20 "
-                f"AND ifNull(amp_w_med, 0) >= 20 LIMIT {_CANDIDATE_LIMIT + 1}"
+                "amp_w_med, CAST(NULL AS Nullable(Float64)) AS mdd_w_med "
+                f"FROM (SELECT {asn_str} AS k_raw, {metro_col} AS k2_raw, {w_count} AS w_total, "
+                f"quantile(0.50)({tcp_rtt_expr}) / 1000.0 AS amp_w_med "
+                f"{amp_win_from} GROUP BY k_raw, k2_raw HAVING w_total >= 20 "
+                f"AND ifNull(amp_w_med, 0) >= 20 LIMIT {_CANDIDATE_LIMIT + 1})"
             )
         else:
             mdd_win_from = _window_from(
@@ -3968,19 +4106,21 @@ def _build_network_asn_candidates(
                 table=table,
             )
             delivery_expr = (
-                "toFloat64(`_cf_delivery_rate`)"
+                "`_cf_delivery_rate`"
                 if is_v2
                 else f"if(custom_fields['delivery_rate'] != '', {COLUMNS['delivery_rate']}, NULL)"
             )
+            inner_k = "ifNull(toString(k_raw), '')" if is_v2 else "k_raw"
             branch = (
-                f"SELECT 'mdd_metro' AS kind, {metro_col} AS k, '' AS k2, {w_count} AS w_total, "
+                f"SELECT 'mdd_metro' AS kind, {inner_k} AS k, '' AS k2, w_total, "
                 "CAST(NULL AS Nullable(Float64)) AS w_ploss, "
                 "CAST(NULL AS Nullable(Float64)) AS w_jitter, "
                 "CAST(NULL AS Nullable(Float64)) AS w_retrans, "
-                "CAST(NULL AS Nullable(Float64)) AS amp_w_med, "
+                "CAST(NULL AS Nullable(Float64)) AS amp_w_med, mdd_w_med "
+                f"FROM (SELECT {metro_col} AS k_raw, {w_count} AS w_total, "
                 f"quantile(0.50)({delivery_expr}) AS mdd_w_med "
-                f"{mdd_win_from} GROUP BY {metro_col} HAVING w_total >= 20 "
-                f"AND ifNull(mdd_w_med, 0) > 0 LIMIT {_CANDIDATE_LIMIT + 1}"
+                f"{mdd_win_from} GROUP BY k_raw HAVING w_total >= 20 "
+                f"AND ifNull(mdd_w_med, 0) > 0 LIMIT {_CANDIDATE_LIMIT + 1})"
             )
         return f"/* insight:batch_network_asn_candidates */ {branch}"
 
@@ -4030,7 +4170,7 @@ def _build_network_asn_candidates(
         havings.append("(g_asn = 0 AND g_metro = 0 AND amp_cnt >= 20 AND ifNull(amp_rtt_ms, 0) >= 20)")
     if has_mdd:
         delivery_expr = (
-            "toFloat64(`_cf_delivery_rate`)"
+            "`_cf_delivery_rate`"
             if is_v2
             else f"if(custom_fields['delivery_rate'] != '', {COLUMNS['delivery_rate']}, NULL)"
         )
@@ -4099,11 +4239,20 @@ def _build_network_asn_candidates(
         if has_mdd
         else "CAST(NULL AS Nullable(Float64)) AS mdd_w_med"
     )
+    k_out = (
+        "if(g_asn = 0, ifNull(toString(asn), ''), ifNull(toString(metro), '')) AS k"
+        if is_v2
+        else "if(g_asn = 0, asn, metro) AS k"
+    )
+    k2_out = (
+        "if(g_asn = 0 AND g_metro = 0, ifNull(toString(metro), ''), '') AS k2"
+        if is_v2
+        else "if(g_asn = 0 AND g_metro = 0, metro, '') AS k2"
+    )
     sql = (
         "/* insight:batch_network_asn_candidates */ "
         "SELECT multiIf(g_asn = 0 AND g_metro = 1, 'nah_asn', g_asn = 0 AND g_metro = 0, 'amp', 'mdd_metro') AS kind, "
-        "if(g_asn = 0, asn, metro) AS k, "
-        "if(g_asn = 0 AND g_metro = 0, metro, '') AS k2, "
+        f"{k_out}, {k2_out}, "
         f"{w_tot_expr} AS w_total, {nah_ploss_out}, {nah_jitter_out}, {nah_retrans_out}, {amp_out}, {mdd_out} "
         f"FROM (SELECT {', '.join(agg_cols)} "
         f"FROM (SELECT {', '.join(inner_cols)} {win_from}) "
@@ -5950,7 +6099,7 @@ def _build_fingerprint_spread_candidates(
 ) -> str:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
-    ip_expr = _column_expr("ip", table)
+    ip_expr = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", table)
     ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     fp = _fp_col(present) or "ja4"
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
@@ -5960,15 +6109,16 @@ def _build_fingerprint_spread_candidates(
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)
     p_type_col = COLUMNS["p_type"]
-    asn_expr = f"if({p_type_col} != 'hosting', {_column_expr('asn', table)}, NULL)"
+    raw_asn_col = "`_cf_asn`" if is_v2 else _column_expr("asn", table)
+    asn_expr = f"if({p_type_col} != 'hosting', {raw_asn_col}, NULL)"
     branches: list[str] = []
     if has_fp:
         fp_col = COLUMNS[fp]
-        fp_hash_pre = f"{fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0" if stride > 1 else ""
+        fp_pre = f"{fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0" if stride > 1 else f"{fp_col} != ''"
         fp_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=f"{fp_col} != '' AND {ip_not_empty}",
-            prewhere_clause=fp_hash_pre,
+            row_filter=ip_not_empty,
+            prewhere_clause=fp_pre,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
@@ -5988,11 +6138,13 @@ def _build_fingerprint_spread_candidates(
         )
     if has_cipher:
         cipher_col = COLUMNS["tls_ciphers_sha"]
-        cipher_hash_pre = f"{cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0" if stride > 1 else ""
+        cipher_pre = (
+            f"{cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0" if stride > 1 else f"{cipher_col} != ''"
+        )
         cipher_win_from = _window_from(
             filter_clause=filter_clause,
-            row_filter=f"{cipher_col} != '' AND {ip_not_empty}",
-            prewhere_clause=cipher_hash_pre,
+            row_filter=ip_not_empty,
+            prewhere_clause=cipher_pre,
             sample_stride=w_stride,
             window_start=window_start,
             window_end=window_end,
@@ -6028,30 +6180,59 @@ def _build_fingerprint_spread_candidates(
             f"if({fp_match}, {fp_col}, '') AS _fp, if({cipher_match}, {cipher_col}, '') AS _cipher, {ip_expr} AS _ip"
             f"{res_inner}"
         )
-    else:
-        win_from = _window_from(
-            filter_clause=filter_clause,
-            row_filter=f"({fp_col} != '' OR {cipher_col} != '') AND {ip_not_empty}",
-            sample_stride=w_stride,
-            window_start=window_start,
-            window_end=window_end,
-            table=table,
+        res_outer = (
+            ", uniqCombinedIf(_ip, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_ips"
+            ", uniqCombinedIf(_asn, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_asns"
+            f", countIf(p.1 = 'fp' AND _p_type != 'hosting'){w_scale} AS res_w_reqs"
+            if has_res
+            else ""
         )
-        res_inner = f", {p_type_col} AS _p_type, {asn_expr} AS _asn" if has_res else ""
-        inner_sel = f"{fp_col} AS _fp, {cipher_col} AS _cipher, {ip_expr} AS _ip{res_inner}"
-    res_outer = (
-        ", uniqCombinedIf(_ip, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_ips"
-        ", uniqCombinedIf(_asn, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_asns"
-        f", countIf(p.1 = 'fp' AND _p_type != 'hosting'){w_scale} AS res_w_reqs"
+        return (
+            "/* insight:batch_fingerprint_spread_candidates */ "
+            f"SELECT p.1 AS kind, p.2 AS k, uniqCombined(_ip) AS w_ips, count(){w_scale} AS w_reqs{res_outer} "
+            f"FROM (SELECT {inner_sel} {win_from}) "
+            "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p "
+            f"GROUP BY kind, k HAVING w_ips >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1} BY kind"
+        )
+    win_from = _window_from(
+        filter_clause=filter_clause,
+        row_filter=ip_not_empty,
+        prewhere_clause=f"{fp_col} != '' OR {cipher_col} != ''",
+        sample_stride=w_stride,
+        window_start=window_start,
+        window_end=window_end,
+        table=table,
+    )
+    res_inner = f", {p_type_col} AS _p_type, {asn_expr} AS _asn" if has_res else ""
+    inner_sel = f"{fp_col} AS _fp, {cipher_col} AS _cipher, {ip_expr} AS _ip{res_inner}"
+    res_aggs_gs = (
+        ", uniqCombinedIf(_ip, _fp != '' AND _p_type != 'hosting') AS res_w_ips"
+        ", uniqCombinedIf(_asn, _fp != '' AND _p_type != 'hosting') AS res_w_asns"
+        f", countIf(_fp != '' AND _p_type != 'hosting'){w_scale} AS res_w_reqs"
+        if has_res
+        else ""
+    )
+    res_out_gs = (
+        ", if(g_fp = 0, res_w_ips, toUInt64(0)) AS res_w_ips"
+        ", if(g_fp = 0, res_w_asns, toUInt64(0)) AS res_w_asns"
+        ", if(g_fp = 0, res_w_reqs, toUInt64(0)) AS res_w_reqs"
         if has_res
         else ""
     )
     return (
         "/* insight:batch_fingerprint_spread_candidates */ "
-        f"SELECT p.1 AS kind, p.2 AS k, uniqCombined(_ip) AS w_ips, count(){w_scale} AS w_reqs{res_outer} "
+        "SELECT if(g_fp = 0, 'fp', 'cipher') AS kind, "
+        "if(g_fp = 0, _fp, _cipher) AS k, "
+        "if(g_fp = 0, fp_w_ips, c_w_ips) AS w_ips, "
+        f"if(g_fp = 0, fp_w_reqs, c_w_reqs) AS w_reqs{res_out_gs} "
+        "FROM (SELECT grouping(_fp) AS g_fp, _fp, _cipher, "
+        f"uniqCombinedIf(_ip, _fp != '') AS fp_w_ips, countIf(_fp != ''){w_scale} AS fp_w_reqs, "
+        f"uniqCombinedIf(_ip, _cipher != '') AS c_w_ips, countIf(_cipher != ''){w_scale} AS c_w_reqs{res_aggs_gs} "
         f"FROM (SELECT {inner_sel} {win_from}) "
-        "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p "
-        f"GROUP BY kind, k HAVING w_ips >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1} BY kind"
+        "GROUP BY GROUPING SETS ((_fp), (_cipher)) "
+        "HAVING (grouping(_fp) = 0 AND _fp != '' AND fp_w_ips >= 5) "
+        "OR (grouping(_fp) = 1 AND _cipher != '' AND c_w_ips >= 5)) "
+        f"LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1} BY kind"
     )
 
 
