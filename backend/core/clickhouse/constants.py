@@ -731,6 +731,7 @@ _QUERY_SETTINGS = frozenset(
         "additional_table_filters",
         "date_time_input_format",
         "join_algorithm",
+        "max_block_size",
         "max_execution_time",
         "max_bytes_before_external_group_by",
         "max_bytes_before_external_join",

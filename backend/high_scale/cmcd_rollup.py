@@ -85,6 +85,10 @@ CacheRegistry.register("high_scale.cmcd_rollup._session_hourly_plan_cache", _ses
 class _CmcdSessionHourlyPlan:
     clean_pairs: tuple[tuple[int, int], ...]
     minute_spans: tuple[tuple[int, int], ...]
+    core_clean_pairs: tuple[tuple[int, int], ...] = ()
+    core_minute_spans: tuple[tuple[int, int], ...] = ()
+    core_min_ts: int = 0
+    core_max_ts: int = 0
 
 
 def _clear_service_cache(cache: BoundedTTLCache[tuple[Any, ...], Any], service_id: str) -> int:
@@ -114,6 +118,13 @@ def _cmcd_hourly_bounds_sql(clean_pairs: tuple[tuple[int, int], ...]) -> str:
     return f"bucket_start >= toDateTime({min_ts}, 'UTC') AND bucket_start < toDateTime({max_ts}, 'UTC')"
 
 
+def _cmcd_core_bounds_sql(plan: _CmcdSessionHourlyPlan) -> str:
+    return (
+        f"bucket_start >= toDateTime({plan.core_min_ts}, 'UTC') "
+        f"AND bucket_start < toDateTime({plan.core_max_ts}, 'UTC')"
+    )
+
+
 def _cmcd_hourly_pairs_cond_sql(bucket_expr: str, clean_pairs: tuple[tuple[int, int], ...]) -> str:
     tuples_sql = ", ".join(f"({hour_ts}, {gen})" for hour_ts, gen in clean_pairs)
     return (
@@ -138,6 +149,8 @@ def _resolve_cmcd_session_hourly_plan(
     h_end = floor_utc_hour(rollup_end)
     if h_start >= h_end:
         return None
+    core_h_start = floor_utc_hour(rollup_start)
+    core_h_end = ceil_utc_hour(rollup_end)
     cache_key = (
         service_id,
         client_cache_token(client),
@@ -168,7 +181,7 @@ def _resolve_cmcd_session_hourly_plan(
         "ORDER BY hour_ts"
     )
     try:
-        rows = client.execute(sql, {"service_id": service_id, "h_start": h_start, "h_end": h_end})
+        rows = client.execute(sql, {"service_id": service_id, "h_start": core_h_start, "h_end": core_h_end})
     except Exception as exc:
         if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:
             raise
@@ -176,6 +189,8 @@ def _resolve_cmcd_session_hourly_plan(
         return None
     h_start_sec = int(h_start.timestamp())
     h_end_sec = int(h_end.timestamp())
+    core_h_start_sec = int(core_h_start.timestamp())
+    core_h_end_sec = int(core_h_end.timestamp())
     clean_by_hour: dict[int, int] = {}
     for row in rows or ():
         if not isinstance(row, Mapping):
@@ -194,16 +209,27 @@ def _resolve_cmcd_session_hourly_plan(
             return None
         if gen <= 0:
             continue
-        if h_ts < h_start_sec or h_ts >= h_end_sec or h_ts % 3600 != 0:
+        if h_ts < core_h_start_sec or h_ts >= core_h_end_sec or h_ts % 3600 != 0:
             _session_hourly_plan_cache[cache_key] = _PLAN_MISS
             return None
         clean_by_hour[h_ts] = max(clean_by_hour.get(h_ts, 0), gen)
     if not clean_by_hour:
         _session_hourly_plan_cache[cache_key] = _PLAN_MISS
         return None
-    clean_pairs = tuple(sorted(clean_by_hour.items()))
+    core_clean_pairs = tuple(sorted(clean_by_hour.items()))
     start_sec = int(rollup_start.timestamp())
     end_sec = int(rollup_end.timestamp())
+    core_minute_spans: list[tuple[int, int]] = []
+    cursor = start_sec
+    for hour_ts, _ in core_clean_pairs:
+        span_start = max(hour_ts, start_sec)
+        span_end = min(hour_ts + 3600, end_sec)
+        if cursor < span_start:
+            core_minute_spans.append((cursor, span_start))
+        cursor = max(cursor, span_end)
+    if cursor < end_sec:
+        core_minute_spans.append((cursor, end_sec))
+    clean_pairs = tuple((hour_ts, gen) for hour_ts, gen in core_clean_pairs if h_start_sec <= hour_ts < h_end_sec)
     minute_spans: list[tuple[int, int]] = []
     cursor = start_sec
     for hour_ts, _ in clean_pairs:
@@ -212,10 +238,21 @@ def _resolve_cmcd_session_hourly_plan(
         cursor = hour_ts + 3600
     if cursor < end_sec:
         minute_spans.append((cursor, end_sec))
-    if len(clean_pairs) > _MAX_PINNED_CMCD_HOURLY_HOURS or len(minute_spans) > _MAX_PINNED_CMCD_MINUTE_SPANS:
+    if (
+        len(core_clean_pairs) > _MAX_PINNED_CMCD_HOURLY_HOURS
+        or len(core_minute_spans) > _MAX_PINNED_CMCD_MINUTE_SPANS
+        or len(minute_spans) > _MAX_PINNED_CMCD_MINUTE_SPANS
+    ):
         _session_hourly_plan_cache[cache_key] = _PLAN_MISS
         return None
-    plan = _CmcdSessionHourlyPlan(clean_pairs=clean_pairs, minute_spans=tuple(minute_spans))
+    plan = _CmcdSessionHourlyPlan(
+        clean_pairs=clean_pairs,
+        minute_spans=tuple(minute_spans),
+        core_clean_pairs=core_clean_pairs,
+        core_minute_spans=tuple(core_minute_spans),
+        core_min_ts=max(core_clean_pairs[0][0], start_sec),
+        core_max_ts=min(core_clean_pairs[-1][0] + 3600, end_sec),
+    )
     _session_hourly_plan_cache[cache_key] = plan
     return plan
 
@@ -508,18 +545,22 @@ def _coverage_sql(
                     toUInt64(0), toUInt64(0), toUInt64(0)
                 FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE}
                 WHERE service_id={{service_id:String}}
-                    AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)}
-                    AND {_cmcd_hourly_pairs_cond_sql("toStartOfHour(bucket_start)", session_hourly_plan.clean_pairs)}
+                    AND {_cmcd_core_bounds_sql(session_hourly_plan)}
+                    AND {_cmcd_hourly_pairs_cond_sql("toStartOfHour(bucket_start)", session_hourly_plan.core_clean_pairs)}
                 GROUP BY bucket_start"""
-            if session_hourly_plan is not None
+            if session_hourly_plan is not None and session_hourly_plan.core_clean_pairs
             else ""
         )
-        if session_hourly_plan is not None and not session_hourly_plan.minute_spans:
+        if (
+            session_hourly_plan is not None
+            and session_hourly_plan.core_clean_pairs
+            and not session_hourly_plan.core_minute_spans
+        ):
             sess_branch = sess_core_branch
         else:
             sess_extra_where = (
-                f" AND {pk_range_or_expr(session_hourly_plan.minute_spans, column='bucket_start')}"
-                if session_hourly_plan is not None
+                f" AND {pk_range_or_expr(session_hourly_plan.core_minute_spans, column='bucket_start')}"
+                if session_hourly_plan is not None and session_hourly_plan.core_clean_pairs
                 else ""
             )
             sess_raw_branch = f"""
@@ -579,18 +620,22 @@ def _coverage_sql(
                     toUInt64(0)
                 FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE}
                 WHERE service_id={{service_id:String}}
-                    AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)}
-                    AND {_cmcd_hourly_pairs_cond_sql("toStartOfHour(bucket_start)", session_hourly_plan.clean_pairs)}
+                    AND {_cmcd_core_bounds_sql(session_hourly_plan)}
+                    AND {_cmcd_hourly_pairs_cond_sql("toStartOfHour(bucket_start)", session_hourly_plan.core_clean_pairs)}
                 GROUP BY bucket_start"""
-            if session_hourly_plan is not None
+            if session_hourly_plan is not None and session_hourly_plan.core_clean_pairs
             else ""
         )
-        if session_hourly_plan is not None and not session_hourly_plan.minute_spans:
+        if (
+            session_hourly_plan is not None
+            and session_hourly_plan.core_clean_pairs
+            and not session_hourly_plan.core_minute_spans
+        ):
             sess_branch = sess_core_branch
         else:
             sess_extra_where = (
-                f" AND {pk_range_or_expr(session_hourly_plan.minute_spans, column='bucket_start')}"
-                if session_hourly_plan is not None
+                f" AND {pk_range_or_expr(session_hourly_plan.core_minute_spans, column='bucket_start')}"
+                if session_hourly_plan is not None and session_hourly_plan.core_clean_pairs
                 else ""
             )
             sess_raw_branch = f"""
@@ -1533,7 +1578,14 @@ def try_cmcd_rollup_aggregates(
     sess_where = _rollup_where("cmcd_session_minute")
     sess_unsealed_where = (
         f"{sess_where} AND {pk_range_or_expr(session_hourly_plan.minute_spans, column='bucket_start')}"
-        if session_hourly_plan is not None and session_hourly_plan.minute_spans
+        if session_hourly_plan is not None and session_hourly_plan.clean_pairs and session_hourly_plan.minute_spans
+        else sess_where
+    )
+    sess_core_unsealed_where = (
+        f"{sess_where} AND {pk_range_or_expr(session_hourly_plan.core_minute_spans, column='bucket_start')}"
+        if session_hourly_plan is not None
+        and session_hourly_plan.core_clean_pairs
+        and session_hourly_plan.core_minute_spans
         else sess_where
     )
 
@@ -1543,16 +1595,16 @@ def try_cmcd_rollup_aggregates(
         extra_where: str = "",
     ) -> str:
         cond = f" AND ({extra_where})" if extra_where else ""
-        if session_hourly_plan is None:
+        if session_hourly_plan is None or not session_hourly_plan.core_clean_pairs:
             return f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where}{cond}"
         sealed_sql = (
             f"SELECT {sealed_cols} FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE} "
-            f"PREWHERE service_id={{service_id:String}} AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)} "
-            f"WHERE {_cmcd_hourly_pairs_cond_sql('toStartOfHour(bucket_start)', session_hourly_plan.clean_pairs)}{cond}"
+            f"PREWHERE service_id={{service_id:String}} AND {_cmcd_core_bounds_sql(session_hourly_plan)} "
+            f"WHERE {_cmcd_hourly_pairs_cond_sql('toStartOfHour(bucket_start)', session_hourly_plan.core_clean_pairs)}{cond}"
         )
-        if not session_hourly_plan.minute_spans:
+        if not session_hourly_plan.core_minute_spans:
             return sealed_sql
-        unsealed_sql = f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_unsealed_where}{cond}"
+        unsealed_sql = f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_core_unsealed_where}{cond}"
         return f"{sealed_sql} UNION ALL {unsealed_sql}"
 
     def _split_hourly_session_src(
@@ -1561,7 +1613,7 @@ def try_cmcd_rollup_aggregates(
         minute_cols: str,
         minute_extra_where: str,
     ) -> str:
-        if session_hourly_plan is None:
+        if session_hourly_plan is None or not session_hourly_plan.clean_pairs:
             return (
                 f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({minute_extra_where})"
             )
@@ -2186,7 +2238,7 @@ def try_cmcd_rollup_aggregates(
                 "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
                 f"FROM ({int_country} UNION ALL {edge_country}) GROUP BY country, sid_h"
             )
-        elif session_hourly_plan is not None:
+        elif session_hourly_plan is not None and session_hourly_plan.clean_pairs:
             country_inner = (
                 "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
                 f"FROM ({int_country}) GROUP BY country, sid_h"

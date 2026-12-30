@@ -4039,8 +4039,17 @@ def _rewrite_console_sql_with_canonicals(
         non_cf_shadowed_bool_cols: frozenset[str] = frozenset(),
         unqualified_derived: bool = False,
     ) -> str:
-        lit_nonce = _secrets.token_hex(8)
+        lit_nonce = ""
         saved_lits: list[str] = []
+
+        def _save_lit(val: str) -> str:
+            nonlocal lit_nonce
+            if not lit_nonce:
+                lit_nonce = _secrets.token_hex(8)
+            s_idx = len(saved_lits)
+            saved_lits.append(val)
+            return f"__fla_str_lit_{lit_nonce}_{s_idx}__"
+
         if not _has_any_quote_or_comment_sql or not any(k in ("COMMENT", "DQUOTE", "STR") for k, _ in segment_tokens):
             seg_sql = "".join([t for _, t in segment_tokens])
         else:
@@ -4048,9 +4057,7 @@ def _rewrite_console_sql_with_canonicals(
             sig_idxs, sig_pos_map, _, _, _, _ = _get_lex_meta(segment_tokens)
             for idx, (k, t) in enumerate(segment_tokens):
                 if k == "COMMENT":
-                    s_idx = len(saved_lits)
-                    saved_lits.append(t)
-                    parts.append(f"__fla_str_lit_{lit_nonce}_{s_idx}__")
+                    parts.append(_save_lit(t))
                 elif k == "DQUOTE":
                     s_pos = sig_pos_map.get(idx, -1)
                     next_sig = (
@@ -4059,9 +4066,7 @@ def _rewrite_console_sql_with_canonicals(
                     if next_sig == ("OP", "."):
                         parts.append(t)
                     else:
-                        s_idx = len(saved_lits)
-                        saved_lits.append(t)
-                        parts.append(f"__fla_str_lit_{lit_nonce}_{s_idx}__")
+                        parts.append(_save_lit(t))
                 elif k == "STR":
                     t_norm = _normalize_iso(t)
                     s_pos = sig_pos_map.get(idx, -1)
@@ -4076,9 +4081,7 @@ def _rewrite_console_sql_with_canonicals(
                     if is_cf_key or t_norm.lower() in ("'true'", "'false'"):
                         parts.append(t_norm)
                     else:
-                        s_idx = len(saved_lits)
-                        saved_lits.append(t_norm)
-                        parts.append(f"__fla_str_lit_{lit_nonce}_{s_idx}__")
+                        parts.append(_save_lit(t_norm))
                 else:
                     parts.append(t)
             seg_sql = "".join(parts)
@@ -4421,7 +4424,7 @@ def _rewrite_console_sql_with_canonicals(
                     "ON",
                 }
             )
-            _lit_prefix = f"__fla_str_lit_{lit_nonce}_"
+            _lit_prefix = f"__fla_str_lit_{lit_nonce}_" if lit_nonce else ""
             _numeric_cast_types = frozenset(
                 {
                     "INT",
@@ -4588,7 +4591,7 @@ def _rewrite_console_sql_with_canonicals(
                 while (
                     q_sp + 2 < len(sig_c)
                     and lex_toks[sig_c[q_sp]][0] in ("IDENT", "DQUOTE")
-                    and not lex_toks[sig_c[q_sp]][1].startswith(_lit_prefix)
+                    and not (_lit_prefix and lex_toks[sig_c[q_sp]][1].startswith(_lit_prefix))
                     and lex_toks[sig_c[q_sp + 1]][0:2] == ("OP", ".")
                 ):
                     q_sp += 2
@@ -4613,7 +4616,7 @@ def _rewrite_console_sql_with_canonicals(
                 elif (
                     q_sp in (cur_sp, cur_sp + 2)
                     and qk == "IDENT"
-                    and not qt.startswith(_lit_prefix)
+                    and not (_lit_prefix and qt.startswith(_lit_prefix))
                     and qt.lower() in derived_str_cols
                     and _not_chained_after(q_sp)
                 ):
@@ -5187,6 +5190,54 @@ def _rewrite_console_sql_with_canonicals(
     sql_upper = sql.upper()
     has_any_setop_kw = "UNION" in sql_upper or "INTERSECT" in sql_upper or "EXCEPT" in sql_upper
     has_any_lparen = "(" in sql
+    _pos_in_disallowed_kw = frozenset(
+        {"AND", "OR", "XOR", "NOT", "IS", "LIKE", "ILIKE", "RLIKE", "REGEXP", "GLOB", "SIMILAR", "BETWEEN"}
+    )
+    _outside_from_kws = frozenset({"IN", "FROM", "JOIN", "EXCEPT"})
+    _raw_fact_domains = frozenset(_FACT_DOMAINS.values())
+    _phys_req_star_cols = _REQUEST_TYPED_COLUMNS | {
+        "timestamp",
+        "event_timestamp",
+        "ip",
+        "client_ip",
+        "custom_fields",
+    }
+    _non_bare_col_alias_words = (
+        _SQL_CLAUSE_STOPWORDS
+        | _ON_EXPR_PREV_WORDS
+        | _ON_EXPR_NEXT_WORDS
+        | _SQL_INTERVAL_UNITS
+        | frozenset(w.upper() for w in _SQL_KEYWORDS)
+        | {"END", "NULL", "TRUE", "FALSE", "ASC", "DESC", "FIRST", "LAST", "NULLS"}
+    )
+    _non_bare_col_expr_ends = (
+        _SQL_CLAUSE_STOPWORDS
+        | _ON_EXPR_PREV_WORDS
+        | {"DISTINCT", "ALL", "CASE", "WHEN", "THEN", "ELSE", "INTERVAL", "CAST"}
+    )
+    _rewritable_idents = (
+        active_request_cf_fields | frozenset(table_map) | frozenset({"timestamp", "event_timestamp", "ip"})
+    )
+    _clause_stop_kws = frozenset(
+        {
+            "SELECT",
+            "FROM",
+            "WHERE",
+            "GROUP",
+            "HAVING",
+            "LIMIT",
+            "OFFSET",
+            "FORMAT",
+            "SETTINGS",
+            "UNION",
+            "EXCEPT",
+            "INTERSECT",
+            "QUALIFY",
+        }
+    )
+    _order_by_term_after_kws = frozenset(
+        {"LIMIT", "OFFSET", "FETCH", "FORMAT", "SETTINGS", "UNION", "EXCEPT", "INTERSECT", "INTO"}
+    )
 
     def _rewrite_tokens(
         tokens: list[tuple[str, str]],
@@ -5793,7 +5844,15 @@ def _rewrite_console_sql_with_canonicals(
         subquery_placeholders: dict[str, str] = {}
         subquery_domains: dict[str, set[str]] = {}
         subquery_schema: dict[str, _DerivedCfSchema] = {}
-        sub_nonce = _secrets.token_hex(6)
+        sub_nonce = ""
+
+        def _alloc_subq_ph(sql_frag: str) -> str:
+            nonlocal sub_nonce
+            if not sub_nonce:
+                sub_nonce = _secrets.token_hex(6)
+            ph = f"__fla_subq_{sub_nonce}_{len(subquery_placeholders)}__"
+            subquery_placeholders[ph] = sql_frag
+            return ph
 
         if not has_any_lparen:
             processed = tokens
@@ -5862,8 +5921,7 @@ def _rewrite_console_sql_with_canonicals(
                             inner = tokens[i + 1 : close_idx]
                             sub_sql, sub_doms, sub_canons, sub_sch = _rewrite_tokens(inner, ctes, is_subquery=True)
                             branch_canonicals |= sub_canons
-                            ph = f"__fla_subq_{sub_nonce}_{len(subquery_placeholders)}__"
-                            subquery_placeholders[ph] = f"({sub_sql})"
+                            ph = _alloc_subq_ph(f"({sub_sql})")
                             subquery_domains[ph] = sub_doms
                             subquery_schema[ph] = sub_sch
                             processed.append(("SUBQ", ph))
@@ -5961,9 +6019,6 @@ def _rewrite_console_sql_with_canonicals(
                     return col_names, end_s_pos
             return None, next_s_pos
 
-        _pos_in_disallowed_kw = frozenset(
-            {"AND", "OR", "XOR", "NOT", "IS", "LIKE", "ILIKE", "RLIKE", "REGEXP", "GLOB", "SIMILAR", "BETWEEN"}
-        )
         pos_in_frame_cache: dict[int, int | None] = {}
 
         def _is_valid_lex_position_in(open_s_pos: int, in_s_pos: int) -> bool:
@@ -6146,7 +6201,7 @@ def _rewrite_console_sql_with_canonicals(
         depth = 0
         s_pos = 0
         n_sig_b = len(sig_idxs)
-        outside_from_kws = frozenset({"IN", "FROM", "JOIN", "EXCEPT"})
+        outside_from_kws = _outside_from_kws
         while s_pos < n_sig_b:
             idx = sig_idxs[s_pos]
             k, t = processed[idx]
@@ -6429,8 +6484,7 @@ def _rewrite_console_sql_with_canonicals(
                                 col_list_sql = "".join(tk for _, tk in processed[lp_wrap : rp_wrap + 1])
                                 alias_raw = processed[sig_idxs[a_pos]][1]
                                 rewritten_tbl = table_token_idxs.pop(idx, t)
-                                ph_wrap = f"__fla_subq_{sub_nonce}_{len(subquery_placeholders)}__"
-                                subquery_placeholders[ph_wrap] = (
+                                ph_wrap = _alloc_subq_ph(
                                     f"(SELECT * FROM {rewritten_tbl}) AS {alias_raw}{col_list_sql}"
                                 )
                                 col_list_table_spans[idx] = (rp_wrap, ph_wrap)
@@ -6462,10 +6516,7 @@ def _rewrite_console_sql_with_canonicals(
                             col_list_sql = "".join(tk for _, tk in processed[lp_wrap : rp_wrap + 1])
                             alias_raw = processed[sig_idxs[a_pos]][1]
                             rewritten_tbl = table_token_idxs.pop(idx, t)
-                            ph_wrap = f"__fla_subq_{sub_nonce}_{len(subquery_placeholders)}__"
-                            subquery_placeholders[ph_wrap] = (
-                                f"(SELECT * FROM {rewritten_tbl}) AS {alias_raw}{col_list_sql}"
-                            )
+                            ph_wrap = _alloc_subq_ph(f"(SELECT * FROM {rewritten_tbl}) AS {alias_raw}{col_list_sql}")
                             col_list_table_spans[idx] = (rp_wrap, ph_wrap)
                         domains |= item_doms
                         from_source_schemas.append(item_sch)
@@ -6494,7 +6545,7 @@ def _rewrite_console_sql_with_canonicals(
 
             s_pos += 1
 
-        raw_fact_domains = frozenset(_FACT_DOMAINS.values())
+        raw_fact_domains = _raw_fact_domains
         touches_request = "request" in domains
         touches_any_fact = bool(domains & raw_fact_domains)
 
@@ -6507,26 +6558,6 @@ def _rewrite_console_sql_with_canonicals(
         out_bool_cf_cols: set[str] = set()
         out_all_cols: set[str] = set()
         pos_flags: list[tuple[bool, bool]] = []
-        _phys_req_star_cols = _REQUEST_TYPED_COLUMNS | {
-            "timestamp",
-            "event_timestamp",
-            "ip",
-            "client_ip",
-            "custom_fields",
-        }
-        _non_bare_col_alias_words = (
-            _SQL_CLAUSE_STOPWORDS
-            | _ON_EXPR_PREV_WORDS
-            | _ON_EXPR_NEXT_WORDS
-            | _SQL_INTERVAL_UNITS
-            | frozenset(w.upper() for w in _SQL_KEYWORDS)
-            | {"END", "NULL", "TRUE", "FALSE", "ASC", "DESC", "FIRST", "LAST", "NULLS"}
-        )
-        _non_bare_col_expr_ends = (
-            _SQL_CLAUSE_STOPWORDS
-            | _ON_EXPR_PREV_WORDS
-            | {"DISTINCT", "ALL", "CASE", "WHEN", "THEN", "ELSE", "INTERVAL", "CAST"}
-        )
         if sig_idxs and processed[sig_idxs[0]][0] == "IDENT" and processed[sig_idxs[0]][1].upper() == "SELECT":
             sel_end = top_from_s_pos if top_from_s_pos is not None else len(sig_idxs)
             sel_start = 1
@@ -6915,28 +6946,9 @@ def _rewrite_console_sql_with_canonicals(
         sig_len = len(sig_idxs)
         has_col_spans = bool(col_list_table_spans)
         has_auto_alias = bool(auto_alias_after_idx)
-        rewritable_idents = (
-            active_request_cf_fields | frozenset(table_map) | frozenset({"timestamp", "event_timestamp", "ip"})
-        )
+        rewritable_idents = _rewritable_idents
         output_positions: dict[int, int] = {}
         skip_until_idx = -1
-        _clause_stop_kws = frozenset(
-            {
-                "SELECT",
-                "FROM",
-                "WHERE",
-                "GROUP",
-                "HAVING",
-                "LIMIT",
-                "OFFSET",
-                "FORMAT",
-                "SETTINGS",
-                "UNION",
-                "EXCEPT",
-                "INTERSECT",
-                "QUALIFY",
-            }
-        )
 
         def _in_order_by_clause(sig_pos: int) -> bool:
             depth = 0
@@ -7004,9 +7016,6 @@ def _rewrite_console_sql_with_canonicals(
                 return None
             return pushed, sig_idxs[ts_sig_pos + 2]
 
-        _order_by_term_after_kws = frozenset(
-            {"LIMIT", "OFFSET", "FETCH", "FORMAT", "SETTINGS", "UNION", "EXCEPT", "INTERSECT", "INTO"}
-        )
         explicit_proj_aliases = frozenset(_unquote_sql_ident(processed[ai][1]).lower() for ai in proj_alias_idxs)
         has_group_by_cache: list[bool] = []
 
