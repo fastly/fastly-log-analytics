@@ -433,8 +433,12 @@ class ClickHouseClient:
             math.ceil(_PUB_FENCE_DELTA_MARGIN_S + pool_timeout_s + float(getattr(settings, "insert_timeout_s", 30.0))),
         )
         self._stale_batch_lock = threading.Lock()
-        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=32768)
-        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
+        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(
+            maxsize=self._STALE_BATCH_CACHE_MAXSIZE
+        )
+        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(
+            maxsize=self._STALE_BATCH_CACHE_MAXSIZE
+        )
         self._stale_probe_retry_after: dict[tuple[str, str], float] = {}
         self._stale_probe_failures: dict[tuple[str, str], int] = {}
         self._batch_id_index_cache: tuple[float, frozenset[str]] | None = None
@@ -463,6 +467,8 @@ class ClickHouseClient:
             trust_env=False,
         )
 
+    # Size above combined stale-batch cardinality across all domains so probes do not thrash via eviction.
+    _STALE_BATCH_CACHE_MAXSIZE = 262_144
     _STALE_BATCH_DIRECT_PROBE_THRESHOLD = 25
     # Stay well below ClickHouse Poco's 128 KiB HTML form field limit (39 bytes per UUID literal).
     _STALE_BATCH_ARRAY_CHUNK_SIZE = 2000

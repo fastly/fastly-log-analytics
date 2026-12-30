@@ -93,8 +93,8 @@ class FakeRealCHClient(ClickHouseClient):
         self._pub_fence_inflight: dict[str, threading.Event] = {}
         self._pub_fence_stale_s = 300
         self._stale_batch_lock = threading.Lock()
-        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=32768)
-        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
+        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=262_144)
+        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=262_144)
         self._stale_probe_retry_after: dict[tuple[str, str], float] = {}
         self._stale_probe_failures: dict[tuple[str, str], int] = {}
         self._batch_id_index_cache: tuple[float, frozenset[str]] | None = None

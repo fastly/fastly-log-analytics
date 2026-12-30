@@ -2325,8 +2325,8 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         monkeypatch.setattr(c, "_request", _direct_request)
-        assert c._empty_stale_batches.maxsize == 32768
-        assert c._non_empty_stale_batches.maxsize == 32768
+        assert c._empty_stale_batches.maxsize == 262_144
+        assert c._non_empty_stale_batches.maxsize == 262_144
         empty = c._filter_empty_stale_batches("svc_alpha", "rum_vitals", dict.fromkeys(direct_bids, 1))
         assert len(direct_calls) == 1
         sql, data = direct_calls[0]
@@ -4512,5 +4512,23 @@ def test_filter_empty_stale_batches_stops_after_slow_chunk_and_backs_off(setting
         assert chunk_sizes == [2000, 2000]
         assert second == set(stale_bids[:4000])
         assert all(("svc_alpha", "request", bid, 1) not in c._empty_stale_batches for bid in stale_bids[4000:])
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_stale_batch_caches_hold_more_than_32768_entries_without_eviction(settings) -> None:
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        count = 80_000
+        for i in range(count):
+            domain = f"dom_{i % 16}"
+            bid = f"bid-{i}"
+            c._empty_stale_batches[("svc_alpha", domain, bid, 1)] = True
+            c._non_empty_stale_batches[("svc_alpha", domain, bid)] = True
+        assert len(c._empty_stale_batches) == count
+        assert len(c._non_empty_stale_batches) == count
+        assert ("svc_alpha", "dom_0", "bid-0", 1) in c._empty_stale_batches
+        assert ("svc_alpha", "dom_0", "bid-0") in c._non_empty_stale_batches
     finally:
         c.close()
