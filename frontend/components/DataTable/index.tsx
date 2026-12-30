@@ -468,7 +468,8 @@ function DataTableImpl<TData extends RowData>({
 }
 
 export const DataTable = React.memo(DataTableImpl) as typeof DataTableImpl
-export type DataTableReadonlyProps<TData extends RowData> = DataTableBaseProps<TData>
+export type DataTableReadonlyProps<TData extends RowData> = DataTableBaseProps<TData> &
+  Pick<DataTableProps<TData>, 'tableContainerClassName'>
 function DataTableReadonlyImpl<TData extends RowData>(props: DataTableReadonlyProps<TData>) {
   return <DataTableImpl {...props} enableColumnReorder={false} />
 }

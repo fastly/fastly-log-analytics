@@ -22,7 +22,7 @@ const IngestLedgerSection = dynamic(
         data-testid="admin-queue-ledger-reservation"
         className="min-h-[240px] min-w-0 overflow-hidden [contain-intrinsic-size:auto_240px] [content-visibility:visible]"
       >
-        <Skeleton className="h-[320px] w-full rounded-lg" />
+        <Skeleton className="h-[240px] w-full rounded-lg" />
       </div>
     ),
   },
@@ -81,19 +81,22 @@ export function QueueClient() {
     <div className="grid gap-6 min-w-0 overflow-hidden" data-testid="admin-queue-client">
       <div
         data-testid="admin-queue-toolbar"
-        className="flex flex-wrap items-center justify-between gap-3 min-h-[36px]"
+        className="flex items-center justify-between gap-3 min-h-[36px] [contain-intrinsic-size:auto_36px]"
       >
-        <div className="flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-3 min-w-0 flex-1 min-h-5">
           {isLoading ? (
             <>
-              <Skeleton className="h-5 w-28 rounded-full" />
-              <span className="text-xs text-muted-foreground">
+              <Skeleton className="h-5 w-28 rounded-full shrink-0" />
+              <span className="text-xs text-muted-foreground truncate">
                 Inspecting scheduler &amp; ingest status...
               </span>
             </>
-          ) : null}
-          {error ? (
-            <span role="alert" className="text-xs text-red-500">
+          ) : error ? (
+            <span
+              role="alert"
+              className="text-xs text-red-500 truncate"
+              title={(error as Error).message}
+            >
               Error: {(error as Error).message}
             </span>
           ) : null}
@@ -104,7 +107,7 @@ export function QueueClient() {
           onClick={handleRefresh}
           disabled={isLoading || isRefreshing}
           data-testid="admin-queue-refresh-btn"
-          className="gap-1.5"
+          className="gap-1.5 shrink-0"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
           Refresh
