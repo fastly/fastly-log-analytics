@@ -472,8 +472,9 @@ def test_get_pending_batches_defers_stale_probe_to_background_workload(
     assert bg_done.wait(timeout=5.0)
     pub_calls = [item for item in seen if "high_scale_batch_publications" in item[2]]
     probe_calls = [item for item in seen if "FROM `request_facts`" in item[2]]
+    assert len(pub_calls) >= 2
     assert pub_calls[0][:2] == (PAGE_WORKLOAD, "6")
-    assert pub_calls[1][:2] == (BACKGROUND_WORKLOAD, "2")
+    assert pub_calls[-1][:2] == (BACKGROUND_WORKLOAD, "2")
     assert probe_calls and all(item[:2] == (BACKGROUND_WORKLOAD, "2") for item in probe_calls)
     # After background probe completes, empty stale batches are pruned from cache.
     cached = client._get_pending_batches("svc_alpha")

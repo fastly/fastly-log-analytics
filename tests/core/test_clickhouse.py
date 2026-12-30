@@ -2353,10 +2353,10 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
     try:
         monkeypatch.setattr(c_agg, "_request", _boundary_request)
         agg_versions = dict.fromkeys(boundary_bids, 1)
+        assert c_agg._filter_empty_stale_batches("svc_alpha", "request_aggregate", agg_versions) == set()
         assert c_agg._has_uncached_stale_batches("svc_alpha", "request_aggregate", agg_versions) is False
-        empty = c_agg._filter_empty_stale_batches("svc_alpha", "request_aggregate", agg_versions)
-        assert boundary_calls == []
-        assert empty == set()
+        assert [c for c in boundary_calls if "system.data_skipping_indices" not in c[0]] == []
+        boundary_calls.clear()
         assert all(
             ("svc_alpha", "request_aggregate", bid, 1) not in c_agg._empty_stale_batches for bid in boundary_bids
         )
@@ -2968,6 +2968,8 @@ def test_pending_snapshot_stale_threshold_outlasts_the_slowest_chunk_insert(
     queries: list[str] = []
 
     def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        if "LIMIT 251" in data["query"]:
+            return [{"batch_id": "00000000-0000-4000-8000-000000000001"}]
         queries.append(data["query"])
         return []
 
@@ -3025,6 +3027,8 @@ def test_pending_batches_are_the_keys_whose_latest_version_is_not_visible_on_chd
             def _chdb_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
                 queries.append(data["query"])
                 sql = data["query"].replace("{service_id:String}", f"'{data['param_service_id']}'")
+                if "param_batch_ids" in data:
+                    sql = sql.replace("{batch_ids:Array(String)}", data["param_batch_ids"])
                 return json.loads(str(db.query(sql, "JSON")))["data"]
 
             monkeypatch.setattr(c, "_request", _chdb_request)
@@ -3039,8 +3043,211 @@ def test_pending_batches_are_the_keys_whose_latest_version_is_not_visible_on_chd
         "request": {pending, reopened},
         "rum": {shared},
     }
-    # Matching on batch_id alone keeps the scan to one column; HAVING drops any other key that shares the id.
-    assert len(queries) == 1 and "PREWHERE batch_id IN (SELECT batch_id FROM " in queries[0]
+    # Matching on batch_id alone keeps the probe bounded; HAVING drops any other key that shares the id.
+    assert len(queries) == 2
+    assert "LIMIT 251" in queries[0]
+    assert "PREWHERE batch_id IN (SELECT" not in queries[1]
+    assert "batch_id IN {batch_ids:Array(String)}" in queries[1]
+
+
+@pytest.mark.no_postgres
+def test_pending_batches_use_final_above_probe_limit_on_chdb(settings, monkeypatch) -> None:
+    from pathlib import Path
+
+    from chdb.session import Session
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    pending_ids = [str(UUID(int=i + 1)) for i in range(260)]
+    landed_id = str(UUID(int=1001))
+    reopened_id = str(UUID(int=1002))
+    foreign_id = str(UUID(int=1003))
+    shared_id = str(UUID(int=1004))
+    db_name = f"test_pending_final_{uuid4().hex[:12]}"
+    ddl = prepare_schema_sql(
+        Path("backend/high_scale/sql/publication_schema.sql").read_text(encoding="utf-8"), replicated=False
+    )
+    queries: list[str] = []
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    with Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        try:
+            db.query(f"USE {db_name}")
+            for statement in filter(str.strip, ddl.split(";")):
+                db.query(statement)
+            values = [
+                f"('{bid}', 'svc_alpha', 'request', '1', 'd', 1, 1, 1, 'pending', 1, now64(3))" for bid in pending_ids
+            ] + [
+                f"('{landed_id}', 'svc_alpha', 'request', '1', 'd', 1, 1, 1, 'pending', 1, now64(3))",
+                f"('{landed_id}', 'svc_alpha', 'request', '1', 'd', 1, 1, 1, 'visible', 2, now64(3))",
+                f"('{reopened_id}', 'svc_alpha', 'request', '1', 'd', 1, 1, 1, 'visible', 1, now64(3))",
+                f"('{reopened_id}', 'svc_alpha', 'request', '1', 'd', 1, 1, 1, 'pending', 2, now64(3))",
+                f"('{shared_id}', 'svc_alpha', 'request', '1', 'd', 1, 1, 1, 'visible', 1, now64(3))",
+                f"('{shared_id}', 'svc_alpha', 'rum', '1', 'd', 1, 1, 1, 'pending', 1, now64(3))",
+                f"('{shared_id}', 'svc_alpha', 'rum', '2', 'd', 1, 1, 1, 'visible', 1, now64(3))",
+                f"('{foreign_id}', 'svc_beta', 'request', '1', 'd', 1, 1, 1, 'pending', 1, now64(3))",
+            ]
+            db.query(
+                "INSERT INTO high_scale_batch_publications "
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                "quorum_acked, publication_state, manifest_version, updated_at) VALUES " + ", ".join(values)
+            )
+
+            def _chdb_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+                queries.append(data["query"])
+                sql = data["query"].replace("{service_id:String}", f"'{data['param_service_id']}'")
+                if "param_batch_ids" in data:
+                    sql = sql.replace("{batch_ids:Array(String)}", data["param_batch_ids"])
+                return json.loads(str(db.query(sql, "JSON")))["data"]
+
+            monkeypatch.setattr(c, "_request", _chdb_request)
+            snapshot = c._compute_pending_batches("svc_alpha")
+        finally:
+            c.close()
+            db.query("USE default")
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+    assert snapshot is not None
+    assert {dom: set(ids) for dom, ids in snapshot.by_domain.items()} == {
+        "request": {*pending_ids, reopened_id},
+        "rum": {shared_id},
+    }
+    assert len(queries) == 2
+    assert "LIMIT 251" in queries[0]
+    assert "FROM high_scale_batch_publications FINAL" in queries[1]
+    assert "PREWHERE batch_id IN" not in queries[1]
+
+
+@pytest.mark.no_postgres
+def test_pending_batches_zero_non_visible_short_circuits_on_probe(settings, monkeypatch) -> None:
+    queries: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        queries.append(data["query"])
+        return []
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        snapshot = c._compute_pending_batches("svc_alpha")
+    finally:
+        c.close()
+
+    assert snapshot is not None and snapshot.by_domain == {}
+    assert len(queries) == 1
+    assert "LIMIT 251" in queries[0]
+    assert "FINAL" not in queries[0]
+
+
+@pytest.mark.no_postgres
+def test_get_non_visible_batches_reuses_snapshot_and_merges_delta_exactness(settings, monkeypatch) -> None:
+    bid_stay = str(UUID(int=1))
+    bid_landed = str(UUID(int=2))
+    bid_new = str(UUID(int=3))
+    bid_gen = str(UUID(int=4))
+    bid_late_lower_ver = str(UUID(int=5))
+    calls: list[dict] = []
+    delta_rows: list[dict] = []
+    taken_at = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    try:
+
+        def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+            calls.append(dict(data))
+            sql = data["query"]
+            if "PREWHERE updated_at >=" in sql:
+                return delta_rows
+            if "LIMIT 251" in sql:
+                return [{"batch_id": bid} for bid in (bid_stay, bid_landed, bid_gen, bid_late_lower_ver)]
+            return [
+                {"domain": "request", "generation": "1", "batch_id": bid_stay, "latest_version": 1, "is_stale": 1},
+                {"domain": "request", "generation": "1", "batch_id": bid_landed, "latest_version": 1, "is_stale": 0},
+                {"domain": "request", "generation": "1", "batch_id": bid_gen, "latest_version": 1, "is_stale": 1},
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": bid_late_lower_ver,
+                    "latest_version": 3,
+                    "is_stale": 1,
+                },
+                {"domain": "rum", "generation": "1", "batch_id": bid_stay, "latest_version": 2, "is_stale": 0},
+            ]
+
+        monkeypatch.setattr(c, "_request", _fake_request)
+        monkeypatch.setattr(
+            c,
+            "_get_pending_batches",
+            lambda _sid: (
+                c._pub_fence_raw_non_visible.__setitem__(
+                    "svc_alpha",
+                    (
+                        taken_at - timedelta(seconds=5),
+                        {
+                            ("request", "1", bid_stay): (1, True),
+                            ("request", "1", bid_landed): (1, False),
+                            ("request", "1", bid_gen): (1, True),
+                            ("request", "1", bid_late_lower_ver): (3, True),
+                            ("rum", "1", bid_stay): (2, False),
+                        },
+                    ),
+                )
+                or ch.PendingBatchSnapshot(taken_at - timedelta(seconds=5), {})
+            ),
+        )
+        # Delta marks bid_landed visible, adds bid_new pending, marks gen=2 of bid_gen visible (must keep gen=1!),
+        # and reports a stale lower-version visible row for bid_late_lower_ver (must keep v3 pending!).
+        delta_rows.extend(
+            [
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": bid_landed,
+                    "state": "visible",
+                    "latest_version": 2,
+                    "is_stale": 0,
+                },
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": bid_new,
+                    "state": "pending",
+                    "latest_version": 1,
+                    "is_stale": 0,
+                },
+                {
+                    "domain": "request",
+                    "generation": "2",
+                    "batch_id": bid_gen,
+                    "state": "visible",
+                    "latest_version": 5,
+                    "is_stale": 0,
+                },
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": bid_late_lower_ver,
+                    "state": "visible",
+                    "latest_version": 2,
+                    "is_stale": 0,
+                },
+            ]
+        )
+        merged = c.get_non_visible_batches("svc_alpha", ["request"])
+    finally:
+        c.close()
+
+    assert len(calls) == 1
+    assert "PREWHERE updated_at >=" in calls[0]["query"]
+    assert "HAVING" not in calls[0]["query"]
+    assert merged == {
+        "request": {
+            bid_stay: (1, True),
+            bid_new: (1, False),
+            bid_gen: (1, True),
+            bid_late_lower_ver: (3, True),
+        }
+    }
 
 
 @pytest.mark.no_postgres
@@ -4030,57 +4237,146 @@ def test_filter_empty_stale_batches_exponential_backoff_slow_scan_and_ingest_ski
         ch.client._PENDING_BATCHES_TLS.defer_stale_probe = True
         snap = wc._compute_pending_batches("svc_alpha")
         assert snap is not None and len(snap.by_domain["request"]) == 60
-        assert worker_calls == 1
+        # Probe LIMIT 251 + bounded receipt query; zero request_facts stale-batch probes.
+        assert worker_calls == 2
         assert ch.client._PENDING_BATCHES_TLS.needs_bg_probe is False
         assert wc._has_uncached_stale_batches("svc_alpha", "request", versions) is False
         assert wc._filter_empty_stale_batches("svc_alpha", "request", versions) == set()
-        assert worker_calls == 1
+        assert worker_calls == 2
     finally:
         ch.client._PENDING_BATCHES_TLS.defer_stale_probe = False
         wc.close()
 
 
 @pytest.mark.no_postgres
-@pytest.mark.parametrize(
-    "domain",
-    [
-        "request_aggregate",
-        "performance_dimensions",
-        "network_dimensions",
-        "security_dimensions",
-        "assets_dims",
-        "cmcd_summary",
-        "value_summary",
-        "session_gap_buckets",
-    ],
-)
-def test_filter_empty_stale_batches_skips_bloom_saturated_derived_domains(settings, monkeypatch, domain: str) -> None:
+def test_filter_empty_stale_batches_probes_indexed_derived_domains_and_skips_unindexed(settings, monkeypatch) -> None:
     stale_bids = [str(UUID(int=i + 1)) for i in range(60)]
     versions = dict.fromkeys(stale_bids, 1)
     cached_empty_bid = stale_bids[0]
-    probe_calls: list[dict] = []
 
-    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
-        if "high_scale_batch_publications" in data["query"]:
-            return [{"domain": domain, "batch_id": bid, "latest_version": 1, "is_stale": 1} for bid in stale_bids]
-        probe_calls.append(dict(data))
+    # 1. Indexed derived domain (all tables have idx_batch_id) IS probed in bounded chunks.
+    indexed_probes: list[dict] = []
+
+    def _indexed_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        sql = data["query"]
+        if "system.data_skipping_indices" in sql:
+            return [{"table": "request_aggregates"}]
+        if "LIMIT 251" in sql:
+            return [{"batch_id": bid} for bid in stale_bids]
+        if "high_scale_batch_publications" in sql:
+            return [
+                {"domain": "request_aggregate", "generation": "1", "batch_id": bid, "latest_version": 1, "is_stale": 1}
+                for bid in stale_bids
+            ]
+        indexed_probes.append(dict(data))
         return []
 
+    c_idx = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c_idx, "_request", _indexed_request)
+        c_idx._empty_stale_batches[("svc_alpha", "request_aggregate", cached_empty_bid, 1)] = True
+        assert c_idx._has_uncached_stale_batches("svc_alpha", "request_aggregate", versions) is True
+        assert c_idx._filter_empty_stale_batches("svc_alpha", "request_aggregate", versions) == set(stale_bids)
+        assert len(indexed_probes) == 1
+        assert "FROM `request_aggregates`" in indexed_probes[0]["query"]
+    finally:
+        c_idx.close()
+
+    # 2. Unindexed derived domain (missing idx_batch_id on any domain table) is NOT probed above 25.
+    unindexed_probes: list[dict] = []
+
+    def _unindexed_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        sql = data["query"]
+        if "system.data_skipping_indices" in sql:
+            return [{"table": "performance_minute_dimensions"}]  # v2 missing if dual-write, or empty for others
+        if "LIMIT 251" in sql:
+            return [{"batch_id": bid} for bid in stale_bids]
+        if "high_scale_batch_publications" in sql:
+            return [
+                {
+                    "domain": "network_dimensions",
+                    "generation": "1",
+                    "batch_id": bid,
+                    "latest_version": 1,
+                    "is_stale": 1,
+                }
+                for bid in stale_bids
+            ]
+        unindexed_probes.append(dict(data))
+        return []
+
+    c_unidx = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c_unidx, "_request", _unindexed_request)
+        c_unidx._empty_stale_batches[("svc_alpha", "network_dimensions", cached_empty_bid, 1)] = True
+        assert c_unidx._filter_empty_stale_batches("svc_alpha", "network_dimensions", versions) == {cached_empty_bid}
+        assert unindexed_probes == []
+        # Once cached unindexed, interactive check does not schedule background probe.
+        assert c_unidx._has_uncached_stale_batches("svc_alpha", "network_dimensions", versions) is False
+        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = True
+        snap = c_unidx._compute_pending_batches("svc_alpha")
+        assert snap is not None
+        assert len(snap.by_domain["network_dimensions"]) == 59
+        assert cached_empty_bid not in snap.by_domain["network_dimensions"]
+        assert ch.client._PENDING_BATCHES_TLS.needs_bg_probe is False
+        assert unindexed_probes == []
+    finally:
+        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = False
+        c_unidx.close()
+
+    # 3. Failed system.data_skipping_indices query fails closed (treats derived table as unindexed).
+    fail_probes: list[dict] = []
+
+    def _fail_idx_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        if "system.data_skipping_indices" in data["query"]:
+            raise ClickHouseError("boom", query_id="qid-idx", status_code=500, ch_code=1000)
+        fail_probes.append(dict(data))
+        return []
+
+    c_fail = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c_fail, "_request", _fail_idx_request)
+        assert c_fail._filter_empty_stale_batches("svc_alpha", "assets_dims", versions) == set()
+        assert fail_probes == []
+        assert c_fail._has_uncached_stale_batches("svc_alpha", "assets_dims", versions) is False
+    finally:
+        c_fail.close()
+
+
+@pytest.mark.no_postgres
+def test_filter_empty_stale_batches_uses_limit_and_keeps_unprobed_uncached_on_multi_table(
+    settings, monkeypatch
+) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(600)]
+    t1_hits = stale_bids[:200]
+    t2_hits = stale_bids[150:450]
+    queries: list[str] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        sql = data["query"]
+        queries.append(sql)
+        if "`request_facts_v2`" in sql:
+            return [{"batch_id": bid} for bid in t2_hits[:251]]
+        return [{"batch_id": bid} for bid in t1_hits]
+
+    monkeypatch.setattr(
+        ch,
+        "_DOMAIN_TABLES",
+        {**ch._DOMAIN_TABLES, "request": ("request_facts", "request_facts_v2")},
+    )
     c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         monkeypatch.setattr(c, "_request", _fake_request)
-        c._empty_stale_batches[("svc_alpha", domain, cached_empty_bid, 1)] = True
-        assert c._has_uncached_stale_batches("svc_alpha", domain, versions) is False
-        assert c._filter_empty_stale_batches("svc_alpha", domain, versions) == {cached_empty_bid}
-        assert probe_calls == []
-
-        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = True
-        snap = c._compute_pending_batches("svc_alpha")
-        assert snap is not None
-        assert len(snap.by_domain[domain]) == 59
-        assert cached_empty_bid not in snap.by_domain[domain]
-        assert ch.client._PENDING_BATCHES_TLS.needs_bg_probe is False
-        assert probe_calls == []
+        empty = c._filter_empty_stale_batches(
+            "svc_alpha", "request", dict.fromkeys(stale_bids, 1), non_stale_count=0, max_kept=250
+        )
     finally:
-        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = False
         c.close()
+
+    assert empty == set()
+    # Both tables must request LIMIT 251 (not 51 on table 2!) so overlapping matches cannot stop early.
+    assert len(queries) == 2
+    assert queries[0].endswith("LIMIT 251")
+    assert queries[1].endswith("LIMIT 251")
+    # Unprobed batches past the short-circuit must never be cached as empty.
+    assert all(("svc_alpha", "request", bid, 1) not in c._empty_stale_batches for bid in stale_bids[401:])
