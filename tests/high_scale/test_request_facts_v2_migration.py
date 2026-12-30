@@ -2013,3 +2013,95 @@ def test_cf_metro_uint32_backfill_parity_and_ready_type_check() -> None:
     assert ClickHouseBatchAdapter(_StaticColsClient(stale_mat_probe_cols))._request_facts_v2_ready() is False
     assert ClickHouseBatchAdapter(_StaticColsClient(stale_metro_cols))._request_facts_v2_ready() is False
     assert ClickHouseBatchAdapter(_StaticColsClient(no_type_cols))._request_facts_v2_ready() is False
+
+
+def test_pack_batch_chunks_greedy_and_oversized_single_batch() -> None:
+    assert mig.MAX_INSERT_CHUNK_ROWS == 100_000
+    assert mig._pack_batch_chunks([]) == []
+    assert mig._pack_batch_chunks(
+        [
+            (_B1, 150_000),
+            (_B2, 60_000),
+            (_B3, 50_000),
+            (_B4, 40_000),
+            ("55555555-5555-4555-8555-555555555555", 30_000),
+        ]
+    ) == [
+        [_B1],
+        [_B2, _B4],
+        [_B3, "55555555-5555-4555-8555-555555555555"],
+    ]
+    with pytest.raises(ValueError, match="max_rows"):
+        mig._pack_batch_chunks([(_B1, 1)], max_rows=0)
+
+
+def test_backfill_chunks_inserts_keeps_oversized_batch_intact_and_recovers_partial_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    b5 = "55555555-5555-4555-8555-555555555555"
+    monkeypatch.setattr(mig, "MAX_INSERT_CHUNK_ROWS", 3)
+
+    with _isolated_chdb() as db:
+        now = datetime(2026, 12, 25, 14, 0, tzinfo=UTC)
+        h1 = now - timedelta(hours=1)
+        ts = h1.strftime("%Y-%m-%d %H:10:00.123")
+        # _B1: 4 rows (oversized > 3, must execute alone); _B2: 2, _B3: 2, _B4: 1, b5: 1.
+        _insert_v1_rows(
+            db,
+            [
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B1, line_ordinal=1),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B1, line_ordinal=2),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B1, line_ordinal=3),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B1, line_ordinal=4),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B2, line_ordinal=1),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B2, line_ordinal=2),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B3, line_ordinal=1),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B3, line_ordinal=2),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, _B4, line_ordinal=1),
+                _base_v1_row("svc-chunk", str(uuid4()), ts, b5, line_ordinal=1),
+            ],
+        )
+
+        # Simulate failure on the 2nd INSERT chunk, then verify retry finishes cleanly with zero duplicates.
+        base_client = _EmbeddedMigrationClient(db)
+        insert_sqls: list[str] = []
+        fail_on_second = True
+
+        class _FlakyInsertClient:
+            def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                nonlocal fail_on_second
+                if sql.startswith("INSERT INTO"):
+                    insert_sqls.append(sql)
+                    if fail_on_second and len(insert_sqls) == 2:
+                        fail_on_second = False
+                        raise RuntimeError("simulated mid-chunk insert failure")
+                return base_client.execute(sql, params)
+
+        client = _FlakyInsertClient()
+        with pytest.raises(RuntimeError, match="simulated mid-chunk insert failure"):
+            mig.backfill_request_facts_v2(client, start=h1, end=now, now=now, apply=True)
+
+        assert len(insert_sqls) == 2
+        assert f"batch_id = toUUID('{_B1}')" in insert_sqls[0]
+        for other in (_B2, _B3, _B4, b5):
+            assert other not in insert_sqls[0]
+        assert _table_count(db, mig.TARGET_TABLE) == 4
+
+        insert_sqls.clear()
+        report = mig.backfill_request_facts_v2(client, start=h1, end=now, now=now, apply=True, verify=True)
+        assert report.ok is True
+        assert report.parity is not None and report.parity.ok is True
+        assert _table_count(db, mig.TARGET_TABLE) == 10
+        assert len(insert_sqls) == 2
+        batch_counts = {_B1: 4, _B2: 2, _B3: 2, _B4: 1, b5: 1}
+        for sql in insert_sqls:
+            assert _B1 not in sql
+            matched = [bid for bid in batch_counts if bid in sql]
+            assert sum(batch_counts[bid] for bid in matched) <= 3
+
+        insert_sqls.clear()
+        rerun = mig.backfill_request_facts_v2(client, start=h1, end=now, now=now, apply=True, verify=True)
+        assert rerun.ok is True
+        assert insert_sqls == []
+        assert sum(c.applied for c in rerun.chunks) == 0
+        assert _table_count(db, mig.TARGET_TABLE) == 10
