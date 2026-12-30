@@ -164,8 +164,8 @@ def test_evaluator_24h_high_volume_uses_bounded_window_plan(monkeypatch: pytest.
     )
     assert "group_candidates" in recorded
     sql = recorded["group_candidates"]
-    ip_expr = batches._column_expr("ip", "request_facts_v2")
-    assert f"cityHash64({ip_expr}) % 500 = 0" in sql
+    assert "cityHash64(assumeNotNull(client_ip)) % 500 = 0" in sql
+    assert "cityHash64(replaceRegexpOne(" not in sql
     cand_branch = re.search(
         r"SELECT 'batch_ip_outlier_candidates' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\) UNION ALL|SELECT 'batch_ip_outlier_candidates' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*)\)$",
         sql,
@@ -244,8 +244,8 @@ def test_evaluator_low_volume_and_1h_and_empty_rollup_unchanged(monkeypatch: pyt
         hour_counts=hc_1,
     )
     assert "group_candidates" in hi_1h
-    ip_expr = batches._column_expr("ip", "request_facts_v2")
-    assert f"cityHash64({ip_expr}) % 500 = 0" in hi_1h["group_candidates"]
+    assert "cityHash64(assumeNotNull(client_ip)) % 500 = 0" in hi_1h["group_candidates"]
+    assert "cityHash64(replaceRegexpOne(" not in hi_1h["group_candidates"]
     assert " * 4 AS rs_w_total" not in hi_1h["group_candidates"]
 
     # High-volume 24h with all-zero completed rollup hours: runs candidates path with w_stride=4 (no window_sample_plan).
