@@ -6062,5 +6062,24 @@ describe("cross-reload unified derived projection and persistent byte-range cach
     wideRead.release?.();
     expect(source.fetchFile).toHaveBeenCalledTimes(1);
     expect(source.fetchRange).not.toHaveBeenCalled();
+
+    // With preferRanges: true, the same >=25-col ~8 MiB compact probes footers and reads ranges instead of blind HTTP 200.
+    await getDuckDBEngine().reset();
+    resetRangeLoaderCache();
+    source.fetchRange.mockReset().mockImplementation(async (_e: ManifestFile, start: number, end: number) =>
+      wide8.bytes.slice(start, end),
+    );
+    source.fetchFile.mockReset().mockImplementation(async () => ({ bytes: wide8.bytes.slice(0), cached: false }));
+    const rangedRead = await ensureCloudRange(
+      new Date(startMs).toISOString(),
+      new Date(wide8.endMs).toISOString(),
+      signal,
+      ["request"],
+      { serviceId: "fixture-service", projection: { columns: wide25Cols, preferRanges: true } },
+    );
+    expect(await rangedRead.executeSql("SELECT count(*)::INT AS n FROM requests")).toEqual([{ n: wide8.totalRows }]);
+    rangedRead.release?.();
+    expect(source.fetchFile).not.toHaveBeenCalled();
+    expect(source.fetchRange).toHaveBeenCalled();
   });
 });

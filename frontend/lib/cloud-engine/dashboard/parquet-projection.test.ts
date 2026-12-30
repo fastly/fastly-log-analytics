@@ -1913,4 +1913,61 @@ describe("query schemas from footers", () => {
     expect(partialSrc.wholeCalls).toBe(0);
     expect(partialSrc.rangeCalls).toBeGreaterThan(0);
   });
+
+  it("honors preferRanges on >=25-column projections instead of escalating to whole-first reads", async () => {
+    const startMs = Date.parse("2026-11-25T05:00:00Z");
+    const rgRows = 250;
+    const rowGroups = 6;
+    const totalRows = rgRows * rowGroups;
+    const stepMs = 1_000;
+    const endMs = startMs + totalRows * stepMs;
+    const extraCols = Array.from({ length: 24 }, (_, i) => ({
+      name: `col_${i}`,
+      type: "INT32" as const,
+      data: Array.from({ length: totalRows }, (_, r) => i + r),
+    }));
+    const bytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(startMs + i * stepMs)) },
+        ...extraCols,
+        { name: "unrequested_wide", type: "STRING", data: Array.from({ length: totalRows }, () => noise(600)) },
+      ],
+    });
+    expect(bytes.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    expect(bytes.byteLength).toBeLessThan(12 * 1024 * 1024);
+    const entry = {
+      key: "processed/request/year=2026/month=11/day=25/hour=05/compact=wide-prefer-ranges.parquet",
+      start: new Date(startMs).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-wide-prefer-ranges"',
+    };
+    const wideCols = ["timestamp", ...extraCols.map((c) => c.name)];
+    expect(effectiveProjectedColumnCount(wideCols)).toBe(25);
+    const window = { fromMs: startMs, toMs: startMs + Math.floor(0.6 * (endMs - startMs)) };
+    let wholeCalls = 0;
+    let rangeCalls = 0;
+    let downloaded = 0;
+    const source = {
+      cacheScope: `wide-prefer-ranges-${Math.random()}`,
+      fetchRange: async (_file: unknown, start: number, end: number) => {
+        rangeCalls++;
+        downloaded += end - start;
+        return bytes.slice(start, end);
+      },
+      fetchFile: async () => {
+        wholeCalls++;
+        return { bytes: bytes.slice(0), cached: false };
+      },
+    };
+    const projected = await (await projectedReader(source, wideCols, undefined, window, "request", { preferRanges: true })(entry)).read();
+    expect(wholeCalls).toBe(0);
+    expect(rangeCalls).toBeGreaterThan(0);
+    expect(downloaded).toBeLessThan(bytes.byteLength);
+    expect(projected.downloaded).toBe(downloaded);
+    expect(projected.bytes.byteLength).toBeLessThan(bytes.byteLength);
+  });
 });

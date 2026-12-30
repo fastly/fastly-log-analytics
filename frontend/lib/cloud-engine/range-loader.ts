@@ -631,7 +631,7 @@ export async function ensureCloudRange(
       const shouldReadWholeFirst = (file: typeof files[number], nowMs: number) =>
         (readsWholeFirst(file, nowMs, projection?.columns ?? null, projection?.preferRanges)
           && !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, rangeWindow)))
-        || (projectedColumns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
+        || (projectedColumns !== null && !projection?.preferRanges && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow))
         || (preferWholeUpToBytes > 0 && file.size > 0 && file.size <= preferWholeUpToBytes);
       const isClosedHourPreferWhole = (file: typeof files[number], nowMs: number) =>
         file.size <= preferWholeUpToBytes &&
@@ -764,6 +764,7 @@ export async function ensureCloudRange(
         const hasWideProjectionFile =
           !requiredAnyColumns &&
           !earlyAbortOnBudget &&
+          !projection?.preferRanges &&
           files.some((file) => file.columns !== null && prefersWholeForWideProjection(file, effectiveColumnCount, rangeWindow));
         const MAX_NARROW_WHOLE_FIRST_BYTES = 10 * 1024 * 1024;
         const availableBudget = Math.max(0, byteLimit - residentPriorBytes);
