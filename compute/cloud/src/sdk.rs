@@ -2250,7 +2250,8 @@ impl Runtime for FastlyRuntime {
                         return Err("backend_deadline".into());
                     }
                     let request = self.cdn_request(service_id, key, cdn_key, range)?;
-                    let response = send_with_timeout(request, "fla_front", timeout, false)?;
+                    let pass = key.contains("/partial=") || range.is_some();
+                    let response = send_with_timeout(request, "fla_front", timeout, pass)?;
                     cdn_response(response, max_bytes)
                 })(),
             ),
@@ -3130,7 +3131,8 @@ impl FastlyRuntime {
         } else if !is_partial {
             request.set_auto_decompress_gzip(true);
         }
-        Ok(request.with_pass(is_partial))
+        let pass = is_partial || range.is_some();
+        Ok(request.with_pass(pass))
     }
 
     /// Sends speculative CDN reads of `keys` not already sent and leaves their answers unread,
