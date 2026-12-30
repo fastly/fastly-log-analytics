@@ -1210,19 +1210,50 @@ def query_clickhouse_aggregates_batch(
     def _build_minute_heavy_query(dims_subset: tuple[str, ...]) -> tuple[str, dict[str, Any]]:
         _, sub_params = _dimension_query_params(params, ())
         non_dim_clauses = [c for c in clauses if not c.startswith("dimension IN (")]
-        branches: list[str] = []
+        if len(dims_subset) == 1:
+            dim = dims_subset[0]
+            sub_params["mdim_0"] = dim
+            # ClickHouse otherwise resolves dimension to the constant SELECT alias.
+            where_sql = " AND ".join([*non_dim_clauses, "src.dimension={mdim_0:String}"])
+            return (
+                f"SELECT {{mdim_0:String}} AS dimension, value, sum({metric}) AS aggregate_count, "
+                f"sum(sum({metric})) OVER () AS dim_total "
+                f"FROM {table} AS src WHERE {where_sql} "
+                f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)}",
+                sub_params,
+            )
+        dim_placeholders: list[str] = []
+        placeholders_by_limit: dict[int, list[str]] = {}
         for idx, dim in enumerate(dims_subset):
             k = f"mdim_{idx}"
             sub_params[k] = dim
-            # ClickHouse otherwise resolves dimension to the constant SELECT alias.
-            where_sql = " AND ".join([*non_dim_clauses, f"src.dimension={{{k}:String}}"])
-            branches.append(
-                f"(SELECT {{{k}:String}} AS dimension, value, sum({metric}) AS aggregate_count, "
-                f"sum(sum({metric})) OVER () AS dim_total "
-                f"FROM {table} AS src WHERE {where_sql} "
-                f"GROUP BY value ORDER BY aggregate_count DESC, value ASC LIMIT {_dim_limit(dim)})"
-            )
-        return " UNION ALL ".join(branches), sub_params
+            ph = f"{{{k}:String}}"
+            dim_placeholders.append(ph)
+            placeholders_by_limit.setdefault(_dim_limit(dim), []).append(ph)
+        dim_in = f"dimension IN ({', '.join(dim_placeholders)})"
+        where_sql = " AND ".join([*non_dim_clauses, dim_in])
+        if len(placeholders_by_limit) == 1:
+            only_limit = next(iter(placeholders_by_limit))
+            top_items_expr = f"groupArraySorted({only_limit})((-item_count, value))"
+        else:
+            parts: list[str] = []
+            for lim, phs in placeholders_by_limit.items():
+                cond = f"dimension={phs[0]}" if len(phs) == 1 else f"dimension IN ({', '.join(phs)})"
+                parts.append(f"groupArraySortedIf({lim})((-item_count, value), {cond})")
+            top_items_expr = f"arrayConcat({', '.join(parts)})"
+        sql = (
+            "SELECT dimension, tupleElement(_top_item, 2) AS value, "
+            "if(tupleElement(_top_item, 1) = 0, 0.0, -tupleElement(_top_item, 1)) AS aggregate_count, "
+            "dim_total FROM ("
+            f"SELECT dimension, sum(item_count) AS dim_total, {top_items_expr} AS _top_items FROM ("
+            f"SELECT dimension, value, sum({metric}) AS item_count "
+            f"FROM {table} WHERE {where_sql} "
+            "GROUP BY dimension, value"
+            ") GROUP BY dimension"
+            ") ARRAY JOIN _top_items AS _top_item "
+            "ORDER BY dimension ASC, aggregate_count DESC, value ASC"
+        )
+        return sql, sub_params
 
     try:
         totals_sql = (

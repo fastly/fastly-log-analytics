@@ -187,7 +187,7 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
                 return [
                     {"dimension": "status", "value": "200", "aggregate_count": 80, "total_count": 100},
                 ]
-            if "GROUP BY value" in sql:
+            if "groupArraySorted" in sql:
                 return [
                     {"dimension": "url", "value": "/products/1", "aggregate_count": 12, "dim_total": 20},
                     {"dimension": "client_ip", "value": "1.2.3.4", "aggregate_count": 8, "dim_total": 20},
@@ -251,7 +251,7 @@ def test_batch_aggregates_splits_heavy_url_ua_dims_on_hourly_and_minute_paths() 
     assert res_30m["url"].top_values == (("/products/1", 12),)
     assert res_30m["client_ip"].top_values == (("1.2.3.4", 8),)
     assert len(calls) == 2
-    assert any("GROUP BY value" in sql and "url" in p.values() for sql, p in calls)
+    assert any("groupArraySorted" in sql and "url" in p.values() for sql, p in calls)
 
 
 def test_near_unique_ja3_is_never_ranked_in_the_same_sort_as_the_small_fields() -> None:
