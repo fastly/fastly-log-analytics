@@ -850,6 +850,15 @@ impl<R: Runtime> Store<'_, R> {
         }
     }
 
+    pub fn object_size(&self, key: &str) -> Result<Option<u64>, String> {
+        let page = self.list(key, None, None, 1, None)?;
+        Ok(page
+            .objects
+            .into_iter()
+            .find(|obj| obj.key == key)
+            .map(|obj| obj.size))
+    }
+
     /// HEADs `key` and returns `(exists, normalized_strong_etag)`.
     pub fn head_etag(&self, key: &str) -> Result<(bool, Option<String>), String> {
         let (response, etag) = self.runtime.admin_fos_etag(FosRequest {

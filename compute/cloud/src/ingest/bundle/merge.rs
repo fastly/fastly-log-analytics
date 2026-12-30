@@ -1960,228 +1960,191 @@ impl Acc {
         let pq_bytes = bytes::Bytes::from(bytes);
         let metadata = ArrowReaderMetadata::load(&pq_bytes, Default::default())
             .map_err(|_| "summary_unreadable".to_string())?;
-        let kv_meta = metadata.metadata().file_metadata().key_value_metadata();
-        let kv = |key: &str| {
-            kv_meta
-                .and_then(|kvs| kvs.iter().find(|kv| kv.key == key))
-                .and_then(|kv| kv.value.as_deref())
-        };
-        let version = kv("flp_summary");
-        let is_v3 = version == Some("3");
-        let is_v4 = version == Some("4");
-        self.foreign |= !(is_v3 || is_v4);
-        let source_min_prob = if is_v4 {
-            kv("flp_summary_min_sample_prob")
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0)
-                .unwrap_or(1.0)
-        } else {
-            1.0
-        };
-        let v4_exact = is_v4 && kv("flp_summary_weights_exact") == Some("1");
-        let mut saw_unsampled_v2 = false;
-        let pq_schema = metadata.parquet_schema();
-        let flat_schema = pq_schema.num_columns() == metadata.schema().fields().len();
-        let layout_rgs = flat_schema.then(|| parse_layout_rgs(&metadata)).flatten();
-        let mut seen = BTreeSet::new();
-        let mut seen_field_ips = BTreeMap::new();
-        let mut seen_groups = BTreeSet::new();
-        let mut seen_pivots = BTreeSet::new();
-        let mut saw_overview = false;
-        let mut empty_overview = true;
+        let mut source = SourceFoldState::new(&metadata);
         let mut scratch = MergeScratch::default();
-        let mut root_indices = Vec::new();
-        #[derive(Clone, Copy)]
-        enum ColRole {
-            Other,
-            ShieldJoin,
-            Known(u128),
-        }
-        let col_roles: Option<Vec<ColRole>> = if flat_schema && layout_rgs.is_some() {
-            let idx_map = col_index();
-            Some(
-                (0..pq_schema.num_columns())
-                    .map(|col_idx| {
-                        let col_desc = pq_schema.column(col_idx);
-                        let col_name = col_desc.name();
-                        if col_name == summary::SHIELD_JOIN {
-                            ColRole::ShieldJoin
-                        } else if let Some(&ci) = idx_map.get(col_name) {
-                            ColRole::Known(1u128 << ci)
-                        } else {
-                            ColRole::Other
-                        }
-                    })
-                    .collect(),
-            )
-        } else {
-            None
-        };
         for rg_idx in 0..metadata.metadata().num_row_groups() {
-            let rg_meta = metadata.metadata().row_group(rg_idx);
-            let num_rows = rg_meta.num_rows();
-            if num_rows <= 0 {
+            let Some(roots) = source.projected_roots(&metadata, rg_idx) else {
                 continue;
-            }
-            let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            };
+            self.fold_row_group_reader(
                 pq_bytes.clone(),
-                metadata.clone(),
-            )
-            .with_row_groups(vec![rg_idx])
-            .with_batch_size(1024);
-            if flat_schema && rg_meta.num_columns() == pq_schema.num_columns() {
-                let layout_mask = layout_rgs
-                    .as_ref()
-                    .and_then(|rgs| rgs.get(rg_idx))
-                    .and_then(|names| layout_rg_mask(names));
-                root_indices.clear();
-                for col_idx in 0..pq_schema.num_columns() {
-                    if let (Some((mask, shield_join)), Some(roles)) =
-                        (layout_mask, col_roles.as_deref())
-                    {
-                        let keep = match roles[col_idx] {
-                            ColRole::ShieldJoin => shield_join,
-                            ColRole::Known(bit) => mask & bit != 0,
-                            ColRole::Other => true,
-                        };
-                        if !keep {
-                            continue;
-                        }
-                    }
-                    let non_null = rg_meta
-                        .column(col_idx)
-                        .statistics()
-                        .and_then(|s| s.null_count_opt())
-                        .is_none_or(|nc| (nc as i64) < num_rows);
-                    if non_null {
-                        root_indices.push(col_idx);
-                    }
-                }
-                if root_indices.is_empty() {
+                &metadata,
+                rg_idx,
+                roots.as_deref(),
+                &mut source,
+                &mut scratch,
+            )?;
+        }
+        source.finish(self, weight);
+        Ok(())
+    }
+
+    pub(super) fn fold_ranged(
+        &mut self,
+        size: u64,
+        weight: u64,
+        fetch: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, String>,
+        can_fetch: &dyn Fn(u32) -> bool,
+        max_fresh_calls: u32,
+    ) -> Result<super::range_read::Ranged<()>, String> {
+        use super::range_read::{build_rg_plan, fold_planned_row_groups, read_footer, Ranged};
+        let (metadata, data_end) = match read_footer(size, "summary_unreadable", fetch, can_fetch)?
+        {
+            Ranged::Ok(pair) => pair,
+            Ranged::Deferred => return Ok(Ranged::Deferred),
+            Ranged::Vanished { mutated } => return Ok(Ranged::Vanished { mutated }),
+        };
+        let mut source = SourceFoldState::new(&metadata);
+        let mut plans = Vec::with_capacity(metadata.metadata().num_row_groups());
+        for rg_idx in 0..metadata.metadata().num_row_groups() {
+            let Some(roots) = source.projected_roots(&metadata, rg_idx) else {
+                continue;
+            };
+            let rg_meta = metadata.metadata().row_group(rg_idx);
+            if let Some(plan) = build_rg_plan(
+                rg_idx,
+                rg_meta,
+                roots,
+                data_end,
+                crate::ingest::storage::CDN_READ_LIMIT as u64,
+                "summary_unreadable",
+                "summary_row_group_too_large",
+            )? {
+                plans.push(plan);
+            }
+        }
+        let mut scratch = MergeScratch::default();
+        match fold_planned_row_groups(
+            size,
+            plans,
+            fetch,
+            can_fetch,
+            max_fresh_calls,
+            |reader, plan| {
+                self.fold_row_group_reader(
+                    reader,
+                    &metadata,
+                    plan.rg_idx,
+                    plan.root_indices.as_deref(),
+                    &mut source,
+                    &mut scratch,
+                )
+            },
+        )? {
+            Ranged::Ok(()) => {
+                source.finish(self, weight);
+                Ok(Ranged::Ok(()))
+            }
+            Ranged::Deferred => Ok(Ranged::Deferred),
+            Ranged::Vanished { mutated } => Ok(Ranged::Vanished { mutated }),
+        }
+    }
+
+    fn fold_row_group_reader<R: parquet::file::reader::ChunkReader + 'static>(
+        &mut self,
+        reader: R,
+        metadata: &ArrowReaderMetadata,
+        rg_idx: usize,
+        roots: Option<&[usize]>,
+        source: &mut SourceFoldState,
+        scratch: &mut MergeScratch,
+    ) -> Result<(), String> {
+        let mut builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata.clone())
+                .with_row_groups(vec![rg_idx])
+                .with_batch_size(1024);
+        if let Some(root_indices) = roots {
+            builder = builder.with_projection(ProjectionMask::roots(
+                metadata.parquet_schema(),
+                root_indices.iter().copied(),
+            ));
+        }
+        let reader = builder
+            .build()
+            .map_err(|_| "summary_unreadable".to_string())?;
+        for batch in reader {
+            let batch = batch.map_err(|_| "summary_unreadable".to_string())?;
+            let cols = Cols::new(&batch);
+            let mut next = 0;
+            while next < batch.num_rows() {
+                let i = next;
+                next += 1;
+                let Some(bundle) = cols.s(C::Bundle, i) else {
                     continue;
-                }
-                builder = builder.with_projection(ProjectionMask::roots(
-                    pq_schema,
-                    root_indices.iter().copied(),
-                ));
-            }
-            let reader = builder
-                .build()
-                .map_err(|_| "summary_unreadable".to_string())?;
-            for batch in reader {
-                let batch = batch.map_err(|_| "summary_unreadable".to_string())?;
-                let cols = Cols::new(&batch);
-                let mut next = 0;
-                while next < batch.num_rows() {
-                    let i = next;
-                    next += 1;
-                    let Some(bundle) = cols.s(C::Bundle, i) else {
+                };
+                match bundle {
+                    // Most rows are values of a field or slice, listed together.
+                    "all_fields" => {
+                        next = self.fold_field_values(&cols, i..batch.num_rows());
                         continue;
-                    };
-                    match bundle {
-                        // Most rows are values of a field or slice, listed together.
-                        "all_fields" => {
-                            next = self.fold_field_values(&cols, i..batch.num_rows());
-                            continue;
-                        }
-                        "slice_fields" => {
-                            next = self.fold_slice_values(&cols, i..batch.num_rows());
-                            continue;
-                        }
-                        "overview" => {
-                            self.shield_join = self.shield_join.take().and_then(|mut join| {
-                                let index = crate::ingest::arrow::col::<BinaryArray>(
-                                    &batch,
-                                    summary::SHIELD_JOIN,
-                                );
-                                let data = crate::ingest::arrow::cell(index, i)?;
-                                if saw_overview
-                                    || cols.num(C::Requests, i)?
-                                        != (data.len() / summary::SHIELD_LEG_BYTES) as f64
-                                {
-                                    return None;
-                                }
-                                let g = group_index("shield_routes")?;
-                                join.push(
-                                    cols.i(C::Bucket, i)?,
-                                    data,
-                                    self.group_acc(g, PENDING_ROUTES),
-                                )?;
-                                Some(join)
-                            });
-                            saw_overview = true;
-                            empty_overview &= cols.num(C::Requests, i) == Some(0.0);
-                        }
-                        "field_totals" => {
-                            let f = cols.s(C::FieldName, i).unwrap_or_default();
-                            if !seen.contains(f) {
-                                seen.insert(f.to_owned());
-                            }
-                        }
-                        "field_ip_totals" => {
-                            let f = cols.s(C::FieldName, i).unwrap_or_default();
-                            let complete = matches!(
-                                cols.0[C::Truncated as usize],
-                                TypedCol::Bool(a) if a.is_valid(i) && !a.value(i)
-                            );
-                            seen_field_ips
-                                .entry(f.to_owned())
-                                .and_modify(|held| *held &= complete)
-                                .or_insert(complete);
-                        }
-                        "pivot_totals" => {
-                            if let Some(p) = cols.s(C::Pivot, i) {
-                                if !seen_pivots.contains(p) {
-                                    seen_pivots.insert(p.to_owned());
-                                }
-                            }
-                        }
-                        "dim_totals" => {
-                            let g = cols.s(C::Value, i).unwrap_or_default();
-                            let field = cols.s(C::FieldName, i).unwrap_or_default();
-                            if g == "ins_source" && field == "!sampling:unsampled_v2" {
-                                saw_unsampled_v2 = true;
-                            }
-                            if let Some(g) = group_index(g).filter(|&idx| self.holds(&GROUPS[idx]))
-                            {
-                                seen_groups.insert((g, field.to_owned()));
-                            }
-                        }
-                        _ => {}
                     }
-                    self.fold_row_with(&cols, i, bundle, &mut scratch);
+                    "slice_fields" => {
+                        next = self.fold_slice_values(&cols, i..batch.num_rows());
+                        continue;
+                    }
+                    "overview" => {
+                        self.shield_join = self.shield_join.take().and_then(|mut join| {
+                            let index = crate::ingest::arrow::col::<BinaryArray>(
+                                &batch,
+                                summary::SHIELD_JOIN,
+                            );
+                            let data = crate::ingest::arrow::cell(index, i)?;
+                            if source.saw_overview
+                                || cols.num(C::Requests, i)?
+                                    != (data.len() / summary::SHIELD_LEG_BYTES) as f64
+                            {
+                                return None;
+                            }
+                            let g = group_index("shield_routes")?;
+                            join.push(
+                                cols.i(C::Bucket, i)?,
+                                data,
+                                self.group_acc(g, PENDING_ROUTES),
+                            )?;
+                            Some(join)
+                        });
+                        source.saw_overview = true;
+                        source.empty_overview &= cols.num(C::Requests, i) == Some(0.0);
+                    }
+                    "field_totals" => {
+                        let f = cols.s(C::FieldName, i).unwrap_or_default();
+                        if !source.seen.contains(f) {
+                            source.seen.insert(f.to_owned());
+                        }
+                    }
+                    "field_ip_totals" => {
+                        let f = cols.s(C::FieldName, i).unwrap_or_default();
+                        let complete = matches!(
+                            cols.0[C::Truncated as usize],
+                            TypedCol::Bool(a) if a.is_valid(i) && !a.value(i)
+                        );
+                        source
+                            .seen_field_ips
+                            .entry(f.to_owned())
+                            .and_modify(|held| *held &= complete)
+                            .or_insert(complete);
+                    }
+                    "pivot_totals" => {
+                        if let Some(p) = cols.s(C::Pivot, i) {
+                            if !source.seen_pivots.contains(p) {
+                                source.seen_pivots.insert(p.to_owned());
+                            }
+                        }
+                    }
+                    "dim_totals" => {
+                        let g = cols.s(C::Value, i).unwrap_or_default();
+                        let field = cols.s(C::FieldName, i).unwrap_or_default();
+                        if g == "ins_source" && field == "!sampling:unsampled_v2" {
+                            source.saw_unsampled_v2 = true;
+                        }
+                        if let Some(g) = group_index(g).filter(|&idx| self.holds(&GROUPS[idx])) {
+                            source.seen_groups.insert((g, field.to_owned()));
+                        }
+                    }
+                    _ => {}
                 }
+                self.fold_row_with(&cols, i, bundle, scratch);
             }
-        }
-        for field in seen {
-            let acc = self.fields.entry(field).or_default();
-            acc.sources = acc.sources.saturating_add(weight);
-        }
-        for (field, complete) in seen_field_ips {
-            let entry = self.field_ip_sources.entry(field).or_insert(0);
-            if complete {
-                *entry = entry.saturating_add(weight);
-            }
-        }
-        for (g, field) in seen_groups {
-            let acc = self.group_acc(g, &field);
-            acc.sources = acc.sources.saturating_add(weight);
-        }
-        for pivot in seen_pivots {
-            let acc = self.pivots.entry(pivot).or_default();
-            acc.sources = acc.sources.saturating_add(weight);
-        }
-        let source_exact = v4_exact || (is_v3 && saw_unsampled_v2);
-        self.weights_exact &= source_exact;
-        if is_v4 {
-            self.min_sample_prob = self.min_sample_prob.min(source_min_prob);
-        }
-        self.sources = self.sources.saturating_add(weight);
-        if !saw_overview {
-            self.shield_join = None;
-        }
-        if saw_overview && empty_overview {
-            self.empty_sources = self.empty_sources.saturating_add(weight);
         }
         Ok(())
     }
@@ -3356,6 +3319,176 @@ pub fn merge(sources: &[&[u8]], start: i64, unit: Unit) -> Result<Vec<u8>, Strin
     acc.write(start, Some(unit), unit.label())
 }
 
+#[derive(Clone, Copy)]
+enum ColRole {
+    Other,
+    ShieldJoin,
+    Known(u128),
+}
+
+struct SourceFoldState {
+    is_v3: bool,
+    is_v4: bool,
+    source_min_prob: f64,
+    v4_exact: bool,
+    saw_unsampled_v2: bool,
+    flat_schema: bool,
+    layout_rgs: Option<Vec<Vec<String>>>,
+    col_roles: Option<Vec<ColRole>>,
+    seen: BTreeSet<String>,
+    seen_field_ips: BTreeMap<String, bool>,
+    seen_groups: BTreeSet<(usize, String)>,
+    seen_pivots: BTreeSet<String>,
+    saw_overview: bool,
+    empty_overview: bool,
+}
+
+impl SourceFoldState {
+    fn new(metadata: &ArrowReaderMetadata) -> Self {
+        let kv_meta = metadata.metadata().file_metadata().key_value_metadata();
+        let kv = |key: &str| {
+            kv_meta
+                .and_then(|kvs| kvs.iter().find(|kv| kv.key == key))
+                .and_then(|kv| kv.value.as_deref())
+        };
+        let version = kv("flp_summary");
+        let is_v3 = version == Some("3");
+        let is_v4 = version == Some("4");
+        let source_min_prob = if is_v4 {
+            kv("flp_summary_min_sample_prob")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|p| p.is_finite() && *p > 0.0 && *p <= 1.0)
+                .unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        let v4_exact = is_v4 && kv("flp_summary_weights_exact") == Some("1");
+        let pq_schema = metadata.parquet_schema();
+        let flat_schema = pq_schema.num_columns() == metadata.schema().fields().len();
+        let layout_rgs = flat_schema.then(|| parse_layout_rgs(metadata)).flatten();
+        let col_roles = if flat_schema && layout_rgs.is_some() {
+            let idx_map = col_index();
+            Some(
+                (0..pq_schema.num_columns())
+                    .map(|col_idx| {
+                        let col_desc = pq_schema.column(col_idx);
+                        let col_name = col_desc.name();
+                        if col_name == summary::SHIELD_JOIN {
+                            ColRole::ShieldJoin
+                        } else if let Some(&ci) = idx_map.get(col_name) {
+                            ColRole::Known(1u128 << ci)
+                        } else {
+                            ColRole::Other
+                        }
+                    })
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        Self {
+            is_v3,
+            is_v4,
+            source_min_prob,
+            v4_exact,
+            saw_unsampled_v2: false,
+            flat_schema,
+            layout_rgs,
+            col_roles,
+            seen: BTreeSet::new(),
+            seen_field_ips: BTreeMap::new(),
+            seen_groups: BTreeSet::new(),
+            seen_pivots: BTreeSet::new(),
+            saw_overview: false,
+            empty_overview: true,
+        }
+    }
+
+    /// `None` skips the row group; `Some(None)` reads all columns without a projection mask.
+    fn projected_roots(
+        &self,
+        metadata: &ArrowReaderMetadata,
+        rg_idx: usize,
+    ) -> Option<Option<Vec<usize>>> {
+        let rg_meta = metadata.metadata().row_group(rg_idx);
+        let num_rows = rg_meta.num_rows();
+        if num_rows <= 0 {
+            return None;
+        }
+        let pq_schema = metadata.parquet_schema();
+        if !self.flat_schema || rg_meta.num_columns() != pq_schema.num_columns() {
+            return Some(None);
+        }
+        let layout_mask = self
+            .layout_rgs
+            .as_ref()
+            .and_then(|rgs| rgs.get(rg_idx))
+            .and_then(|names| layout_rg_mask(names));
+        let mut root_indices = Vec::new();
+        for col_idx in 0..pq_schema.num_columns() {
+            if let (Some((mask, shield_join)), Some(roles)) =
+                (layout_mask, self.col_roles.as_deref())
+            {
+                let keep = match roles[col_idx] {
+                    ColRole::ShieldJoin => shield_join,
+                    ColRole::Known(bit) => mask & bit != 0,
+                    ColRole::Other => true,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            let non_null = rg_meta
+                .column(col_idx)
+                .statistics()
+                .and_then(|s| s.null_count_opt())
+                .is_none_or(|nc| (nc as i64) < num_rows);
+            if non_null {
+                root_indices.push(col_idx);
+            }
+        }
+        if root_indices.is_empty() {
+            None
+        } else {
+            Some(Some(root_indices))
+        }
+    }
+
+    fn finish(self, acc: &mut Acc, weight: u64) {
+        acc.foreign |= !(self.is_v3 || self.is_v4);
+        for field in self.seen {
+            let entry = acc.fields.entry(field).or_default();
+            entry.sources = entry.sources.saturating_add(weight);
+        }
+        for (field, complete) in self.seen_field_ips {
+            let entry = acc.field_ip_sources.entry(field).or_insert(0);
+            if complete {
+                *entry = entry.saturating_add(weight);
+            }
+        }
+        for (g, field) in self.seen_groups {
+            let entry = acc.group_acc(g, &field);
+            entry.sources = entry.sources.saturating_add(weight);
+        }
+        for pivot in self.seen_pivots {
+            let entry = acc.pivots.entry(pivot).or_default();
+            entry.sources = entry.sources.saturating_add(weight);
+        }
+        let source_exact = self.v4_exact || (self.is_v3 && self.saw_unsampled_v2);
+        acc.weights_exact &= source_exact;
+        if self.is_v4 {
+            acc.min_sample_prob = acc.min_sample_prob.min(self.source_min_prob);
+        }
+        acc.sources = acc.sources.saturating_add(weight);
+        if !self.saw_overview {
+            acc.shield_join = None;
+        }
+        if self.saw_overview && self.empty_overview {
+            acc.empty_sources = acc.empty_sources.saturating_add(weight);
+        }
+    }
+}
+
 /// What a bundle build folds sources into: request summaries ([`Acc`]), CMCD summaries
 /// ([`cmcd_summary::BundleAcc`]), or RUM summaries ([`rum_summary::BundleAcc`]). Folding a source
 /// then pruning must give the same state whether or not the build was resumed from a partial.
@@ -3365,6 +3498,15 @@ pub(super) trait Fold: Sized {
         false
     }
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String>;
+    fn fold_source_ranged(
+        &mut self,
+        _size: u64,
+        _fetch: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, String>,
+        _can_fetch: &dyn Fn(u32) -> bool,
+        _max_fresh_calls: u32,
+    ) -> Result<super::range_read::Ranged<()>, String> {
+        Err("cdn_range_unavailable".into())
+    }
     /// The empty state of a tree-fold node whose sources follow others of its hour.
     fn fresh_after(unit: Unit) -> Self {
         Self::fresh(unit)
@@ -3413,6 +3555,15 @@ impl Fold for Acc {
     }
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         self.fold(bytes, 1)
+    }
+    fn fold_source_ranged(
+        &mut self,
+        size: u64,
+        fetch: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, String>,
+        can_fetch: &dyn Fn(u32) -> bool,
+        max_fresh_calls: u32,
+    ) -> Result<super::range_read::Ranged<()>, String> {
+        self.fold_ranged(size, 1, fetch, can_fetch, max_fresh_calls)
     }
     fn fresh_after(unit: Unit) -> Self {
         let mut acc = Acc::new(unit);
@@ -3495,6 +3646,66 @@ impl Fold for cmcd_summary::BundleAcc {
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         self.fold(bytes)
     }
+    fn fold_source_ranged(
+        &mut self,
+        size: u64,
+        fetch: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, String>,
+        can_fetch: &dyn Fn(u32) -> bool,
+        max_fresh_calls: u32,
+    ) -> Result<super::range_read::Ranged<()>, String> {
+        use super::range_read::{build_rg_plan, fold_planned_row_groups, read_footer, Ranged};
+        let (metadata, data_end) =
+            match read_footer(size, "cmcd_summary_unreadable", fetch, can_fetch)? {
+                Ranged::Ok(pair) => pair,
+                Ranged::Deferred => return Ok(Ranged::Deferred),
+                Ranged::Vanished { mutated } => return Ok(Ranged::Vanished { mutated }),
+            };
+        let mut plans = Vec::with_capacity(metadata.metadata().num_row_groups());
+        for rg_idx in 0..metadata.metadata().num_row_groups() {
+            let rg_meta = metadata.metadata().row_group(rg_idx);
+            if let Some(plan) = build_rg_plan(
+                rg_idx,
+                rg_meta,
+                None,
+                data_end,
+                crate::ingest::storage::CDN_READ_LIMIT as u64,
+                "cmcd_summary_unreadable",
+                "summary_row_group_too_large",
+            )? {
+                plans.push(plan);
+            }
+        }
+        let mut parsed = false;
+        let mut seen_dims = BTreeMap::new();
+        match fold_planned_row_groups(
+            size,
+            plans,
+            fetch,
+            can_fetch,
+            max_fresh_calls,
+            |reader, plan| {
+                if !parsed {
+                    self.parse_source_meta(
+                        metadata.metadata().file_metadata().key_value_metadata(),
+                    )?;
+                    parsed = true;
+                }
+                self.fold_row_group_reader(reader, &metadata, plan.rg_idx, &mut seen_dims)
+            },
+        )? {
+            Ranged::Ok(()) => {
+                if !parsed {
+                    self.parse_source_meta(
+                        metadata.metadata().file_metadata().key_value_metadata(),
+                    )?;
+                }
+                self.finish_source(seen_dims);
+                Ok(Ranged::Ok(()))
+            }
+            Ranged::Deferred => Ok(Ranged::Deferred),
+            Ranged::Vanished { mutated } => Ok(Ranged::Vanished { mutated }),
+        }
+    }
     fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
         let mut raw = unpack_partial(&objects)?;
         raw.drain(..PARTIAL_MAGIC.len());
@@ -3533,6 +3744,68 @@ impl Fold for rum_summary::BundleAcc {
     }
     fn fold_source(&mut self, bytes: Vec<u8>) -> Result<(), String> {
         self.fold(bytes)
+    }
+    fn fold_source_ranged(
+        &mut self,
+        size: u64,
+        fetch: &mut dyn FnMut(u64, usize) -> Result<Vec<u8>, String>,
+        can_fetch: &dyn Fn(u32) -> bool,
+        max_fresh_calls: u32,
+    ) -> Result<super::range_read::Ranged<()>, String> {
+        use super::range_read::{build_rg_plan, fold_planned_row_groups, read_footer, Ranged};
+        let (metadata, data_end) =
+            match read_footer(size, "rum_summary_unreadable", fetch, can_fetch)? {
+                Ranged::Ok(pair) => pair,
+                Ranged::Deferred => return Ok(Ranged::Deferred),
+                Ranged::Vanished { mutated } => return Ok(Ranged::Vanished { mutated }),
+            };
+        let mut plans = Vec::with_capacity(metadata.metadata().num_row_groups());
+        for rg_idx in 0..metadata.metadata().num_row_groups() {
+            let rg_meta = metadata.metadata().row_group(rg_idx);
+            if let Some(plan) = build_rg_plan(
+                rg_idx,
+                rg_meta,
+                None,
+                data_end,
+                crate::ingest::storage::CDN_READ_LIMIT as u64,
+                "rum_summary_unreadable",
+                "summary_row_group_too_large",
+            )? {
+                plans.push(plan);
+            }
+        }
+        let mut meta_flags = None;
+        match fold_planned_row_groups(
+            size,
+            plans,
+            fetch,
+            can_fetch,
+            max_fresh_calls,
+            |reader, plan| {
+                let (is_v1, weighted_kv) = match meta_flags {
+                    Some(flags) => flags,
+                    None => {
+                        let flags = self.parse_source_meta(
+                            metadata.metadata().file_metadata().key_value_metadata(),
+                        )?;
+                        meta_flags = Some(flags);
+                        flags
+                    }
+                };
+                self.fold_row_group_reader(reader, &metadata, plan.rg_idx, is_v1, weighted_kv)
+            },
+        )? {
+            Ranged::Ok(()) => {
+                if meta_flags.is_none() {
+                    self.parse_source_meta(
+                        metadata.metadata().file_metadata().key_value_metadata(),
+                    )?;
+                }
+                Ok(Ranged::Ok(()))
+            }
+            Ranged::Deferred => Ok(Ranged::Deferred),
+            Ranged::Vanished { mutated } => Ok(Ranged::Vanished { mutated }),
+        }
     }
     fn prune_state(&mut self) {
         self.prune()

@@ -2270,8 +2270,153 @@ mod summary_bundles {
         assert!(
             errors
                 .iter()
-                .any(|e| e.starts_with("cdn_body_too_large:hour_bundle=08-")),
+                .any(|e| e.starts_with("summary_unreadable:hour_bundle=08-")),
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn an_hour_bundle_over_cdn_read_limit_folds_into_an_identical_day_bundle_via_ranges() {
+        use arrow_array::{
+            builder::{BooleanBuilder, Float64Builder, StringBuilder, TimestampMillisecondBuilder},
+            ArrayRef, RecordBatch,
+        };
+        use parquet::{
+            arrow::ArrowWriter,
+            basic::{Compression, ZstdLevel},
+            file::properties::WriterProperties,
+        };
+        use std::sync::Arc;
+
+        let make_hour = |num_groups: usize, rows_per_group: usize, val_len: usize| -> Vec<u8> {
+            let schema = fastly_log_analytics::ingest::summary::schema();
+            let props = WriterProperties::builder()
+                .set_compression(Compression::ZSTD(ZstdLevel::try_new(1).unwrap()))
+                .set_max_row_group_row_count(Some(rows_per_group + 2))
+                .build();
+            let mut buf = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buf, schema.clone(), Some(props)).unwrap();
+            let mut seed = 0xfeed_face_1234_5678_u64;
+            for rg in 0..num_groups {
+                let mut bundle = StringBuilder::new();
+                let mut bucket = TimestampMillisecondBuilder::new().with_timezone("UTC");
+                let mut field = StringBuilder::new();
+                let mut value = StringBuilder::new();
+                let mut count = Float64Builder::new();
+                let mut requests = Float64Builder::new();
+                let mut truncated = BooleanBuilder::new();
+                let mut n = 0usize;
+                if rg == 0 {
+                    bundle.append_value("overview");
+                    bucket.append_value(BASE * 1000);
+                    field.append_null();
+                    value.append_null();
+                    count.append_null();
+                    requests.append_value(50.0);
+                    truncated.append_null();
+                    n += 1;
+
+                    bundle.append_value("field_totals");
+                    bucket.append_value(BASE * 1000);
+                    field.append_value("url");
+                    value.append_null();
+                    count.append_value((num_groups * rows_per_group) as f64);
+                    requests.append_null();
+                    truncated.append_value(false);
+                    n += 1;
+                }
+                for row in 0..rows_per_group {
+                    let mut token = String::with_capacity(val_len);
+                    for _ in 0..val_len {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        token.push((b'!' + (seed % 94) as u8) as char);
+                    }
+                    bundle.append_value("all_fields");
+                    bucket.append_value(BASE * 1000);
+                    field.append_value("url");
+                    value.append_value(format!("/r{rg}/i{row}/{token}"));
+                    count.append_value(1.0);
+                    requests.append_null();
+                    truncated.append_null();
+                    n += 1;
+                }
+                let cols: Vec<ArrayRef> = schema
+                    .fields()
+                    .iter()
+                    .map(|f| -> ArrayRef {
+                        match f.name().as_str() {
+                            "bundle" => Arc::new(bundle.finish()),
+                            "bucket" => Arc::new(bucket.finish()),
+                            "field" => Arc::new(field.finish()),
+                            "value" => Arc::new(value.finish()),
+                            "count" => Arc::new(count.finish()),
+                            "requests" => Arc::new(requests.finish()),
+                            "truncated" => Arc::new(truncated.finish()),
+                            _ => arrow_array::new_null_array(f.data_type(), n),
+                        }
+                    })
+                    .collect();
+                writer
+                    .write(&RecordBatch::try_new(schema.clone(), cols).unwrap())
+                    .unwrap();
+                writer.flush().unwrap();
+            }
+            writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+                "flp_summary".into(),
+                fastly_log_analytics::ingest::summary::SUMMARY_VERSION.to_string(),
+            ));
+            writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+                "flp_summary_weights_exact".into(),
+                "1".to_owned(),
+            ));
+            writer.close().unwrap();
+            buf
+        };
+
+        let large_hour = make_hour(6, 512, 3_500);
+        assert!(large_hour.len() > fastly_log_analytics::ingest::storage::CDN_READ_LIMIT);
+        let day_start = BASE.div_euclid(86_400) * 86_400;
+        let want_day =
+            bundle::merge(&[large_hour.as_slice()], day_start, bundle::Unit::Day).unwrap();
+
+        let fake = Fake::new(BASE + 17 * HOUR);
+        watermark(&fake, BASE + 17 * HOUR);
+        seed_hour(&fake, BASE, 1);
+        for _ in 0..40 {
+            run(&fake);
+            if !of(&fake, "hour_bundle=").is_empty() {
+                break;
+            }
+        }
+        let hour_key = one_of(&fake, "hour_bundle=");
+        fake.bucket
+            .borrow_mut()
+            .insert(hour_key.clone(), large_hour);
+        fake.range_reads.borrow_mut().clear();
+
+        let mut errors = Vec::new();
+        for _ in 0..20 {
+            let report = run(&fake);
+            errors.extend(report.errors);
+            if !of(&fake, "day_bundle=").is_empty() {
+                break;
+            }
+        }
+        assert!(errors.is_empty(), "{errors:?}");
+        let day_key = one_of(&fake, "day_bundle=");
+        assert_eq!(fake.bucket.borrow()[&day_key], want_day);
+        let ranges = fake.range_reads.borrow();
+        assert!(
+            !ranges.is_empty(),
+            "expected byte-range reads for >8 MiB hour bundle"
+        );
+        assert!(
+            ranges
+                .iter()
+                .all(|(k, _, len)| { k == &hour_key && *len <= 4 * 1024 * 1024 }),
+            "{ranges:?}"
         );
     }
 
