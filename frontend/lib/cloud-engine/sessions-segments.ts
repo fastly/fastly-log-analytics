@@ -11,7 +11,7 @@
 import { cloudActiveLogFieldIds } from "./active-log-fields";
 import { formatAsnDisplayLabel, getCachedAsnName, loadAsnNames } from "./asn-names";
 import { CloudBudgetError } from "./dashboard/budget";
-import { type ManifestFile } from "./dashboard/manifest";
+import { fetchManifest, type ManifestFile } from "./dashboard/manifest";
 import { readParquetRows } from "./dashboard/parquet";
 import { readWholeParquetFooter } from "./dashboard/parquet-projection";
 import { maskIp } from "./pii-mask";
@@ -35,6 +35,8 @@ const HOUR_S = 3_600;
 const HOUR_MS = HOUR_S * 1_000;
 const MINUTE_MS = 60_000;
 const MAX_LIST_PAGES = 64;
+const SESSION_SEGMENT_PAGE_HOURS = 20;
+const SESSION_SEGMENT_LIST_CONCURRENCY = 4;
 
 export const SESSION_SEGMENT_SCALAR_SORTS = new Set([
   "session_start",
@@ -547,6 +549,59 @@ async function listAllPages<T extends ManifestFile>(
   return out;
 }
 
+async function listSessionSegmentFiles(
+  startMs: number,
+  endMs: number,
+  deps: Pick<SessionSegmentsDeps, "fetchJson">,
+  signal?: AbortSignal,
+): Promise<SessionSegmentFile[]> {
+  if (endMs <= startMs) return [];
+  const firstHourMs = Math.floor(startMs / HOUR_MS) * HOUR_MS;
+  const lastHourMs = Math.floor((endMs - 1) / HOUR_MS) * HOUR_MS;
+  const spanHours = Math.floor((lastHourMs - firstHourMs) / HOUR_MS) + 1;
+  if (spanHours <= SESSION_SEGMENT_PAGE_HOURS) {
+    return listAllPages<SessionSegmentFile>(
+      "session_segments",
+      new Date(startMs).toISOString(),
+      new Date(endMs).toISOString(),
+      deps,
+      signal,
+    );
+  }
+  const chunks: Array<{ fromIso: string; toIso: string }> = [];
+  const chunkSpanMs = SESSION_SEGMENT_PAGE_HOURS * HOUR_MS;
+  for (let h = firstHourMs; h <= lastHourMs; h += chunkSpanMs) {
+    const chunkStart = Math.max(startMs, h);
+    const chunkEnd = Math.min(endMs, h + chunkSpanMs);
+    if (chunkEnd <= chunkStart) continue;
+    chunks.push({
+      fromIso: new Date(chunkStart).toISOString(),
+      toIso: new Date(chunkEnd).toISOString(),
+    });
+  }
+  const byKey = new Map<string, SessionSegmentFile>();
+  let next = 0;
+  const worker = async () => {
+    while (next < chunks.length) {
+      const chunk = chunks[next++];
+      const files = await listAllPages<SessionSegmentFile>(
+        "session_segments",
+        chunk.fromIso,
+        chunk.toIso,
+        deps,
+        signal,
+      );
+      for (const file of files) {
+        if (!byKey.has(file.key)) byKey.set(file.key, file);
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(SESSION_SEGMENT_LIST_CONCURRENCY, chunks.length) }, worker),
+  );
+  return [...byKey.values()];
+}
+
 const SEGMENT_COLUMNS = [
   "ip", "ja4", "first_ts", "last_ts", "req_count", "streaming_reqs", "edge_sid_max",
   "edge_count", "shield_count", "asn_min", "country_min", "obs_4xx", "obs_5xx",
@@ -570,13 +625,18 @@ export async function handleSessionsListFromSegments(
   if (endMs - startMs > SESSIONS_MAX_WINDOW_DAYS * 86_400_000) return null;
 
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+  const listFrom = new Date(Math.floor(startMs / 1000) * 1000).toISOString();
+  const listTo = new Date(Math.ceil(endMs / 1000) * 1000).toISOString();
   let segmentFiles: SessionSegmentFile[];
   let requestFiles: ManifestFile[];
   try {
-    [segmentFiles, requestFiles] = await Promise.all([
-      listAllPages<SessionSegmentFile>("session_segments", body.start_time, body.end_time, deps, ctx.signal),
-      listAllPages<ManifestFile>("request", body.start_time, body.end_time, deps, ctx.signal),
+    const [segments, requestManifest] = await Promise.all([
+      listSessionSegmentFiles(startMs, endMs, deps, ctx.signal),
+      fetchManifest(deps.fetchJson, listFrom, listTo, ctx.signal, "request", "raw"),
     ]);
+    if (!requestManifest.complete) return null;
+    segmentFiles = segments;
+    requestFiles = requestManifest.files;
   } catch {
     return null;
   }

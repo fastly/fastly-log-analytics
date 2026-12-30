@@ -34,6 +34,7 @@ import {
   serializeDecodedRollup,
   type Rollup,
   type RollupAgg,
+  type RollupResidual,
   type RollupTelemetry,
 } from "./rollup-query";
 import { prefersWholeForWideProjection, projectedReader } from "./projected-read";
@@ -3902,5 +3903,179 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
     expect(merged.present?.has("ins_source/!sampling:unsampled_v2")).toBe(false);
     expect(merged.weightsExact).toBe(false);
     expect(merged.minSampleProb).toBe(0.25);
+  });
+
+  it("coalesces overlapping fillMissingGroups patch reads onto one projected read per raw file and resolves clipped/adjacent target intervals", async () => {
+    clearRollupQueryCache();
+    const startMs = Date.parse("2026-11-26T00:00:00Z");
+    const h1End = startMs + 3_600_000;
+    const h2End = startMs + 7_200_000;
+    const h3End = startMs + 10_800_000;
+    const rawKey = "processed/request/year=2026/month=11/day=26/compact=shared-patch.parquet";
+    const s1Key = "processed/summary_bundle/request/year=2026/month=11/day=26/hour_bundle=00-c1-n1-h1.parquet";
+    const s2Key = "processed/summary_bundle/request/year=2026/month=11/day=26/hour_bundle=01-c1-n1-h2.parquet";
+    const s3Key = "processed/summary_bundle/request/year=2026/month=11/day=26/hour_bundle=02-c1-n1-h3.parquet";
+
+    const rowCount = 400;
+    const rawBytes = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 100,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(startMs + i * 25_000)) },
+        { name: "col_a", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `a-${i}-${"x".repeat(350)}`) },
+        { name: "col_b", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `b-${i}-${"y".repeat(350)}`) },
+        { name: "unused_pad", type: "STRING", data: Array.from({ length: rowCount }, (_, i) => `u-${i}-${"z".repeat(1200)}`) },
+      ],
+    });
+    expect(rawBytes.byteLength).toBeGreaterThan(256 * 1024);
+
+    const makeSummary = (presentKeys: string[], marker: string): ArrayBuffer => {
+      const entries = ["ins_ip/base", ...presentKeys].map((k) => {
+        const [group, field] = k.split("/");
+        return { bundle: "dim_totals", field, value: group };
+      });
+      return parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["dims", ...entries.map((e) => e.bundle)] },
+          { name: "bucket", type: "INT64", data: [BigInt(startMs), ...entries.map(() => null)] },
+          { name: "field", type: "STRING", data: ["proto", ...entries.map((e) => e.field)] },
+          { name: "value", type: "STRING", data: [marker, ...entries.map((e) => e.value)] },
+          { name: "truncated", type: "BOOLEAN", data: [false, ...entries.map(() => false)] },
+          { name: "requests", type: "INT64", data: [BigInt(1), ...entries.map(() => null)] },
+        ],
+      });
+    };
+
+    const s1Bytes = makeSummary(["ins_ip/a"], "s1"); // missing b
+    const s2Bytes = makeSummary(["ins_ip/b"], "s2"); // missing a
+    const s3Bytes = makeSummary(["ins_ip/b"], "s3"); // same missing key as s2, adjacent interval on same raw compact
+
+    const rawFile = {
+      key: rawKey,
+      start: new Date(startMs).toISOString(),
+      end: new Date(h3End).toISOString(),
+      size: rawBytes.byteLength,
+      rows: rowCount,
+      etag: '"etag-shared-patch-1"',
+      row_group_spans: [
+        [startMs, startMs + 99 * 25_000],
+        [startMs + 100 * 25_000, startMs + 199 * 25_000],
+        [startMs + 200 * 25_000, startMs + 299 * 25_000],
+        [startMs + 300 * 25_000, startMs + 399 * 25_000],
+      ] as const,
+    };
+    const s1File = { key: s1Key, kind: "hour" as const, sources: 1, start: new Date(startMs).toISOString(), end: new Date(h1End).toISOString(), size: s1Bytes.byteLength, rows: 1, etag: '"e-s1"' };
+    const s2File = { key: s2Key, kind: "hour" as const, sources: 1, start: new Date(h1End).toISOString(), end: new Date(h2End).toISOString(), size: s2Bytes.byteLength, rows: 1, etag: '"e-s2"' };
+    const s3File = { key: s3Key, kind: "hour" as const, sources: 1, start: new Date(h2End).toISOString(), end: new Date(h3End).toISOString(), size: s3Bytes.byteLength, rows: 1, etag: '"e-s3"' };
+
+    const files = new Map<string, ArrayBuffer>([
+      [rawKey, rawBytes],
+      [s1Key, s1Bytes],
+      [s2Key, s2Bytes],
+      [s3Key, s3Bytes],
+    ]);
+
+    const footerRangeCalls: number[] = [];
+    const dataRangeCalls: Array<[number, number]> = [];
+    const forKeysCalls: string[][] = [];
+
+    const makePartialResidual = (keys: ReadonlySet<string>): RollupResidual => {
+      const cols = ["timestamp"];
+      if (keys.has("ins_ip/a")) cols.push("col_a");
+      if (keys.has("ins_ip/b")) cols.push("col_b");
+      return {
+        id: `test-partial:${[...keys].sort().join(",")}`,
+        columns: cols,
+        maxBytes: 64 * 1024 * 1024,
+        preferRanges: true,
+        keys,
+        forKeys: (requested) => {
+          const matched = [...requested].filter((k) => keys.has(k)).sort();
+          forKeysCalls.push(matched);
+          return matched.length ? makePartialResidual(new Set(matched)) : null;
+        },
+        accumulate: (ivStart, ivEnd) => {
+          const counts = new Map<string, number>();
+          return {
+            async add(buf) {
+              const { rows, columns } = await readColumns(buf, cols);
+              const ts = columns.get("timestamp") ?? [];
+              for (let i = 0; i < rows; i++) {
+                const t = ts[i] instanceof Date ? (ts[i] as Date).getTime() : Number(ts[i]);
+                if (!(t >= ivStart && t < ivEnd)) continue;
+                for (const key of keys) {
+                  counts.set(key, (counts.get(key) ?? 0) + 1);
+                }
+              }
+            },
+            finish() {
+              const ipFields = new Map<string, Map<string, ReturnType<typeof emptyAgg>>>();
+              for (const key of keys) {
+                const field = key.split("/")[1];
+                ipFields.set(field, new Map([["patched", { ...emptyAgg(), count: counts.get(key) ?? 0 }]]));
+              }
+              return {
+                dims: new Map(),
+                series: new Map(),
+                seriesStepMs: 300_000,
+                fields: new Map(),
+                truncated: new Set(),
+                groups: new Map([["ins_ip", ipFields]]),
+                present: new Set(keys),
+                weightsExact: true,
+                minSampleProb: 1,
+              };
+            },
+          };
+        },
+      };
+    };
+
+    const fullResidual = makePartialResidual(new Set(["ins_ip/a", "ins_ip/b"]));
+    const source = {
+      cacheScope: "coalesce-patch-groups-test",
+      fetchJson: async () => ({ files: [], complete: true }),
+      fetchFile: async (key: string) => ({ bytes: files.get(key)!.slice(0), cached: false }),
+      fetchRange: async (file: { key: string }, start: number, end: number) => {
+        const buf = files.get(file.key)!;
+        if (end === buf.byteLength) footerRangeCalls.push(start);
+        else dataRangeCalls.push([start, end]);
+        return buf.slice(start, end);
+      },
+    };
+
+    const res = await queryRollup(source, {
+      fromMs: startMs,
+      toMs: h3End,
+      signal: new AbortController().signal,
+      residual: fullResidual,
+      fillMissingGroups: "summary-disagreement",
+      manifest: {
+        raw: { files: [rawFile], complete: true },
+        summaries: { files: [s1File, s2File, s3File], complete: true },
+        summaryFirst: true,
+      },
+    });
+
+    expect(res).not.toBeNull();
+    expect(res!.rollup.present?.has("ins_ip/a")).toBe(true);
+    expect(res!.rollup.present?.has("ins_ip/b")).toBe(true);
+    let expectedA = 0;
+    let expectedB = 0;
+    for (let i = 0; i < rowCount; i++) {
+      const t = startMs + i * 25_000;
+      if (t >= h1End && t < h3End) expectedA++;
+      if (t >= startMs && t < h1End) expectedB++;
+    }
+    expect(res!.rollup.groups?.get("ins_ip")?.get("a")?.get("patched")?.count).toBe(expectedA);
+    expect(res!.rollup.groups?.get("ins_ip")?.get("b")?.get("patched")?.count).toBe(expectedB);
+    // One footer probe and one coalesced union read across both patch groups (no overlapping re-fetches).
+    expect(footerRangeCalls).toHaveLength(1);
+    expect(forKeysCalls.some((keys) => keys.length === 2)).toBe(true);
+    const sortedRanges = [...dataRangeCalls].sort((x, y) => x[0] - y[0]);
+    for (let i = 1; i < sortedRanges.length; i++) {
+      expect(sortedRanges[i][0]).toBeGreaterThanOrEqual(sortedRanges[i - 1][1]);
+    }
   });
 });

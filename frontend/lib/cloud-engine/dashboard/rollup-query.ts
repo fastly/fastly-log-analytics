@@ -4008,14 +4008,22 @@ async function runRollup(
             }
             group.targets.push({ index: i, intervals: partIntervals });
           }
+          type ActivePatchGroup = {
+            group: PatchGroup;
+            partialResidual: RollupResidual;
+            accumulators: Map<string, ReturnType<RollupResidual["accumulate"]>>;
+          };
+          const activeGroups: ActivePatchGroup[] = [];
+          const filePlans = new Map<string, PatchGroupFilePlan>();
           for (const group of patchGroups.values()) {
             const partialResidual = residual.forKeys(group.keySet);
             if (!partialResidual || partialResidual.keys.size === 0) continue;
-            const groupIntervals = mergeTimeIntervals(group.targets.flatMap((t) => t.intervals));
             const rawByKey = new Map<string, ManifestFile>();
-            const windowsByKey = new Map<string, TimeInterval[]>();
+            const clippedByFile = new Map<string, TimeInterval[]>();
+            const targetIntervalsByFile = new Map<string, Map<string, TimeInterval>>();
             for (const target of group.targets) {
               for (const iv of target.intervals) {
+                const ivKey = `${iv.startMs}:${iv.endMs}`;
                 for (const file of filesOverlapping(rawPool, iv.startMs, iv.endMs)) {
                   rawByKey.set(file.key, file);
                   const fStart = Date.parse(file.start);
@@ -4023,46 +4031,73 @@ async function runRollup(
                   const startMs = Number.isFinite(fStart) ? Math.max(iv.startMs, fStart) : iv.startMs;
                   const endMs = Number.isFinite(fEnd) ? Math.min(iv.endMs, fEnd) : iv.endMs;
                   if (endMs <= startMs) continue;
-                  const list = windowsByKey.get(file.key) ?? [];
-                  list.push({ startMs, endMs });
-                  windowsByKey.set(file.key, list);
+                  const clipped = clippedByFile.get(file.key) ?? [];
+                  clipped.push({ startMs, endMs });
+                  clippedByFile.set(file.key, clipped);
+                  let targetMap = targetIntervalsByFile.get(file.key);
+                  if (!targetMap) {
+                    targetMap = new Map();
+                    targetIntervalsByFile.set(file.key, targetMap);
+                  }
+                  if (!targetMap.has(ivKey)) targetMap.set(ivKey, iv);
                 }
               }
             }
             const gapRawFiles = [...rawByKey.values()];
             const gapBytes = gapRawFiles.reduce((sum, file) => sum + (file.size >= 0 ? file.size : Infinity), 0);
             if (!gapRawFiles.length || gapBytes > partialResidual.maxBytes) continue;
-            const residualWindows = new Map<string, readonly TimeInterval[]>();
-            for (const [fKey, list] of windowsByKey) {
-              const mergedWins = mergeTimeIntervals(list);
-              if (mergedWins.length) residualWindows.set(fKey, mergedWins);
+            const groupIndex = activeGroups.length;
+            activeGroups.push({ group, partialResidual, accumulators: new Map() });
+            for (const file of gapRawFiles) {
+              const clipped = clippedByFile.get(file.key);
+              const targetMap = targetIntervalsByFile.get(file.key);
+              if (!clipped?.length || !targetMap?.size) continue;
+              let planEntry = filePlans.get(file.key);
+              if (!planEntry) {
+                planEntry = { file, unionKeys: new Set(), groupIndices: new Set(), intervals: [], entries: [] };
+                filePlans.set(file.key, planEntry);
+              }
+              for (const key of partialResidual.keys) planEntry.unionKeys.add(key);
+              planEntry.groupIndices.add(groupIndex);
+              planEntry.intervals.push(...clipped);
+              for (const [ivKey, interval] of targetMap) {
+                planEntry.entries.push({ groupIndex, ivKey, interval });
+              }
             }
-            const { byInterval } = await readResidualIntervals(
+          }
+          if (filePlans.size > 0) {
+            await readPatchGroupFiles(
               source,
-              partialResidual,
-              gapRawFiles,
-              groupIntervals[0].startMs,
-              groupIntervals[groupIntervals.length - 1].endMs,
+              residual,
+              activeGroups,
+              [...filePlans.values()],
               sharedSignal,
               assertSharedActive,
-              residualWindows,
               telemetry,
             );
-            assertSharedActive();
-            for (const target of group.targets) {
+          }
+          assertSharedActive();
+          const patchMergeStart = telemetry ? perfNow() : 0;
+          for (const active of activeGroups) {
+            const byInterval = new Map<string, Rollup>();
+            for (const [ivKey, acc] of active.accumulators) {
+              byInterval.set(ivKey, markCacheClassified(acc.finish()));
+            }
+            for (const target of active.group.targets) {
               const ivRollups: Rollup[] = [];
               for (const iv of target.intervals) {
                 const r = byInterval.get(`${iv.startMs}:${iv.endMs}`);
                 if (r) ivRollups.push(r);
               }
               const patch = ivRollups.length === 0
-                ? markCacheClassified(partialResidual.accumulate(target.intervals[0].startMs, target.intervals[0].endMs).finish())
+                ? markCacheClassified(active.partialResidual.accumulate(target.intervals[0].startMs, target.intervals[0].endMs).finish())
                 : ivRollups.length === 1
                   ? ivRollups[0]
-                  : mergeRollups(ivRollups, partialResidual.keys);
-              patchedParts[target.index] = overlayPartKeys(rawDecodedParts[target.index], patch, partialResidual.keys);
+                  : mergeRollups(ivRollups, active.partialResidual.keys);
+              patchedParts[target.index] = overlayPartKeys(rawDecodedParts[target.index], patch, active.partialResidual.keys);
             }
           }
+          if (telemetry) telemetry.mergeMs += perfNow() - patchMergeStart;
           if (pendingGaps.length > 0) {
             onMissingGroupGaps?.(pendingGaps);
           }
@@ -4169,6 +4204,110 @@ async function runRollup(
       onTelemetry(snapshotTelemetry(telemetry));
     }
   }
+}
+
+type PatchGroupFilePlan = {
+  file: ManifestFile;
+  unionKeys: Set<string>;
+  groupIndices: Set<number>;
+  intervals: TimeInterval[];
+  entries: Array<{ groupIndex: number; ivKey: string; interval: TimeInterval }>;
+};
+
+async function readPatchGroupFiles(
+  source: RollupSource,
+  residual: RollupResidual,
+  activeGroups: readonly {
+    partialResidual: RollupResidual;
+    accumulators: Map<string, ReturnType<RollupResidual["accumulate"]>>;
+  }[],
+  filePlans: readonly PatchGroupFilePlan[],
+  signal: AbortSignal,
+  assertActive: () => void,
+  telemetry?: RollupTelemetryCollector,
+): Promise<void> {
+  let added = Promise.resolve();
+  let next = 0;
+  const worker = async () => {
+    while (next < filePlans.length) {
+      const plan = filePlans[next++];
+      assertActive();
+      const { file } = plan;
+      const mergedIntervals = mergeTimeIntervals(plan.intervals);
+      if (mergedIntervals.length === 0) continue;
+      const fileResidual =
+        plan.groupIndices.size === 1
+          ? activeGroups[[...plan.groupIndices][0]].partialResidual
+          : residual.forKeys?.(plan.unionKeys) ?? null;
+      if (!fileResidual) continue;
+      const readerOptions = fileResidual.preferRanges ? { preferRanges: true } : undefined;
+      let bytes: ArrayBuffer | null = null;
+      const fetchStart = telemetry ? perfNow() : 0;
+      try {
+        if (source.fetchRange && file.size > 0) {
+          const project = projectedReader(
+            source,
+            fileResidual.columns,
+            signal,
+            {
+              fromMs: mergedIntervals[0].startMs,
+              toMs: mergedIntervals[mergedIntervals.length - 1].endMs,
+              intervals: mergedIntervals,
+            },
+            "request",
+            readerOptions,
+          );
+          const projected = await project(file);
+          if (projected.empty) continue;
+          bytes = (await projected.read()).bytes;
+        } else {
+          bytes = (
+            await fetchLanes.run(
+              rawLaneForBytes(file.size),
+              () => {
+                assertActive();
+                const lane = rawLaneForBytes(file.size);
+                return source.fetchFile(file.key, signal, {
+                  priority: lane === "large" ? "low" : undefined,
+                  identity: wholeFileIdentity(source.cacheScope, file),
+                  expectedEtag: file.etag,
+                });
+              },
+              signal,
+            )
+          ).bytes;
+        }
+      } finally {
+        if (telemetry) recordInterval(telemetry.fetchIntervals, fetchStart, perfNow());
+      }
+      assertActive();
+      // Decoding one file at a time bounds the decoded columns held at once.
+      const add = added.then(async () => {
+        assertActive();
+        const decodeStart = telemetry ? perfNow() : 0;
+        try {
+          for (const entry of plan.entries) {
+            const active = activeGroups[entry.groupIndex];
+            let acc = active.accumulators.get(entry.ivKey);
+            if (!acc) {
+              acc = active.partialResidual.accumulate(entry.interval.startMs, entry.interval.endMs);
+              active.accumulators.set(entry.ivKey, acc);
+            }
+            await acc.add(bytes!);
+          }
+        } finally {
+          if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
+        }
+      });
+      added = add;
+      await add;
+      assertActive();
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, filePlans.length) }, worker),
+  );
+  assertActive();
 }
 
 /**

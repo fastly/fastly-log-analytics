@@ -360,4 +360,109 @@ describe("Cloud session_segments lossless rollup", () => {
     expect(fallbackRes).not.toBeNull();
     expect(normalize(fallbackRes!.body)).toEqual(normalize(expected.body as SessionsListResponse));
   });
+
+  it("parallelizes >20h session_segments probes and reuses fetchManifest cache for dataset=request", async () => {
+    const startMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const endMs = startMs + 24 * 3_600_000;
+    const segCalls: Array<{ path: string; resolved: boolean }> = [];
+    const reqCalls: string[] = [];
+    let releaseFirstSeg!: () => void;
+    const firstSegGate = new Promise<void>((resolve) => {
+      releaseFirstSeg = resolve;
+    });
+    let secondSegStarted = false;
+    let firstSegSeen = false;
+
+    const fetchJson = Object.assign(
+      async (path: string) => {
+        if (path.includes("dataset=session_segments")) {
+          const entry = { path, resolved: false };
+          segCalls.push(entry);
+          if (!firstSegSeen) {
+            firstSegSeen = true;
+            await Promise.race([
+              firstSegGate,
+              new Promise<void>((resolve) => setTimeout(resolve, 150)),
+            ]);
+          } else {
+            secondSegStarted = true;
+            releaseFirstSeg();
+          }
+          entry.resolved = true;
+          return { files: [], complete: true, next_cursor: null };
+        }
+        reqCalls.push(path);
+        return { files: [], complete: true, next_cursor: null };
+      },
+      { manifestCacheScope: () => "test-sessions-segments-cache-scope" },
+    );
+
+    const body = {
+      start_time: new Date(startMs).toISOString(),
+      end_time: new Date(endMs).toISOString(),
+      sort_by: "session_start",
+      sort_dir: "desc" as const,
+    };
+    const deps = {
+      nowMs: () => endMs,
+      fetchJson,
+      fetchFile: async () => {
+        throw new Error("should not fetch files when empty");
+      },
+      loadRawRange: async () => {
+        throw new Error("should not load raw when returning null");
+      },
+    };
+
+    const first = await handleSessionsListFromSegments(body, { serviceId: "svc" }, deps);
+    expect(first).toBeNull();
+    expect(segCalls).toHaveLength(2);
+    expect(secondSegStarted).toBe(true);
+    expect(reqCalls).toHaveLength(1);
+
+    const second = await handleSessionsListFromSegments(body, { serviceId: "svc" }, deps);
+    expect(second).toBeNull();
+    // Second pass reuses the cached request manifest instead of re-listing dataset=request.
+    expect(reqCalls).toHaveLength(1);
+  });
+
+  it("returns null when fetchManifest returns an incomplete request listing", async () => {
+    const startMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const endMs = startMs + 2 * 3_600_000;
+    const res = await handleSessionsListFromSegments(
+      {
+        start_time: new Date(startMs).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        sort_by: "session_start",
+        sort_dir: "desc",
+      },
+      { serviceId: "svc" },
+      {
+        nowMs: () => endMs,
+        fetchJson: async (path) => {
+          if (path.includes("dataset=session_segments")) {
+            return {
+              files: [{
+                key: `processed/request/session_segments/year=2026/month=01/day=01/hour=00/seg-${"a".repeat(16)}-n1.parquet`,
+                start: new Date(startMs).toISOString(),
+                end: new Date(startMs + 3_600_000).toISOString(),
+                size: 128,
+                rows: 1,
+              }],
+              complete: true,
+              next_cursor: null,
+            };
+          }
+          return { files: [], complete: false, next_cursor: null };
+        },
+        fetchFile: async () => {
+          throw new Error("must not fetch segment bytes when request listing is incomplete");
+        },
+        loadRawRange: async () => {
+          throw new Error("must not load raw when returning null");
+        },
+      },
+    );
+    expect(res).toBeNull();
+  });
 });
