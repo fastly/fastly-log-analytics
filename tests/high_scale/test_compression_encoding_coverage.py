@@ -697,3 +697,489 @@ def test_clickhouse_http_500_ch_code_158_vs_non_158_in_evaluator(monkeypatch: py
     assert "not_evaluated" not in card_other
     assert card_other["severity"] == "error"
     assert card_other["summary"].startswith("Query failed: ClickHouse server error (HTTP 500); query_id=")
+
+
+@pytest.mark.no_postgres
+def test_compression_preflight_shrinks_pending_inflated_slices(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+    from types import SimpleNamespace
+
+    from backend.high_scale.insights.sql_queries import COMPRESSION_SCAN_MAX_ROWS
+
+    now = datetime(2026, 12, 30, 1, 50, 14, tzinfo=UTC)
+    window_start = now - timedelta(hours=1)
+    baseline_start = window_start - timedelta(hours=24)
+    hours = [
+        int((baseline_start.replace(minute=0, second=0, microsecond=0) + timedelta(hours=i)).timestamp())
+        for i in range(26)
+    ]
+    hour_rows = [250_000] * 26
+    hour_rows[4] = 59_453_602
+    hour_rows[17] = 58_536_412
+    # Visible rows under-report physical rows when pending batches sit in request_facts.
+    hour_rows[24] = 102_842
+    hour_rows[25] = 141_226
+    est_calls: list[str] = []
+    snap_calls: list[tuple[str, dict[str, str] | None]] = []
+
+    def _slice_span_sum(sql: str) -> int:
+        pairs = re.findall(
+            r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)",
+            sql,
+        )
+        return sum(int(hi) - int(lo) for lo, hi in pairs)
+
+    class _PendingInflatedClient:
+        def _has_materialized_cf_columns(self) -> bool:
+            return True
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            if sql.startswith("/* insight:compression_estimate */ EXPLAIN ESTIMATE "):
+                est_calls.append(sql)
+                if "FROM high_scale_batch_publications" in sql:
+                    return [{"table": "high_scale_batch_publications", "rows": 270_704, "marks": 34}]
+                span_s = _slice_span_sum(sql)
+                # First slice plan reflects live incident: 1.74M physical rows (> 1.70M with hbp).
+                est = 1_742_686 if span_s >= 4000 else max(300_000, span_s * 220)
+                return [{"table": "request_facts", "rows": est, "marks": max(1, est // 8192)}]
+            if "insight:compression_snapshot" in sql:
+                snap_calls.append((sql, dict(settings) if settings else None))
+                assert _slice_span_sum(sql) < 4000
+                return [
+                    {
+                        "proof": 1,
+                        "url": "",
+                        "scanned": 520_000,
+                        "missing_encoding": 0,
+                        "invalid_values": 0,
+                        "invalid_sampling": 0,
+                        "min_sample_prob": 1.0,
+                        "w_total": 0.0,
+                        "b_total": 0.0,
+                        "w_rate": None,
+                        "b_rate": None,
+                    },
+                    {
+                        "proof": 0,
+                        "url": "/bundle.js",
+                        "scanned": 520_000,
+                        "missing_encoding": 0,
+                        "invalid_values": 0,
+                        "invalid_sampling": 0,
+                        "min_sample_prob": 1.0,
+                        "w_total": 100.0,
+                        "b_total": 200.0,
+                        "w_rate": 0.85,
+                        "b_rate": 0.05,
+                    },
+                ]
+            if "hour_rows" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=2),
+                        "has_prior": 1,
+                        "window_total": 244_068,
+                        "min_sample_prob": 1.0,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "hours": hours,
+                        "hour_rows": hour_rows,
+                        "hour_checksums": [0] * len(hours),
+                    }
+                ]
+            return []
+
+    with monkeypatch.context() as mp:
+        mp.setattr(evaluator, "is_real_clickhouse_client", lambda _c: True)
+        mp.setattr(evaluator, "_window", lambda *_a, **_kw: (baseline_start, window_start, now))
+        mp.setattr(evaluator, "_INSIGHTS_HISTORY_CACHE", {})
+        svc = SimpleNamespace(service_id="svc-pending", client=_PendingInflatedClient())
+        env, has_err = evaluator._evaluate(
+            svc,  # type: ignore[arg-type]
+            window_hours=1.0,
+            baseline_hours=24.0,
+            clamp_start=None,
+            clamp_end=None,
+            mask_ips=False,
+            filter_clause="",
+            filter_params={},
+            enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+        )
+    assert not has_err
+    assert len(snap_calls) == 1
+    assert len(est_calls) >= 3
+    assert int(snap_calls[0][1]["max_rows_to_read"]) <= COMPRESSION_SCAN_MAX_ROWS * 2
+    assert snap_calls[0][1]["read_overflow_mode"] == "throw"
+    card = {c["id"]: c for c in env["insights"]}["payload_compression_regression"]
+    assert "not_evaluated" not in card
+    assert card["items"][0]["label"] == "/bundle.js"
+    assert card["_approx"] is True
+    stride_match = re.search(r"~1/(\d+) time-block sample", card["_approx_note"])
+    assert stride_match is not None and int(stride_match.group(1)) >= 2
+    assert env["_approx"] is True
+
+
+@pytest.mark.no_postgres
+def test_compression_preflight_switches_exact_scan_to_sampled_on_pending_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    now = datetime(2026, 12, 30, 1, 50, 0, tzinfo=UTC)
+    window_start = now - timedelta(hours=1)
+    baseline_start = window_start - timedelta(hours=24)
+    hours = [int((baseline_start + timedelta(hours=i)).timestamp()) for i in range(25)]
+    hour_rows = [20_000] * 25  # 500K visible rows (<= 1M), so unsampled without EXPLAIN ESTIMATE.
+    snap_sqls: list[str] = []
+
+    class _ExactToSampledClient:
+        def _has_materialized_cf_columns(self) -> bool:
+            return True
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            if sql.startswith("/* insight:compression_estimate */ EXPLAIN ESTIMATE "):
+                if "FROM high_scale_batch_publications" in sql:
+                    return [{"table": "high_scale_batch_publications", "rows": 270_000, "marks": 33}]
+                # Unsampled full range has 1.9M physical rows due to pending batches.
+                return [{"table": "request_facts", "rows": 1_900_000 if "toDateTime(" not in sql else 450_000}]
+            if "insight:compression_snapshot" in sql:
+                snap_sqls.append(sql)
+                return [
+                    {
+                        "proof": 1,
+                        "url": "",
+                        "scanned": 300_000,
+                        "missing_encoding": 0,
+                        "invalid_values": 0,
+                        "invalid_sampling": 0,
+                        "min_sample_prob": 1.0,
+                        "w_total": 0.0,
+                        "b_total": 0.0,
+                        "w_rate": None,
+                        "b_rate": None,
+                    }
+                ]
+            if "hour_rows" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=1),
+                        "has_prior": 1,
+                        "window_total": 20_000,
+                        "min_sample_prob": 1.0,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "hours": hours,
+                        "hour_rows": hour_rows,
+                        "hour_checksums": [0] * len(hours),
+                    }
+                ]
+            return []
+
+    with monkeypatch.context() as mp:
+        mp.setattr(evaluator, "is_real_clickhouse_client", lambda _c: True)
+        mp.setattr(evaluator, "_window", lambda *_a, **_kw: (baseline_start, window_start, now))
+        mp.setattr(evaluator, "_INSIGHTS_HISTORY_CACHE", {})
+        svc = SimpleNamespace(service_id="svc-exact-to-sampled", client=_ExactToSampledClient())
+        env, has_err = evaluator._evaluate(
+            svc,  # type: ignore[arg-type]
+            window_hours=1.0,
+            baseline_hours=24.0,
+            clamp_start=None,
+            clamp_end=None,
+            mask_ips=False,
+            filter_clause="",
+            filter_params={},
+            enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+        )
+    assert not has_err
+    assert len(snap_sqls) == 1
+    assert "toDateTime(" in snap_sqls[0]
+    card = {c["id"]: c for c in env["insights"]}["payload_compression_regression"]
+    assert "not_evaluated" not in card
+    assert card["_approx"] is True
+    assert "physical scan exceeds" in card["_approx_note"]
+    assert "~1/" in card["_approx_note"]
+    assert env["_approx"] is True
+
+
+@pytest.mark.no_postgres
+def test_compression_preflight_returns_not_evaluated_when_unshrinkable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    now = datetime(2026, 12, 30, 1, 50, 0, tzinfo=UTC)
+    window_start = now - timedelta(hours=1)
+    baseline_start = window_start - timedelta(hours=24)
+    hours = [int((baseline_start + timedelta(hours=i)).timestamp()) for i in range(25)]
+    snap_executed: list[str] = []
+
+    class _AlwaysOverBudgetClient:
+        def __init__(self, hbp_rows: int, rf_rows: int) -> None:
+            self._hbp_rows = hbp_rows
+            self._rf_rows = rf_rows
+
+        def _has_materialized_cf_columns(self) -> bool:
+            return True
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            if sql.startswith("/* insight:compression_estimate */ EXPLAIN ESTIMATE "):
+                if "FROM high_scale_batch_publications" in sql:
+                    return [{"table": "high_scale_batch_publications", "rows": self._hbp_rows}]
+                return [{"table": "request_facts", "rows": self._rf_rows}]
+            if "insight:compression_snapshot" in sql:
+                snap_executed.append(sql)
+                return []
+            if "hour_rows" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=1),
+                        "has_prior": 1,
+                        "window_total": 500_000,
+                        "min_sample_prob": 1.0,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "hours": hours,
+                        "hour_rows": [200_000] * 25,
+                        "hour_checksums": [0] * len(hours),
+                    }
+                ]
+            return []
+
+    for hbp_rows, rf_rows in ((2_100_000, 100_000), (270_000, 1_900_000)):
+        snap_executed.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(evaluator, "is_real_clickhouse_client", lambda _c: True)
+            mp.setattr(evaluator, "_window", lambda *_a, **_kw: (baseline_start, window_start, now))
+            mp.setattr(evaluator, "_INSIGHTS_HISTORY_CACHE", {})
+            svc = SimpleNamespace(
+                service_id=f"svc-unshrinkable-{hbp_rows}",
+                client=_AlwaysOverBudgetClient(hbp_rows, rf_rows),
+            )
+            env, has_err = evaluator._evaluate(
+                svc,  # type: ignore[arg-type]
+                window_hours=1.0,
+                baseline_hours=24.0,
+                clamp_start=None,
+                clamp_end=None,
+                mask_ips=False,
+                filter_clause="",
+                filter_params={},
+                enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+            )
+        assert not has_err
+        assert snap_executed == []
+        card = {c["id"]: c for c in env["insights"]}["payload_compression_regression"]
+        assert card["not_evaluated"] == {"reason": "source_coverage"}
+        assert card["severity"] == "info"
+
+
+@pytest.mark.no_postgres
+def test_compression_preflight_estimate_error_falls_back_to_bounded_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.core.clickhouse.client import ClickHouseError
+    from backend.high_scale.insights.sql_queries import COMPRESSION_SCAN_MAX_ROWS
+
+    now = datetime(2026, 12, 30, 1, 50, 0, tzinfo=UTC)
+    window_start = now - timedelta(hours=1)
+    baseline_start = window_start - timedelta(hours=24)
+    snap_settings: list[dict[str, str] | None] = []
+
+    class _EstimateFailClient:
+        def _has_materialized_cf_columns(self) -> bool:
+            return True
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            if sql.startswith("/* insight:compression_estimate */ EXPLAIN ESTIMATE "):
+                raise ClickHouseError("unsupported explain", ch_code=62, query_id="q-est")
+            if "insight:compression_snapshot" in sql:
+                snap_settings.append(dict(settings) if settings else None)
+                return [
+                    {
+                        "proof": 1,
+                        "url": "",
+                        "scanned": 100,
+                        "missing_encoding": 0,
+                        "invalid_values": 0,
+                        "invalid_sampling": 0,
+                        "min_sample_prob": 1.0,
+                        "w_total": 0.0,
+                        "b_total": 0.0,
+                        "w_rate": None,
+                        "b_rate": None,
+                    }
+                ]
+            if "hour_rows" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=1),
+                        "has_prior": 1,
+                        "window_total": 100,
+                        "min_sample_prob": 1.0,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "hours": [],
+                        "hour_rows": [],
+                        "hour_checksums": [],
+                    }
+                ]
+            return []
+
+    with monkeypatch.context() as mp:
+        mp.setattr(evaluator, "is_real_clickhouse_client", lambda _c: True)
+        mp.setattr(evaluator, "_window", lambda *_a, **_kw: (baseline_start, window_start, now))
+        mp.setattr(evaluator, "_INSIGHTS_HISTORY_CACHE", {})
+        svc = SimpleNamespace(service_id="svc-est-fail", client=_EstimateFailClient())
+        env, has_err = evaluator._evaluate(
+            svc,  # type: ignore[arg-type]
+            window_hours=1.0,
+            baseline_hours=24.0,
+            clamp_start=None,
+            clamp_end=None,
+            mask_ips=False,
+            filter_clause="",
+            filter_params={},
+            enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+        )
+    assert not has_err
+    assert len(snap_settings) == 1
+    assert int(snap_settings[0]["max_rows_to_read"]) <= COMPRESSION_SCAN_MAX_ROWS * 2
+    assert snap_settings[0]["read_overflow_mode"] == "throw"
+    assert "not_evaluated" not in {c["id"]: c for c in env["insights"]}["payload_compression_regression"]
+
+
+@pytest.mark.no_postgres
+def test_compression_preflight_fallback_stride_and_v2_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    import re
+    from types import SimpleNamespace
+
+    from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE
+    from backend.high_scale._common import visible_fact_clauses
+    from backend.high_scale.insights.sql_queries import compression_snapshot_sql
+
+    v2_scope = " AND ".join(visible_fact_clauses("request", table=REQUEST_FACTS_V2_TABLE))
+    v2_sql = rewrite_materialized_cf(
+        compression_snapshot_sql(v2_scope, table=REQUEST_FACTS_V2_TABLE),
+        {},
+        use_cf=True,
+        table=REQUEST_FACTS_V2_TABLE,
+    )
+    assert "toString(`_cf__fla_encoding_captured_v1`)" in v2_sql
+    assert "`_cf_resp_header_content_encoding`" in v2_sql
+    assert "toInt32(`_cf_status`)" in v2_sql
+    assert "toInt64(`_cf_resp_bytes`)" in v2_sql
+    assert "publication_state='visible'" not in v2_sql
+
+    now = datetime(2026, 12, 30, 1, 50, 0, tzinfo=UTC)
+    window_start = now - timedelta(hours=1)
+    baseline_start = window_start - timedelta(hours=24)
+    est_rf_sqls: list[str] = []
+    snap_sqls: list[str] = []
+
+    class _V2FallbackClient:
+        def _has_materialized_cf_columns(self) -> bool:
+            return True
+
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, settings: dict[str, str] | None = None
+        ) -> list[dict[str, Any]]:
+            if sql.startswith("/* insight:compression_estimate */ EXPLAIN ESTIMATE "):
+                if "FROM high_scale_batch_publications" in sql:
+                    return [{"table": "high_scale_batch_publications", "rows": 150_000}]
+                est_rf_sqls.append(sql)
+                pairs = re.findall(
+                    r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)",
+                    sql,
+                )
+                span_s = sum(int(hi) - int(lo) for lo, hi in pairs)
+                return [
+                    {"table": REQUEST_FACTS_V2_TABLE, "rows": 1_800_000 if (not pairs or span_s > 6000) else 500_000}
+                ]
+            if "insight:compression_snapshot" in sql:
+                snap_sqls.append(sql)
+                return [
+                    {
+                        "proof": 1,
+                        "url": "",
+                        "scanned": 200_000,
+                        "missing_encoding": 0,
+                        "invalid_values": 0,
+                        "invalid_sampling": 0,
+                        "min_sample_prob": 1.0,
+                        "w_total": 0.0,
+                        "b_total": 0.0,
+                        "w_rate": None,
+                        "b_rate": None,
+                    }
+                ]
+            if "hour_rows" in sql:
+                return [
+                    {
+                        "earliest": baseline_start - timedelta(hours=1),
+                        "has_prior": 1,
+                        "window_total": 100_000,
+                        "min_sample_prob": 1.0,
+                        "captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "window_captured": capture_mask("url", "resp_bytes", "resp_header_content_encoding"),
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "hours": [],
+                        "hour_rows": [],
+                        "hour_checksums": [],
+                    }
+                ]
+            return []
+
+    with monkeypatch.context() as mp:
+        mp.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+        mp.setattr(evaluator, "is_real_clickhouse_client", lambda _c: True)
+        mp.setattr(evaluator, "_window", lambda *_a, **_kw: (baseline_start, window_start, now))
+        mp.setattr(evaluator, "_INSIGHTS_HISTORY_CACHE", {})
+        svc = SimpleNamespace(service_id="svc-v2-fallback", client=_V2FallbackClient())
+        env, has_err = evaluator._evaluate(
+            svc,  # type: ignore[arg-type]
+            window_hours=1.0,
+            baseline_hours=24.0,
+            clamp_start=None,
+            clamp_end=None,
+            mask_ips=False,
+            filter_clause="",
+            filter_params={},
+            enabled_fields=frozenset({"url", "status", "resp_bytes", "resp_header_content_encoding"}),
+        )
+    assert not has_err
+    assert len(est_rf_sqls) >= 2
+    assert all(f"FROM {REQUEST_FACTS_V2_TABLE}" in s and "publication_state" not in s for s in est_rf_sqls)
+    assert len(snap_sqls) == 1
+    assert f"FROM {REQUEST_FACTS_V2_TABLE}" in snap_sqls[0]
+    card = {c["id"]: c for c in env["insights"]}["payload_compression_regression"]
+    assert "not_evaluated" not in card
+    assert card["_approx"] is True
+    stride_match = re.search(r"~1/(\d+) time-block sample", card["_approx_note"])
+    assert stride_match is not None and int(stride_match.group(1)) >= 2
+    assert env["_approx"] is True
