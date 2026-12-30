@@ -81,7 +81,7 @@ export default function LogsClient({ initialTab }: { initialTab?: string } = {})
       />
     )
   }
-  if (!s.activeServiceId) return <Loading />
+  if (!s.activeServiceId && !s.provisionalCloudCron) return <Loading />
 
   const archiveService = bootstrap?.services?.find(
     service => service.service_id === s.activeServiceId

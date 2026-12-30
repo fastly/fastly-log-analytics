@@ -54,9 +54,19 @@ vi.mock('@/hooks/useSSE', () => ({
   useSyncStatus: () => ({ data: undefined }),
 }))
 
+let mockActiveServiceId: string | null = 'svc-1'
+let mockBootstrapSettled = true
+let mockCloudMode = false
+
 vi.mock('@/hooks/useBootstrap', () => ({
-  useEffectiveServiceId: () => 'svc-1',
+  useEffectiveServiceId: () => mockActiveServiceId,
+  useBootstrapSettled: () => mockBootstrapSettled,
   useLogFieldsCatalog: () => ({ data: undefined }),
+}))
+
+vi.mock('@/lib/cloud-engine/mode', () => ({
+  IS_CLOUD_MODE: false,
+  isCloudMode: () => mockCloudMode,
 }))
 
 vi.mock('@/lib/utils', async (importOriginal) => {
@@ -78,6 +88,9 @@ function makeWrapper(qc: QueryClient) {
 describe('useLogsPageState cron deduplication and invalidation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockActiveServiceId = 'svc-1'
+    mockBootstrapSettled = true
+    mockCloudMode = false
     for (const k of Object.keys(queryStateValues)) delete queryStateValues[k]
     mockGet.mockImplementation(async (path: string, opts?: { params?: { query?: Record<string, unknown> } }) => {
       if (path === '/api/cron-runs') {
@@ -90,7 +103,15 @@ describe('useLogsPageState cron deduplication and invalidation', () => {
         const filtered = allEntries.filter(
           (e) => (!q.task || e.task === q.task) && (!q.status || e.status === q.status),
         )
-        return { data: { entries: filtered, total: filtered.length, page: 1, per_page: Number(q.per_page ?? 500) } }
+        return {
+          data: {
+            service_id: mockActiveServiceId ?? 'svc-1',
+            entries: filtered,
+            total: filtered.length,
+            page: 1,
+            per_page: Number(q.per_page ?? 500),
+          },
+        }
       }
       if (path === '/api/cron-schedule') {
         return { data: { schedules: [{ task: 'request_ingest', next_run_time: null }], clock: null } }
@@ -206,5 +227,226 @@ describe('useLogsPageState cron deduplication and invalidation', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('starts Cloud /api/cron-runs and /api/cron-schedule before bootstrap resolves and reuses settled matching data', async () => {
+    mockCloudMode = true
+    mockActiveServiceId = null
+    mockBootstrapSettled = false
+    const qc = createTestQueryClient()
+    const { result, rerender } = renderHook(() => useLogsPageState('cron'), { wrapper: makeWrapper(qc) })
+
+    expect(result.current.provisionalCloudCron).toBe(true)
+    await waitFor(() => {
+      expect(result.current.cronLogs?.entries).toHaveLength(3)
+      expect(result.current.orderedSchedules).toHaveLength(1)
+    })
+
+    const initialRunCalls = mockGet.mock.calls.filter(([path]) => path === '/api/cron-runs')
+    const initialScheduleCalls = mockGet.mock.calls.filter(([path]) => path === '/api/cron-schedule')
+    expect(initialRunCalls).toHaveLength(1)
+    expect(initialScheduleCalls).toHaveLength(1)
+
+    mockActiveServiceId = 'svc-1'
+    mockBootstrapSettled = true
+    rerender()
+
+    expect(result.current.provisionalCloudCron).toBe(false)
+    expect(result.current.cronLogs?.entries).toHaveLength(3)
+    expect(result.current.orderedSchedules).toHaveLength(1)
+    expect(result.current.displayedJobs.some((j) => j.id === 12 && j.status === 'running')).toBe(true)
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-runs')).toHaveLength(1)
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-schedule')).toHaveLength(1)
+  })
+
+  it('reuses in-flight provisional Cloud requests when bootstrap resolves first with matching service_id', async () => {
+    mockCloudMode = true
+    mockActiveServiceId = null
+    mockBootstrapSettled = false
+
+    let resolveRuns!: (value: unknown) => void
+    let resolveSchedule!: (value: unknown) => void
+    const runsAborts: boolean[] = []
+    const scheduleAborts: boolean[] = []
+    mockGet.mockImplementation((path: string, opts?: { signal?: AbortSignal }) => {
+      if (path === '/api/cron-runs') {
+        opts?.signal?.addEventListener('abort', () => runsAborts.push(true))
+        return new Promise((resolve) => {
+          resolveRuns = resolve
+        })
+      }
+      if (path === '/api/cron-schedule') {
+        opts?.signal?.addEventListener('abort', () => scheduleAborts.push(true))
+        return new Promise((resolve) => {
+          resolveSchedule = resolve
+        })
+      }
+      return Promise.resolve({ data: {} })
+    })
+
+    const qc = createTestQueryClient()
+    const { result, rerender } = renderHook(() => useLogsPageState('cron'), { wrapper: makeWrapper(qc) })
+
+    await waitFor(() => {
+      expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-runs')).toHaveLength(1)
+      expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-schedule')).toHaveLength(1)
+    })
+
+    mockActiveServiceId = 'svc-1'
+    mockBootstrapSettled = true
+    rerender()
+
+    await act(async () => {
+      resolveRuns({
+        data: {
+          service_id: 'svc-1',
+          entries: [{ id: 12, task: 'request_ingest', status: 'success', started_at: '2026-11-24T00:02:00Z' }],
+          total: 1,
+          page: 1,
+          per_page: 50,
+        },
+      })
+      resolveSchedule({
+        data: { schedules: [{ task: 'request_ingest', next_run_time: null }], clock: null },
+      })
+    })
+
+    await waitFor(() => {
+      expect(result.current.cronLogs?.entries).toHaveLength(1)
+      expect(result.current.orderedSchedules).toHaveLength(1)
+    })
+    expect(runsAborts).toHaveLength(0)
+    expect(scheduleAborts).toHaveLength(0)
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-runs')).toHaveLength(1)
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-schedule')).toHaveLength(1)
+  })
+
+  it('discards provisional Cloud data and displayedJobs when bootstrap resolves to a different service_id', async () => {
+    mockCloudMode = true
+    mockActiveServiceId = null
+    mockBootstrapSettled = false
+    mockGet.mockImplementation(async (path: string) => {
+      const currentCallSid = mockActiveServiceId ?? 'svc-other'
+      if (path === '/api/cron-runs') {
+        return {
+          data: {
+            service_id: currentCallSid,
+            entries: [
+              {
+                id: currentCallSid === 'svc-other' ? 99 : 21,
+                task: 'request_ingest',
+                status: currentCallSid === 'svc-other' ? 'running' : 'success',
+                started_at: '2026-11-24T00:02:00Z',
+              },
+            ],
+            total: 1,
+            page: 1,
+            per_page: 50,
+          },
+        }
+      }
+      if (path === '/api/cron-schedule') {
+        return {
+          data: {
+            schedules: [
+              {
+                task: currentCallSid === 'svc-other' ? 'other_task' : 'request_ingest',
+                next_run_time: null,
+              },
+            ],
+            clock: null,
+          },
+        }
+      }
+      return { data: {} }
+    })
+
+    const qc = createTestQueryClient()
+    const { result, rerender } = renderHook(() => useLogsPageState('cron'), { wrapper: makeWrapper(qc) })
+
+    await waitFor(() => {
+      expect(result.current.cronLogs?.entries?.[0]?.id).toBe(99)
+      expect(result.current.displayedJobs.some((j) => j.id === 99)).toBe(true)
+    })
+
+    mockActiveServiceId = 'svc-1'
+    mockBootstrapSettled = true
+    rerender()
+
+    await waitFor(() => {
+      expect(result.current.cronLogs?.entries?.[0]?.id).toBe(21)
+      expect(result.current.orderedSchedules.map((s) => s.task)).toEqual(['request_ingest'])
+    })
+    expect(result.current.displayedJobs.some((j) => j.id === 99)).toBe(false)
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-runs')).toHaveLength(2)
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-schedule')).toHaveLength(2)
+  })
+
+  it('does not fetch cron endpoints before bootstrap resolves in High-Scale mode without a service id', async () => {
+    mockCloudMode = false
+    mockActiveServiceId = null
+    mockBootstrapSettled = false
+    const qc = createTestQueryClient()
+    const { result } = renderHook(() => useLogsPageState('cron'), { wrapper: makeWrapper(qc) })
+
+    expect(result.current.provisionalCloudCron).toBe(false)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-runs')).toHaveLength(0)
+    expect(mockGet.mock.calls.filter(([path]) => path === '/api/cron-schedule')).toHaveLength(0)
+  })
+
+  it('clears displayedJobs when activeServiceId changes away from an invalid provisional URL service', async () => {
+    mockActiveServiceId = 'bad-svc'
+    mockBootstrapSettled = false
+    const qc = createTestQueryClient()
+    const { result, rerender } = renderHook(() => useLogsPageState('cron'), { wrapper: makeWrapper(qc) })
+
+    await waitFor(() => expect(result.current.displayedJobs.some((j) => j.id === 12)).toBe(true))
+
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === '/api/cron-runs') {
+        return {
+          data: {
+            service_id: 'svc-real',
+            entries: [{ id: 50, task: 'request_ingest', status: 'success', started_at: '2026-11-24T00:05:00Z' }],
+            total: 1,
+            page: 1,
+            per_page: 50,
+          },
+        }
+      }
+      if (path === '/api/cron-schedule') {
+        return { data: { schedules: [{ task: 'request_ingest', next_run_time: null }], clock: null } }
+      }
+      return { data: {} }
+    })
+
+    mockActiveServiceId = 'svc-real'
+    mockBootstrapSettled = true
+    rerender()
+
+    await waitFor(() => expect(result.current.cronLogs?.entries?.[0]?.id).toBe(50))
+    expect(result.current.displayedJobs.some((j) => j.id === 12)).toBe(false)
+  })
+
+  it('clears provisional state when Cloud bootstrap settles with no service', async () => {
+    mockCloudMode = true
+    mockActiveServiceId = null
+    mockBootstrapSettled = false
+    const qc = createTestQueryClient()
+    const { result, rerender } = renderHook(() => useLogsPageState('cron'), { wrapper: makeWrapper(qc) })
+
+    await waitFor(() => expect(result.current.cronLogs?.entries).toHaveLength(3))
+    expect(result.current.provisionalCloudCron).toBe(true)
+
+    mockBootstrapSettled = true
+    rerender()
+
+    await waitFor(() => {
+      expect(result.current.provisionalCloudCron).toBe(false)
+      expect(result.current.displayedJobs).toHaveLength(0)
+    })
   })
 })
