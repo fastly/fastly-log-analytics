@@ -218,8 +218,8 @@ def test_converted_detections_read_baseline_hours_from_the_rollup(insight_id: st
     fence = " AND ".join(visible_fact_clauses("request"))
     non_pk_fence = " AND ".join(c for c in visible_fact_clauses("request") if c != "service_id={service_id:String}")
     assert sql.count(fence) == expected_fact_scans
-    # Raw scans plus base and repair scans in scoped_effective_rollup_from_sql.
-    assert sql.count(non_pk_fence) == expected_fact_scans + 2
+    # Raw scans plus base and repair share one hoisted publication fence in scoped_effective_rollup_from_sql.
+    assert sql.count(non_pk_fence) == expected_fact_scans
     assert "event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)}" in sql
     assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 3
     assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 2

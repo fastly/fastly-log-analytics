@@ -3352,7 +3352,8 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                     batch_uuid=batch_uuid,
                     pre_encoded=pre_encoded,
                 )
-            assert isinstance(pre_encoded, PreEncodedRequestFacts)
+            if not isinstance(pre_encoded, PreEncodedRequestFacts):
+                raise TypeError("Expected PreEncodedRequestFacts for request domain pre-encoded batch")
             batch = self._wrap_request_before_visible(batch, pre_encoded=pre_encoded)
             return _PreparedTableInsert(
                 table=table,
