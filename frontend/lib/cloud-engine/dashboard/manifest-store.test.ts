@@ -591,21 +591,71 @@ describe("manifest snapshots", () => {
     expect(await readStoreError()).toBeNull();
   });
 
-  it("scopes cache bucket names by epoch and bails out of deleteManifestSnapshots on stale epoch", async () => {
-    const { bumpStoreMetaEpoch, currentStoreMetaEpoch } = await import("./file-store");
-    const { manifestSnapshotCacheName } = await import("./manifest-store");
-    const { entries, deleted } = fakeCaches();
+  it("bails out of mid-flight stale writes and deletes without resurrecting entries after clear", async () => {
+    const { bumpStoreMetaEpoch } = await import("./file-store");
+    const { clearRequestLogCaches } = await import("./sources");
+    const { entries, open, deleted } = fakeCaches();
+    const baseCaches = globalThis.caches;
+    vi.stubGlobal("caches", {
+      ...baseCaches,
+      keys: vi.fn(async () => [...entries.keys()]),
+    });
 
-    const epochBefore = currentStoreMetaEpoch();
+    // Mid-flight write paused in caches.open must bail out once epoch advances.
+    let releaseWriteOpen: () => void = () => {};
+    let notifyWriteOpenStarted: () => void = () => {};
+    const writeOpenStarted = new Promise<void>((r) => {
+      notifyWriteOpenStarted = r;
+    });
+    const stalePut = vi.fn(async () => {});
+    open.mockImplementationOnce(async () => {
+      notifyWriteOpenStarted();
+      await new Promise<void>((r) => {
+        releaseWriteOpen = r;
+      });
+      return {
+        match: vi.fn(),
+        put: stalePut,
+        delete: vi.fn(),
+      } as unknown as Cache;
+    });
+    const pendingWrite = persistManifestSnapshot(cacheKey, snapshot());
+    await writeOpenStarted;
     bumpStoreMetaEpoch();
-    const nextEpoch = currentStoreMetaEpoch();
-    expect(manifestSnapshotCacheName(nextEpoch)).not.toBe(
-      manifestSnapshotCacheName(epochBefore),
-    );
+    releaseWriteOpen();
+    await pendingWrite;
+    expect(stalePut).not.toHaveBeenCalled();
+    expect(entries.size).toBe(0);
 
+    // Mid-flight deleteManifestSnapshot paused in caches.open must bail out once epoch advances.
     await persistManifestSnapshot(cacheKey, snapshot());
-    expect(entries.has(manifestSnapshotCacheName(nextEpoch))).toBe(true);
+    expect(entries.get(MANIFEST_SNAPSHOT_CACHE)?.has(manifestSnapshotUrl(cacheKey))).toBe(true);
+    let releaseDeleteOpen: () => void = () => {};
+    let notifyDeleteOpenStarted: () => void = () => {};
+    const deleteOpenStarted = new Promise<void>((r) => {
+      notifyDeleteOpenStarted = r;
+    });
+    const staleDelete = vi.fn(async () => true);
+    open.mockImplementationOnce(async () => {
+      notifyDeleteOpenStarted();
+      await new Promise<void>((r) => {
+        releaseDeleteOpen = r;
+      });
+      return {
+        match: vi.fn(),
+        put: vi.fn(),
+        delete: staleDelete,
+      } as unknown as Cache;
+    });
+    const pendingDelete = deleteManifestSnapshot(cacheKey);
+    await deleteOpenStarted;
+    bumpStoreMetaEpoch();
+    releaseDeleteOpen();
+    await expect(pendingDelete).resolves.toBe(true);
+    expect(staleDelete).not.toHaveBeenCalled();
+    expect(entries.get(MANIFEST_SNAPSHOT_CACHE)?.has(manifestSnapshotUrl(cacheKey))).toBe(true);
 
+    // deleteManifestSnapshots must bail out if epoch advances before caches.delete runs.
     let bumped = false;
     const origDesc = Object.getOwnPropertyDescriptor(globalThis, "caches");
     Object.defineProperty(globalThis, "caches", {
@@ -621,11 +671,79 @@ describe("manifest snapshots", () => {
     try {
       await expect(deleteManifestSnapshots()).resolves.toBe(true);
       expect(deleted).not.toHaveBeenCalled();
-      expect(entries.has(manifestSnapshotCacheName(nextEpoch))).toBe(true);
+      expect(entries.has(MANIFEST_SNAPSHOT_CACHE)).toBe(true);
     } finally {
       if (origDesc) {
         Object.defineProperty(globalThis, "caches", origDesc);
       }
     }
+
+    // clearRequestLogCaches must drain in-flight cache.put and delete legacy :e* buckets.
+    entries.set(
+      `${MANIFEST_SNAPSHOT_CACHE}:e3`,
+      new Map([[manifestSnapshotUrl(cacheKey), new Response("{}")]]),
+    );
+    let releasePut: () => void = () => {};
+    let notifyPutStarted: () => void = () => {};
+    const putStarted = new Promise<void>((r) => {
+      notifyPutStarted = r;
+    });
+    let putPending = false;
+    open.mockImplementationOnce(async (name: string) => ({
+      match: vi.fn(async (url: string) => entries.get(name)?.get(url)?.clone()),
+      delete: vi.fn(async (url: string) => entries.get(name)?.delete(url) ?? false),
+      put: vi.fn(async (url: string, response: Response) => {
+        putPending = true;
+        notifyPutStarted();
+        await new Promise<void>((r) => {
+          releasePut = r;
+        });
+        putPending = false;
+        let bucket = entries.get(name);
+        if (!bucket) {
+          bucket = new Map();
+          entries.set(name, bucket);
+        }
+        bucket.set(url, response.clone());
+      }),
+    }) as unknown as Cache);
+    const inFlightPersist = persistManifestSnapshot(otherCacheKey, snapshot());
+    await putStarted;
+    let clearResolvedWhilePutPending = false;
+    const clearing = clearRequestLogCaches().then(() => {
+      if (putPending) clearResolvedWhilePutPending = true;
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(clearResolvedWhilePutPending).toBe(false);
+    releasePut();
+    await Promise.all([inFlightPersist, clearing]);
+    expect(clearResolvedWhilePutPending).toBe(false);
+    expect(entries.has(MANIFEST_SNAPSHOT_CACHE)).toBe(false);
+    expect(entries.has(`${MANIFEST_SNAPSHOT_CACHE}:e3`)).toBe(false);
+    expect(entries.size).toBe(0);
+  });
+
+  it("persists snapshots in MANIFEST_SNAPSHOT_CACHE across epoch bumps so warm reloads on epoch 0 read them", async () => {
+    const { bumpStoreMetaEpoch, currentStoreMetaEpoch } = await import("./file-store");
+    const { manifestSnapshotCacheName } = await import("./manifest-store");
+    const { entries } = fakeCaches();
+
+    const epochBefore = currentStoreMetaEpoch();
+    bumpStoreMetaEpoch();
+    bumpStoreMetaEpoch();
+    bumpStoreMetaEpoch();
+    expect(currentStoreMetaEpoch()).toBe(epochBefore + 3);
+    expect(manifestSnapshotCacheName()).toBe(MANIFEST_SNAPSHOT_CACHE);
+
+    await persistManifestSnapshot(cacheKey, snapshot());
+    expect([...entries.keys()]).toEqual([MANIFEST_SNAPSHOT_CACHE]);
+
+    vi.resetModules();
+    const freshFileStore = await import("./file-store");
+    const freshManifestStore = await import("./manifest-store");
+    expect(freshFileStore.currentStoreMetaEpoch()).toBe(0);
+    await expect(
+      freshManifestStore.readManifestSnapshot(cacheKey, Date.now()),
+    ).resolves.toEqual(snapshot());
   });
 });

@@ -666,10 +666,24 @@ async function fetchSnapshot(
             )
           : [];
         const windows = priorWindows.slice(-(MAX_SUMMARY_WINDOWS - 1));
-        await queueSummaryStoreWork(() =>
-          persistManifestSnapshot(scopeKey, snapshot, windows),
-        );
-        if (callSummaryEpoch === summaryEpoch) {
+        let persistedSummary = false;
+        const persistMetaEpoch = currentStoreMetaEpoch();
+        await queueSummaryStoreWork(() => {
+          if (
+            callSummaryEpoch !== summaryEpoch ||
+            callReset !== (summaryResetScopes.get(identity) ?? 0) ||
+            persistMetaEpoch !== currentStoreMetaEpoch()
+          ) {
+            return Promise.resolve();
+          }
+          persistedSummary = true;
+          return persistManifestSnapshot(scopeKey, snapshot, windows);
+        });
+        if (
+          persistedSummary &&
+          callSummaryEpoch === summaryEpoch &&
+          persistMetaEpoch === currentStoreMetaEpoch()
+        ) {
           summaryLoadedScopes.add(scopeKey);
           summaryLoadedAtRefresh.set(scopeKey, callRefreshGen);
           summaryLoadedAtReset.set(scopeKey, callReset);
@@ -807,6 +821,7 @@ export function filesOverlapping(
     return true;
   });
 }
+import { currentStoreMetaEpoch } from "./file-store";
 import {
   deleteManifestSnapshot,
   persistManifestSnapshot,

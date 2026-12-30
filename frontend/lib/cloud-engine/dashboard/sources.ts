@@ -28,7 +28,10 @@ import {
 } from "./file-store";
 import { FILTERED_CACHE_NAME, FilteredResultCache } from "./filtered-cache";
 import type { Manifest } from "./manifest";
-import { MANIFEST_SNAPSHOT_CACHE } from "./manifest-store";
+import {
+  MANIFEST_SNAPSHOT_CACHE,
+  drainManifestStore,
+} from "./manifest-store";
 import {
   MAX_MANIFEST_BYTES,
   ManifestRequestError,
@@ -407,6 +410,7 @@ export async function clearRequestLogCaches(): Promise<void> {
   clearBrowserSourceMemoryCaches();
   await drainBrowserSourceStoreQueues();
   await drainCatalogManifestStore();
+  await drainManifestStore();
   await resetAndDrainStoreMeta();
   await clearOPFSParquetStore();
   await deleteCaches(
