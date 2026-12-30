@@ -222,6 +222,7 @@ _SUFFIX_MAX_BUCKETS = 16
 _SUFFIX_MAX_EXTEND_BUCKETS = 16
 # Caps non-replicated fence expansion (<=16 fences) under ClickHouse's 256 KiB default max_query_size.
 _BOUNDARY_EDGE_UNION_BATCH_SIZE = 8
+_BOUNDARY_FUSED_MAX_LIVE_SLOTS = 12
 
 
 def _coalesce_30m_spans(buckets: list[datetime]) -> tuple[tuple[datetime, datetime], ...]:
@@ -3165,7 +3166,10 @@ def _compute_boundary_total_sessions(
         clip = edge_clip_preds.get(idx)
         if kind == "live":
             cols = [*(["toUInt8(1) AS ok"] if include_ok else []), "has_ip", "client_ip", "ja4"]
-            if bound_col == "b_max_ms":
+            if bound_col == "both":
+                cols.append("toInt64(min(b_min_ms)) AS b_min_ms")
+                cols.append("toInt64(max(b_max_ms)) AS b_max_ms")
+            elif bound_col == "b_max_ms":
                 cols.append("toInt64(max(b_max_ms)) AS b_max_ms")
             elif bound_col == "b_min_ms":
                 cols.append("toInt64(min(b_min_ms)) AS b_min_ms")
@@ -3219,15 +3223,187 @@ def _compute_boundary_total_sessions(
 
     # Consume overlapping row counts inside edge queries and batch same-shape edges with UNION ALL
     # so each branch scopes its own per-bucket GROUP BY / JOIN without a global WINDOW sort.
+    # Fuse contiguous edge runs that share any live slot so each live session_gap_buckets partition
+    # is scanned once instead of once per incident edge.
+    def _split_live_runs(edges: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
+        runs: list[list[tuple[int, int]]] = []
+        cur: list[tuple[int, int]] = []
+        for p_idx, c_idx in edges:
+            if cur and cur[-1][1] == p_idx and resolved_kinds[p_idx] == "live":
+                cur.append((p_idx, c_idx))
+            else:
+                if cur:
+                    runs.append(cur)
+                cur = [(p_idx, c_idx)]
+        if cur:
+            runs.append(cur)
+        return runs
+
+    def _chunk_fused_run(run: list[tuple[int, int]]) -> list[list[tuple[int, int]]]:
+        chunks: list[list[tuple[int, int]]] = []
+        cur: list[tuple[int, int]] = []
+        cur_live: set[int] = set()
+        for p_idx, c_idx in run:
+            next_live = cur_live | {i for i in (p_idx, c_idx) if resolved_kinds[i] == "live"}
+            if cur and len(next_live) > _BOUNDARY_FUSED_MAX_LIVE_SLOTS:
+                chunks.append(cur)
+                cur = [(p_idx, c_idx)]
+                cur_live = {i for i in (p_idx, c_idx) if resolved_kinds[i] == "live"}
+            else:
+                cur.append((p_idx, c_idx))
+                cur_live = next_live
+        if cur:
+            chunks.append(cur)
+        return chunks
+
     pending_rows = set(need_rows_set)
     gap_ok = f"intDiv(cur.b_min_ms, 1000) - intDiv(prev.b_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}"
     join_on = "ON prev.has_ip = cur.has_ip AND prev.client_ip = cur.client_ip AND prev.ja4 = cur.ja4"
+    remaining_edges: list[tuple[int, int]] = []
+    fused_idx = 0
+    for run in _split_live_runs(need_edges):
+        for chunk in _chunk_fused_run(run):
+            chunk_slots = [chunk[0][0], *(c_idx for _p_idx, c_idx in chunk)]
+            live_slots = [i for i in chunk_slots if resolved_kinds[i] == "live"]
+            live_epochs_unique = len({bucket_epochs[i] for i in live_slots}) == len(live_slots)
+            has_shared_live = len(chunk) >= 2 and live_slots and live_epochs_unique
+            if not has_shared_live:
+                remaining_edges.extend(chunk)
+                continue
+
+            if len(chunk) == 2 and len(live_slots) == 1 and live_slots[0] == chunk_slots[1]:
+                p_idx, l_idx, c_idx = chunk_slots
+                if p_idx not in pending_rows and c_idx not in pending_rows:
+                    l_need = 1 if l_idx in pending_rows else 0
+                    pending_rows.discard(l_idx)
+                    l_sql, l_params, _ = _slot_side_sql_and_params(
+                        l_idx, prefix=f"bt_f{fused_idx}l", bound_col="both", include_ok=False
+                    )
+                    p_sql, p_params, _ = _slot_side_sql_and_params(
+                        p_idx, prefix=f"bt_f{fused_idx}p", bound_col="b_max_ms", include_ok=False
+                    )
+                    c_sql, c_params, _ = _slot_side_sql_and_params(
+                        c_idx, prefix=f"bt_f{fused_idx}c", bound_col="b_min_ms", include_ok=False
+                    )
+                    fused_idx += 1
+                    fused_sql = (
+                        "/* sessions:boundary_totals */ "
+                        f"SELECT toInt64(count()) * toInt64({l_need}) "
+                        f"- toInt64(countIf(ifNull(n.has_p, 0) = 1 AND ifNull(intDiv(l.b_min_ms, 1000) - intDiv(n.p_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}, 0))) "
+                        f"- toInt64(countIf(ifNull(n.has_c, 0) = 1 AND ifNull(intDiv(n.c_min_ms, 1000) - intDiv(l.b_max_ms, 1000) <= {_GAP_BUCKET_SECONDS}, 0))) AS delta "
+                        f"FROM ({l_sql}) AS l "
+                        "LEFT JOIN ("
+                        "SELECT has_ip, client_ip, ja4, "
+                        "toUInt8(maxIf(1, is_prev = 1)) AS has_p, "
+                        "toInt64(maxIf(b_max_ms, is_prev = 1)) AS p_max_ms, "
+                        "toUInt8(maxIf(1, is_prev = 0)) AS has_c, "
+                        "toInt64(minIf(b_min_ms, is_prev = 0)) AS c_min_ms "
+                        "FROM ("
+                        f"SELECT toUInt8(1) AS is_prev, has_ip, client_ip, toString(ja4) AS ja4, toInt64(b_max_ms) AS b_max_ms, toInt64(0) AS b_min_ms FROM ({p_sql}) "
+                        "UNION ALL "
+                        f"SELECT toUInt8(0) AS is_prev, has_ip, client_ip, toString(ja4) AS ja4, toInt64(0) AS b_max_ms, toInt64(b_min_ms) AS b_min_ms FROM ({c_sql})"
+                        ") GROUP BY has_ip, client_ip, ja4"
+                        ") AS n ON l.has_ip = n.has_ip AND l.client_ip = n.client_ip AND l.ja4 = n.ja4"
+                    )
+                    total_delta += _run_delta(
+                        fused_sql,
+                        {"service_id": service.service_id, **l_params, **p_params, **c_params},
+                        uses_live=True,
+                    )
+                    continue
+
+            pos_by_idx = {idx: pos for pos, idx in enumerate(chunk_slots)}
+            need_by_idx = {idx: (1 if idx in pending_rows else 0) for idx in chunk_slots}
+            for idx in chunk_slots:
+                pending_rows.discard(idx)
+
+            if len(live_slots) == 1:
+                live_bucket_pred = f"gap_bucket = toDateTime({bucket_epochs[live_slots[0]]}, 'UTC')"
+                pos_expr = f"toUInt16({pos_by_idx[live_slots[0]]})"
+            else:
+                bucket_lits = ", ".join(f"toDateTime({bucket_epochs[i]}, 'UTC')" for i in live_slots)
+                live_bucket_pred = f"gap_bucket IN ({bucket_lits})"
+                multi_args = ", ".join(
+                    f"gap_bucket = toDateTime({bucket_epochs[i]}, 'UTC'), {pos_by_idx[i]}" for i in live_slots[:-1]
+                )
+                pos_expr = f"toUInt16(multiIf({multi_args}, {pos_by_idx[live_slots[-1]]}))"
+
+            live_needs = {need_by_idx[i] for i in live_slots}
+            if live_needs == {1}:
+                need_expr = "toUInt8(1)"
+            elif live_needs == {0}:
+                need_expr = "toUInt8(0)"
+            else:
+                need_args = ", ".join(
+                    f"gap_bucket = toDateTime({bucket_epochs[i]}, 'UTC'), {need_by_idx[i]}" for i in live_slots[:-1]
+                )
+                need_expr = f"toUInt8(multiIf({need_args}, {need_by_idx[live_slots[-1]]}))"
+
+            live_inner = (
+                "SELECT gap_bucket, has_ip, client_ip, ja4, "
+                "toInt64(min(b_min_ms)) AS b_min_ms, toInt64(max(b_max_ms)) AS b_max_ms "
+                f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+                f"WHERE service_id={{service_id:String}} AND {live_bucket_pred} "
+                f"AND publication_state='visible' AND {sess_fence} "
+                "GROUP BY gap_bucket, has_ip, client_ip, ja4"
+            )
+            live_clips = [(i, edge_clip_preds[i]) for i in live_slots if i in edge_clip_preds]
+            if live_clips:
+                clip_sql = " AND ".join(
+                    f"(gap_bucket != toDateTime({bucket_epochs[i]}, 'UTC') OR {clip})" if len(live_slots) > 1 else clip
+                    for i, clip in live_clips
+                )
+                live_src = f"SELECT * FROM ({live_inner}) WHERE {clip_sql}"
+            else:
+                live_src = live_inner
+
+            union_branches = [
+                f"SELECT {pos_expr} AS pos, {need_expr} AS need_row, "
+                "toUInt8(has_ip) AS has_ip, client_ip, toString(ja4) AS ja4, "
+                "intDiv(toInt64(b_min_ms), 1000) AS min_s, intDiv(toInt64(b_max_ms), 1000) AS max_s "
+                f"FROM ({live_src})"
+            ]
+            fused_params: dict[str, Any] = {"service_id": service.service_id}
+            last_idx = chunk_slots[-1]
+            for ext_idx in (chunk_slots[0], last_idx):
+                if resolved_kinds[ext_idx] == "live":
+                    continue
+                is_left_ext = ext_idx == chunk_slots[0]
+                ext_sql, ext_params, _ = _slot_side_sql_and_params(
+                    ext_idx,
+                    prefix=f"bt_f{fused_idx}{'p' if is_left_ext else 'c'}",
+                    bound_col="b_max_ms" if is_left_ext else "b_min_ms",
+                    include_ok=False,
+                )
+                fused_params.update(ext_params)
+                min_s_expr = "toInt64(0)" if is_left_ext else "intDiv(toInt64(b_min_ms), 1000)"
+                max_s_expr = "intDiv(toInt64(b_max_ms), 1000)" if is_left_ext else "toInt64(0)"
+                union_branches.append(
+                    f"SELECT toUInt16({pos_by_idx[ext_idx]}) AS pos, toUInt8({need_by_idx[ext_idx]}) AS need_row, "
+                    "toUInt8(has_ip) AS has_ip, client_ip, toString(ja4) AS ja4, "
+                    f"{min_s_expr} AS min_s, {max_s_expr} AS max_s "
+                    f"FROM ({ext_sql})"
+                )
+            fused_idx += 1
+            fused_sql = (
+                "/* sessions:boundary_totals */ "
+                "SELECT toInt64(sum(need_cnt)) - toInt64(sum(cont_cnt)) AS delta FROM ("
+                "SELECT has_ip, client_ip, ja4, "
+                "sum(need_row) AS need_cnt, "
+                "arraySort(x -> x.1, groupArray((pos, min_s, max_s))) AS arr, "
+                "toUInt64(arrayCount(i -> (arr[i + 1].1 = arr[i].1 + 1) "
+                f"AND (arr[i + 1].2 - arr[i].3 <= {_GAP_BUCKET_SECONDS}), arrayEnumerate(arrayPopBack(arr)))) AS cont_cnt "
+                f"FROM ({' UNION ALL '.join(union_branches)}) "
+                "GROUP BY has_ip, client_ip, ja4)"
+            )
+            total_delta += _run_delta(fused_sql, fused_params, uses_live=True)
+
     edge_batches: dict[str, list[tuple[str, dict[str, Any], bool]]] = {
         "full": [],
         "left": [],
         "inner": [],
     }
-    for e_idx, (p_idx, c_idx) in enumerate(need_edges):
+    for e_idx, (p_idx, c_idx) in enumerate(remaining_edges):
         p_need = p_idx in pending_rows
         c_need = c_idx in pending_rows
         p_sql, p_params, p_live = _slot_side_sql_and_params(

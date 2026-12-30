@@ -274,8 +274,16 @@ def test_backfill_origin_hours_verify_clean_fast_path_vs_full_check_and_max_hour
     digest = ohr.OriginHourDigest(4, 0, 20, 30.0, 3.0, 4096.0, 28.0, 2, 7, 30.0).digest
 
     def handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "SELECT DISTINCT toStartOfHour" in sql:
-            return [{"hour": h1}, {"hour": h2}]
+        if "AS hour_epoch" in sql:
+            hits = []
+            for h in (h1, h2):
+                h_s = int(h.timestamp())
+                day_s = (h_s // 86400) * 86400
+                if f"toUInt32({h_s}) AS hour_epoch" in sql:
+                    hits.append({"hour_epoch": h_s})
+                elif f"toUInt32({day_s}) AS hour_epoch" in sql:
+                    hits.append({"hour_epoch": day_s})
+            return hits
         if ohr.ORIGIN_HOURLY_V1_MARKER_TABLE in sql:
             return [
                 {
@@ -297,7 +305,7 @@ def test_backfill_origin_hours_verify_clean_fast_path_vs_full_check_and_max_hour
     fast_report = ohr.backfill_origin_hours(fast_client, _SVC, apply=True, now=now, verify_clean=False)
     assert fast_report.sealed == [h1, h2]
     assert not any("groupBitXor" in sql for sql, _ in fast_client.executed)
-    assert not any("LIMIT 1" in sql for sql, _ in fast_client.executed)
+    assert not any("AS found" in sql for sql, _ in fast_client.executed)
 
     full_client = _FakeClient(handler)
     full_report = ohr.backfill_origin_hours(full_client, _SVC, apply=True, now=now, verify_clean=True, max_hours=1)

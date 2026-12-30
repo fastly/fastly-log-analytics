@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
-from backend.core.clickhouse.constants import performance_dimensions_read_table
+from backend.core.clickhouse.constants import PERFORMANCE_DIMENSIONS_V2_TABLE, performance_dimensions_read_table
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import (
     f64_key_to_val_expr,
@@ -34,6 +34,7 @@ from backend.high_scale.hourly_rollup import (
     DEFAULT_SETTLE_GRACE_SECONDS,
     MAX_BACKFILL_DAYS,
     _compute_domain_publication_digest,
+    _discover_candidate_hours_by_day_and_hour,
     _execute_with_optional_settings,
     _has_active_unpublished_batch,
     _hour_settled,
@@ -51,6 +52,7 @@ logger = logging.getLogger(__name__)
 _ROLLUP_QUERY_SETTINGS: dict[str, str] = _rollup_query_settings()
 
 PERF_MINUTE_TABLES: frozenset[str] = frozenset({"performance_minute_dimensions", "performance_minute_dimensions_v2"})
+PERF_V2_DIMENSIONS: tuple[str, ...] = ("url", "asn", "bot")
 PERF_HOURLY_V1_TABLE = "performance_hourly_dimensions_v1"
 PERF_HOURLY_V1_MARKER_TABLE = "performance_hourly_dimensions_v1_marker"
 PERF_HOURLY_V1_DIRTY_TABLE = "performance_hourly_dimensions_v1_dirty"
@@ -661,25 +663,16 @@ def list_candidate_perf_hours(
     start = _hour_utc(current - timedelta(days=clamped_days))
     end = _hour_utc(current) + timedelta(hours=1)
     source_table = performance_dimensions_read_table()
-    rows = (
-        _execute_with_optional_settings(
-            client,
-            f"SELECT DISTINCT toStartOfHour(bucket_start) AS hour FROM {source_table} "
-            "WHERE service_id={service_id:String} "
-            "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-            "ORDER BY hour DESC",
-            {"service_id": service_id, "start": start, "end": end},
-            _rollup_query_settings(),
-        )
-        or []
+    # v2 orders by (service_id, dimension, bucket_start, ...); probe each known dimension so KeyCondition uses binary search.
+    dimensions = PERF_V2_DIMENSIONS if source_table == PERFORMANCE_DIMENSIONS_V2_TABLE else None
+    return _discover_candidate_hours_by_day_and_hour(
+        client,
+        source_table,
+        service_id,
+        start,
+        end,
+        dimensions=dimensions,
     )
-    hours: list[datetime] = []
-    for row in rows:
-        raw = row.get("hour")
-        if raw is None:
-            continue
-        hours.append(_parse_utc_hour(raw))
-    return hours
 
 
 def backfill_perf_hours(
