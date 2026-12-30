@@ -2863,8 +2863,16 @@ fn bundle_stage<R: Runtime>(
                 dst.discarded += src.discarded;
                 dst.inventory_blocks += src.inventory_blocks;
                 dst.more_pending = src.more_pending;
-                dst.stopped = src.stopped.clone().or(dst.stopped.take());
-                dst.stop_detail = src.stop_detail.clone().or(dst.stop_detail.take());
+                if let Some(stopped) = src.stopped.clone() {
+                    let same_reason = dst.stopped.as_deref() == Some(stopped.as_str());
+                    dst.stopped = Some(stopped);
+                    dst.stop_detail = src
+                        .stop_detail
+                        .clone()
+                        .or_else(|| same_reason.then(|| dst.stop_detail.take()).flatten());
+                } else if src.stop_detail.is_some() {
+                    dst.stop_detail = src.stop_detail.clone();
+                }
                 dst.unit = src.unit.clone().or(dst.unit.take());
                 dst.fold_ms += src.fold_ms;
                 dst.write_ms += src.write_ms;
@@ -3042,8 +3050,6 @@ fn bundle_stage<R: Runtime>(
                 combined.discarded += extra.discarded;
                 combined.inventory_blocks += extra.inventory_blocks;
                 combined.more_pending |= extra.more_pending;
-                combined.stopped = combined.stopped.or_else(|| extra.stopped.clone());
-                combined.stop_detail = combined.stop_detail.or_else(|| extra.stop_detail.clone());
                 combined.backend_calls += extra.backend_calls;
                 combined.cas_conflicts += extra.cas_conflicts;
                 combined.errors.extend(extra.errors.iter().cloned());
@@ -3078,6 +3084,7 @@ fn bundle_stage<R: Runtime>(
                     "partials": c.partials,
                     "cas_conflicts": c.cas_conflicts,
                     "stopped": c.stopped,
+                    "stop_detail": c.stop_detail,
                     "more_pending": c.more_pending,
                 })),
                 "rum": rum_report.as_ref().map(|r| json!({
@@ -3086,6 +3093,7 @@ fn bundle_stage<R: Runtime>(
                     "partials": r.partials,
                     "cas_conflicts": r.cas_conflicts,
                     "stopped": r.stopped,
+                    "stop_detail": r.stop_detail,
                     "more_pending": r.more_pending,
                 })),
             }));
@@ -5145,6 +5153,231 @@ mod tests {
         assert_eq!(bodies.len(), 2);
         assert!(bodies[0].get("idle_datasets").is_none());
         assert_eq!(bodies[1]["idle_datasets"], json!(["request"]));
+    }
+
+    #[test]
+    fn bundle_stage_merges_stop_detail_safely_and_exposes_sibling_stop_detail() {
+        struct StopDetailRt {
+            base: TestRt,
+            remaining: std::cell::Cell<u32>,
+            replies: RefCell<std::collections::VecDeque<Value>>,
+        }
+        impl StopDetailRt {
+            fn spend(&self) -> Result<(), String> {
+                let left = self
+                    .remaining
+                    .get()
+                    .checked_sub(1)
+                    .ok_or("backend_budget_exhausted")?;
+                self.remaining.set(left);
+                Ok(())
+            }
+        }
+        impl crate::setup::SetupStores for StopDetailRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.base.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.base.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for StopDetailRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.base.config(k)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.base.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.base.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.base.compute_service_version()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(32)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_get(&self, k: &str) -> Result<Option<Record>, String> {
+                self.spend()?;
+                self.base.admin_get(k)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.spend()?;
+                self.base.admin_cas(k, g, v)
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.spend()?;
+                let body = if request.method == "POST" {
+                    b"<DeleteResult><Deleted><Key>processed/summary_bundle/request/old.parquet</Key></Deleted></DeleteResult>"
+                        .to_vec()
+                } else {
+                    b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                        .to_vec()
+                };
+                Ok(crate::admin::FosResponse {
+                    status: 200,
+                    body,
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+            fn worker_dispatch(
+                &self,
+                _: &[(String, Value)],
+                _: Duration,
+            ) -> Vec<Result<Value, String>> {
+                vec![Ok(self.replies.borrow_mut().pop_front().unwrap())]
+            }
+        }
+
+        let now = 1_700_000_000i64;
+        let hour = now - now.rem_euclid(3600);
+        let dt = time::OffsetDateTime::from_unix_timestamp(hour + 600).unwrap();
+        let raw_key = format!(
+            "raw/request/year={:04}/month={:02}/day={:02}/hour={:02}/minute={:02}/a.gz",
+            dt.year(),
+            u8::from(dt.month()),
+            dt.day(),
+            dt.hour(),
+            dt.minute(),
+        );
+        let reserve = bundle::STAGE_CALL_RESERVE.max(TAIL + 1);
+        let rt = StopDetailRt {
+            base: TestRt::default(),
+            remaining: std::cell::Cell::new(reserve + MIN_BUNDLE_CALLS),
+            replies: RefCell::new(std::collections::VecDeque::from([
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": { "Ok": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "inventory_blocks": 1, "more_pending": true, "backend_calls": 2,
+                            "stopped": "vcpu",
+                            "stop_detail": "day:resumed=2/7:done=2:decode_ms=100:bytes=1024",
+                        }},
+                        "cmcd": { "Ok": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "more_pending": true, "backend_calls": 1,
+                            "stopped": "heap",
+                            "stop_detail": "open_loop:pre:h1700000000:vcpu=10:heap=88:mem=83230720",
+                        }},
+                        "rum": null,
+                        "cmcd_first": false,
+                    },
+                }),
+                json!({
+                    "status": "ok",
+                    "vcpu_ms": 10,
+                    "reports": {
+                        "request": { "Ok": {
+                            "hours": 1, "days": 0, "partials": 0, "sources": 1,
+                            "rows": 1, "bytes_written": 10, "deleted": 0, "discarded": 0,
+                            "more_pending": false, "backend_calls": 1,
+                            "stopped": "heap",
+                            "stop_detail": null,
+                        }},
+                        "cmcd": { "Ok": {
+                            "hours": 0, "days": 0, "partials": 0, "sources": 0,
+                            "rows": 0, "bytes_written": 0, "deleted": 0, "discarded": 0,
+                            "more_pending": false, "backend_calls": 1,
+                            "stopped": "heap",
+                            "stop_detail": null,
+                        }},
+                        "rum": null,
+                        "cmcd_first": false,
+                    },
+                }),
+            ])),
+        };
+        rt.base.kv.borrow_mut().insert(
+            crate::ingest::WATERMARK_KEY.into(),
+            json!({ "key": raw_key, "run_id": "req-1" }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::CMCD_STATE_KEY.into(),
+            json!({
+                "led": 0,
+                "next_hour": hour,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "retire": {},
+            }),
+        );
+        rt.base.kv.borrow_mut().insert(
+            bundle::STATE_KEY.into(),
+            json!({
+                "led": 100,
+                "next_hour": hour + 3600,
+                "hours": {},
+                "days": {},
+                "dirty": [],
+                "revisit": null,
+                "revisited_at": hour,
+                "retire": { "processed/summary_bundle/request/old.parquet": hour },
+            }),
+        );
+        let service: Service = serde_json::from_value(json!({
+            "service_id": "svc1", "name": "n", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "bucket", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "cmcd": {"enabled": true},
+            "rum": {"enabled": false}
+        }))
+        .unwrap();
+        let store = Store {
+            runtime: &rt,
+            service: &service,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut metrics = Vec::new();
+        let mut usage_rows = Vec::new();
+        let row = bundle_stage(&store, &mut metrics, &mut usage_rows, false).unwrap();
+        let details = row.details.as_ref().unwrap();
+        assert_eq!(details["passes"], 3);
+        assert_eq!(details["stopped"], "heap");
+        assert!(
+            details["stop_detail"].is_null(),
+            "unexpected stop_detail: {details}"
+        );
+        assert_eq!(
+            details["cmcd"]["stop_detail"],
+            "open_loop:pre:h1700000000:vcpu=10:heap=88:mem=83230720"
+        );
     }
 
     #[test]
