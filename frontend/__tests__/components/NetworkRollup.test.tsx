@@ -47,6 +47,10 @@ vi.mock('@/components/Map/NetworkMap', () => ({
   ),
 }))
 
+vi.mock('@/components/Map/ShieldingMap', () => ({
+  ShieldingMap: () => <div data-testid="shielding-map" />,
+}))
+
 vi.mock('@/components/PlotlyChart', () => ({
   PlotlyChart: ({ data }: { data: Array<{ hovertemplate?: string }> }) => (
     <div data-testid="plot">{data.map((trace) => trace.hovertemplate).join('|')}</div>

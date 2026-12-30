@@ -235,7 +235,7 @@ export const FILTER_VALUE_PAGE_LABELS: Record<string, string> = {
 
 export const PLOTLY_PREWARM_PREFIXES = ["/dashboard", "/control-room", "/fastly-value", "/performance", "/origin", "/security", "/insights", "/network", "/streaming", "/sessions/stream", "/usage"] as const;
 
-export const MAP_PREWARM_PREFIXES = ["/dashboard", "/security", "/network"] as const;
+export const MAP_PREWARM_PREFIXES = ["/dashboard", "/security"] as const;
 
 export const HIDE_FILTER_BAR_PREFIXES = ["/control-room", "/insights", "/sessions/detail", "/sessions/stream", "/alerts", "/cache", "/admin", "/how-it-works"] as const;
 

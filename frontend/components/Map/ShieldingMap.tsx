@@ -1,1 +1,1 @@
-export * from './NetworkMap'
+export * from './NetworkMap/ShieldingMap'
