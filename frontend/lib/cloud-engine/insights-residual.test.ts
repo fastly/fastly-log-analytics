@@ -7,10 +7,18 @@ import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { loadSummaryFixtures } from "./dashboard/summary-fixtures";
 import {
+  COMPLETE_SOURCE_COVERAGE,
+  INSIGHTS_BASE_COLUMNS,
+  INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL,
+  INSIGHTS_BASELINE_RESIDUAL,
   INSIGHTS_EDGE_ONLY_RESIDUAL,
+  INSIGHTS_KEY_COLUMNS,
   INSIGHTS_RESIDUAL,
   INSIGHTS_RESIDUAL_FIELDS,
+  POSITIVE_STATUS_COVERAGE,
   UNSAMPLED_INSIGHT_COVERAGE,
+  createInsightsPartialResidual,
+  insightsColumnsForKeys,
   rustF64,
 } from "./insights-residual";
 import { projectedReader } from "./dashboard/projected-read";
@@ -977,5 +985,246 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(edgeOnly.present?.has("shield_routes/route")).toBe(false);
     expect(edgeOnly.groups?.has("shield_routes")).toBe(false);
     expect(insightsView(edgeOnly)).toEqual(insightsView(direct));
+  });
+
+  it("defines exact column dependencies for every key and splits full/edgeOnly/baseline column sets", () => {
+    expect(INSIGHTS_RESIDUAL.columns).toHaveLength(52);
+    expect(INSIGHTS_EDGE_ONLY_RESIDUAL.columns).toHaveLength(48);
+    expect(INSIGHTS_BASELINE_RESIDUAL.columns).toHaveLength(50);
+    expect(INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL.columns).toHaveLength(46);
+
+    for (const key of INSIGHTS_RESIDUAL.keys) {
+      expect(Object.hasOwn(INSIGHTS_KEY_COLUMNS, key), `missing INSIGHTS_KEY_COLUMNS entry for ${key}`).toBe(true);
+    }
+    expect(insightsColumnsForKeys(INSIGHTS_RESIDUAL.keys)).toEqual(INSIGHTS_RESIDUAL.columns);
+    expect(insightsColumnsForKeys(INSIGHTS_EDGE_ONLY_RESIDUAL.keys, { edgeOnly: true })).toEqual(INSIGHTS_EDGE_ONLY_RESIDUAL.columns);
+    expect(insightsColumnsForKeys(INSIGHTS_BASELINE_RESIDUAL.keys, { baseline: true })).toEqual(INSIGHTS_BASELINE_RESIDUAL.columns);
+    expect(insightsColumnsForKeys(INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL.keys, { baseline: true, edgeOnly: true }))
+      .toEqual(INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL.columns);
+
+    // Baseline drops only provably window-only columns (oip, ddos_detected); ost and fastly_error remain.
+    for (const col of ["oip", "ddos_detected"]) {
+      expect(INSIGHTS_RESIDUAL.columns).toContain(col);
+      expect(INSIGHTS_BASELINE_RESIDUAL.columns).not.toContain(col);
+      expect(INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL.columns).not.toContain(col);
+    }
+    for (const col of ["ost", "fastly_error", "resp_bytes", "status"]) {
+      expect(INSIGHTS_BASELINE_RESIDUAL.columns).toContain(col);
+      expect(INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL.columns).toContain(col);
+    }
+    for (const col of ["rid", "prid", "edge", "ttfb"]) {
+      expect(INSIGHTS_BASELINE_RESIDUAL.columns).toContain(col);
+      expect(INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL.columns).not.toContain(col);
+    }
+    for (const key of ["dims/oip", "all_fields/ddos_detected", "ins_ip/ip_win"]) {
+      expect(INSIGHTS_RESIDUAL.keys.has(key)).toBe(true);
+      expect(INSIGHTS_BASELINE_RESIDUAL.keys.has(key)).toBe(false);
+    }
+    expect(INSIGHTS_BASELINE_RESIDUAL.keys.has("all_fields/ost")).toBe(true);
+    expect(INSIGHTS_BASELINE_RESIDUAL.keys.has("all_fields/fastly_error")).toBe(true);
+
+    expect(INSIGHTS_RESIDUAL.forKeys!(new Set(["unknown/key"]))).toBeNull();
+    expect(INSIGHTS_RESIDUAL.forKeys!(new Set(INSIGHTS_RESIDUAL.keys))).toBe(INSIGHTS_RESIDUAL);
+    expect(INSIGHTS_EDGE_ONLY_RESIDUAL.forKeys!(new Set(["shield_routes/route"]))).toBeNull();
+    expect(INSIGHTS_BASELINE_RESIDUAL.forKeys!(new Set(["dims/oip", "all_fields/ddos_detected", "ins_ip/ip_win"]))).toBeNull();
+
+    expect(insightsColumnsForKeys(["shield_routes/route"])).toEqual(
+      INSIGHTS_RESIDUAL.columns.filter((c) =>
+        new Set([...INSIGHTS_BASE_COLUMNS, "edge", "rid", "prid", "pop", "ottfb", "ttfb"]).has(c)),
+    );
+    expect(insightsColumnsForKeys(["ins_ip/ip_ca"])).toEqual(
+      INSIGHTS_RESIDUAL.columns.filter((c) =>
+        new Set([...INSIGHTS_BASE_COLUMNS, "ip", "conn_requests"]).has(c)),
+    );
+    expect(insightsColumnsForKeys(["ins_asn/health"])).toEqual(
+      INSIGHTS_RESIDUAL.columns.filter((c) =>
+        new Set([...INSIGHTS_BASE_COLUMNS, "asn", "ploss", "rtt_var", "retrans"]).has(c)),
+    );
+  });
+
+  it("matches full 52-column INSIGHTS_RESIDUAL bit-for-bit across every split key and baseline/edgeOnly variants", async () => {
+    const t0 = 1_800_000_000_000;
+    const fromMs = t0;
+    const toMs = t0 + 10_000;
+    const marker = fixtureSourceMarker(
+      [
+        "timestamp", "sample_prob", "status", "cache", "url", "elapsed", "ip", "country", "city", "region",
+        "pop", "server_region", "asn", "p_type", "method", "referer", "ua", "transport", "protocol", "oip",
+        "ost", "waf_sig", "tls_ciphers_sha", "ja4", "ja3", "rid", "prid", "edge", "ottfb", "oconnect_ms",
+        "ttfb", "c_type", "c_speed", "metro", "conn_requests", "edge_sid", "delivery_rate", "tcp_rtt",
+        "ploss", "rtt_var", "retrans", "resp_bytes", "resp_header_content_encoding", "req_header_bytes",
+        "fastly_error", "ddos_detected",
+      ],
+      { completeProbability: true },
+    );
+    const fullFile = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [t0 + 1000, t0 + 2000, t0 + 3000, t0 + 4000, t0 + 12_000].map((t) => new Date(t)) },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0, 0.5, 0.25, 1.0, 0.1] },
+        { name: "status", type: "INT64", data: [401, 404, 200, 502, 500].map(BigInt) },
+        { name: "cache", type: "STRING", data: ["MISS", "HIT", "MISS", "PASS", "HIT"] },
+        { name: "url", type: "STRING", data: ["/oauth/login", "/a/b/c", "/static/app.js", "/.env", "/ignored"] },
+        { name: "elapsed", type: "INT64", data: [12000, 8000, 4500, 15000, 99999].map(BigInt) },
+        { name: "ip", type: "STRING", data: ["198.51.100.1", "198.51.100.2", "198.51.100.1", "198.51.100.3", "198.51.100.9"] },
+        { name: "country", type: "STRING", data: ["US", "US", "CA", "US", "DE"] },
+        { name: "geo_country", type: "STRING", data: ["US", null, "CA", "US", "DE"] },
+        { name: "city", type: "STRING", data: ["NYC", "Boston", "Toronto", "NYC", "Berlin"] },
+        { name: "geo_city", type: "STRING", data: ["New York", null, "Toronto", null, "Berlin"] },
+        { name: "region", type: "STRING", data: ["NY", "MA", "ON", "NY", "BE"] },
+        { name: "pop", type: "STRING", data: ["EWR", "IAD", "YYZ", "EWR", "FRA"] },
+        { name: "server_region", type: "STRING", data: ["us-east", "us-east", "ca-east", "us-east", "eu"] },
+        { name: "asn", type: "INT64", data: [15169, 13335, 15169, 7018, 9999].map(BigInt) },
+        { name: "p_type", type: "STRING", data: [null, "hosting", null, "residential", "hosting"] },
+        { name: "method", type: "STRING", data: ["POST", "GET", "GET", "HEAD", "DELETE"] },
+        { name: "referer", type: "STRING", data: ["https://www.google.com/search", "-", "", "https://example.org/", "https://x.test"] },
+        { name: "ua", type: "STRING", data: ["Mozilla/5.0 Chrome/118.0.0.0", "ExampleBot/1.0", "Mozilla/5.0 Chrome/01.0", "Python-requests/2.31", "curl/8.0"] },
+        { name: "transport", type: "STRING", data: ["quic", "tcp", "quic", "tcp", "tcp"] },
+        { name: "protocol", type: "STRING", data: ["h3", null, "h2", "h2", "h1"] },
+        { name: "proto", type: "STRING", data: ["fallback", "h2", "fallback", "fallback", "fallback"] },
+        { name: "oip", type: "STRING", data: ["203.0.113.10", "203.0.113.10", "203.0.113.20", null, "203.0.113.99"] },
+        { name: "ost", type: "INT64", data: [502, 200, 200, 503, 500].map(BigInt) },
+        { name: "waf_sig", type: "STRING", data: ["SQLI, XSS", "SQLI", "", null, "RCE"] },
+        { name: "tls_ciphers_sha", type: "STRING", data: ["c1", "c2", "c1", "c3", "c9"] },
+        { name: "ja4", type: "STRING", data: ["j4_a", "j4_b", "j4_a", null, "j4_z"] },
+        { name: "ja3", type: "STRING", data: ["j3_a", null, "j3_a", "j3_c", "j3_z"] },
+        { name: "rid", type: "STRING", data: ["r1", null, "r2", null, "r9"] },
+        { name: "prid", type: "STRING", data: [null, "r1", null, "r2", "r9"] },
+        { name: "edge", type: "BOOLEAN", data: [true, false, true, false, true] },
+        { name: "ottfb", type: "INT64", data: [50_000, 20_000, null, 40_000, 90_000].map((v) => (v == null ? null : BigInt(v))) },
+        { name: "oconnect_ms", type: "DOUBLE", data: [12.5, 4.0, null, 8.0, 99.0] },
+        { name: "ttfb", type: "DOUBLE", data: [0.05, 0.02, 0.03, 0.06, 0.9] },
+        { name: "c_type", type: "STRING", data: ["broadband", "cellular", "broadband", "cable", "dialup"] },
+        { name: "c_speed", type: "STRING", data: ["high", "", null, "medium", "low"] },
+        { name: "metro", type: "INT64", data: [501, 501, 506, 501, 999].map(BigInt) },
+        { name: "conn_requests", type: "INT64", data: [12, 4, 20, null, 88].map((v) => (v == null ? null : BigInt(v))) },
+        { name: "edge_sid", type: "STRING", data: ["s1", "s2", "s3", null, "s9"] },
+        { name: "delivery_rate", type: "INT64", data: [5_000_000, null, 8_000_000, 2_000_000, 999].map((v) => (v == null ? null : BigInt(v))) },
+        { name: "tcpi_delivery_rate", type: "INT64", data: [null, 3_000_000, null, null, 111].map((v) => (v == null ? null : BigInt(v))) },
+        { name: "tcp_rtt", type: "DOUBLE", data: [25.4, 30.2, 40.0, 12.1, 999.0] },
+        { name: "ploss", type: "DOUBLE", data: [0.01, 0.05, null, 0.0, 0.9] },
+        { name: "rtt_var", type: "INT64", data: [1200, 2400, null, 800, 99999].map((v) => (v == null ? null : BigInt(v))) },
+        { name: "retrans", type: "INT64", data: [1, 0, null, 3, 99].map((v) => (v == null ? null : BigInt(v))) },
+        { name: "resp_bytes", type: "INT64", data: [2048, 512, 4096, 1024, 99999].map(BigInt) },
+        { name: "resp_header_content_encoding", type: "STRING", data: ["", null, "gzip", null, "br"] },
+        { name: "content_encoding", type: "STRING", data: [null, "br", "", null, "zstd"] },
+        { name: "req_header_bytes", type: "INT64", data: [1024, 2048, 512, null, 9999].map((v) => (v == null ? null : BigInt(v))) },
+        { name: "fastly_error", type: "STRING", data: ["err_a", "", null, "err_b", "err_z"] },
+        { name: "ddos_detected", type: "BOOLEAN", data: [false, true, false, null, true] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: Array(5).fill(marker) },
+      ],
+    });
+
+    const snapAgg = (agg: RollupAgg) => ({
+      requests: agg.requests,
+      count: agg.count,
+      errors: agg.errors,
+      status5xx: agg.status5xx,
+      hitRequests: agg.hitRequests,
+      missRequests: agg.missRequests,
+      passRequests: agg.passRequests,
+      respBytes: agg.respBytes,
+      ostTotal: agg.ostTotal,
+      ost5xx: agg.ost5xx,
+      elapsedCount: agg.elapsedCount,
+      elapsedSum: agg.elapsedSum,
+      plossSum: agg.plossSum,
+      plossCount: agg.plossCount,
+      rttvarSum: agg.rttvarSum,
+      rttvarCount: agg.rttvarCount,
+      retransSum: agg.retransSum,
+      retrans: agg.retrans,
+      authAttempts: agg.authAttempts,
+      ipTotalReqs: agg.ipTotalReqs,
+      elapsedHist: agg.hists.elapsed?.toBytes() ?? null,
+      overheadHist: agg.hists.overhead?.toBytes() ?? null,
+      authSketch: agg.sketches.authPath?.toBytes() ?? null,
+      notFoundSketch: agg.sketches.notFoundPath?.toBytes() ?? null,
+    });
+    const snapAggMap = (map: Map<string, RollupAgg> | undefined) =>
+      map ? Object.fromEntries([...map.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, snapAgg(v)])) : undefined;
+    const snapFieldMap = (map: Map<string, number> | undefined) =>
+      map ? Object.fromEntries([...map.entries()].sort(([a], [b]) => a.localeCompare(b))) : undefined;
+    const snapSketchMap = (map: Map<string, Hll> | undefined) =>
+      map ? Object.fromEntries([...map.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, v.toBytes()])) : undefined;
+    const snapKey = (r: Rollup, key: string) => {
+      if (key === "field_totals") return snapFieldMap(r.fieldTotals);
+      const slash = key.indexOf("/");
+      const group = key.slice(0, slash);
+      const field = key.slice(slash + 1);
+      if (group === "ins_source") return r.present?.has(key) ?? false;
+      if (group === "dims") return snapAggMap(r.dims.get(field));
+      if (group === "all_fields") return snapFieldMap(r.fields.get(field));
+      if (group === "all_fields_ip") return snapSketchMap(r.fieldIpSketches?.get(field));
+      return snapAggMap(r.groups?.get(group)?.get(field));
+    };
+
+    const run = async (res: typeof INSIGHTS_RESIDUAL, buf = fullFile) => {
+      const acc = res.accumulate(fromMs, toMs);
+      await acc.add(buf);
+      return acc.finish();
+    };
+
+    const full = await run(INSIGHTS_RESIDUAL);
+    for (const key of INSIGHTS_RESIDUAL.keys) {
+      const partial = createInsightsPartialResidual([key]);
+      expect(partial.columns, key).toEqual(insightsColumnsForKeys([key]));
+      const got = await run(partial);
+      expect(got.weightsExact, `${key} weightsExact`).toBe(full.weightsExact);
+      expect(got.minSampleProb, `${key} minSampleProb`).toBe(full.minSampleProb);
+      expect(got.present?.has(key), `${key} present`).toBe(full.present?.has(key));
+      expect(got.uncutGroups?.has(key), `${key} uncut`).toBe(full.uncutGroups?.has(key));
+      expect(got.truncated.has(key), `${key} truncated`).toBe(full.truncated.has(key));
+      expect(snapKey(got, key), `${key} data`).toEqual(snapKey(full, key));
+
+      if (key !== "field_totals") expect(got.fieldTotals, `${key} must not leak fieldTotals`).toBeUndefined();
+      if (!key.startsWith("dims/")) expect(got.dims.size, `${key} must not leak dims`).toBe(0);
+      if (!key.startsWith("all_fields/")) expect(got.fields.size, `${key} must not leak fields`).toBe(0);
+      if (!key.startsWith("all_fields_ip/")) expect(got.fieldIpSketches?.size ?? 0, `${key} must not leak sketches`).toBe(0);
+    }
+
+    const base = await run(INSIGHTS_BASELINE_RESIDUAL);
+    expect(base.dims.has("oip")).toBe(false);
+    expect(base.fields.has("ddos_detected")).toBe(false);
+    expect(base.groups?.get("ins_ip")?.has("ip_win")).toBe(false);
+    for (const key of INSIGHTS_BASELINE_RESIDUAL.keys) {
+      expect(base.present?.has(key), `baseline ${key} present`).toBe(full.present?.has(key));
+      expect(base.uncutGroups?.has(key), `baseline ${key} uncut`).toBe(full.uncutGroups?.has(key));
+      expect(snapKey(base, key), `baseline ${key} data`).toEqual(snapKey(full, key));
+    }
+
+    const baseEdge = await run(INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL);
+    expect(baseEdge.groups?.has("shield_routes")).toBe(false);
+    for (const key of INSIGHTS_BASELINE_EDGE_ONLY_RESIDUAL.keys) {
+      expect(baseEdge.present?.has(key), `baseline-edge ${key} present`).toBe(full.present?.has(key));
+      expect(snapKey(baseEdge, key), `baseline-edge ${key} data`).toEqual(snapKey(full, key));
+    }
+
+    // All-null encoding column must drop ins_source/resp_header_content_encoding on partial reads too.
+    const noEncFile = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0] },
+        { name: "resp_header_content_encoding", type: "STRING", data: [null] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
+      ],
+    });
+    const fullNoEnc = await run(INSIGHTS_RESIDUAL, noEncFile);
+    const partialNoEnc = await run(createInsightsPartialResidual(["ins_source/resp_header_content_encoding"]), noEncFile);
+    expect(partialNoEnc.present?.has("ins_source/resp_header_content_encoding"))
+      .toBe(fullNoEnc.present?.has("ins_source/resp_header_content_encoding"));
+    expect(partialNoEnc.present?.has("ins_source/resp_header_content_encoding")).toBe(false);
+
+    // Status = 0 fails POSITIVE_STATUS_COVERAGE on partial reads just like full reads.
+    const zeroStatusFile = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + 1000)] },
+        { name: "sample_prob", type: "DOUBLE", data: [1.0] },
+        { name: "status", type: "INT64", data: [BigInt(0)] },
+        { name: "_fla_source_fields_v1", type: "STRING", data: [marker] },
+      ],
+    });
+    expect((await run(createInsightsPartialResidual([POSITIVE_STATUS_COVERAGE]), zeroStatusFile)).present?.has(POSITIVE_STATUS_COVERAGE)).toBe(false);
+    expect((await run(createInsightsPartialResidual([UNSAMPLED_INSIGHT_COVERAGE, COMPLETE_SOURCE_COVERAGE]), zeroStatusFile)).present?.has(UNSAMPLED_INSIGHT_COVERAGE)).toBe(true);
+    expect((await run(createInsightsPartialResidual([UNSAMPLED_INSIGHT_COVERAGE, COMPLETE_SOURCE_COVERAGE]), zeroStatusFile)).present?.has(COMPLETE_SOURCE_COVERAGE)).toBe(true);
   });
 });
