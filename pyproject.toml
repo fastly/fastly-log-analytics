@@ -18,10 +18,9 @@ dependencies = [
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
     "apscheduler>=3.10,<4",
-    # Floor at 23.0.1 — the fix for CVE-2026-25087. uv.lock already pins a
-    # clean version; this raises the declared floor so Dependabot stops
-    # flagging the <23.0.1 range.
-    "pyarrow>=23.0.1",
+    # Floor at 26.0.1 — fixes CVE-2026-25087 and GHSA-9v8h-qqgm-4m35
+    # (out-of-bounds write in the bundled Brotli decoder).
+    "pyarrow>=26.0.1",
     "httpx>=0.28.1",
     "certifi>=2026.10.23",
     # Floor at 4.14.2 to clear GHSA-82r6-8w77-94w6 (TLSStream IDNA
