@@ -279,3 +279,199 @@ def test_rolling_1h_minute_heavy_uniform_and_single_dim_paths(
         assert single_res["status"].request_count == 15
         assert single_res["ua"].request_count == 29
         assert single_res["ua"].top_values == (("bot-1", 10), ("bot-2", 8), ("bot-3", 6))
+
+
+def _reference_fast_row_number_results(
+    client: _ChdbClient,
+    *,
+    dims: tuple[str, ...],
+    limits: dict[str, int],
+    start: datetime,
+    end: datetime,
+    include_conn_case: bool,
+) -> dict[str, tuple[int, tuple[tuple[str, int], ...]]]:
+    metric = aq._REQUEST_AGG_WEIGHT
+    val_sql = aq._bucketed_dim_value_sql() if include_conn_case else "value"
+    fence = (
+        "publication_state='visible' AND batch_id IN ("
+        "SELECT batch_id FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain='request_aggregate' "
+        "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+    )
+    params: dict[str, Any] = {"service_id": _SVC, "start": start, "end": end}
+    phs: list[str] = []
+    when_parts: list[str] = []
+    for idx, dim in enumerate(dims):
+        key = f"rf_d_{idx}"
+        params[key] = dim
+        phs.append(f"{{{key}:String}}")
+        if limits[dim] != 10:
+            when_parts.append(f"WHEN {{{key}:String}} THEN {limits[dim]}")
+    lim_expr = f"CASE dimension {' '.join(when_parts)} ELSE 10 END" if when_parts else "10"
+    sql = (
+        "SELECT dimension, value, aggregate_count, dim_total FROM ("
+        f"SELECT dimension, {val_sql} AS value, sum({metric}) AS aggregate_count, "
+        f"sum(sum({metric})) OVER (PARTITION BY dimension) AS dim_total, "
+        f"row_number() OVER (PARTITION BY dimension ORDER BY sum({metric}) DESC, value ASC) AS _rn "
+        "FROM request_aggregates_v2 "
+        f"WHERE service_id={{service_id:String}} AND dimension IN ({', '.join(phs)}) "
+        f"AND bucket_start >= {{start:DateTime64(3)}} AND bucket_start < {{end:DateTime64(3)}} AND {fence} "
+        "GROUP BY dimension, value"
+        f") WHERE _rn <= {lim_expr} ORDER BY dimension ASC, aggregate_count DESC, value ASC"
+    )
+    rows = client.execute(sql, params)
+    totals: dict[str, int] = {}
+    tops: dict[str, list[tuple[str, int]]] = {d: [] for d in dims}
+    for row in rows:
+        d = str(row["dimension"])
+        totals[d] = max(0, int(round(float(row["dim_total"]))))
+        tops[d].append((str(row["value"]), max(0, int(round(float(row["aggregate_count"]))))))
+    return {d: (totals.get(d, 0), tuple(tops[d])) for d in dims}
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_rolling_1h_minute_fast_dims_parity_and_conn_requests_edges(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
+    start = datetime(2026, 12, 25, 10, 15, 0, tzinfo=UTC)
+    end = datetime(2026, 12, 25, 11, 15, 0, tzinfo=UTC)
+    with Session() as db:
+        _seed_db(db, enable_analyzer=enable_analyzer)
+        extra_rows = [
+            ("2026-12-25 10:20:00", "status", "201", 6, 6.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:21:00", "status", "301", 6, 6.0, _BID_REPUB, "visible"),
+            ("2026-12-25 10:22:00", "status", "500", 1, 1.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:23:00", "cache", "MISS", 4, 4.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:24:00", "cache", "PASS", 4, 4.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:25:00", "country", "US", 7, 7.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:26:00", "country", "CA", 5, 5.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:27:00", "country", "DE", 5, 5.0, _BID_REPUB, "visible"),
+            ("2026-12-25 10:28:00", "country", "FR", 2, 2.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:29:00", "method", "GET", 0, 0.0, _BID_VIS, "visible"),
+        ]
+        conn_edges = [
+            ("1", 1),
+            ("2", 2),
+            ("5", 3),
+            ("6", 4),
+            ("20", 5),
+            ("21", 6),
+            ("21+", 7),
+            ("2-5", 2),
+            ("2\u20135", 1),
+            ("6-20", 3),
+            ("6\u201320", 1),
+            ("", 2),
+            ("0", 3),
+            ("-", 4),
+            ("-5", 1),
+            ("?", 2),
+            ("null", 1),
+            ("NULL", 1),
+            ("none", 1),
+            ("None", 1),
+            ("N/A", 1),
+            ("n/a", 1),
+            ("unknown", 1),
+            ("Unknown", 1),
+            ("(none)", 1),
+            ("abc", 2),
+            ("999999", 3),
+            (" 3 ", 1),
+            ("3.4", 1),
+            ("20.6", 1),
+        ]
+        extra_rows.extend(
+            ("2026-12-25 10:32:00", "conn_requests", val, cnt, float(cnt), _BID_VIS, "visible")
+            for val, cnt in conn_edges
+        )
+        db.query(
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state, w_request_count) VALUES "
+            + ", ".join(
+                f"('{_SVC}', '{ts}', '{d}', '{v}', {c}, '{bid}', '{st}', {w})" for ts, d, v, c, w, bid, st in extra_rows
+            )
+        )
+        client = _ChdbClient(db)
+
+        # 1. Mixed limits without conn_requests skip the conn_requests CASE and use groupArraySortedIf.
+        fast_dims = ("status", "cache", "country", "method")
+        fast_limits = {"status": 2, "cache": 2, "country": 3, "method": 1}
+        expected_fast = _reference_fast_row_number_results(
+            client, dims=fast_dims, limits=fast_limits, start=start, end=end, include_conn_case=False
+        )
+        client.calls.clear()
+        fast_res = aq.query_clickhouse_aggregates_batch(
+            client,
+            service_id=_SVC,
+            domain="request",
+            dimensions=list(fast_dims),
+            start=start,
+            end=end,
+            watermark=_wm(),
+            limits=fast_limits,
+        )
+        assert len(client.calls) == 1
+        fast_sql = client.calls[0][0]
+        assert "groupArraySortedIf(" in fast_sql
+        assert "row_number()" not in fast_sql
+        assert "conn_requests" not in fast_sql
+        for dim in fast_dims:
+            assert (fast_res[dim].request_count, fast_res[dim].top_values) == expected_fast[dim], dim
+
+        # 2. Mixed limits with conn_requests preserve exact bucketed counts including invalid/sentinel edges.
+        conn_dims = ("status", "country", "conn_requests")
+        conn_limits = {"status": 2, "country": 3, "conn_requests": 10}
+        expected_conn = _reference_fast_row_number_results(
+            client, dims=conn_dims, limits=conn_limits, start=start, end=end, include_conn_case=True
+        )
+        client.calls.clear()
+        conn_res = aq.query_clickhouse_aggregates_batch(
+            client,
+            service_id=_SVC,
+            domain="request",
+            dimensions=list(conn_dims),
+            start=start,
+            end=end,
+            watermark=_wm(),
+            limits=conn_limits,
+        )
+        assert len(client.calls) == 1
+        assert "groupArraySortedIf(" in client.calls[0][0]
+        assert "row_number()" not in client.calls[0][0]
+        for dim in conn_dims:
+            assert (conn_res[dim].request_count, conn_res[dim].top_values) == expected_conn[dim], dim
+
+        # 3. _query_client_ip_aggregate pass1 PREWHERE filters weighted and unweighted heavy rows with exact parity.
+        ip_rows = [
+            ("2026-12-25 10:20:00", "client_ip", "198.51.100.10", 150, 0.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:25:00", "client_ip", "198.51.100.11", 1, 160.0, _BID_REPUB, "visible"),
+            ("2026-12-25 10:25:00", "client_ip", "198.51.100.12", 50, 0.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:20:00", "client_ip", "198.51.100.12", 120, 0.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:20:00", "client_ip", "198.51.100.99", 999, 0.0, _BID_PENDING, "visible"),
+        ]
+        db.query(
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state, w_request_count) VALUES "
+            + ", ".join(
+                f"('{_SVC}', '{ts}', '{d}', '{v}', {c}, '{bid}', '{st}', {w})" for ts, d, v, c, w, bid, st in ip_rows
+            )
+        )
+        client.calls.clear()
+        ip_resp = hs_dashboard._query_client_ip_aggregate(
+            client,
+            service_id=_SVC,
+            start=start,
+            end=end,
+            watermark=_wm(),
+            limit=3,
+        )
+        pass1_sql = next(sql for sql, _ in client.calls if "ph_seed" in sql)
+        assert "PREWHERE " in pass1_sql and ">= {ph_seed:Float64} WHERE " in pass1_sql
+        assert ip_resp.request_count == 490
+        assert ip_resp.top_values == (("198.51.100.12", 170), ("198.51.100.11", 160), ("198.51.100.10", 150))

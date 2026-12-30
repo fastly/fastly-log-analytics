@@ -2164,8 +2164,8 @@ def _query_client_ip_aggregate(
     )
     pass1_sql = (
         f"SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS observed_w, count() AS seen_slices "
-        f"FROM {table} PREWHERE {prewhere_sql} "
-        f"WHERE {fence} AND {_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}} "
+        f"FROM {table} PREWHERE {prewhere_sql} AND {_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}} "
+        f"WHERE {fence} "
         "GROUP BY value"
     )
     pass1_params = {**params, "ph_seed": seed}

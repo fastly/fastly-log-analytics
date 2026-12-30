@@ -515,8 +515,12 @@ def test_aggregates_batch_custom_limits_batched_without_duplicates_minute_path()
     assert sum("AS total_count" in c for c in agg_calls) == 1
     shapes = [_normalize_sql_shape(c) for c in agg_calls]
     assert len(shapes) == len(set(shapes))
-    fast_sql = next(c for c in agg_calls if "row_number()" in c)
-    assert "CASE dimension" in fast_sql
+    fast_sql = next(c for c in agg_calls if "groupArraySortedIf(" in c)
+    assert "row_number()" not in fast_sql
+    assert "conn_requests" not in fast_sql
+    assert "groupArraySortedIf(250)((-item_count, value)," in fast_sql
+    assert "groupArraySortedIf(16)((-item_count, value)," in fast_sql
+    assert "groupArraySortedIf(64)((-item_count, value)," in fast_sql
     assert any("GROUP BY value" in c and c.endswith("LIMIT 10") for c in agg_calls)
     assert res["url"].request_count == 100
     assert len(res["url"].top_values) == 10
@@ -2194,6 +2198,9 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
         assert ph_resp.request_count == 1070
         assert ph_resp.top_values == (("10.0.0.1", 550), ("10.0.0.2", 490))
         assert all("GROUPING SETS" not in q for q in seen_sql)
+        pass1_sqls = [q for q in seen_sql if "ph_seed" in q]
+        assert len(pass1_sqls) == 1
+        assert "PREWHERE " in pass1_sqls[0] and ">= {ph_seed:Float64} WHERE " in pass1_sqls[0]
         pass2_sqls = [q for q in seen_sql if "value IN (" in q]
         assert len(pass2_sqls) == 1
         assert "10.0.0.3" not in pass2_sqls[0] and "10.0.0.4" not in pass2_sqls[0]
