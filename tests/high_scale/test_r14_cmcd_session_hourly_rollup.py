@@ -784,13 +784,101 @@ def test_gap_probe_chunks_above_64_minutes_and_caps_above_256(
         caplog.clear()
         res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         probe_sqls = [sql for sql, _ in client.calls if "cmcd_rollup:gap_probe" in sql]
-        assert len(probe_sqls) == 2
-        for sql in probe_sqls:
-            assert "toStartOfMinute(event_timestamp) IN (" in sql
-            in_body = sql.split("toStartOfMinute(event_timestamp) IN (", 1)[1].split(")", 1)[0]
-            assert len(re.findall(r"toDateTime\(", in_body)) <= hs_cmcd_rollup.GAP_PROBE_CHUNK_MINUTES
+        assert len(probe_sqls) == 1
+        assert "UNION ALL" in probe_sqls[0]
+        assert "groupBitOr(presence_bits)" in probe_sqls[0]
+        assert "groupUniqArrayArray(non_empty_minutes)" in probe_sqls[0]
+        in_parts = probe_sqls[0].split("toStartOfMinute(event_timestamp) IN (")[1:]
+        assert len(in_parts) == 2
+        total_in_mins = 0
+        for part in in_parts:
+            in_body = part.split("))", 1)[0]
+            count = len(re.findall(r"toDateTime\(", in_body))
+            assert 1 <= count <= hs_cmcd_rollup.GAP_PROBE_CHUNK_MINUTES
+            total_in_mins += count
+        assert total_in_mins == 70
         assert "reason=gap_empty_served_from_rollup" in caplog.text
         assert res["overview"]["active_sessions"] == 1
+
+    # >64 scattered minutes with non-empty hits in both chunks + sub-minute edges stays 1 query with exact parity.
+    edge_base = datetime(2026, 12, 27, 0, 0, 30, tzinfo=UTC)
+    edge_end = datetime(2026, 12, 27, 4, 0, 30, tzinfo=UTC)
+    int_base = datetime(2026, 12, 27, 1, 0, tzinfo=UTC)
+    edge_empty_minutes = {int_base + timedelta(minutes=i * 2 + 1): 3 for i in range(70)}
+    mixed_events = [
+        _cmcd_wire(
+            edge_base + timedelta(seconds=5),
+            sid="s-lead",
+            cid="c-lead",
+            country="US",
+            asn=13335,
+            br="1000",
+            bl="500",
+            mtp="2000",
+        ),
+        _cmcd_wire(
+            int_base + timedelta(minutes=2),
+            sid="s-cov",
+            cid="c-cov",
+            country="US",
+            asn=13335,
+            br="2000",
+            bl="1500",
+            mtp="4000",
+        ),
+        _cmcd_wire(
+            int_base + timedelta(minutes=1, seconds=10),
+            sid="s-c0",
+            cid="c-0",
+            country="CA",
+            asn=15169,
+            br="3000",
+            bl="2500",
+            mtp="6000",
+            bs="true",
+        ),
+        _cmcd_wire(
+            int_base + timedelta(minutes=135, seconds=10),
+            sid="s-c1",
+            cid="c-1",
+            country="DE",
+            asn=3320,
+            br="4000",
+            bl="3500",
+            mtp="8000",
+            su="true",
+        ),
+        _cmcd_wire(
+            datetime(2026, 12, 27, 4, 0, 10, tzinfo=UTC),
+            sid="s-trail",
+            cid="c-trail",
+            country="GB",
+            asn=2856,
+            br="5000",
+            bl="4500",
+            mtp="9000",
+        ),
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "chunk-mixed", mixed_events)
+        _insert_request_agg_minutes(db, _SERVICE_ID, edge_empty_minutes)
+        client = _WritableChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=300, top_n=10)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        _clear_cmcd_caches()
+        client.calls.clear()
+        rollup_res = hs_cmcd.cmcd_aggregates(
+            svc, req, edge_base.isoformat(), edge_end.isoformat(), _ALL_SECTIONS, False
+        )
+        probe_sqls = [sql for sql, _ in client.calls if "cmcd_rollup:gap_probe" in sql]
+        assert len(probe_sqls) == 1
+        assert probe_sqls[0].count("UNION ALL") == 2  # 2 whole-minute chunks + 1 sub-minute edge branch
+        assert "gp_s_0" in probe_sqls[0] and "gp_s_1" in probe_sqls[0] and "gp_s_2" in probe_sqls[0]
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        _clear_cmcd_caches()
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, edge_base.isoformat(), edge_end.isoformat(), _ALL_SECTIONS, False)
+        _assert_response_parity(rollup_res, raw_res)
 
     # > 256 scattered uncovered minutes fails closed with gap_limit_exceeded.
     cap_base = datetime(2026, 12, 27, 0, 0, tzinfo=UTC)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -1365,8 +1365,10 @@ def test_sessions_ja4_dict_uses_rollup_and_packs_ipv6(monkeypatch: pytest.Monkey
     )
     assert seen_v6 == ["packed", "enrich"]
 
-    # >=2h window with edge minutes uses hourly_rollup_sql (1h_v2) + request_aggregates_v2 edge branch.
+    # >=2h window with edge minutes uses pinned _resolve_hourly_rollup_plan (1h_v2) + request_aggregates_v2 branches.
     def _long_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "request_aggregates_1h_v2_marker" in sql:
+            return [{"hour_ts": int(datetime(2026, 9, 15, 1, 0, tzinfo=UTC).timestamp()), "max_generation": 1}]
         if "sessions:ja4_dict" in sql:
             return [{"ja4": "j1", "has_ipv6": 0}]
         return []
@@ -1380,6 +1382,8 @@ def test_sessions_ja4_dict_uses_rollup_and_packs_ipv6(monkeypatch: pytest.Monkey
     )
     long_sql, long_params = next((sql, params) for sql, params, _ in client_long.calls if "sessions:ja4_dict" in sql)
     assert "request_aggregates_1h_v2" in long_sql
+    assert "request_aggregates_1h_v2_marker" not in long_sql
+    assert "request_aggregates_1h_v2_dirty" not in long_sql
     assert "request_aggregates_v2" in long_sql
     assert "FROM request_facts" not in long_sql
     assert long_params["h_start"] == datetime(2026, 9, 15, 1, 0, tzinfo=UTC)
@@ -2136,6 +2140,70 @@ def test_sessions_ja4_dict_rollup_parity_in_chdb(monkeypatch: pytest.MonkeyPatch
         assert _query("s_no_ja4_v4", short_start, short_end) == [
             {"ja4": "", "has_ipv6": 0, "ipv6_observed": 1},
         ]
+
+        # Real-shaped client uses _resolve_hourly_rollup_plan and omits marker/dirty LEFT JOIN (inline and CTE paths).
+        class _ChdbPlanClient:
+            enable_hourly_rollups = True
+            _http = SimpleNamespace(_transport=object())
+
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            def execute(self, sql: str, q_params: dict[str, Any]) -> list[dict[str, Any]]:
+                self.calls.append(sql)
+                bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in q_params.items()}
+                raw = str(db.query(sql, "JSON", params=bound))
+                return json.loads(raw)["data"] if raw.strip() else []
+
+        from backend.high_scale import aggregate_query as aq
+
+        aq._invalidate_agg_hourly_plan_cache("")
+        plan_client = _ChdbPlanClient()
+        for analyzer in (0, 1):
+            db.query(f"SET enable_analyzer = {analyzer}")
+            aq._invalidate_agg_hourly_plan_cache("s_no_ipv6")
+            plan_client.calls.clear()
+            pinned_sql, pinned_params = hs_sessions._build_ja4_dict_rollup_sql(
+                plan_client, "s_no_ipv6", start_long, end_long
+            )
+            assert "request_aggregates_1h_v2_marker" not in pinned_sql
+            assert "request_aggregates_1h_v2_dirty" not in pinned_sql
+            assert "request_aggregates_1h_v2" in pinned_sql
+            pinned_rows = plan_client.execute(pinned_sql, pinned_params)
+            assert pinned_rows == no_ipv6_rows
+
+        # >48 clean hours exercises the WITH _clean_pairs CTE branch in both analyzer modes.
+        many_start = datetime(2026, 9, 10, 0, 0, tzinfo=UTC)
+        many_marker_vals = ", ".join(
+            f"('s_many_hrs', '{(many_start + timedelta(hours=i)):%Y-%m-%d %H:%M:%S}', {i % 40 + 1}, 'd{i}', 1, 1, 100)"
+            for i in range(52)
+        )
+        many_agg_vals = ", ".join(
+            f"('s_many_hrs', '{(many_start + timedelta(hours=i)):%Y-%m-%d %H:%M:%S}', 'ja4', 'j_{i % 3}', 1, {i % 40 + 1})"
+            for i in range(52)
+        )
+        db.query(
+            "INSERT INTO request_aggregates_1h_v2_marker "
+            "(service_id, bucket_start, generation, source_digest, source_rows, source_requests, built_at) "
+            f"VALUES {many_marker_vals}"
+        )
+        db.query(
+            "INSERT INTO request_aggregates_1h_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, generation) "
+            f"VALUES {many_agg_vals}"
+        )
+        many_end = many_start + timedelta(hours=52)
+        expected_many = _query("s_many_hrs", many_start, many_end)
+        for analyzer in (0, 1):
+            db.query(f"SET enable_analyzer = {analyzer}")
+            aq._invalidate_agg_hourly_plan_cache("s_many_hrs")
+            cte_sql, cte_params = hs_sessions._build_ja4_dict_rollup_sql(
+                plan_client, "s_many_hrs", many_start, many_end
+            )
+            assert "WITH _clean_pairs AS (" in cte_sql
+            assert "request_aggregates_1h_v2_marker" not in cte_sql
+            assert "request_aggregates_1h_v2_dirty" not in cte_sql
+            assert plan_client.execute(cte_sql, cte_params) == expected_many
     finally:
         db.close()
 

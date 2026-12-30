@@ -309,6 +309,9 @@ def test_r45_triple_groups_single_groupby_ipv6_null_multibatch_parity() -> None:
                 sql, st = bt_calls[0]
                 assert "LEFT JOIN" not in sql
                 assert "GROUP BY gap_bucket, has_ip, client_ip, ja4" not in sql
+                assert "arrayConcat(" not in sql
+                assert "groupBitOr(mask_bit)" in sql
+                assert "HAVING bitAnd(mask, 1) != 0" in sql
                 assert sql.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 1
                 assert sql.count(f"FROM {sessions.SESSION_GAP_BUCKETS_SETTLED_TABLE} ") == 3
                 assert sql.count(fence_sql) == 1
