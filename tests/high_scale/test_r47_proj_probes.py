@@ -282,7 +282,7 @@ def test_chdb_proj_probes_selection_parity_and_delete_consistency() -> None:
         plan_mixed = str(db.query(f"EXPLAIN projections=1 {raw_branch}", "TabSeparated", params=params))
         assert "ReadFromMergeTree (proj_probes)" in plan_mixed
 
-        # Outer scan of new_probe_urls _base_sql omits url_is_probe = 1 and misses proj_probes until added.
+        # Outer scan of new_probe_urls _base_sql includes url_is_probe = 1 and hits proj_probes.
         npu_base = (
             sq._base_sql(
                 sq.DETECTIONS["new_probe_urls"],
@@ -296,20 +296,10 @@ def test_chdb_proj_probes_selection_parity_and_delete_consistency() -> None:
             .replace("__W_SAMPLE__", "")
             .replace("__B_SAMPLE__", "")
         )
-        plan_npu_orig = str(db.query(f"EXPLAIN projections=1 {npu_base}", "TabSeparated", params=params))
-        assert "ReadFromMergeTree (proj_probes)" not in plan_npu_orig
-        npu_base_with_probe = npu_base.replace(
-            "PREWHERE url IN (SELECT url FROM probe_w_urls)",
-            "PREWHERE url_is_probe = 1 AND url IN (SELECT url FROM probe_w_urls)",
-        )
-        plan_npu_fixed = str(db.query(f"EXPLAIN projections=1 {npu_base_with_probe}", "TabSeparated", params=params))
-        assert "ReadFromMergeTree (proj_probes)" in plan_npu_fixed
-        npu_on = json.loads(
-            str(db.query(f"{npu_base_with_probe} SETTINGS optimize_use_projections=1", "JSON", params=params))
-        )
-        npu_off = json.loads(
-            str(db.query(f"{npu_base_with_probe} SETTINGS optimize_use_projections=0", "JSON", params=params))
-        )
+        plan_npu = str(db.query(f"EXPLAIN projections=1 {npu_base}", "TabSeparated", params=params))
+        assert "ReadFromMergeTree (proj_probes)" in plan_npu
+        npu_on = json.loads(str(db.query(f"{npu_base} SETTINGS optimize_use_projections=1", "JSON", params=params)))
+        npu_off = json.loads(str(db.query(f"{npu_base} SETTINGS optimize_use_projections=0", "JSON", params=params)))
         assert _norm_rows(npu_on["data"]) == _norm_rows(npu_off["data"])
         assert int(npu_on["statistics"]["rows_read"]) < int(npu_off["statistics"]["rows_read"])
 
