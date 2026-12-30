@@ -805,6 +805,123 @@ describe("projectedReader residual compact deduplication", () => {
     expect(writeDerivedFile).toHaveBeenCalledTimes(1);
   });
 
+  it("reads only the exact footer tail when knownFooterLen is valid and falls back when missing or invalid", async () => {
+    const { bytes } = makeLargeCompact({ rowGroups: 2, rowGroupSize: 100, noiseWidth: 200 });
+    const size = 5 * 1024 * 1024;
+    const footerLength = new DataView(bytes).getUint32(bytes.byteLength - 8, true);
+    expect(footerLength + 8).toBeLessThan(SMALL_FOOTER_PROBE_BYTES);
+    const fullTailLen = Math.max(LARGE_FOOTER_PROBE_BYTES, footerLength + 8);
+    const fullTail = new Uint8Array(fullTailLen);
+    const src = new Uint8Array(bytes);
+    fullTail.set(src.subarray(Math.max(0, src.byteLength - fullTailLen)), Math.max(0, fullTailLen - src.byteLength));
+    const calls: Array<[number, number]> = [];
+    const fetchTail = async (start: number, end: number) => {
+      calls.push([start, end]);
+      return fullTail.slice(fullTailLen - (size - start), fullTailLen - (size - end)).buffer;
+    };
+
+    const exact = await readSharedParquetFooter({
+      fileKey: "processed/request/year=2026/month=12/day=24/compact=exact-footer.parquet",
+      size,
+      footerKey: "footer-exact-known",
+      fetchRange: fetchTail,
+      cacheInMemory: false,
+      knownFooterLen: footerLength,
+    });
+    expect(calls).toEqual([[size - footerLength - 8, size]]);
+    expect(exact.footer.footerLength).toBe(footerLength);
+    expect(exact.footer.tail?.start).toBe(size - footerLength - 8);
+    expect(exact.footer.tail?.bytes.byteLength).toBe(footerLength + 8);
+
+    // Invalid knownFooterLen values ignore the hint and fall back to the default probe.
+    for (const [idx, badLen] of [undefined, 0, -1, 12.5, Number.NaN, size - 11].entries()) {
+      calls.length = 0;
+      const fallback = await readSharedParquetFooter({
+        fileKey: `processed/request/year=2026/month=12/day=24/compact=bad-footer-${idx}.parquet`,
+        size,
+        footerKey: `footer-bad-known-${idx}`,
+        fetchRange: fetchTail,
+        cacheInMemory: false,
+        knownFooterLen: badLen,
+      });
+      expect(calls).toEqual([[size - LARGE_FOOTER_PROBE_BYTES, size]]);
+      expect(fallback.footer.footerLength).toBe(footerLength);
+    }
+
+    // A syntactically valid hint that is smaller than the real footer fetches only the missing prefix.
+    const shortHint = Math.min(256, footerLength - 16);
+    expect(shortHint).toBeGreaterThan(0);
+    calls.length = 0;
+    const recovered = await readSharedParquetFooter({
+      fileKey: "processed/request/year=2026/month=12/day=24/compact=short-hint.parquet",
+      size,
+      footerKey: "footer-short-hint",
+      fetchRange: fetchTail,
+      cacheInMemory: false,
+      knownFooterLen: shortHint,
+    });
+    expect(calls).toEqual([
+      [size - shortHint - 8, size],
+      [size - footerLength - 8, size - shortHint - 8],
+    ]);
+    expect(recovered.footer.footerLength).toBe(footerLength);
+  });
+
+  it("projectedReader requests only the exact footer bytes when ManifestFile.footer_len is present", async () => {
+    const { bytes } = makeLargeCompact({ rowGroups: 4, rowGroupSize: 100, noiseWidth: 300 });
+    const footerLength = new DataView(bytes).getUint32(bytes.byteLength - 8, true);
+    expect(footerLength + 8).toBeLessThan(defaultFooterProbeBytes(bytes.byteLength));
+    const entryBase: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=proj-footer.parquet",
+      start: "2026-12-24T00:00:00.000Z",
+      end: "2026-12-24T01:00:00.000Z",
+      size: bytes.byteLength,
+      rows: 400,
+      etag: '"proj-footer-v1"',
+    };
+
+    const withHintRanges: Array<[number, number]> = [];
+    const readWithHint = projectedReader(
+      {
+        cacheScope: "sess:proj-footer-with",
+        fetchRange: async (_file, start, end) => {
+          withHintRanges.push([start, end]);
+          return bytes.slice(start, end);
+        },
+      },
+      ["timestamp", "status"],
+      undefined,
+      undefined,
+      "request",
+      { preferRanges: true },
+    );
+    const planWithHint = await readWithHint({ ...entryBase, footer_len: footerLength });
+    await planWithHint.read();
+    expect(withHintRanges[0]).toEqual([bytes.byteLength - footerLength - 8, bytes.byteLength]);
+
+    const withoutHintRanges: Array<[number, number]> = [];
+    const readWithoutHint = projectedReader(
+      {
+        cacheScope: "sess:proj-footer-without",
+        fetchRange: async (_file, start, end) => {
+          withoutHintRanges.push([start, end]);
+          return bytes.slice(start, end);
+        },
+      },
+      ["timestamp", "status"],
+      undefined,
+      undefined,
+      "request",
+      { preferRanges: true },
+    );
+    const planWithoutHint = await readWithoutHint(entryBase);
+    await planWithoutHint.read();
+    expect(withoutHintRanges[0]).toEqual([
+      Math.max(0, bytes.byteLength - defaultFooterProbeBytes(bytes.byteLength)),
+      bytes.byteLength,
+    ]);
+  });
+
   it("does not persist a redundant projected entry when whole or derivedWhole is written or resident", async () => {
     const { bytes, startMs, endMs, totalRows } = makeLargeCompact({ rowGroups: 8, rowGroupSize: 250, noiseWidth: 600 });
     const hasProjectionFor = (map: Map<string, { bytes: ArrayBuffer; meta: string }>, fileKey: string) =>

@@ -572,6 +572,7 @@ export async function ensureCloudRange(
         signal: flightSignal,
         canPersist,
         cacheInMemory: Boolean(file.etag),
+        knownFooterLen: file.footer_len,
       }).then((result) => result.footer);
     const readFooter = async (file: typeof files[number]) => {
       const footer = await readFooterWithSignal(file, downloads.signal, canPersistDerived);
@@ -596,6 +597,7 @@ export async function ensureCloudRange(
         signal: flightSignal,
         canPersist,
         cacheInMemory: true,
+        knownFooterLen: file.footer_len,
       })).footer;
     };
     const fetchWholeWithSignal = async (file: typeof files[number], flightSignal: AbortSignal) => {

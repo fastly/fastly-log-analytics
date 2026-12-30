@@ -1860,7 +1860,12 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
       expect(await readSummaryColumns(read.parts, ["bundle", "requests"], true, targetSpec), tc.name)
         .toEqual(await readSummaryColumns(baseline.parts, ["bundle", "requests"], true, targetSpec));
       if (tc.name === "oversized-gap-falls-back-to-footer") {
-        // Gap is 1.2 MB (> 512 KiB), so it must not bridge middle_gap in one range.
+        // Gap is 1.2 MB (> 512 KiB), so it must not bridge middle_gap in one range,
+        // and the fallback footer fetch still uses validSummaryIndex.footerLen exactly.
+        expect(source.net.ranges[0]).toEqual([
+          tc.bytes.byteLength - validIdx.footer_len - 8,
+          tc.bytes.byteLength,
+        ]);
         const data = dataRanges(source.net, tc.bytes);
         expect(data, tc.name).toHaveLength(2);
       }

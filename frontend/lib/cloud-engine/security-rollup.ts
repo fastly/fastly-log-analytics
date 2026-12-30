@@ -1252,6 +1252,7 @@ async function preflightRequiredGroups(
           canPersist: () => !signal.aborted && callEpoch === securityRollupEpoch,
           cacheInMemory: Boolean(file.etag),
           probeBytes,
+          knownFooterLen: file.footer_len ?? file.summary_index?.footer_len,
         });
         if (telemetry) {
           recordSecInterval(fromCache ? telemetry.cacheIntervals : telemetry.fetchIntervals, probeT0, secPerfNow());

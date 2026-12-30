@@ -1884,14 +1884,7 @@ pub(super) fn extract_summary_index(
 ) -> Option<crate::ingest::catalog::bundles::SummaryIndex> {
     use crate::ingest::catalog::bundles::{SummaryIndex, SUMMARY_INDEX_MAX_BYTES};
     let size = bytes.len() as u64;
-    if bytes.len() < 12 || &bytes[bytes.len() - 4..] != b"PAR1" {
-        return None;
-    }
-    let footer_len =
-        u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().ok()?) as u64;
-    if footer_len == 0 || footer_len.checked_add(12).is_none_or(|n| n > size) {
-        return None;
-    }
+    let footer_len = crate::ingest::file_metadata::parquet_footer_len(bytes)?;
     let data_end = size - footer_len - 8;
     let footer_bytes = &bytes[data_end as usize..bytes.len() - 8];
     let pq_meta =

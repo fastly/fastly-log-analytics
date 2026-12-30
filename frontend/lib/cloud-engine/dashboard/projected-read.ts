@@ -12,7 +12,7 @@ import type { ManifestFile } from "./manifest";
 import {
   assembleProjectedParquet, fetchProjectedRanges, parquetFooterIdentity, parquetQuerySchema, planParquetProjection,
   projectedSchema, readParquetFooter, readsWholeFirst, readWholeParquetFooter, shouldFallbackToWhole,
-  timestampIntervalsRowGroupFilter, timestampRowGroupFilter, wholeReadLimits,
+  timestampIntervalsRowGroupFilter, timestampRowGroupFilter, validKnownFooterBytes, wholeReadLimits,
   type ParquetFooter, type ParquetProjection, type ParquetQuerySchema,
 } from "./parquet-projection";
 import type { BrowserFileSource } from "./sources";
@@ -206,6 +206,7 @@ export async function readSharedParquetFooter(params: {
   canPersist?: () => boolean;
   cacheInMemory?: boolean;
   probeBytes?: number;
+  knownFooterLen?: number;
 }): Promise<{ footer: ParquetFooter; fromCache: boolean }> {
   const {
     fileKey,
@@ -218,7 +219,9 @@ export async function readSharedParquetFooter(params: {
     canPersist = () => !signal?.aborted,
     cacheInMemory = true,
     probeBytes,
+    knownFooterLen,
   } = params;
+  const effectiveProbeBytes = validKnownFooterBytes(knownFooterLen, size) ?? probeBytes;
   signal?.throwIfAborted();
   syncFooterCacheEpoch();
   if (cacheInMemory) {
@@ -289,7 +292,7 @@ export async function readSharedParquetFooter(params: {
           fallbackTail && start >= fallbackTail.start && end <= fallbackTail.start + fallbackTail.bytes.byteLength
             ? Promise.resolve(fallbackTail.bytes.slice(start - fallbackTail.start, end - fallbackTail.start))
             : fetchRange(start, end, controller.signal),
-          probeBytes,
+          effectiveProbeBytes,
         );
       }
       controller.signal.throwIfAborted();
@@ -1468,6 +1471,7 @@ export function projectedReader(
       signal,
       canPersist: () => !signal?.aborted,
       cacheInMemory: Boolean(file.etag),
+      knownFooterLen: file.footer_len,
     });
     const projection = plan(footer);
     if (projection.rowGroups.length === 0) {

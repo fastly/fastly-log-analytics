@@ -1658,6 +1658,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 self.report.bytes_written += body.len() as u64;
                 if let Some(mut coverage) = coverage {
                     let summary_index = super::merge::extract_summary_index(&body);
+                    let footer_len = crate::ingest::file_metadata::parquet_footer_len(&body);
                     let hash = compute_common::crypto::sha256_hex(&body);
                     let relative = final_key
                         .strip_prefix(&self.bundles)
@@ -1671,6 +1672,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         bytes,
                         md5,
                         metadata: None,
+                        footer_len,
                     };
                     coverage.summary_index = summary_index;
                     self.publication = Some(coverage);
@@ -2420,6 +2422,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if is_final {
                 if let Some(mut coverage) = job.coverage {
                     let summary_index = super::merge::extract_summary_index(&body);
+                    let footer_len = crate::ingest::file_metadata::parquet_footer_len(&body);
                     let hash = compute_common::crypto::sha256_hex(&body);
                     let relative = key
                         .strip_prefix(&self.bundles)
@@ -2433,6 +2436,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         bytes,
                         md5,
                         metadata: None,
+                        footer_len,
                     };
                     coverage.summary_index = summary_index;
                     self.publication = Some(coverage);
@@ -2573,6 +2577,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 self.report.bytes_written += body.len() as u64;
                 if self.catalog.version == crate::ingest::catalog::VERSION {
                     let summary_index = super::merge::extract_summary_index(&body);
+                    let footer_len = crate::ingest::file_metadata::parquet_footer_len(&body);
                     let hash = compute_common::crypto::sha256_hex(&body);
                     let relative = open_key
                         .strip_prefix(&self.bundles)
@@ -2589,6 +2594,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                             bytes,
                             md5,
                             metadata: None,
+                            footer_len,
                         },
                         start: job.start,
                         end: job.start + HOUR_S,
@@ -6709,6 +6715,7 @@ mod tests {
             bytes: 1,
             md5: "md5".into(),
             metadata: None,
+            footer_len: None,
         }
     }
 
@@ -14231,6 +14238,7 @@ mod tests {
                 bytes: 50,
                 md5: "md5h".into(),
                 metadata: None,
+                footer_len: None,
             },
             start: h0,
             end: h0 + HOUR_S,
@@ -14258,6 +14266,7 @@ mod tests {
             bytes: 100,
             md5: "md5d".into(),
             metadata: None,
+            footer_len: None,
         };
         let legacy_day_cov = crate::ingest::catalog::bundles::Coverage {
             file: day_output.clone(),

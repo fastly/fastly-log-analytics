@@ -29,6 +29,23 @@ pub struct Column {
     pub physical_type: String,
 }
 
+pub fn encoded_footer_len(footer: &[u8]) -> Option<u64> {
+    if footer.len() < 8 || &footer[footer.len() - 4..] != b"PAR1" {
+        return None;
+    }
+    let len =
+        u32::from_le_bytes(footer[footer.len() - 8..footer.len() - 4].try_into().ok()?) as u64;
+    (len > 0 && len.checked_add(8) == Some(footer.len() as u64)).then_some(len)
+}
+
+pub fn parquet_footer_len(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 12 || &bytes[bytes.len() - 4..] != b"PAR1" {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().ok()?) as u64;
+    (len > 0 && len.checked_add(12).is_some_and(|n| n <= bytes.len() as u64)).then_some(len)
+}
+
 pub fn decode_parquet_footer(bytes: &[u8]) -> Result<ParquetMetaData, String> {
     let tail = bytes
         .get(bytes.len().saturating_sub(8)..)
@@ -108,4 +125,34 @@ pub fn from_metadata(metadata: &ParquetMetaData) -> Option<Metadata> {
         columns_complete,
     };
     (serde_json::to_vec(&metadata).ok()?.len() <= METADATA_BYTES).then_some(metadata)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_len_helpers_match_parquet_trailer_and_reject_invalid_inputs() {
+        let trailer = |meta_len: u32, payload_len: usize, magic: &[u8; 4]| {
+            let mut out = vec![0x42u8; payload_len];
+            out.extend_from_slice(&meta_len.to_le_bytes());
+            out.extend_from_slice(magic);
+            out
+        };
+
+        assert_eq!(encoded_footer_len(&trailer(16, 16, b"PAR1")), Some(16));
+        assert_eq!(encoded_footer_len(&trailer(0, 0, b"PAR1")), None);
+        assert_eq!(encoded_footer_len(&trailer(17, 16, b"PAR1")), None);
+        assert_eq!(encoded_footer_len(&trailer(16, 16, b"BAD!")), None);
+        assert_eq!(encoded_footer_len(b"PAR1"), None);
+
+        let mut file = b"PAR1".to_vec();
+        file.extend_from_slice(&trailer(16, 16, b"PAR1"));
+        assert_eq!(parquet_footer_len(&file), Some(16));
+        assert_eq!(parquet_footer_len(&trailer(16, 16, b"PAR1")), None);
+        assert_eq!(parquet_footer_len(&trailer(0, 4, b"PAR1")), None);
+        assert_eq!(parquet_footer_len(&trailer(20, 16, b"PAR1")), None);
+        assert_eq!(parquet_footer_len(&trailer(16, 16, b"BAD!")), None);
+        assert_eq!(parquet_footer_len(b"PAR11234567"), None);
+    }
 }

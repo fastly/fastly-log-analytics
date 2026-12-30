@@ -981,6 +981,7 @@ export async function readSummaryProjection(
       canPersist: () => !signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch(),
       cacheInMemory: Boolean(file.etag),
       probeBytes: footerProbeBytes,
+      knownFooterLen: file.footer_len ?? validSummaryIndex?.footerLen,
     });
     footer = shared.footer;
   }

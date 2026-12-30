@@ -4876,6 +4876,7 @@ mod tests {
                 bytes: 100,
                 md5: out_md5.into(),
                 metadata: None,
+                footer_len: None,
             }],
             objects: vec![worker::ObjectResult {
                 key: raw_key.clone(),
@@ -4885,6 +4886,7 @@ mod tests {
                     bytes: 100,
                     md5: String::new(),
                     metadata: None,
+                    footer_len: None,
                 }],
                 ..Default::default()
             }],
@@ -4894,6 +4896,7 @@ mod tests {
                 bytes: 50,
                 md5: sum_md5.into(),
                 metadata: None,
+                footer_len: None,
             }],
             ..Default::default()
         };

@@ -17,6 +17,8 @@ export type ManifestFile = {
   row_group_spans?: readonly (readonly [number, number])[];
   /** Compact footer length and per-row-group layout/byte offsets for summary bundles. */
   summary_index?: SummaryIndex;
+  /** Exact Parquet footer metadata length in bytes (excluding the 8-byte length+PAR1 trailer). */
+  footer_len?: number;
   /** view=summary only. */
   kind?: "day" | "hour" | "window";
   sources?: number;

@@ -2475,6 +2475,7 @@ mod tests {
             bytes: 128,
             md5: String::new(),
             metadata: None,
+            footer_len: None,
         };
         let wm = json!({
             "catalog": Head {
@@ -3719,6 +3720,7 @@ mod tests {
             bytes: 100,
             md5: "0123456789abcdef0123456789abcdef".into(),
             metadata: None,
+            footer_len: None,
         }
         };
         let mk_file = |i: i64| Output {
@@ -3731,6 +3733,7 @@ mod tests {
             bytes: 100,
             md5: "0123456789abcdef0123456789abcdef".into(),
             metadata: None,
+            footer_len: None,
         };
         let read_block = |wm: &Value| -> Block {
             let day_key = wm["catalog"]["days"][day.to_string()].as_str().unwrap();
@@ -3877,6 +3880,7 @@ mod tests {
             bytes: 100,
             md5: "0123456789abcdef0123456789abcdef".into(),
             metadata: None,
+            footer_len: None,
         }
         };
         let read_day = |wm: &Value| -> Day {
@@ -4194,6 +4198,7 @@ mod tests {
             bytes: 100,
             md5: "0123456789abcdef0123456789abcdef".into(),
             metadata: None,
+            footer_len: None,
         };
         let mk_sum = |i: i64| {
             Output {
@@ -4206,6 +4211,7 @@ mod tests {
             bytes: 50,
             md5: "0123456789abcdef0123456789abcdef".into(),
             metadata: None,
+            footer_len: None,
         }
         };
         let mk_day_compact = |rows: u64, sources: &[&str]| {
@@ -4223,6 +4229,7 @@ mod tests {
                 bytes: 200,
                 md5: "0123456789abcdef0123456789abcdef".into(),
                 metadata: None,
+                footer_len: None,
             }
         };
         fn put_obj<T: Serialize>(rt: &MockRt, svc: &Service, val: &T) -> String {
