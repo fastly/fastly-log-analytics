@@ -469,44 +469,6 @@ def ensure_url_is_probe_column(client: _MigrationClient) -> bool:
     )
 
 
-PROJ_PROBES_NAME = "proj_probes"
-PROJ_PROBES_BODY_SQL = (
-    "SELECT service_id, event_timestamp, batch_id, client_ip, url, url_is_probe, "
-    "`_cf_sample_prob`, `_cf_status` "
-    "WHERE url_is_probe = 1 "
-    "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
-)
-PROJ_PROBES_ADD_SQL = (
-    f"ALTER TABLE {TARGET_TABLE} ADD PROJECTION IF NOT EXISTS {PROJ_PROBES_NAME} ({PROJ_PROBES_BODY_SQL})"
-)
-PROJ_PROBES_MATERIALIZE_SQL = (
-    f"ALTER TABLE {TARGET_TABLE} MATERIALIZE PROJECTION {PROJ_PROBES_NAME} SETTINGS mutations_sync = 0"
-)
-
-
-def ensure_proj_probes_projection(client: _MigrationClient) -> bool:
-    """Add and asynchronously materialize ``request_facts_v2.proj_probes`` once ``url_is_probe`` exists.
-
-    Returns True when the projection was added and materialization scheduled, False when already
-    present or when ``request_facts_v2.url_is_probe`` does not exist yet.
-    """
-    col_rows = client.execute(
-        "SELECT name FROM system.columns "
-        f"WHERE database = currentDatabase() AND table = '{TARGET_TABLE}' AND name = '{URL_IS_PROBE_COLUMN}'"
-    )
-    if not col_rows:
-        return False
-    proj_rows = client.execute(
-        "SELECT name FROM system.projections "
-        f"WHERE database = currentDatabase() AND table = '{TARGET_TABLE}' AND name = '{PROJ_PROBES_NAME}'"
-    )
-    if any(str(row.get("name") or "") == PROJ_PROBES_NAME for row in proj_rows):
-        return False
-    client.execute(PROJ_PROBES_ADD_SQL)
-    client.execute(PROJ_PROBES_MATERIALIZE_SQL)
-    return True
-
-
 class _MigrationClient(Protocol):
     def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]: ...
 
