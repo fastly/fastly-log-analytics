@@ -368,8 +368,9 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_min
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_min
     assert "['_ua_stem', '_ref_dom']" not in sql_min
-    assert "_ua_stem IN ['google']" in sql_min
-    assert "_ref_dom IN ['google']" in sql_min
+    assert "WHERE ref_stem != '' GROUP BY ref_stem, is_w HAVING ref_stem IN ['google']" in sql_min
+    assert "_ua_stem IN ['google']" not in sql_min
+    assert "_ref_dom IN ['google']" not in sql_min
     assert "has(['google']" not in sql_min
     assert "multiSearchAnyCaseInsensitive(custom_fields['ua']," in sql_min
     min_pre, min_where = sql_min.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
@@ -377,6 +378,7 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "batch_id" not in min_pre
     assert "multiSearchAny(_ua_stem," not in sql_min
     assert "multiSearchAny(_ref_dom," not in sql_min
+    assert "multiSearchAny(ref_stem," not in sql_min
     assert "arrayStringConcat(" not in sql_min
 
     sql_full = crawler_disparity_referrals_sql(
@@ -404,13 +406,14 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "WITH JSONExtract({cb:String}, 'Array(String)') AS _cd_bots" in sql_full
     assert "JSONExtract({cb3:String}, 'Array(String)') AS _cd_bots3" in sql_full
     assert "JSONExtract({cc3:String}, 'Array(String)') AS _cd_cons3" in sql_full
-    assert "multiSearchAny(_ua_stem, _cd_bots3)" in sql_full
-    assert "multiSearchAny(_ref_dom, _cd_bots3)" in sql_full
+    assert sql_full.count("multiSearchAny(ref_stem, _cd_bots3)") == 1
+    assert "multiSearchAny(_ua_stem," not in sql_full
+    assert "multiSearchAny(_ref_dom," not in sql_full
     assert "arrayMax(arrayMap(bs -> length(bs), _cd_bots3))" in sql_full
     assert "arrayStringConcat(_cd_bots3, char(0))" in sql_full
-    assert "_ref != '' AND _ref != '-'" in sql_full
-    assert "translate(_ua_stem, 'aeiou', '') IN _cd_cons3" in sql_full
-    assert "translate(_ref_dom, 'aeiou', '') IN _cd_cons3" in sql_full
+    assert "toLowCardinality(if(multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher'])," in sql_full
+    assert sql_full.count("translate(ref_stem, 'aeiou', '') IN _cd_cons3") == 1
+    assert "HAVING ref_stem IN _cd_bots" in sql_full
     assert sql_full.count("JSONExtract({cb3:String}, 'Array(String)')") == 1
     assert "has(" not in sql_full
     assert "if(_ua_stem != '', _ua_stem, _ref_dom) AS ref_stem" in sql_full
@@ -418,8 +421,8 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "cutWWW(" not in sql_full
     assert "splitByChar(" not in sql_min
     assert "splitByChar(" not in sql_full
-    assert sql_min.count("substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1)") == 1
-    assert sql_full.count("substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1)") == 1
+    assert sql_min.count("substringIndex(domainWithoutWWW(lower(domain(custom_fields['referer']))), '.', 1)") == 1
+    assert sql_full.count("substringIndex(domainWithoutWWW(lower(domain(`_cf_referer`))), '.', 1)") == 1
     assert sql_min.count("extract(custom_fields['ua'], '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
     assert sql_full.count("extract(`_cf_ua`, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')") == 1
 
@@ -437,10 +440,8 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     )
     assert "arrayMax(" not in sql_precomputed
     assert "arrayStringConcat(" not in sql_precomputed
-    assert "length(_ua_stem) <= {max_bot_len:UInt32}" in sql_precomputed
-    assert "length(_ref_dom) <= {max_bot_len:UInt32}" in sql_precomputed
-    assert "position({concat_bots:String}, _ua_stem) > 0" in sql_precomputed
-    assert "position({concat_bots:String}, _ref_dom) > 0" in sql_precomputed
+    assert sql_precomputed.count("length(ref_stem) <= {max_bot_len:UInt32}") == 1
+    assert sql_precomputed.count("position({concat_bots:String}, ref_stem) > 0") == 1
     assert "isNotNull(client_ip)" in sql_precomputed.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[1]
 
 
@@ -651,3 +652,125 @@ def test_crawler_disparity_strips_www_prefix_from_referer_domains(
     single_rows = [json.loads(line) for line in raw_out.splitlines() if line.strip()]
     google_row = next(r for r in single_rows if r["label"] == "googlebot")
     assert int(google_row["w_referrals"]) == 3
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+@pytest.mark.parametrize("phase", ["both", "baseline"])
+def test_crawler_disparity_referrals_low_cardinality_json_with_parity_chdb(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_analyzer: int,
+    phase: str,
+) -> None:
+    """Verify HAVING ref_stem parity vs legacy SQL on LowCardinality v2 with >2000 rows and JSON WITH params."""
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+    bid = "11111111-1111-4111-8111-111111111111"
+    bots = ["google", "gpt", "bing"]
+    cons = ["ggl", "gpt", "bng"]
+    doms = ["google", "openai", "bing"]
+    params: dict[str, Any] = {
+        "service_id": "svc-cd-lc",
+        "baseline_start": b_start.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "window_start": w_start.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "window_end": now.strftime("%Y-%m-%d %H:%M:%S.000"),
+        "cb": json.dumps(bots),
+        "cc": json.dumps(cons),
+        "cd": json.dumps(doms),
+        "cdne": json.dumps(doms),
+        "cc3": json.dumps(cons),
+        "cb3": json.dumps(bots),
+        "max_bot_len": 6,
+        "concat_bots": "\x00".join(bots),
+    }
+
+    with chdb_session.Session() as sess:
+        sess.query("SET session_timezone='UTC'")
+        sess.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        sess.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc-cd-lc', 'request', 1, '{bid}', 'visible', 1, '2026-12-29 10:00:00.000')"
+        )
+        sess.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "client_ip Nullable(IPv6), `_cf_ua` LowCardinality(String), `_cf_referer` LowCardinality(String)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+        )
+        # >2400 rows covering IPv4-mapped IPv6, pure IPv6, NULL IPs, empty/'-'/NULL-like referers, mixed case UA/ref.
+        sess.query(
+            f"""
+            INSERT INTO request_facts_v2
+            SELECT
+                'svc-cd-lc',
+                if(number % 3 = 0,
+                   toDateTime64('2026-12-29 11:10:00.000', 3, 'UTC'),
+                   toDateTime64('2026-12-29 10:10:00.000', 3, 'UTC')) + toIntervalSecond(number % 600),
+                toUUID('{bid}'),
+                multiIf(
+                    number % 50 = 0, NULL,
+                    number % 7 = 0, toIPv6(concat('2001:db8::', hex(toUInt16(number % 400)))),
+                    toIPv6(concat('::ffff:198.51.', toString(intDiv(number % 500, 256)), '.', toString(number % 256)))
+                ),
+                multiIf(
+                    number % 20 = 0, 'GOOGLEBOT/2.1',
+                    number % 30 = 1, 'ChatGPT-USER/1.0',
+                    number % 40 = 2, 'Foo-ExternalFetcher/1.0',
+                    number % 60 = 3, '',
+                    'Mozilla/5.0 Chrome/120.0.0.0'
+                ),
+                multiIf(
+                    number % 5 = 0, '',
+                    number % 5 = 1, '-',
+                    number % 12 = 2, 'https://WWW.Google.COM/search?q=1',
+                    number % 18 = 3, 'https://www.OpenAI.com/',
+                    number % 24 = 4, 'https://gogl.example/',
+                    'https://www.bing.com/'
+                )
+            FROM numbers(2400)
+            """
+        )
+
+        old_sql = _old_crawler_disparity_referrals_sql(
+            cand_bots_arr="['google', 'gpt', 'bing']",
+            cand_cons_arr="['ggl', 'gpt', 'bng']",
+            cand_doms_arr="['google', 'openai', 'bing']",
+            cand_doms_non_empty_arr="['google', 'openai', 'bing']",
+            cand_cons_ge3_arr="['ggl', 'gpt', 'bng']",
+            cand_bots_ge3_arr="['google', 'gpt', 'bing']",
+            use_cf=True,
+            table="request_facts_v2",
+        )
+        new_sql = crawler_disparity_referrals_sql(
+            cand_bots_arr="JSONExtract({cb:String}, 'Array(String)')",
+            cand_cons_arr="JSONExtract({cc:String}, 'Array(String)')",
+            cand_doms_arr="JSONExtract({cd:String}, 'Array(String)')",
+            cand_doms_non_empty_arr="JSONExtract({cdne:String}, 'Array(String)')",
+            cand_cons_ge3_arr="JSONExtract({cc3:String}, 'Array(String)')",
+            cand_bots_ge3_arr="JSONExtract({cb3:String}, 'Array(String)')",
+            cand_bots_ge3_max_len_sql="{max_bot_len:UInt32}",
+            cand_bots_ge3_concat_sql="{concat_bots:String}",
+            use_cf=True,
+            baseline_hours=2.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+            table="request_facts_v2",
+            phase=phase,  # type: ignore[arg-type]
+        )
+        old_by_bot = {b: (w, bl) for b, w, bl in _run_ch_sql(sess, old_sql, params, enable_analyzer=enable_analyzer)}
+        new_by_bot = {b: (w, bl) for b, w, bl in _run_ch_sql(sess, new_sql, params, enable_analyzer=enable_analyzer)}
+        assert set(new_by_bot) == set(old_by_bot)
+        assert new_by_bot
+        for bot, (old_w, old_b) in old_by_bot.items():
+            new_w, new_b = new_by_bot[bot]
+            assert new_b == old_b
+            assert new_w == (old_w if phase == "both" else 0)

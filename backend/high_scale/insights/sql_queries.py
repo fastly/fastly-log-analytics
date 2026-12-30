@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 from bisect import bisect_right
@@ -11,9 +12,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 
+from backend.core import json_compat
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates
 from backend.core.clickhouse.client import rewrite_materialized_cf_sql
 from backend.core.clickhouse.constants import REQUEST_FACTS_V2_TABLE, request_facts_read_table
+from backend.core.clickhouse.params import _parameter
 from backend.core.insight_definitions import insight_result_limit
 from backend.high_scale._common import (
     _V2_FLOAT_NULL_KEYS,
@@ -1937,7 +1940,8 @@ def _base_sql(
     elif insight_id == "ddos_detection_events" and is_v2:
         projection = "event_timestamp AS timestamp, `_cf_ddos_detected` AS ddos_detected"
     elif insight_id == "low_and_slow":
-        projection = f"{_column_expr('ip', target)} AS ip, {_column_expr('url', target)} AS url, event_timestamp"
+        ls_ip = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
+        projection = f"{ls_ip} AS ip, {_column_expr('url', target)} AS url, event_timestamp"
     elif insight_id == "network_asn_health":
         if is_v2:
             ploss_expr = "`_cf_ploss`"
@@ -2040,10 +2044,9 @@ def _base_sql(
             )
         elif insight_id == "low_and_slow":
             ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+            ls_hash_ip = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
             entity_sample = (
-                f" AND cityHash64({_column_expr('ip', target)}) % {max(1, row_sample_stride)} = 0"
-                if row_sample_stride > 1
-                else ""
+                f" AND cityHash64({ls_hash_ip}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
             )
             probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
             ls_sub_clause = ""
@@ -2090,6 +2093,11 @@ def _base_sql(
         )
     body_sql = weight_clickhouse_counts(det_sql) if weight_counts else det_sql
     body_sql = body_sql.replace("__CAND_FILTER__", cand_filter_fallback)
+    if insight_id == "low_and_slow" and is_v2:
+        body_sql = (
+            f"SELECT {_v2_format_non_null_ip_sql('ip')} AS ip, hits, distinct_paths, span_s, rps "
+            f"FROM ({body_sql}) ORDER BY distinct_paths DESC, span_s DESC"
+        )
     sample_weight_sql = "1.0" if constant_sample_weight else sample_weight_inline
     extra_base_cols = (
         (f", {sample_weight_sql} AS _sample_weight" if weight_counts else "")
@@ -2352,6 +2360,74 @@ def stale_browser_version_ips_sql(
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
+_LOW_AND_SLOW_JSON_MAX_WIRE_BYTES = 65536
+
+
+def _v2_format_non_null_ip_sql(expr: str) -> str:
+    return r"replaceRegexpOne(IPv6NumToString(" + expr + r"), '^::ffff:([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$', '\1')"
+
+
+def _chunked_ip_json_array_sql(
+    values: Sequence[str],
+    prefix: str,
+    params: dict[str, Any] | None,
+    *,
+    ch_type: str,
+) -> str:
+    chunks: list[list[str]] = []
+    chunk: list[str] = []
+    chunk_wire = 2
+    for val in values:
+        item_wire = len(_parameter(json_compat.dumps(val).decode("utf-8")).encode("utf-8"))
+        sep = 1 if chunk else 0
+        if chunk and chunk_wire + sep + item_wire > _LOW_AND_SLOW_JSON_MAX_WIRE_BYTES:
+            chunks.append(chunk)
+            chunk = [val]
+            chunk_wire = 2 + item_wire
+        else:
+            chunk.append(val)
+            chunk_wire += sep + item_wire
+    if chunk:
+        chunks.append(chunk)
+
+    exprs: list[str] = []
+    for idx, ch in enumerate(chunks):
+        pname = f"{prefix}_{idx}"
+        if params is not None:
+            params[pname] = json_compat.dumps(ch).decode("utf-8")
+        exprs.append(f"JSONExtract({{{pname}:String}}, 'Array({ch_type})')")
+    return exprs[0] if len(exprs) == 1 else f"arrayConcat({', '.join(exprs)})"
+
+
+def low_and_slow_ip_in_clause(
+    values: Sequence[str],
+    prefix: str,
+    candidate_params: dict[str, Any] | None,
+    *,
+    is_v2: bool = False,
+) -> str:
+    """Build a constant-Set ``client_ip IN ...`` predicate using ``Array(IPv6)`` on v2."""
+    if not values:
+        return "0 = 1"
+    if not is_v2:
+        return f"client_ip IN {_chunked_ip_json_array_sql(values, prefix, candidate_params, ch_type='String')}"
+    normalized: list[str] = []
+    for raw in values:
+        try:
+            addr = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if isinstance(addr, ipaddress.IPv4Address):
+            normalized.append(f"::ffff:{addr}")
+        elif addr.ipv4_mapped is not None:
+            normalized.append(f"::ffff:{addr.ipv4_mapped}")
+        else:
+            normalized.append(str(addr))
+    if not normalized:
+        return "0 = 1"
+    return f"client_ip IN {_chunked_ip_json_array_sql(normalized, prefix, candidate_params, ch_type='IPv6')}"
+
+
 def low_and_slow_candidates_sql(
     *,
     use_cf: bool = False,
@@ -2366,22 +2442,35 @@ def low_and_slow_candidates_sql(
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
     scope = " AND ".join(visible_fact_clauses("request", table=target))
-    ip_col = _column_expr("ip", target)
+    ip_col = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
     ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
     entity_sample = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
     weighted = weight_counts and not constant_sample_weight
     hits_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
-    sql = (
-        "/* insight:low_and_slow_candidates */ "
-        f"SELECT {ip_col} AS ip FROM {target} PREWHERE {scope} "
-        "AND event_timestamp >= {window_start:DateTime64(3)} "
-        "AND event_timestamp < {window_end:DateTime64(3)}"
-        f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
-        f"GROUP BY ip HAVING {hits_expr} >= 5 "
-        "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
-        f"LIMIT {_LOW_AND_SLOW_CANDIDATE_LIMIT + 1}"
-    )
+    if is_v2:
+        sql = (
+            "/* insight:low_and_slow_candidates */ "
+            f"SELECT {_v2_format_non_null_ip_sql('_ip')} AS ip FROM ("
+            f"SELECT {ip_col} AS _ip FROM {target} PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
+            f"GROUP BY _ip HAVING {hits_expr} >= 5 "
+            "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
+            f"LIMIT {_LOW_AND_SLOW_CANDIDATE_LIMIT + 1})"
+        )
+    else:
+        sql = (
+            "/* insight:low_and_slow_candidates */ "
+            f"SELECT {ip_col} AS ip FROM {target} PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
+            f"GROUP BY ip HAVING {hits_expr} >= 5 "
+            "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
+            f"LIMIT {_LOW_AND_SLOW_CANDIDATE_LIMIT + 1}"
+        )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
@@ -2400,7 +2489,7 @@ def low_and_slow_sql(
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
     scope = " AND ".join(visible_fact_clauses("request", table=target))
-    ip_col = _column_expr("ip", target)
+    ip_col = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
     url_col = _column_expr("url", target)
     probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
     probe_where = f" WHERE ({_PROBE_PREWHERE})"
@@ -2409,19 +2498,36 @@ def low_and_slow_sql(
     weight_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
     hits_expr = "sum(_sample_weight)" if weighted else "count()"
     span_expr = "toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp)))"
-    sql = (
-        "/* insight:low_and_slow */ WITH base AS ("
-        f"SELECT {ip_col} AS ip, {url_col} AS url, event_timestamp{weight_proj} "
-        f"FROM {target} PREWHERE {scope} "
-        "AND event_timestamp >= {window_start:DateTime64(3)} "
-        "AND event_timestamp < {window_end:DateTime64(3)}"
-        f"{probe_col_pre} AND {ip_in_sql}{entity_sample}{probe_where}) "
-        f"SELECT ip, {hits_expr} AS hits, uniqCombined(url) AS distinct_paths, "
-        f"{span_expr} AS span_s, round({hits_expr} * 1.0 / nullIf({span_expr}, 0), 5) AS rps "
-        "FROM base GROUP BY ip "
-        f"HAVING hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND {hits_expr} * 1.0 / nullIf(span_s, 0) < 0.2 "
-        "ORDER BY distinct_paths DESC, span_s DESC LIMIT 15"
-    )
+    if is_v2:
+        sql = (
+            "/* insight:low_and_slow */ WITH base AS ("
+            f"SELECT {ip_col} AS _ip, {url_col} AS url, event_timestamp{weight_proj} "
+            f"FROM {target} PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"{probe_col_pre} AND isNotNull(client_ip) AND {ip_in_sql}{entity_sample}{probe_where}) "
+            f"SELECT {_v2_format_non_null_ip_sql('_ip')} AS ip, hits, distinct_paths, span_s, rps FROM ("
+            f"SELECT _ip, {hits_expr} AS hits, uniqCombined(url) AS distinct_paths, "
+            f"{span_expr} AS span_s, round({hits_expr} * 1.0 / nullIf({span_expr}, 0), 5) AS rps "
+            "FROM base GROUP BY _ip "
+            f"HAVING hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND {hits_expr} * 1.0 / nullIf(span_s, 0) < 0.2 "
+            "ORDER BY distinct_paths DESC, span_s DESC LIMIT 15) "
+            "ORDER BY distinct_paths DESC, span_s DESC"
+        )
+    else:
+        sql = (
+            "/* insight:low_and_slow */ WITH base AS ("
+            f"SELECT {ip_col} AS ip, {url_col} AS url, event_timestamp{weight_proj} "
+            f"FROM {target} PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"{probe_col_pre} AND {ip_in_sql}{entity_sample}{probe_where}) "
+            f"SELECT ip, {hits_expr} AS hits, uniqCombined(url) AS distinct_paths, "
+            f"{span_expr} AS span_s, round({hits_expr} * 1.0 / nullIf({span_expr}, 0), 5) AS rps "
+            "FROM base GROUP BY ip "
+            f"HAVING hits >= 5 AND distinct_paths >= 3 AND span_s >= 600 AND {hits_expr} * 1.0 / nullIf(span_s, 0) < 0.2 "
+            "ORDER BY distinct_paths DESC, span_s DESC LIMIT 15"
+        )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
@@ -2794,8 +2900,7 @@ def crawler_disparity_referrals_sql(
             clauses.append(f"(length({stem_expr}) >= 3 AND ({' OR '.join(ge3)}))")
         return " OR ".join(clauses)
 
-    match_ua = _stem_match_expr("_ua_stem")
-    match_ref = _stem_match_expr("_ref_dom")
+    match_ref_stem = _stem_match_expr("ref_stem")
     main_where_parts = [ip_non_empty]
     if batch_fence:
         main_where_parts.append(batch_fence)
@@ -2814,17 +2919,16 @@ def crawler_disparity_referrals_sql(
         f"SELECT client_ip, {inner_is_w_keep}"
         "if(_ua_stem != '', _ua_stem, _ref_dom) AS ref_stem "
         "FROM ("
-        f"SELECT {ref_col} AS _ref, client_ip, {inner_is_w_b}"
-        f"if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
-        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '') AS _ua_stem, "
-        "if(_ua_stem = '' AND _ref != '' AND _ref != '-', "
-        "substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1), '') AS _ref_dom "
+        f"SELECT client_ip, {inner_is_w_b}"
+        f"toLowCardinality(if(multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']), "
+        f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')) AS _ua_stem, "
+        f"toLowCardinality(substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1)) AS _ref_dom "
         f"FROM {target} PREWHERE {pk_scope} "
         f"{time_bounds}AND {ua_col} != '' "
-        f"WHERE {main_where}) "
-        f"WHERE (_ua_stem != '' AND ({match_ua})) "
-        f"OR (_ua_stem = '' AND _ref_dom != '' AND ({match_ref}))) "
-        f"{inner_group}) "
+        f"WHERE {main_where})) "
+        "WHERE ref_stem != '' "
+        f"{inner_group} "
+        f"HAVING {match_ref_stem}) "
         f"ARRAY JOIN arrayZip({bots_ref}, {cons_ref}, {doms_ref}) AS b "
         "WHERE b.1 = ref_stem "
         "OR (length(b.2) >= 3 AND b.2 = translate(ref_stem, 'aeiou', '')) "

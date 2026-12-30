@@ -225,9 +225,10 @@ def test_crawler_disparity_referrals_short_circuits_and_guards_domain(monkeypatc
             assert "uniqCombinedState(assumeNotNull(client_ip))" in sql
             assert "replaceRegexpOne" not in sql
         assert f"NOT multiSearchAnyCaseInsensitive({ua_col}," in sql
-        assert f"{ref_col} AS _ref" in sql
-        assert "_ref != '' AND _ref != '-'" in sql
-        assert "substringIndex(domainWithoutWWW(lower(domain(_ref))), '.', 1)" in sql
+        assert (
+            f"toLowCardinality(substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1)) AS _ref_dom" in sql
+        )
+        assert "HAVING ref_stem IN ['google']" in sql
 
 
 @pytest.mark.parametrize("stride", [1, 20], ids=["stride1", "stride20"])
