@@ -1877,11 +1877,13 @@ fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> 
 
 const SUMMARY_INDEX_COL_THRESHOLDS: &[u64] = &[4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024];
 
+type SummaryIndexColSpans = (Vec<String>, Vec<Vec<(usize, u64, u64)>>);
+
 fn build_summary_index_col_spans(
     pq_meta: &parquet::file::metadata::ParquetMetaData,
     rg_bytes: &[(u64, u64)],
     min_col_bytes: u64,
-) -> Option<(Vec<String>, Vec<Vec<(usize, u64, u64)>>)> {
+) -> Option<SummaryIndexColSpans> {
     let mut cols: Vec<String> = Vec::new();
     let mut col_ids: HashMap<&str, usize> = HashMap::new();
     let mut rg_cols: Vec<Vec<(usize, u64, u64)>> = Vec::with_capacity(pq_meta.num_row_groups());
