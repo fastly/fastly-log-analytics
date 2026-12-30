@@ -28,8 +28,6 @@ import { MapLayer } from './MapLayer'
 import { MapTooltip, PlaybackControls } from './MapControls'
 
 export * from './types'
-export * from './ChoroplethMap'
-export * from './ShieldingMap'
 export * from './MapLayer'
 export * from './MapControls'
 
@@ -130,15 +128,34 @@ export function NetworkMap({
 
   const safeBucketIdx = buckets && buckets.length > 0 ? Math.min(bucketIdx, buckets.length - 1) : 0
 
+  const hasMapData = Boolean(data?.buckets?.length || data?.map_buckets?.length)
+  const [mapActivated, setMapActivated] = useState(hasMapData)
+  const [mapReadySeq, setMapReadySeq] = useState(0)
+  if (hasMapData && !mapActivated) {
+    setMapActivated(true)
+  }
+
   const map = MapLayer.useMapInit({
     mapContainer,
     isDark,
     isDarkRef,
     cbsaDataRef,
     setTooltip,
+    enabled: mapActivated,
+    defer: true,
+    onMapReady: () => setMapReadySeq((n) => n + 1),
     onMapError: () => setMapError(true),
   })
-  MapLayer.useMapData({ map, cbsaDataRef, data, bucketIdx: safeBucketIdx, metric, isDark, setTooltip })
+  MapLayer.useMapData({
+    map,
+    cbsaDataRef,
+    data,
+    bucketIdx: safeBucketIdx,
+    metric,
+    isDark,
+    setTooltip,
+    mapVersion: mapReadySeq,
+  })
 
   const currentBucketLabel = formatBucket(data?.buckets?.[safeBucketIdx] || '', timezone)
   const firstBucketLabel = formatBucket(data?.buckets?.[0] || '', timezone)

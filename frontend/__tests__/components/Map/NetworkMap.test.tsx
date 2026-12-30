@@ -106,11 +106,15 @@ vi.mock('@/components/ui/slider', () => ({
   ),
 }))
 
-const mapDataCalls: Array<{ setTooltip: (t: TooltipInfo | null) => void }> = []
+const mapInitCalls: Array<{ enabled?: boolean; defer?: boolean; onMapReady?: () => void }> = []
+const mapDataCalls: Array<{ setTooltip: (t: TooltipInfo | null) => void; mapVersion?: number }> = []
 
-MapLayer.useMapInit = (() => ({ current: null })) as typeof useMapInit
-MapLayer.useMapData = (({ setTooltip }: { setTooltip: (t: TooltipInfo | null) => void }) => {
-  mapDataCalls.push({ setTooltip })
+MapLayer.useMapInit = ((args: { enabled?: boolean; defer?: boolean; onMapReady?: () => void }) => {
+  mapInitCalls.push({ enabled: args.enabled, defer: args.defer, onMapReady: args.onMapReady })
+  return { current: null }
+}) as typeof useMapInit
+MapLayer.useMapData = (({ setTooltip, mapVersion }: { setTooltip: (t: TooltipInfo | null) => void; mapVersion?: number }) => {
+  mapDataCalls.push({ setTooltip, mapVersion })
 }) as typeof useMapData
 
 function baseProps(overrides: Partial<React.ComponentProps<typeof NetworkMap>> = {}) {
@@ -143,6 +147,7 @@ const stubWorldTopologyFetch = () =>
 
 beforeEach(() => {
   stubResizeObserver()
+  mapInitCalls.length = 0
   mapDataCalls.length = 0
   stubWorldTopologyFetch()
 })
@@ -247,6 +252,24 @@ describe('NetworkMap empty-state & data rendering', () => {
     }
     render(<NetworkMap {...baseProps({ data })} />)
     expect(screen.getByTestId('playback-controls').getAttribute('data-bucket-idx')).toBe('1')
+  })
+
+  it('defers map init until data arrives, latches enabled, and bumps mapVersion on ready', () => {
+    const { rerender } = render(<NetworkMap {...baseProps({ isLoading: true, data: null })} />)
+    expect(mapInitCalls.at(-1)).toMatchObject({ enabled: false, defer: true })
+
+    rerender(<NetworkMap {...baseProps({ isLoading: false, data: { buckets: [] } })} />)
+    expect(mapInitCalls.at(-1)).toMatchObject({ enabled: false, defer: true })
+
+    rerender(<NetworkMap {...baseProps({ data: { buckets: ['t0'] } })} />)
+    expect(mapInitCalls.at(-1)).toMatchObject({ enabled: true, defer: true })
+    expect(mapDataCalls.at(-1)?.mapVersion).toBe(0)
+
+    act(() => { mapInitCalls.at(-1)?.onMapReady?.() })
+    expect(mapDataCalls.at(-1)?.mapVersion).toBe(1)
+
+    rerender(<NetworkMap {...baseProps({ data: { buckets: [] } })} />)
+    expect(mapInitCalls.at(-1)).toMatchObject({ enabled: true, defer: true })
   })
 
   it('renders MapTooltip into document.body when setTooltip receives an info object', () => {
@@ -368,6 +391,67 @@ describe('useMapInit', () => {
     expect(first.removed).toBe(true)
     expect(mapInstances.length).toBe(2)
   })
+
+  it('skips creating a map while enabled is false and initializes once enabled flips true', () => {
+    const { rerender } = renderHook(
+      ({ enabled }: { enabled: boolean }) => {
+        const mapContainer = useRef<HTMLDivElement | null>(document.createElement('div'))
+        const isDarkRef = useRef(false)
+        const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
+        const [setTooltip] = useState(() => vi.fn())
+        return useMapInit({ mapContainer, isDark: false, isDarkRef, cbsaDataRef, setTooltip, enabled })
+      },
+      { initialProps: { enabled: false } },
+    )
+    expect(mapInstances).toHaveLength(0)
+    rerender({ enabled: true })
+    expect(mapInstances).toHaveLength(1)
+  })
+
+  it('waits two animation frames when defer is true, fires onMapReady, and cancels on unmount', () => {
+    const rafQueue: FrameRequestCallback[] = []
+    const cancelRAF = vi.fn()
+    const origRAF = globalThis.requestAnimationFrame
+    const origCancelRAF = globalThis.cancelAnimationFrame
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    }) as typeof globalThis.requestAnimationFrame
+    globalThis.cancelAnimationFrame = cancelRAF as typeof globalThis.cancelAnimationFrame
+    try {
+      const onMapReady = vi.fn()
+      const { unmount } = renderHook(() => {
+        const mapContainer = useRef<HTMLDivElement | null>(document.createElement('div'))
+        const isDarkRef = useRef(false)
+        const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
+        const [setTooltip] = useState(() => vi.fn())
+        return useMapInit({ mapContainer, isDark: false, isDarkRef, cbsaDataRef, setTooltip, defer: true, onMapReady })
+      })
+      expect(mapInstances).toHaveLength(0)
+      expect(rafQueue).toHaveLength(1)
+      act(() => { rafQueue[0](0) })
+      expect(mapInstances).toHaveLength(0)
+      expect(rafQueue).toHaveLength(2)
+      act(() => { rafQueue[1](16) })
+      expect(mapInstances).toHaveLength(1)
+      expect(onMapReady).toHaveBeenCalledTimes(1)
+      unmount()
+
+      const { unmount: unmountEarly } = renderHook(() => {
+        const mapContainer = useRef<HTMLDivElement | null>(document.createElement('div'))
+        const isDarkRef = useRef(false)
+        const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
+        const [setTooltip] = useState(() => vi.fn())
+        return useMapInit({ mapContainer, isDark: false, isDarkRef, cbsaDataRef, setTooltip, defer: true })
+      })
+      unmountEarly()
+      expect(cancelRAF).toHaveBeenCalled()
+      expect(mapInstances).toHaveLength(1)
+    } finally {
+      globalThis.requestAnimationFrame = origRAF
+      globalThis.cancelAnimationFrame = origCancelRAF
+    }
+  })
 })
 
 function asMaplibreMap(candidate: object): maplibregl.Map {
@@ -485,6 +569,101 @@ describe('useMapData', () => {
       color: 'transparent',
       throughput_bps: undefined,
     })
+  })
+
+  it('defers /geo/cbsa.geojson until a US-CBSA bucket renders, fetches once, and skips redundant setData calls', () => {
+    const mod = maplibreMockFactory()
+    const mock = new mod.default.Map({ container: document.createElement('div') })
+    mock.addSource('heatmap', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
+    mock.addSource('cbsa', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } })
+    mock.addLayer({ id: 'countries', type: 'fill', source: 'heatmap' })
+    mock.addLayer({ id: 'cbsa-fill', type: 'fill', source: 'cbsa' })
+    const loadedMap = asMaplibreMap(mock)
+    const heatmapSetData = vi.spyOn(loadedMap.getSource('heatmap') as maplibregl.GeoJSONSource, 'setData')
+    const cbsaSetData = vi.spyOn(loadedMap.getSource('cbsa') as maplibregl.GeoJSONSource, 'setData')
+    const paintSpy = vi.spyOn(loadedMap, 'setPaintProperty')
+    const setTooltip = vi.fn<(t: TooltipInfo | null) => void>()
+
+    const cities = [
+      { name: 'Munich', lat: 48.1, lon: 11.6 },
+      { name: 'Boston', lat: 42.36, lon: -71.06 },
+    ]
+    const nonCbsaBucket = {
+      bucket_idx: 0,
+      bucket: 't0',
+      cities: [{ city_idx: 0, country: 'DE', health_score: 90, reqs: 50 }],
+    }
+    const cbsaBucket1 = {
+      bucket_idx: 1,
+      bucket: 't1',
+      cities: [{ city_idx: 1, country: 'US', metro_code: 14460, health_score: 95, reqs: 100 }],
+    }
+    const cbsaBucket2 = {
+      bucket_idx: 2,
+      bucket: 't2',
+      cities: [{ city_idx: 1, country: 'US', metro_code: 14460, health_score: 60, reqs: 80 }],
+    }
+
+    const { rerender } = renderHook(
+      ({ data, bucketIdx, isDark, mapRef, mapVersion }: {
+        data: NetworkMapData
+        bucketIdx: number
+        isDark: boolean
+        mapRef: React.MutableRefObject<maplibregl.Map | null>
+        mapVersion?: number
+      }) => {
+        const cbsaDataRef = useRef<Record<number, CityTooltipData>>({})
+        useMapData({ map: mapRef, cbsaDataRef, data, bucketIdx, metric: 'health_score', isDark, setTooltip, mapVersion })
+      },
+      {
+        initialProps: {
+          data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] },
+          bucketIdx: 0,
+          isDark: false,
+          mapRef: { current: null as maplibregl.Map | null },
+          mapVersion: 0,
+        },
+      },
+    )
+
+    // No map yet — once deferred mapVersion bumps, data applies.
+    expect(heatmapSetData).not.toHaveBeenCalled()
+    expect(cbsaSetData).not.toHaveBeenCalled()
+
+    const mapRef = { current: loadedMap as maplibregl.Map | null }
+    rerender({ data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] }, bucketIdx: 0, isDark: false, mapRef, mapVersion: 1 })
+    expect(cbsaSetData).not.toHaveBeenCalled()
+    expect(heatmapSetData).toHaveBeenCalledTimes(1)
+
+    // New data wrapper with identical bucket/cities/metric skips setData and tooltip clear.
+    setTooltip.mockClear()
+    rerender({ data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] }, bucketIdx: 0, isDark: false, mapRef, mapVersion: 1 })
+    expect(heatmapSetData).toHaveBeenCalledTimes(1)
+    expect(setTooltip).not.toHaveBeenCalled()
+
+    // Theme flip updates only countries paint, never heatmap/cbsa setData or tooltip clear.
+    paintSpy.mockClear()
+    rerender({ data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] }, bucketIdx: 0, isDark: true, mapRef, mapVersion: 1 })
+    expect(heatmapSetData).toHaveBeenCalledTimes(1)
+    expect(cbsaSetData).not.toHaveBeenCalled()
+    expect(setTooltip).not.toHaveBeenCalled()
+    expect(paintSpy).toHaveBeenCalledWith('countries', 'fill-color', expect.arrayContaining(['#27272a']))
+
+    // First US-CBSA bucket fetches /geo/cbsa.geojson once and clears previous scatter points.
+    rerender({ data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] }, bucketIdx: 1, isDark: true, mapRef, mapVersion: 1 })
+    expect(cbsaSetData).toHaveBeenCalledTimes(1)
+    expect(cbsaSetData).toHaveBeenCalledWith('/geo/cbsa.geojson')
+    expect(heatmapSetData).toHaveBeenCalledTimes(2)
+
+    // Second US-CBSA bucket does not re-fetch /geo/cbsa.geojson or re-send empty scatter FeatureCollection.
+    rerender({ data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] }, bucketIdx: 2, isDark: true, mapRef, mapVersion: 1 })
+    expect(cbsaSetData).toHaveBeenCalledTimes(1)
+    expect(heatmapSetData).toHaveBeenCalledTimes(2)
+
+    // Empty buckets skip redundant heatmap.setData calls.
+    rerender({ data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] }, bucketIdx: 99, isDark: true, mapRef, mapVersion: 1 })
+    rerender({ data: { cities, map_buckets: [nonCbsaBucket, cbsaBucket1, cbsaBucket2] }, bucketIdx: 100, isDark: true, mapRef, mapVersion: 1 })
+    expect(heatmapSetData).toHaveBeenCalledTimes(2)
   })
 })
 

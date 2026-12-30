@@ -162,7 +162,6 @@
       },
       "analyst_visible": true,
       "analyst_cloud_visible": true,
-      "map_prewarm": true,
       "plotly_prewarm": true,
       "cloud_rollup_prewarm": true,
       "early_hints_duckdb": true,
