@@ -16,7 +16,7 @@ import { useFilterStore } from '@/stores/filterStore'
 import type { FiltersPayload, PlotlyTrace } from '@/types/api'
 import { CHART_COLORS, formatCountMaybe, formatDate, formatDuration, resolveRangeWire } from '@/lib/utils'
 import { analyticsReportQueryKey } from '@/lib/report-query-key'
-import { isCloudMode } from '@/lib/cloud-engine/mode'
+import { useCapabilities } from '@/hooks/useBootstrap'
 import { measureCloudQuery } from '@/lib/cloud-engine/readiness'
 import { AnalyticsCard, type AnalyticsCardError, useInViewOnce } from '@/components/AnalyticsCard'
 import { ApproxBadge } from '@/app/origin/_sections/Aggregates'
@@ -60,6 +60,7 @@ interface StreamingBodyProps {
 function StreamingBody({
   activeServiceId, filterPayload, startTime, endTime, relativeRange, isAutoRange, anchor, timezone,
 }: StreamingBodyProps) {
+  const cloudMode = useCapabilities().edition === 'cloud'
   const setRange = useFilterStore((s) => s.setRange)
   const { rangeKey, rangeBody, rangeToken } = resolveRangeWire({ relativeRange, isAutoRange, startTime, endTime, anchor })
   const selection = { range: rangeToken, filters: filterPayload, start: startTime, end: endTime }
@@ -284,7 +285,6 @@ function StreamingBody({
     )
   }
 
-  const cloudMode = isCloudMode()
   const showInitialApprox = !data && !cmcdQuery.isError
   const isApprox = showInitialApprox || data?._approx === true
   const isRollupApprox =

@@ -793,8 +793,16 @@ fn a_closed_hour_of_2880_windows_bundles_in_bounded_executions() {
         fake.gets.get()
     );
     assert_eq!(fake.keys("partial=").len(), 0);
-    // Consumer-grouped row-group sections add metadata overhead; keep peak bundle under the 256 KiB probe cap.
-    assert!(peak_bytes < 256 * 1024, "{peak_bytes} B");
+    // Splitting filtered origin/perf/sec adds two 111-col row groups (~274 KiB total); verify the footer stays under the 256 KiB probe cap.
+    let bundle_bytes = fake.bucket.borrow()[&key].clone();
+    let footer_bytes = u32::from_le_bytes(
+        bundle_bytes[bundle_bytes.len() - 8..bundle_bytes.len() - 4]
+            .try_into()
+            .unwrap(),
+    ) as usize
+        + 8;
+    assert!(footer_bytes < 256 * 1024, "footer {footer_bytes} B");
+    assert!(peak_bytes < 288 * 1024, "{peak_bytes} B");
 }
 
 /// Ten seconds of a 10 s log period: the minutes whose windows ingest has written by `now`.
