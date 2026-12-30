@@ -219,7 +219,13 @@ _DUPLICATE_ORPHAN_WINDOW_PAD = timedelta(seconds=1)
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
-    return getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159
+    reason = getattr(exc, "reason", None)
+    return (
+        isinstance(exc, TimeoutError)
+        or (isinstance(reason, str) and "timeout" in reason.lower())
+        or getattr(exc, "status_code", None) == 408
+        or getattr(exc, "ch_code", None) == 159
+    )
 
 
 def _is_frozen_v1_table(table: str) -> bool:
@@ -1533,7 +1539,7 @@ class PublicationReaper:
 
         promoted: list[str] = []
         promote_rows_by_batch: dict[str, int] = {}
-        for batch_id, info in candidates:
+        for idx, (batch_id, info) in enumerate(candidates):
             domain = str(info["domain"])
             generation = str(info["generation"])
             expected_rows = info["expected_rows"]
@@ -1548,12 +1554,27 @@ class PublicationReaper:
             batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
             try:
                 candidate = promoter.check(service_id, domain, generation, batch_uuid, expected_rows)
-            except Exception:
+            except Exception as exc:
                 logger.warning(
                     "high-scale publication reaper promotion check failed",
                     extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
                     exc_info=True,
                 )
+                if _is_timeout_error(exc):
+                    remaining = candidates[idx:]
+                    for remaining_batch_id, _remaining_info in remaining:
+                        kept["clickhouse_rows_present"] += 1
+                        unprovable.append(remaining_batch_id)
+                    logger.warning(
+                        "high-scale publication reaper aborted remaining promotion checks after timeout",
+                        extra={
+                            "service_id": service_id,
+                            "domain": domain,
+                            "batch_id": batch_id,
+                            "remaining_skipped": len(remaining) - 1,
+                        },
+                    )
+                    break
                 kept["clickhouse_rows_present"] += 1
                 unprovable.append(batch_id)
                 continue

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import os
@@ -433,11 +434,19 @@ class HighScaleWorkerLoop:
             or "try_acquire_discovery_slot" in getattr(control, "__dict__", ())
         )
 
+    @staticmethod
+    def _has_service_lock(control: Any) -> bool:
+        return control is not None and (
+            getattr(type(control), "try_service_lock", None) is not None
+            or "try_service_lock" in getattr(control, "__dict__", ())
+        )
+
     def _run_publication_reaper(self) -> None:
         if self._publication_reaper is None:
             return
         control = self._control_plane
         has_slot_gate = self._has_discovery_slot_gate(control)
+        has_service_lock = self._has_service_lock(control)
         raw_interval = getattr(self._publication_reaper, "_interval_seconds", None)
         reaper_interval = (
             float(raw_interval)
@@ -450,16 +459,24 @@ class HighScaleWorkerLoop:
             if sweeper is not None and getattr(sweeper, "_publication_reaper", None) is not None:
                 continue
             try:
-                if (
-                    control is not None
-                    and has_slot_gate
-                    and not control.try_acquire_discovery_slot(
-                        service_id, "__publication_reaper__", min_interval_seconds=reaper_interval
-                    )
-                ):
-                    continue
-                with process_context_scope("worker:publication_reaper"), workload_scope(BACKGROUND_WORKLOAD):
-                    self._publication_reaper.maybe_reap(service_id)
+                lock_ctx = (
+                    control.try_service_lock(service_id, "__publication_reaper__")
+                    if control is not None and has_service_lock
+                    else contextlib.nullcontext(True)
+                )
+                with lock_ctx as locked:
+                    if not locked:
+                        continue
+                    if (
+                        control is not None
+                        and has_slot_gate
+                        and not control.try_acquire_discovery_slot(
+                            service_id, "__publication_reaper__", min_interval_seconds=reaper_interval
+                        )
+                    ):
+                        continue
+                    with process_context_scope("worker:publication_reaper"), workload_scope(BACKGROUND_WORKLOAD):
+                        self._publication_reaper.maybe_reap(service_id)
             except Exception:
                 _worker_logger.exception("high-scale publication reaper failed", extra={"service_id": service_id})
 

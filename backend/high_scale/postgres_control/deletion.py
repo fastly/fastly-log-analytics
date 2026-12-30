@@ -438,6 +438,13 @@ def _configured_domain_retention(service_id: str) -> dict[str, int]:
     return {"request": data_days, "rum_vitals": rum_days, "rum_errors": rum_days}
 
 
+def _has_service_lock(control: Any) -> bool:
+    return control is not None and (
+        getattr(type(control), "try_service_lock", None) is not None
+        or "try_service_lock" in getattr(control, "__dict__", ())
+    )
+
+
 class HighScaleDeletionSweeper:
     """Periodically deletes raw source objects whose archive is durably verified and whose grace period has elapsed."""
 
@@ -465,45 +472,62 @@ class HighScaleDeletionSweeper:
         has_slot_gate = getattr(
             type(self._control), "try_acquire_discovery_slot", None
         ) is not None or "try_acquire_discovery_slot" in getattr(self._control, "__dict__", ())
-        if self._min_sweep_interval_seconds > 0 and has_slot_gate:
-            if not self._control.try_acquire_discovery_slot(
-                service_id,
-                "__deletion_sweep__",
-                min_interval_seconds=self._min_sweep_interval_seconds,
-            ):
+        has_service_lock = _has_service_lock(self._control)
+        lock_ctx = (
+            self._control.try_service_lock(service_id, "__deletion_sweep__")
+            if has_service_lock
+            else contextlib.nullcontext(True)
+        )
+        with lock_ctx as locked:
+            if not locked:
                 return DeletionSweepResult(0, 0)
-        result = self._sweep_sources(service_id=service_id, limit=limit, now=now)
-        if self._archive_expirer is not None:
-            self._archive_expirer.expire(service_id, limit=limit)
-        if self._publication_reaper is not None:
-            try:
-                if self._min_sweep_interval_seconds <= 0 and has_slot_gate:
-                    raw_interval = getattr(self._publication_reaper, "_interval_seconds", None)
-                    reaper_interval = (
-                        float(raw_interval)
-                        if isinstance(raw_interval, (int, float))
-                        and not isinstance(raw_interval, bool)
-                        and raw_interval > 0
-                        else 60.0
+            if self._min_sweep_interval_seconds > 0 and has_slot_gate:
+                if not self._control.try_acquire_discovery_slot(
+                    service_id,
+                    "__deletion_sweep__",
+                    min_interval_seconds=self._min_sweep_interval_seconds,
+                ):
+                    return DeletionSweepResult(0, 0)
+            result = self._sweep_sources(service_id=service_id, limit=limit, now=now)
+            if self._archive_expirer is not None:
+                self._archive_expirer.expire(service_id, limit=limit)
+            if self._publication_reaper is not None:
+                try:
+                    reaper_lock_ctx = (
+                        self._control.try_service_lock(service_id, "__publication_reaper__")
+                        if has_service_lock
+                        else contextlib.nullcontext(True)
                     )
-                    if not self._control.try_acquire_discovery_slot(
-                        service_id,
-                        "__publication_reaper__",
-                        min_interval_seconds=reaper_interval,
-                    ):
-                        return result
-                has_drain_bounded = (
-                    getattr(type(self._publication_reaper), "drain_bounded", None) is not None
-                    or "drain_bounded" in vars(self._publication_reaper)
-                    or "drain_bounded" in (getattr(self._publication_reaper, "_mock_methods", None) or ())
-                )
-                if has_drain_bounded:
-                    self._publication_reaper.drain_bounded(service_id)
-                else:
-                    self._publication_reaper.maybe_reap(service_id)
-            except Exception:
-                logger.warning("high-scale publication reaper failed; retrying next sweep", exc_info=True)
-        return result
+                    with reaper_lock_ctx as reaper_locked:
+                        if not reaper_locked:
+                            return result
+                        if self._min_sweep_interval_seconds <= 0 and has_slot_gate:
+                            raw_interval = getattr(self._publication_reaper, "_interval_seconds", None)
+                            reaper_interval = (
+                                float(raw_interval)
+                                if isinstance(raw_interval, (int, float))
+                                and not isinstance(raw_interval, bool)
+                                and raw_interval > 0
+                                else 60.0
+                            )
+                            if not self._control.try_acquire_discovery_slot(
+                                service_id,
+                                "__publication_reaper__",
+                                min_interval_seconds=reaper_interval,
+                            ):
+                                return result
+                        has_drain_bounded = (
+                            getattr(type(self._publication_reaper), "drain_bounded", None) is not None
+                            or "drain_bounded" in vars(self._publication_reaper)
+                            or "drain_bounded" in (getattr(self._publication_reaper, "_mock_methods", None) or ())
+                        )
+                        if has_drain_bounded:
+                            self._publication_reaper.drain_bounded(service_id)
+                        else:
+                            self._publication_reaper.maybe_reap(service_id)
+                except Exception:
+                    logger.warning("high-scale publication reaper failed; retrying next sweep", exc_info=True)
+            return result
 
     def _sweep_sources(self, *, service_id: str, limit: int = 100, now: datetime | None = None) -> DeletionSweepResult:
         try:

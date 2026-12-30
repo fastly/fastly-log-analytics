@@ -651,6 +651,69 @@ def test_worker_loop_gates_publication_reaper_with_discovery_slot() -> None:
 
 
 @pytest.mark.no_postgres
+def test_worker_loop_skips_publication_reaper_when_service_lock_busy_and_releases_on_error() -> None:
+    from contextlib import contextmanager
+
+    events: list[str] = []
+    slot_calls: list[tuple[str, str, float]] = []
+
+    class _LockControl:
+        def __init__(self, allowed: dict[str, bool]) -> None:
+            self._allowed = allowed
+
+        @contextmanager
+        def try_service_lock(self, service_id: str, name: str):
+            acquired = self._allowed[service_id]
+            events.append(f"enter:{service_id}:{name}:{acquired}")
+            try:
+                yield acquired
+            finally:
+                events.append(f"exit:{service_id}:{name}")
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, min_interval_seconds: float) -> bool:
+            slot_calls.append((service_id, domain, min_interval_seconds))
+            return True
+
+    reaped: list[str] = []
+
+    def _maybe_reap(service_id: str) -> None:
+        reaped.append(service_id)
+        if service_id == "svc-b":
+            raise RuntimeError("reap failed")
+
+    reaper = MagicMock()
+    reaper._interval_seconds = 60.0
+    reaper.maybe_reap.side_effect = _maybe_reap
+    loop = HighScaleWorkerLoop(
+        coordinators=(
+            ("svc-a", _Coordinator([])),  # type: ignore[arg-type]
+            ("svc-b", _Coordinator([])),  # type: ignore[arg-type]
+            ("svc-c", _Coordinator([])),  # type: ignore[arg-type]
+        ),
+        domains=("request",),
+        interval_seconds=0,
+        deletion_sweepers=(("svc-a", None), ("svc-b", None), ("svc-c", None)),
+        publication_reaper=reaper,
+        control_plane=_LockControl({"svc-a": False, "svc-b": True, "svc-c": True}),
+    )
+    loop._run_publication_reaper()
+
+    assert slot_calls == [
+        ("svc-b", "__publication_reaper__", 60.0),
+        ("svc-c", "__publication_reaper__", 60.0),
+    ]
+    assert reaped == ["svc-b", "svc-c"]
+    assert events == [
+        "enter:svc-a:__publication_reaper__:False",
+        "exit:svc-a:__publication_reaper__",
+        "enter:svc-b:__publication_reaper__:True",
+        "exit:svc-b:__publication_reaper__",
+        "enter:svc-c:__publication_reaper__:True",
+        "exit:svc-c:__publication_reaper__",
+    ]
+
+
+@pytest.mark.no_postgres
 @pytest.mark.parametrize("deletion_enabled", ["0", "1"])
 def test_build_worker_from_environment_always_wires_publication_reaper(
     monkeypatch: pytest.MonkeyPatch, deletion_enabled: str
