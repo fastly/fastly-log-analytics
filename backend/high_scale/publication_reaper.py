@@ -44,6 +44,7 @@ from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
     REQUEST_AGGREGATES_V2_TABLE,
     REQUEST_FACTS_V2_TABLE,
+    ROLLUP_HOUR_DIMENSIONS,
     agg_v2_dual_write_enabled,
     perf_dims_v2_dual_write_enabled,
     request_facts_v2_dual_write_enabled,
@@ -199,6 +200,8 @@ def _zero_row_check_tables(domain: str) -> tuple[str, ...]:
 
 _NO_ROWS_UNINDEXED_TIMEOUT_S = "120"
 _NO_ROWS_BLOOM_PROBE_THRESHOLD = 25
+_NO_ROWS_MAX_CHUNKS_PER_SWEEP = 2
+_REQUEST_AGGREGATE_TABLES = frozenset({"request_aggregates", "request_aggregates_v2"})
 _NO_ROWS_TIMEOUT_BACKOFF_S = 600.0
 _NO_ROWS_TIMEOUT_BACKOFF_MAX_S = 3600.0
 _NO_ROWS_SLOW_SCAN_THRESHOLD_S = 2.0
@@ -235,7 +238,21 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     frozen_empty: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
     retry_after: dict[tuple[str, str], float] = {}
     timeout_failures: dict[tuple[str, str], int] = {}
+    chunk_cursors: dict[tuple[str, str], str] = {}
     batch_id_indexed: dict[str, bool] | None = None
+
+    def _batches_query(table: str) -> str:
+        # Both cache and status are written first and deleted last (ROLLUP_HOUR_DIMENSIONS), matching the v2 PK prefix.
+        if table in _REQUEST_AGGREGATE_TABLES:
+            return (
+                f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
+                f"PREWHERE service_id={{service_id:String}} AND dimension IN {ROLLUP_HOUR_DIMENSIONS} "
+                "AND batch_id IN {batch_ids:Array(UUID)}"
+            )
+        return (
+            f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
+            "PREWHERE service_id={service_id:String} AND batch_id IN {batch_ids:Array(UUID)}"
+        )
 
     def _has_batch_id_index(table: str) -> bool:
         nonlocal batch_id_indexed
@@ -324,16 +341,37 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 frozen_empty[cache_key] = True
         return True
 
-    def batches_with_no_rows(service_id: str, batches_by_domain: Mapping[str, AbstractSet[str]]) -> frozenset[str]:
+    def batches_with_no_rows(
+        service_id: str,
+        batches_by_domain: Mapping[str, AbstractSet[str]],
+        *,
+        max_chunks: int | None = None,
+    ) -> frozenset[str]:
+        if max_chunks is not None and max_chunks <= 0:
+            raise ValueError("max_chunks must be positive")
         empty_uuids: set[str] = set()
         for domain, raw_uuids in batches_by_domain.items():
             tables = _zero_row_check_tables(domain)
             if not tables or not raw_uuids:
                 continue
-            ordered = [str(uuid.UUID(u)) for u in sorted(raw_uuids)]
-            for start in range(0, len(ordered), _VISIBLE_RECEIPTS_CHUNK_SIZE):
-                remaining = set(ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE])
+            ordered = sorted({str(uuid.UUID(u)) for u in raw_uuids})
+            cursor_key = (service_id, domain)
+            if max_chunks is not None:
+                last_uuid = chunk_cursors.get(cursor_key)
+                start = (
+                    next((idx for idx, uid in enumerate(ordered) if uid > last_uuid), 0) if last_uuid is not None else 0
+                )
+            else:
+                start = 0
+            chunks_used = 0
+            while start < len(ordered):
+                if max_chunks is not None and chunks_used >= max_chunks:
+                    break
+                chunk = ordered[start : start + _NO_ROWS_BLOOM_PROBE_THRESHOLD]
+                end = start + len(chunk)
+                remaining = set(chunk)
                 chunk_ok = True
+                queried = False
                 for table in tables:
                     if not remaining:
                         break
@@ -348,14 +386,14 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                     if retry_after.get((service_id, table), 0.0) > time.monotonic():
                         chunk_ok = False
                         break
-                    literals = ",".join(f"'{bid}'" for bid in sorted(to_query))
+                    param_batch_ids = "[" + ",".join(f"'{bid}'" for bid in sorted(to_query)) + "]"
+                    queried = True
                     started = time.monotonic()
                     try:
                         rows = _execute_table_query(
                             table,
-                            f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
-                            f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
-                            {"service_id": service_id},
+                            _batches_query(table),
+                            {"service_id": service_id, "batch_ids": param_batch_ids},
                             batch_size=len(to_query),
                         )
                     except Exception as exc:
@@ -377,10 +415,20 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         for uid in to_query - present:
                             frozen_empty[(service_id, table, uid)] = True
                     remaining.difference_update(present)
-                if chunk_ok:
-                    empty_uuids.update(remaining)
+                if not chunk_ok:
+                    break
+                empty_uuids.update(remaining)
+                if queried:
+                    chunks_used += 1
+                start = end
+                if max_chunks is not None:
+                    if start < len(ordered):
+                        chunk_cursors[cursor_key] = chunk[-1]
+                    else:
+                        chunk_cursors.pop(cursor_key, None)
         return frozenset(empty_uuids)
 
+    batches_with_no_rows._supports_max_chunks = True  # type: ignore[attr-defined]
     has_no_rows.batch = batches_with_no_rows  # type: ignore[attr-defined]
     return has_no_rows
 
@@ -858,7 +906,13 @@ class PublicationReaper:
             )
             return False
 
-    def _zero_rows_for_batches(self, service_id: str, candidates: Sequence[tuple[str, str, str]]) -> set[str]:
+    def _zero_rows_for_batches(
+        self,
+        service_id: str,
+        candidates: Sequence[tuple[str, str, str]],
+        *,
+        max_chunks: int | None = _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
+    ) -> set[str]:
         if self._zero_rows_checker is None or not candidates:
             return set()
         batch_fn = getattr(self._zero_rows_checker, "batch", None)
@@ -870,9 +924,13 @@ class PublicationReaper:
                 uuid_to_batches.setdefault((domain, batch_uuid), []).append(batch_id)
                 by_domain.setdefault(domain, set()).add(batch_uuid)
             empty_by_domain: dict[str, AbstractSet[str]] = {}
+            supports_budget = bool(getattr(batch_fn, "_supports_max_chunks", False))
             for dom, dom_uuids in by_domain.items():
                 try:
-                    empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids})
+                    if max_chunks is not None and supports_budget:
+                        empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids}, max_chunks=max_chunks)
+                    else:
+                        empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids})
                 except Exception:
                     logger.warning(
                         "high-scale publication reaper batched zero-row check failed",
@@ -1149,6 +1207,7 @@ class PublicationReaper:
             zero_row_batches = self._zero_rows_for_batches(
                 service_id,
                 [(batch_id, info["domain"], info["generation"]) for batch_id, info, _disp in zero_row_checks],
+                max_chunks=None if abandon_after_seconds is not None else _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
             )
             republished_siblings = self._republished_siblings(
                 service_id,

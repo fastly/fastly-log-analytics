@@ -176,6 +176,7 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "rum_vitals": ("rum_vitals_facts",),
     "rum_errors": ("rum_error_facts",),
 }
+_RAW_FACT_DOMAINS: frozenset[str] = frozenset({"request", "rum", "rum_vitals", "rum_errors"})
 
 
 def _domain_tables(domain: str) -> tuple[str, ...]:
@@ -485,7 +486,7 @@ class ClickHouseClient:
             if self._stale_probe_retry_after.get(probe_key, 0.0) > now:
                 return False
             known_non_empty = 0
-            has_uncached = False
+            uncached_valid = 0
             for bid, version in stale_versions.items():
                 key = (service_id, domain, bid)
                 if key in self._non_empty_stale_batches:
@@ -498,10 +499,14 @@ class ClickHouseClient:
                 except ValueError:
                     known_non_empty += 1
                     continue
-                has_uncached = True
-            if non_stale_count + known_non_empty > _PUB_FENCE_MAX_IDS:
+                uncached_valid += 1
+            if (
+                uncached_valid == 0
+                or non_stale_count + known_non_empty > _PUB_FENCE_MAX_IDS
+                or (domain not in _RAW_FACT_DOMAINS and uncached_valid > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD)
+            ):
                 return False
-        return has_uncached
+        return True
 
     @workload_scope(BACKGROUND_WORKLOAD)
     def _filter_empty_stale_batches(
@@ -549,7 +554,11 @@ class ClickHouseClient:
             return pairs, known_non_empty, False
 
         valid_pairs, known_non_empty, backed_off = _collect_uncached()
-        if backed_off or (max_kept is not None and non_stale_count + known_non_empty > max_kept):
+        if (
+            backed_off
+            or (max_kept is not None and non_stale_count + known_non_empty > max_kept)
+            or (domain not in _RAW_FACT_DOMAINS and len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD)
+        ):
             return _cached_empty()
         if valid_pairs and (tables := _domain_tables(domain)):
             if not self._stale_probe_exec_lock.acquire(blocking=False):
@@ -560,6 +569,7 @@ class ClickHouseClient:
                     backed_off
                     or not valid_pairs
                     or (max_kept is not None and non_stale_count + known_non_empty > max_kept)
+                    or (domain not in _RAW_FACT_DOMAINS and len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD)
                 ):
                     return _cached_empty()
                 is_large = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
