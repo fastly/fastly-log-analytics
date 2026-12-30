@@ -2370,6 +2370,7 @@ fn encode_prepared_row_to_rb(
     unknown_map: &mut AHashMap<String, OwnedFieldVal>,
     keys_buf: &mut Vec<String>,
     session_rollup_acc: Option<&mut SessionRollupAccumulator>,
+    v2_url_is_probe: bool,
 ) -> Result<(), &'static str> {
     let country = match row.event.get("country") {
         None | Some(JsonValue::Null) => "",
@@ -2663,6 +2664,9 @@ fn encode_prepared_row_to_rb(
             v2.push(1u8);
         }
         write_str(v2, url);
+        if v2_url_is_probe {
+            v2.push(handle.is_url_probe(url));
+        }
 
         write_varuint(v2, unknown_map.len());
         if unknown_map.len() > 1 {
@@ -2793,6 +2797,7 @@ pub(crate) fn finalize_request_batch(
     max_chunk_bytes: usize,
     flags: u32,
     network_v2: bool,
+    v2_url_is_probe: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let emit_v2 = (flags & FINALIZE_FLAG_EMIT_V2) != 0;
     let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
@@ -2997,6 +3002,7 @@ pub(crate) fn finalize_request_batch(
                 &mut unknown_map,
                 &mut keys_buf,
                 session_rollup_acc.as_mut(),
+                v2_url_is_probe,
             )?;
             if chunk_row_count > 0 && chunk_rb.len() > chunk_limit {
                 flush_chunk(
@@ -3180,6 +3186,7 @@ pub(crate) fn finalize_request_object(
         &[],
         max_chunk_bytes,
         0,
+        false,
         false,
     )
 }

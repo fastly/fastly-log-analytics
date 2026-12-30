@@ -171,7 +171,7 @@ def _base_v1_row(
     return row
 
 
-def test_schema_has_111_columns_zero_drift_and_no_comment_semicolons() -> None:
+def test_schema_has_112_columns_zero_drift_and_no_comment_semicolons() -> None:
     v1_sql = (SQL_ROOT / "request_schema.sql").read_text("utf-8")
     v2_sql = (SQL_ROOT / "request_facts_v2_schema.sql").read_text("utf-8")
 
@@ -188,8 +188,8 @@ def test_schema_has_111_columns_zero_drift_and_no_comment_semicolons() -> None:
     assert mig.URL_IS_PROBE_COLUMN in v2_cols
     non_mat_v2_cols = [c for c in v2_cols if c != mig.URL_IS_PROBE_COLUMN]
     assert non_mat_v2_cols == expected_cols
-    assert len(mig.REQUEST_FACTS_V2_COLUMNS) == 111
-    assert list(mig.REQUEST_FACTS_V2_COLUMNS) == non_mat_v2_cols
+    assert len(mig.REQUEST_FACTS_V2_COLUMNS) == 112
+    assert list(mig.REQUEST_FACTS_V2_COLUMNS) == v2_cols
 
     v2_cf_cols = [c for c in v2_cols if c.startswith("_cf_")]
     assert len(v2_cf_cols) == 96
@@ -206,7 +206,8 @@ def test_schema_has_111_columns_zero_drift_and_no_comment_semicolons() -> None:
         assert list(described) == v2_cols
         assert described["url_is_probe"] == "UInt8"
         probe_meta = next(r for r in desc_rows if r["name"] == "url_is_probe")
-        assert probe_meta["default_type"] == "MATERIALIZED"
+        assert probe_meta["default_type"] == "DEFAULT"
+        assert probe_meta["default_expression"] == "0"
         assert described["client_ip"] == "Nullable(IPv6)"
         assert described["_cf__fla_insight_capture_v1"] == "UInt32"
         assert described["_cf__fla_encoding_captured_v1"] == "UInt8"
@@ -1997,11 +1998,18 @@ def test_cf_metro_uint32_backfill_parity_and_ready_type_check() -> None:
     # Must fail closed when _cf_metro is still Nullable(UInt16) or type metadata is absent.
     with _isolated_chdb() as db:
         desc = _query_json(db, f"DESCRIBE TABLE {mig.TARGET_TABLE}")
-    valid_cols = [{"name": r["name"], "type": r["type"]} for r in desc if r["name"] != mig.URL_IS_PROBE_COLUMN]
+    valid_cols = [{"name": r["name"], "type": r["type"]} for r in desc]
+    stale_mat_probe_cols = [
+        {"name": r["name"], "type": r["type"], "default_kind": "MATERIALIZED"}
+        if r["name"] == mig.URL_IS_PROBE_COLUMN
+        else {"name": r["name"], "type": r["type"]}
+        for r in desc
+    ]
     stale_metro_cols = [
         {"name": r["name"], "type": "Nullable(UInt16)" if r["name"] == "_cf_metro" else r["type"]} for r in valid_cols
     ]
     no_type_cols = [{"name": r["name"]} for r in valid_cols]
     assert ClickHouseBatchAdapter(_StaticColsClient(valid_cols))._request_facts_v2_ready() is True
+    assert ClickHouseBatchAdapter(_StaticColsClient(stale_mat_probe_cols))._request_facts_v2_ready() is False
     assert ClickHouseBatchAdapter(_StaticColsClient(stale_metro_cols))._request_facts_v2_ready() is False
     assert ClickHouseBatchAdapter(_StaticColsClient(no_type_cols))._request_facts_v2_ready() is False

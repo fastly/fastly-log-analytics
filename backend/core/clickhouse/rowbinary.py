@@ -427,6 +427,7 @@ def _get_table_spec(table: str) -> dict[str, _Encoder] | None:
                 "country": _enc_str,
                 "client_ip": _enc_nullable_ipv6,
                 "url": _enc_str,
+                "url_is_probe": _enc_u8,
                 "custom_fields": _enc_map_str_str,
                 "cmcd": _enc_map_str_str,
                 "capture_v1": _enc_u32,

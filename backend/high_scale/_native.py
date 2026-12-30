@@ -47,6 +47,7 @@ from backend.high_scale.request_facts_v2_migration import (
     _CF_UINT32_DEFAULT_ZERO,
     DROPPED_V1_COLUMNS,
 )
+from backend.repositories.insights.shaping import NEW_PROBES
 
 logger = logging.getLogger("backend.high_scale.native")
 
@@ -140,6 +141,7 @@ _LIB_EXT = ".dylib" if sys.platform == "darwin" else ".so"
 _BASE_CONFIG_DICT: dict[str, Any] = {
     "promoted_keys": list(PROMOTED_CF_KEYS),
     "promoted_v2_types": list(PROMOTED_V2_TYPES),
+    "url_probe_needles": list(NEW_PROBES),
     "presence_bits": list(_PRESENCE_BITS.items()),
     "insight_bits": list(_INSIGHT_BITS.items()),
     "core_keys": list(_CORE_FACT_KEYS),
@@ -184,8 +186,8 @@ def _find_library() -> Path | None:
     return None
 
 
-_HS_FAST_ABI_VERSION = 10
-_SUPPORTED_ABI_VERSIONS = (6, 7, 8, 9, 10)
+_HS_FAST_ABI_VERSION = 11
+_SUPPORTED_ABI_VERSIONS = (6, 7, 8, 9, 10, 11)
 FINALIZE_FLAG_EMIT_V2 = 1 << 0
 FINALIZE_FLAG_EMIT_PROJECTIONS = 1 << 1
 FINALIZE_FLAG_EMIT_ASSETS_ROLLUP = 1 << 2
@@ -491,6 +493,9 @@ def _bind_abi(lib: ctypes.CDLL, abi_version: int = _HS_FAST_ABI_VERSION) -> None
     if abi_version >= 10:
         lib.hs_fast_finalize_request_batch_v10.argtypes = lib.hs_fast_finalize_request_batch_v7.argtypes
         lib.hs_fast_finalize_request_batch_v10.restype = ctypes.c_int32
+    if abi_version >= 11:
+        lib.hs_fast_finalize_request_batch_v11.argtypes = lib.hs_fast_finalize_request_batch_v7.argtypes
+        lib.hs_fast_finalize_request_batch_v11.restype = ctypes.c_int32
 
 
 def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
@@ -1038,6 +1043,8 @@ def finalize_request_batch(
         return None
     if emit_weighted_rollups and prepared._abi_version < 10:
         return None
+    if emit_v2 and prepared._abi_version < 11:
+        return None
     indices_arr = (ctypes.c_size_t * len(source_indices))(*source_indices)
     batch_uuid_bytes = uuid.UUID(batch_uuid).bytes
     ngwaf_bytes = _fast_to_json({str(k): list(v) for k, v in ngwaf_bots.items()}) if ngwaf_bots else b""
@@ -1067,7 +1074,9 @@ def finalize_request_batch(
             _fast_to_json({str(k): str(v) for k, v in derived_batch_uuids.items()}) if derived_batch_uuids else b""
         )
         fn = (
-            prepared._lib.hs_fast_finalize_request_batch_v10
+            prepared._lib.hs_fast_finalize_request_batch_v11
+            if prepared._abi_version >= 11
+            else prepared._lib.hs_fast_finalize_request_batch_v10
             if prepared._abi_version >= 10
             else prepared._lib.hs_fast_finalize_request_batch_v9
             if prepared._abi_version >= 9

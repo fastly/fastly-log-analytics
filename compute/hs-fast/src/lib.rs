@@ -19,6 +19,28 @@ use std::collections::HashMap;
 use std::slice;
 
 const MAX_JSON_DEPTH: usize = 128;
+const DEFAULT_URL_PROBE_NEEDLES: [&str; 20] = [
+    "admin",
+    ".env",
+    ".git",
+    "wp-",
+    "phpmyadmin",
+    "config",
+    "backup",
+    "shell",
+    "passwd",
+    "xmlrpc",
+    "actuator",
+    "console",
+    "cgi-bin",
+    ".php",
+    ".asp",
+    "../../",
+    "swagger",
+    "api-docs",
+    "graphql",
+    "debug",
+];
 
 #[derive(Deserialize)]
 struct Config {
@@ -43,6 +65,8 @@ struct Config {
     #[serde(default)]
     promoted_v2_types: Vec<u8>,
     #[serde(default)]
+    url_probe_needles: Option<Vec<String>>,
+    #[serde(default)]
     projection_config: Option<ProjectionConfigJson>,
 }
 
@@ -66,6 +90,10 @@ pub struct HsFastHandle {
     ts_ms_idx: Option<usize>,
     n_promoted: usize,
     promoted_v2_types: Vec<u8>,
+    url_probe_needles: Vec<Box<[u8]>>,
+    url_probe_min_len: usize,
+    url_probe_first_mask: [u32; 256],
+    url_probe_has_empty: bool,
     encoding_bit: u32,
     retrans_bit: u32,
     map_verified_bit: u32,
@@ -825,6 +853,35 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
         Some(raw) => Some(ProjectionConfig::from_json(raw)?),
         None => None,
     };
+    let raw_probe_needles: Vec<String> = cfg.url_probe_needles.unwrap_or_else(|| {
+        DEFAULT_URL_PROBE_NEEDLES
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    });
+    let mut url_probe_has_empty = false;
+    let mut url_probe_needles: Vec<Box<[u8]>> = Vec::with_capacity(raw_probe_needles.len());
+    let mut url_probe_min_len = usize::MAX;
+    let mut url_probe_first_mask = [0u32; 256];
+    for needle in raw_probe_needles {
+        if needle.is_empty() {
+            url_probe_has_empty = true;
+            continue;
+        }
+        let mut lower = needle.into_bytes();
+        lower.make_ascii_lowercase();
+        if lower.len() < url_probe_min_len {
+            url_probe_min_len = lower.len();
+        }
+        url_probe_needles.push(lower.into_boxed_slice());
+    }
+    if url_probe_needles.len() <= 32 {
+        for (idx, needle) in url_probe_needles.iter().enumerate() {
+            let b = needle[0];
+            url_probe_first_mask[b as usize] |= 1u32 << idx;
+            url_probe_first_mask[b.to_ascii_uppercase() as usize] |= 1u32 << idx;
+        }
+    }
     let _ = zstd::bulk::Compressor::new(cfg.zstd_level).map_err(|_| "zstd_init_failed")?;
     Ok(HsFastHandle {
         event_ns,
@@ -839,6 +896,10 @@ fn build_handle(cfg_bytes: &[u8]) -> Result<HsFastHandle, &'static str> {
         ts_ms_idx,
         n_promoted: cfg.promoted_keys.len(),
         promoted_v2_types: cfg.promoted_v2_types,
+        url_probe_needles,
+        url_probe_min_len,
+        url_probe_first_mask,
+        url_probe_has_empty,
         encoding_bit: cfg.encoding_bit,
         retrans_bit: cfg.retrans_bit,
         map_verified_bit: cfg.map_verified_bit,
@@ -1165,9 +1226,53 @@ const ALL_FINALIZE_FLAGS_V8: u32 =
 const ALL_FINALIZE_FLAGS_V9: u32 = ALL_FINALIZE_FLAGS_V8 | FINALIZE_FLAG_EMIT_SESSION_ROLLUP;
 const ALL_FINALIZE_FLAGS_V10: u32 = ALL_FINALIZE_FLAGS_V9 | FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS;
 
+impl HsFastHandle {
+    /// Matches ClickHouse `toUInt8(multiSearchAnyCaseInsensitive(url, needles))` using ASCII folding.
+    #[inline]
+    pub(crate) fn is_url_probe(&self, url: &str) -> u8 {
+        if self.url_probe_has_empty {
+            return 1;
+        }
+        let hay = url.as_bytes();
+        let min_len = self.url_probe_min_len;
+        if self.url_probe_needles.is_empty() || hay.len() < min_len {
+            return 0;
+        }
+        let end = hay.len() - min_len;
+        if self.url_probe_needles.len() <= 32 {
+            let mut i = 0;
+            while i <= end {
+                let mut mask = self.url_probe_first_mask[hay[i] as usize];
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let needle = &self.url_probe_needles[idx];
+                    if i + needle.len() <= hay.len()
+                        && hay[i + 1..i + needle.len()].eq_ignore_ascii_case(&needle[1..])
+                    {
+                        return 1;
+                    }
+                }
+                i += 1;
+            }
+            return 0;
+        }
+        for needle in &self.url_probe_needles {
+            if needle.len() > hay.len() {
+                continue;
+            }
+            let n_end = hay.len() - needle.len();
+            if (0..=n_end).any(|i| hay[i..i + needle.len()].eq_ignore_ascii_case(needle)) {
+                return 1;
+            }
+        }
+        0
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    10
+    11
 }
 
 /// Frees a buffer previously returned by `hs_fast_encode_request_facts_v3`.
@@ -1655,6 +1760,7 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v6(
         max_chunk_bytes,
         flags,
         false,
+        false,
     ) {
         Ok(envelope) => {
             write_owned_buf(envelope, out_ptr, out_len);
@@ -1734,6 +1840,7 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v7(
         derived_bytes,
         max_chunk_bytes,
         flags,
+        false,
         false,
     ) {
         Ok(envelope) => {
@@ -1817,6 +1924,7 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v8(
         max_chunk_bytes,
         flags,
         true,
+        false,
     ) {
         Ok(envelope) => {
             write_owned_buf(envelope, out_ptr, out_len);
@@ -1899,6 +2007,7 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v9(
         max_chunk_bytes,
         flags,
         true,
+        false,
     ) {
         Ok(envelope) => {
             write_owned_buf(envelope, out_ptr, out_len);
@@ -1984,6 +2093,93 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v10(
         max_chunk_bytes,
         flags,
         true,
+        false,
+    ) {
+        Ok(envelope) => {
+            write_owned_buf(envelope, out_ptr, out_len);
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
+/// Phase C/D step 2 (ABI v11): emits `request_facts_v2.url_is_probe` (`UInt8`) immediately
+/// after `url` in v2 RowBinary chunks so ClickHouse skips per-row `MATERIALIZED` evaluation.
+///
+/// Envelope: `[meta_len: u32 LE][meta_json][v1_zstd_0..][v2_zstd_0..][derived_zstd_0..]`.
+///
+/// # Safety
+/// `handle` and `prepared` must be live pointers, `source_indices_ptr` must be valid for
+/// `source_indices_len` entries, `batch_uuid_16` must point to 16 bytes, `ngwaf_map_ptr` and
+/// `derived_batch_uuids_ptr` may be null if their lengths are 0, and `out_ptr`/`out_len` must be writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hs_fast_finalize_request_batch_v11(
+    handle: *const HsFastHandle,
+    prepared: *const HsFastPreparedBatch,
+    source_indices_ptr: *const usize,
+    source_indices_len: usize,
+    batch_uuid_16: *const u8,
+    ngwaf_map_ptr: *const u8,
+    ngwaf_map_len: usize,
+    derived_batch_uuids_ptr: *const u8,
+    derived_batch_uuids_len: usize,
+    max_chunk_bytes: usize,
+    flags: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
+    let emit_derived_rb = (flags & FINALIZE_FLAG_EMIT_DERIVED_RB) != 0;
+    let omit_proj_json = (flags & FINALIZE_FLAG_OMIT_PROJECTIONS_JSON) != 0;
+    let emit_value_rollup = (flags & FINALIZE_FLAG_EMIT_VALUE_ROLLUP) != 0;
+    let emit_cmcd_rollup = (flags & FINALIZE_FLAG_EMIT_CMCD_ROLLUP) != 0;
+    let emit_session_rollup = (flags & FINALIZE_FLAG_EMIT_SESSION_ROLLUP) != 0;
+    let emit_weighted_rollups = (flags & FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS) != 0;
+    if handle.is_null()
+        || prepared.is_null()
+        || source_indices_ptr.is_null()
+        || source_indices_len == 0
+        || batch_uuid_16.is_null()
+        || (ngwaf_map_ptr.is_null() && ngwaf_map_len > 0)
+        || (derived_batch_uuids_ptr.is_null() && derived_batch_uuids_len > 0)
+        || (flags & !ALL_FINALIZE_FLAGS_V10) != 0
+        || (emit_derived_rb && !emit_projections)
+        || (omit_proj_json && !emit_derived_rb)
+        || ((emit_value_rollup || emit_cmcd_rollup || emit_session_rollup) && !emit_derived_rb)
+        || (emit_weighted_rollups && !emit_projections)
+        || out_ptr.is_null()
+        || out_len.is_null()
+    {
+        return 1;
+    }
+    *out_ptr = std::ptr::null_mut();
+    *out_len = 0;
+
+    let source_indices = slice::from_raw_parts(source_indices_ptr, source_indices_len);
+    let uuid_slice = slice::from_raw_parts(batch_uuid_16, 16);
+    let batch_uuid_raw: [u8; 16] = uuid_slice.try_into().unwrap();
+    let ngwaf_bytes = if ngwaf_map_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ngwaf_map_ptr, ngwaf_map_len)
+    };
+    let derived_bytes = if derived_batch_uuids_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(derived_batch_uuids_ptr, derived_batch_uuids_len)
+    };
+    match phase_b::finalize_request_batch(
+        &*handle,
+        &*prepared,
+        source_indices,
+        &batch_uuid_raw,
+        ngwaf_bytes,
+        derived_bytes,
+        max_chunk_bytes,
+        flags,
+        true,
+        true,
     ) {
         Ok(envelope) => {
             write_owned_buf(envelope, out_ptr, out_len);
@@ -2056,8 +2252,55 @@ mod tests {
     }
 
     #[test]
-    fn hs_fast_abi_version_is_10() {
-        assert_eq!(hs_fast_version(), 10);
+    fn hs_fast_abi_version_is_11() {
+        assert_eq!(hs_fast_version(), 11);
+    }
+
+    #[test]
+    fn url_is_probe_matches_ascii_case_insensitive_needles() {
+        let handle = build_handle(&sample_config_json()).unwrap();
+        for needle in DEFAULT_URL_PROBE_NEEDLES {
+            assert_eq!(handle.is_url_probe(needle), 1, "exact {needle}");
+            assert_eq!(
+                handle.is_url_probe(&format!("/x/{}/y", needle.to_ascii_uppercase())),
+                1,
+                "upper {needle}"
+            );
+            let mut mixed = String::new();
+            for (i, ch) in needle.chars().enumerate() {
+                if i % 2 == 0 {
+                    mixed.push(ch.to_ascii_uppercase());
+                } else {
+                    mixed.push(ch.to_ascii_lowercase());
+                }
+            }
+            assert_eq!(handle.is_url_probe(&mixed), 1, "mixed {needle}");
+        }
+        for clean in [
+            "",
+            "/",
+            "/index.html",
+            "/static/app.js",
+            "/products/widget",
+            "/admi",
+            "/\u{212a}onfig",
+            "/\u{017f}hell",
+            "/\u{0130}dmin",
+        ] {
+            assert_eq!(handle.is_url_probe(clean), 0, "clean {clean:?}");
+        }
+
+        let many: Vec<String> = (0..35).map(|i| format!("needle-{i:02}")).collect();
+        let mut cfg_val: serde_json::Value = serde_json::from_slice(&sample_config_json()).unwrap();
+        cfg_val["url_probe_needles"] = serde_json::json!(many);
+        let many_handle = build_handle(&serde_json::to_vec(&cfg_val).unwrap()).unwrap();
+        assert_eq!(many_handle.is_url_probe("/NEEDLE-34/hit"), 1);
+        assert_eq!(many_handle.is_url_probe("/needle-99"), 0);
+
+        cfg_val["url_probe_needles"] = serde_json::json!([""]);
+        let empty_handle = build_handle(&serde_json::to_vec(&cfg_val).unwrap()).unwrap();
+        assert_eq!(empty_handle.is_url_probe(""), 1);
+        assert_eq!(empty_handle.is_url_probe("/anything"), 1);
     }
 
     #[test]
