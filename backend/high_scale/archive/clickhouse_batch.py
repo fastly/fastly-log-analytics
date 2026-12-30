@@ -206,6 +206,13 @@ _BATCH_ID_INDEX_TABLES: tuple[str, ...] = (
     "high_scale_batch_publications",
     "cmcd_projection_facts",
     "origin_minute_dimensions",
+    "request_aggregates",
+    "performance_minute_dimensions",
+    "performance_minute_summary",
+    "performance_scatter_samples",
+    "assets_minute_dims",
+    "assets_minute_hotspots",
+    "origin_minute_summary",
 )
 
 

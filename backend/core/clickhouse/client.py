@@ -248,9 +248,10 @@ _PUB_FENCE_MAX_IDS = 250
 _PUB_FENCE_REFRESH_AGE_S = 30.0
 # Batches publish within seconds, so a list from before a quiet spell would hide ones that have long been published.
 _PUB_FENCE_MAX_AGE_S = 120.0
-# Non-empty pending lists usually clear within seconds; poll sooner and stop serving them stale past the cutoff.
-_PUB_FENCE_PENDING_REFRESH_AGE_S = 5.0
-_PUB_FENCE_PENDING_MAX_AGE_S = 10.0
+# Match empty-snapshot SWR bounds so slow FINAL queries do not expire mid-refresh and storm ClickHouse;
+# the anchored delta subquery still catches any batch written after snapshot.taken_at - _PUB_FENCE_DELTA_MARGIN_S.
+_PUB_FENCE_PENDING_REFRESH_AGE_S = 30.0
+_PUB_FENCE_PENDING_MAX_AGE_S = 120.0
 _PUB_FENCE_PENDING_WAIT_TIMEOUT_S = 10.0
 _PUB_FENCE_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _PUB_FENCE_SERVICE_RE = re.compile(r"(?<![A-Za-z0-9_])service_id\s*=\s*(\{service_id:String\}|'(?:\\.|[^'\\])*'(?!'))")

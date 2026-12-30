@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
+from cachetools import LRUCache
+
 from backend.core.catalog import LOG_FIELD_CATALOG
 from backend.core.clickhouse.client import ClickHouseClient, PendingBatchSnapshot
 from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
@@ -81,9 +83,32 @@ class FakeRealCHClient(ClickHouseClient):
         self._http = SimpleNamespace(_transport=object())
         self._materialized_cf = materialized_cf
         self._pending = pending
-        self._pub_fence_lock = threading.Lock()
-        self._pub_fence_raw_non_visible: dict[str, Any] = {}
+        self._pub_fence_cache: LRUCache[str, tuple[float, PendingBatchSnapshot | None]] = LRUCache(maxsize=256)
+        self._pub_fence_raw_non_visible: LRUCache[
+            str, tuple[datetime, dict[tuple[str, str, str], tuple[int, bool]]]
+        ] = LRUCache(maxsize=256)
+        self._pub_fence_applied_seq: LRUCache[str, int] = LRUCache(maxsize=256)
+        self._pub_fence_seq = 0
+        self._pub_fence_refreshing: set[str] = set()
+        self._pub_fence_inflight: dict[str, threading.Event] = {}
         self._pub_fence_stale_s = 300
+        self._stale_batch_lock = threading.Lock()
+        self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=32768)
+        self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
+        self._stale_probe_retry_after: dict[tuple[str, str], float] = {}
+        self._stale_probe_failures: dict[tuple[str, str], int] = {}
+        self._batch_id_index_cache: tuple[float, frozenset[str]] | None = None
+        self._stale_probe_exec_lock = threading.Lock()
+        self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
+        self._cf_materialized_refreshing: bool = False
+        self._cf_materialized_flight: threading.Event | None = None
+        self._cf_materialized_v2_cache: tuple[float, frozenset[str]] | None = None
+        self._cf_materialized_v2_refreshing: bool = False
+        self._cf_materialized_v2_flight: threading.Event | None = None
+        self._cmcd_materialized_cache: tuple[float, frozenset[str]] | None = None
+        self._cmcd_materialized_refreshing: bool = False
+        self._cmcd_materialized_flight: threading.Event | None = None
+        self._pub_fence_lock = threading.Lock()
 
     def _request(
         self,
@@ -98,6 +123,9 @@ class FakeRealCHClient(ClickHouseClient):
 
     def _has_materialized_cf_columns(self) -> bool:
         return self._materialized_cf
+
+    def ready_materialized_cmcd_cols(self) -> frozenset[str]:
+        return frozenset()
 
     def _get_pending_batches(self, _service_id: str) -> PendingBatchSnapshot | None:
         return self._pending

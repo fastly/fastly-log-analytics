@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS origin_minute_summary
     latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
     ttlb_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
     overhead_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
-    origin_bytes_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1))
+    origin_bytes_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/origin_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

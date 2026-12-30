@@ -3500,21 +3500,21 @@ def test_non_empty_pending_snapshot_refreshes_in_bg_at_short_ttl_and_sync_at_cut
         monkeypatch.setattr(c, "_compute_pending_batches", _fake_compute)
         monkeypatch.setattr(c, "_refresh_pending_batches_bg", _wrapped_bg)
 
-        # Fresh (< 5s): serves cached snapshot without spawning a refresh.
-        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 1.0, stale_pending)
+        # Fresh (< 30s): serves cached snapshot without spawning a refresh.
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 15.0, stale_pending)
         assert c._get_pending_batches("svc_alpha") is stale_pending
         assert calls == 0
 
-        # Between pending refresh TTL (5s) and sync cutoff (10s): SWR refreshes in background.
-        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 6.0, stale_pending)
+        # Between pending refresh TTL (30s) and sync cutoff (120s): SWR refreshes in background.
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 31.0, stale_pending)
         assert c._get_pending_batches("svc_alpha") is stale_pending
         assert bg_done.wait(timeout=5.0)
         assert calls == 1
         assert c._get_pending_batches("svc_alpha") is fresh_empty
 
-        # Past sync cutoff (>= 10s): refreshes synchronously so newly-visible rows are not hidden.
+        # Past sync cutoff (>= 120s): refreshes synchronously so newly-visible rows are not hidden.
         calls = 0
-        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 10.5, stale_pending)
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 120.5, stale_pending)
         assert c._get_pending_batches("svc_alpha") is fresh_empty
         assert calls == 1
     finally:
@@ -3555,12 +3555,12 @@ def test_overdue_non_empty_pending_snapshot_coalesces_concurrent_callers_and_ski
         monkeypatch.setattr(c, "_compute_pending_batches", _fake_compute)
         monkeypatch.setattr(c, "_refresh_pending_batches_bg", _wrapped_bg)
 
-        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 6.0, old_pending)
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 31.0, old_pending)
         assert c._get_pending_batches("svc_alpha") is old_pending
         assert bg_started.wait(5)
 
         # Even while the slower bg refresh is still running, an overdue pending snapshot refreshes once synchronously.
-        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 12.0, old_pending)
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 121.0, old_pending)
         with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(c._get_pending_batches, "svc_alpha") for _ in range(4)]
             assert sync_started.wait(5)
@@ -3588,11 +3588,63 @@ def test_overdue_pending_follower_falls_back_to_none_when_wait_times_out(setting
     flight = threading.Event()
     try:
         monkeypatch.setattr(ch.client, "_PUB_FENCE_PENDING_WAIT_TIMEOUT_S", 0.05)
-        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 12.0, old_pending)
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 121.0, old_pending)
         c._pub_fence_inflight["svc_alpha"] = flight
         assert c._get_pending_batches("svc_alpha") is None
     finally:
         flight.set()
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_pending_snapshot_skips_early_requery_and_delta_covers_taken_at_to_now(settings, monkeypatch) -> None:
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    c._pub_fence_table_replicated = False
+    now = datetime.now(UTC)
+    fresh_taken_at = now - timedelta(seconds=15)
+    aged_taken_at = now - timedelta(seconds=100)
+    fresh_pending = ch.PendingBatchSnapshot(fresh_taken_at, {"request": (_BATCH_A,)})
+    aged_pending = ch.PendingBatchSnapshot(aged_taken_at, {"request": (_BATCH_A,)})
+    bg_calls: list[str] = []
+    bg_done = threading.Event()
+
+    def _record_bg(service_id: str) -> None:
+        bg_calls.append(service_id)
+        bg_done.set()
+
+    try:
+        monkeypatch.setattr(c, "_replicated_profile", lambda: False)
+        monkeypatch.setattr(c, "_refresh_pending_batches_bg", _record_bg)
+        monkeypatch.setattr(
+            c,
+            "query_non_visible_batches",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected high_scale_batch_publications query")),
+        )
+
+        # Younger than refresh age (15s < 30s): no bg or sync re-query, delta still anchors at taken_at - margin.
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 15.0, fresh_pending)
+        fresh_out = c.rewrite_publication_fence(_fenced(), {"service_id": "svc_alpha"})
+        fresh_cutoff = fresh_taken_at - timedelta(seconds=ch.client._PUB_FENCE_DELTA_MARGIN_S)
+        assert bg_calls == []
+        assert f"toUUID('{_BATCH_A}')" in fresh_out
+        assert (
+            f"PREWHERE updated_at >= toDateTime64('{fresh_cutoff:%Y-%m-%d %H:%M:%S}.{fresh_cutoff.microsecond // 1000:03d}', 3, 'UTC')"
+            in fresh_out
+        )
+
+        # Aged below max age (100s < 120s): serves cached snapshot without sync re-query; delta covers [taken_at - margin, now].
+        c._pub_fence_cache["svc_alpha"] = (time.monotonic() - 100.0, aged_pending)
+        aged_out = c.rewrite_publication_fence(_fenced(), {"service_id": "svc_alpha"})
+        aged_cutoff = aged_taken_at - timedelta(seconds=ch.client._PUB_FENCE_DELTA_MARGIN_S)
+        assert bg_done.wait(timeout=5.0)
+        assert bg_calls == ["svc_alpha"]
+        assert aged_cutoff <= now - timedelta(seconds=100 + ch.client._PUB_FENCE_DELTA_MARGIN_S)
+        assert f"toUUID('{_BATCH_A}')" in aged_out
+        assert (
+            f"PREWHERE updated_at >= toDateTime64('{aged_cutoff:%Y-%m-%d %H:%M:%S}.{aged_cutoff.microsecond // 1000:03d}', 3, 'UTC')"
+            in aged_out
+        )
+    finally:
         c.close()
 
 

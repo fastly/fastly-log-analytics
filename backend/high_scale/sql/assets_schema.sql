@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS assets_minute_dims
     w_requests Float64 DEFAULT 0,
     w_bytes Float64 DEFAULT 0,
     w_missing_ttl Float64 DEFAULT 0,
-    w_missing_encoding Float64 DEFAULT 0
+    w_missing_encoding Float64 DEFAULT 0,
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_dims', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -44,7 +45,8 @@ CREATE TABLE IF NOT EXISTS assets_minute_hotspots
     w_requests Float64 DEFAULT 0,
     w_bytes Float64 DEFAULT 0,
     w_ttl_sum Float64 DEFAULT 0,
-    w_ttl_count Float64 DEFAULT 0
+    w_ttl_count Float64 DEFAULT 0,
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/assets_minute_hotspots', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

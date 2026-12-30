@@ -10,6 +10,7 @@ import psycopg
 import pytest
 from psycopg_pool import ConnectionPool
 
+from backend.core.clickhouse.constants import ClickHouseError
 from backend.core.metadata import pg_pool
 from backend.high_scale import publication_reaper
 from backend.high_scale.archive import (
@@ -3977,3 +3978,343 @@ def test_drain_bounded_aggregates_promoted_counts() -> None:
     assert combined.promoted_applied == 2
     assert combined.promoted_by_domain == {"network_dimensions": 1, "origin_summary": 1}
     assert reaper._next_interval["svc-drain"] == 5.0
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    "timeout_exc",
+    [
+        ClickHouseError("timeout", query_id="q-timeout"),
+        ClickHouseError("server timeout", query_id="q-159", ch_code=159),
+        ClickHouseError("request timeout", query_id="q-408", status_code=408),
+        TimeoutError("timed out"),
+    ],
+)
+def test_promote_verified_derived_batches_short_circuits_on_clickhouse_timeout(timeout_exc: Exception) -> None:
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    sid = "svc-timeout"
+    candidates = [
+        ("b-ok", "origin_summary", "1", 1, ("raw/ok.gz",)),
+        ("b-timeout", "request_aggregate", "1", 1, ("raw/t1.gz",)),
+        ("b-skip-1", "request_aggregate", "1", 1, ("raw/t2.gz",)),
+        ("b-skip-2", "request_aggregate", "1", 1, ("raw/t3.gz",)),
+    ]
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ("origin_summary", "request_aggregate")
+    control.committed_archive_manifests.return_value = []
+    control.publication_manifest_states.return_value = {}
+    control.archive_manifest_source_states.return_value = {}
+    control.archive_manifest_domains_for_service.return_value = []
+    control.archive_manifest_domains.return_value = {}
+    control.pending_publication_manifests.return_value = [
+        {
+            "batch_id": bid,
+            "domain": dom,
+            "generation": gen,
+            "expected_rows": exp,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": keys,
+        }
+        for bid, dom, gen, exp, keys in candidates
+    ]
+    control.source_statuses_for_keys.return_value = {keys[0]: "appended" for _, _, _, _, keys in candidates}
+    control.has_settled_durable_sources_before.return_value = True
+    control.publications_sharing_sources.return_value = []
+    control.get_batch_manifest.return_value = BatchManifest(
+        "b-ok", sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING
+    )
+    control.mark_publications_visible.return_value = 1
+
+    checked: list[str] = []
+
+    class _Promoter:
+        def check(self, _sid: str, dom: str, _gen: str, uid: str, _exp: int):
+            checked.append(uid)
+            if dom == "origin_summary":
+                return publication_reaper.PromotionCandidate(1, "d", 1)
+            raise timeout_exc
+
+        def promote(self, *_args: object) -> None:
+            pass
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: False,
+        batch_promoter=_Promoter(),
+    )
+    result = reaper.reap(sid, apply=True, grace_seconds=300.0)
+    assert checked == [
+        publication_batch_uuid(sid, "origin_summary", "1", "b-ok"),
+        publication_batch_uuid(sid, "request_aggregate", "1", "b-timeout"),
+    ]
+    assert result.promoted == ("b-ok",)
+    assert result.promoted_applied == 1
+    assert result.kept == {"clickhouse_rows_present": 3}
+    control.mark_publications_visible.assert_called_once_with(sid, {"b-ok": 1})
+
+    # Verify the helper itself appends every remaining candidate to unprovable.
+    from collections import Counter
+
+    checked.clear()
+    kept_direct: Counter[str] = Counter()
+    unprovable_direct: list[str] = []
+    direct_candidates = [
+        (bid, {"domain": dom, "generation": gen, "expected_rows": exp, "source_keys": keys})
+        for bid, dom, gen, exp, keys in candidates
+    ]
+    promoted_direct, _rows = reaper._promote_verified_derived_batches(
+        sid,
+        direct_candidates,
+        archive_request_batches={},
+        states={},
+        apply=False,
+        kept=kept_direct,
+        unprovable=unprovable_direct,
+    )
+    assert promoted_direct == ["b-ok"]
+    assert kept_direct == {"clickhouse_rows_present": 3}
+    assert unprovable_direct == ["b-timeout", "b-skip-1", "b-skip-2"]
+
+
+@pytest.mark.no_postgres
+def test_promote_verified_derived_batches_continues_on_non_timeout_error() -> None:
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    sid = "svc-non-timeout"
+    candidates = [
+        ("b-err", "origin_summary", "1", 1, ("raw/err.gz",)),
+        ("b-ok", "origin_summary", "1", 1, ("raw/ok.gz",)),
+    ]
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ("origin_summary",)
+    control.committed_archive_manifests.return_value = []
+    control.publication_manifest_states.return_value = {}
+    control.archive_manifest_source_states.return_value = {}
+    control.archive_manifest_domains_for_service.return_value = []
+    control.archive_manifest_domains.return_value = {}
+    control.pending_publication_manifests.return_value = [
+        {
+            "batch_id": bid,
+            "domain": dom,
+            "generation": gen,
+            "expected_rows": exp,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": keys,
+        }
+        for bid, dom, gen, exp, keys in candidates
+    ]
+    control.source_statuses_for_keys.return_value = {keys[0]: "appended" for _, _, _, _, keys in candidates}
+    control.has_settled_durable_sources_before.return_value = True
+    control.publications_sharing_sources.return_value = []
+    control.get_batch_manifest.return_value = BatchManifest(
+        "b-ok", sid, "origin_summary", "1", "d", 1, PublicationStatus.PENDING
+    )
+    control.mark_publications_visible.return_value = 1
+
+    checked: list[str] = []
+
+    class _Promoter:
+        def check(self, _sid: str, _dom: str, _gen: str, uid: str, _exp: int):
+            checked.append(uid)
+            if uid == publication_batch_uuid(sid, "origin_summary", "1", "b-err"):
+                raise RuntimeError("transient decode failure")
+            return publication_reaper.PromotionCandidate(1, "d", 1)
+
+        def promote(self, *_args: object) -> None:
+            pass
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: False,
+        batch_promoter=_Promoter(),
+    )
+    result = reaper.reap(sid, apply=True, grace_seconds=300.0)
+    assert len(checked) == 2
+    assert result.promoted == ("b-ok",)
+    assert result.kept == {"clickhouse_rows_present": 1}
+
+
+@pytest.mark.no_postgres
+def test_try_service_lock_uses_autocommit_dedicated_namespace_and_releases_cleanly() -> None:
+    import psycopg
+
+    from backend.high_scale.postgres_control.control_plane import SERVICE_LOCK_SEED, SOURCE_FRONTIER_LOCK_SEED
+
+    assert SERVICE_LOCK_SEED != SOURCE_FRONTIER_LOCK_SEED
+
+    class _FakeCursor:
+        def __init__(self, row: tuple[bool] | None) -> None:
+            self._row = row
+
+        def fetchone(self) -> tuple[bool] | None:
+            return self._row
+
+    class _FakeConnection:
+        def __init__(self, acquired: bool, *, unlock_error: Exception | None = None) -> None:
+            self.autocommit = False
+            self.closed = False
+            self.broken = False
+            self._acquired = acquired
+            self._unlock_error = unlock_error
+            self.executed: list[tuple[str, tuple[object, ...]]] = []
+
+        def execute(self, sql: str, params: tuple[object, ...]) -> _FakeCursor:
+            self.executed.append((sql, params))
+            if "pg_try_advisory_lock" in sql:
+                return _FakeCursor((self._acquired,))
+            if "pg_advisory_unlock" in sql and self._unlock_error is not None:
+                raise self._unlock_error
+            return _FakeCursor((True,))
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _FakePool:
+        def __init__(self, conn: _FakeConnection) -> None:
+            self._conn = conn
+            self.in_ctx = False
+
+        def connection(self, timeout: float | None = None):
+            assert timeout is None
+            pool = self
+
+            class _Ctx:
+                def __enter__(self) -> _FakeConnection:
+                    pool.in_ctx = True
+                    return pool._conn
+
+                def __exit__(self, *_exc: object) -> None:
+                    pool.in_ctx = False
+
+            return _Ctx()
+
+    def _make_control(conn: _FakeConnection) -> tuple[PostgresControlPlane, _FakePool]:
+        control = object.__new__(PostgresControlPlane)
+        pool = _FakePool(conn)
+        control.pool = pool
+        control.pool_timeout = None
+        return control, pool
+
+    conn_ok = _FakeConnection(acquired=True)
+    control_ok, pool_ok = _make_control(conn_ok)
+    with control_ok.try_service_lock("svc-1", "__deletion_sweep__") as locked:
+        assert locked is True
+        assert conn_ok.autocommit is True
+        assert pool_ok.in_ctx is True
+    assert conn_ok.autocommit is False
+    assert conn_ok.closed is False
+    assert pool_ok.in_ctx is False
+    assert [params for _, params in conn_ok.executed] == [
+        ("svc-1", "__deletion_sweep__", SERVICE_LOCK_SEED),
+        ("svc-1", "__deletion_sweep__", SERVICE_LOCK_SEED),
+    ]
+    assert "pg_try_advisory_lock(hashtextextended(" in conn_ok.executed[0][0]
+    assert "pg_advisory_unlock(hashtextextended(" in conn_ok.executed[1][0]
+
+    # Busy lock returns the connection to the pool before yielding False and never calls unlock.
+    conn_busy = _FakeConnection(acquired=False)
+    control_busy, pool_busy = _make_control(conn_busy)
+    with control_busy.try_service_lock("svc-1", "__deletion_sweep__") as locked:
+        assert locked is False
+        assert pool_busy.in_ctx is False
+    assert len(conn_busy.executed) == 1
+    assert conn_busy.autocommit is False
+
+    # Exception inside the locked block still unlocks and restores autocommit.
+    conn_exc = _FakeConnection(acquired=True)
+    control_exc, _ = _make_control(conn_exc)
+    with pytest.raises(RuntimeError, match="sweep boom"), control_exc.try_service_lock("svc-1", "__deletion_sweep__"):
+        raise RuntimeError("sweep boom")
+    assert len(conn_exc.executed) == 2
+    assert conn_exc.autocommit is False
+    assert conn_exc.closed is False
+
+    # Unlock failure closes the connection so the pool discards a session that may still hold the lock.
+    conn_unlock_err = _FakeConnection(acquired=True, unlock_error=psycopg.OperationalError("lost conn"))
+    control_unlock_err, _ = _make_control(conn_unlock_err)
+    with control_unlock_err.try_service_lock("svc-1", "__deletion_sweep__") as locked:
+        assert locked is True
+    assert conn_unlock_err.closed is True
+
+
+@pytest.mark.no_postgres
+def test_deletion_sweeper_skips_when_service_lock_busy_and_releases_on_exception() -> None:
+    from contextlib import contextmanager
+
+    events: list[str] = []
+
+    class _LockControl:
+        def __init__(self, locks: dict[str, bool], *, fail_sources: bool = False) -> None:
+            self._locks = locks
+            self._fail_sources = fail_sources
+            self.slot_calls = 0
+
+        @contextmanager
+        def try_service_lock(self, service_id: str, name: str):
+            acquired = self._locks[name]
+            events.append(f"enter:{service_id}:{name}:{acquired}")
+            try:
+                yield acquired
+            finally:
+                events.append(f"exit:{service_id}:{name}")
+
+        def try_acquire_discovery_slot(self, service_id: str, domain: str, *, min_interval_seconds: float) -> bool:
+            self.slot_calls += 1
+            return True
+
+        def deletable_sources(self, service_id: str, *, limit: int):
+            if self._fail_sources:
+                raise RuntimeError("sources boom")
+            return ()
+
+    reaper = MagicMock(spec=PublicationReaper)
+    ctrl_busy = _LockControl({"__deletion_sweep__": False, "__publication_reaper__": True})
+    sweeper_busy = HighScaleDeletionSweeper(
+        control=ctrl_busy,
+        controller=MagicMock(),
+        publication_reaper=reaper,
+        min_sweep_interval_seconds=60.0,
+    )
+    from backend.high_scale.postgres_control.deletion import DeletionSweepResult
+
+    assert sweeper_busy.sweep(service_id="svc") == DeletionSweepResult(0, 0)
+    assert ctrl_busy.slot_calls == 0
+    reaper.drain_bounded.assert_not_called()
+    assert events == ["enter:svc:__deletion_sweep__:False", "exit:svc:__deletion_sweep__"]
+
+    events.clear()
+    ctrl_reaper_busy = _LockControl({"__deletion_sweep__": True, "__publication_reaper__": False})
+    sweeper_reaper_busy = HighScaleDeletionSweeper(
+        control=ctrl_reaper_busy,
+        controller=MagicMock(),
+        publication_reaper=reaper,
+        min_sweep_interval_seconds=60.0,
+    )
+    sweeper_reaper_busy.sweep(service_id="svc")
+    assert ctrl_reaper_busy.slot_calls == 1
+    reaper.drain_bounded.assert_not_called()
+    assert events == [
+        "enter:svc:__deletion_sweep__:True",
+        "enter:svc:__publication_reaper__:False",
+        "exit:svc:__publication_reaper__",
+        "exit:svc:__deletion_sweep__",
+    ]
+
+    events.clear()
+    ctrl_err = _LockControl({"__deletion_sweep__": True, "__publication_reaper__": True}, fail_sources=True)
+    sweeper_err = HighScaleDeletionSweeper(
+        control=ctrl_err,
+        controller=MagicMock(),
+        publication_reaper=reaper,
+        min_sweep_interval_seconds=60.0,
+    )
+    with pytest.raises(RuntimeError, match="sources boom"):
+        sweeper_err.sweep(service_id="svc")
+    assert events == ["enter:svc:__deletion_sweep__:True", "exit:svc:__deletion_sweep__"]

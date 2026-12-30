@@ -3152,7 +3152,7 @@ def test_performance_schema_defines_performance_minute_dimensions_v2() -> None:
     v2_body = _create_body(perf_sql, "performance_minute_dimensions_v2")
     v1_cols = [line.strip().rstrip(",") for line in v1_body.splitlines() if line.strip()]
     v2_cols = [line.strip().rstrip(",") for line in v2_body.splitlines() if line.strip()]
-    assert v2_cols == [*v1_cols, "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1"]
+    assert v2_cols == v1_cols
 
     start = perf_sql.index("CREATE TABLE IF NOT EXISTS performance_minute_dimensions_v2\n")
     v2 = " ".join(perf_sql[start : perf_sql.index(";", start)].split())
@@ -3517,3 +3517,22 @@ def test_network_schema_omits_by_dim_and_migration_drops_idempotently() -> None:
             assert not [q for q in adapter.queries if q.startswith("ALTER TABLE ")]
         finally:
             db.query(f"USE default; DROP DATABASE IF EXISTS {db_name}")
+
+
+@pytest.mark.no_postgres
+def test_derived_tables_have_batch_id_index_in_ddl_and_startup_list() -> None:
+    from backend.high_scale.archive.clickhouse_batch import _BATCH_ID_INDEX_TABLES
+
+    expected = (
+        ("request_schema.sql", "request_aggregates"),
+        ("performance_schema.sql", "performance_minute_dimensions"),
+        ("performance_schema.sql", "performance_minute_summary"),
+        ("performance_schema.sql", "performance_scatter_samples"),
+        ("assets_schema.sql", "assets_minute_dims"),
+        ("assets_schema.sql", "assets_minute_hotspots"),
+        ("origin_schema.sql", "origin_minute_summary"),
+    )
+    for filename, table in expected:
+        assert table in _BATCH_ID_INDEX_TABLES
+        body = _create_body((SQL_ROOT / filename).read_text(), table)
+        assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1" in body

@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS request_aggregates
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
     w_request_count Float64 DEFAULT 0,
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
     PROJECTION proj_by_dimension
     (
         SELECT

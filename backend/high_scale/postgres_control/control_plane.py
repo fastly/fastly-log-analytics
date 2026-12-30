@@ -97,6 +97,7 @@ COMMITTED_MANIFEST_INDEX_LOCK_KEY = 2080408
 MIGRATION_MEMBERSHIP_LOCK_KEY = 4_606_595_298_871_122_249
 INSIGHTS_MIGRATION_ID = "request_insight_hourly_v2:1"
 SOURCE_FRONTIER_LOCK_SEED = 2080409
+SERVICE_LOCK_SEED = 2080410
 ARCHIVE_EXPIRY_MARGIN_DAYS = 1
 FOS_MINIMUM_BILLING_DAYS = 30
 USAGE_BILLING_LOOKBACK_DAYS = 30
@@ -822,6 +823,48 @@ class PostgresControlPlane:
             if read_only:
                 connection.execute("SET TRANSACTION READ ONLY")
             yield connection
+
+    @contextmanager
+    def try_service_lock(self, service_id: str, name: str) -> Iterator[bool]:
+        """Acquire a non-blocking session advisory lock scoped to ``(service_id, name)``.
+
+        Holds a dedicated autocommit connection so inner transactions cannot release the lock.
+        """
+        _require_texts(service_id=service_id, name=name)
+        ctx = (
+            self.pool.connection(timeout=self.pool_timeout) if self.pool_timeout is not None else self.pool.connection()
+        )
+        params = (service_id, name, SERVICE_LOCK_SEED)
+        with ctx as connection:
+            autocommit = connection.autocommit
+            connection.autocommit = True
+            acquired = False
+            try:
+                row = connection.execute(
+                    "SELECT pg_try_advisory_lock(hashtextextended(%s || chr(31) || %s, %s))",
+                    params,
+                ).fetchone()
+                acquired = bool(row and row[0])
+                if acquired:
+                    yield True
+                    return
+            finally:
+                if acquired and not connection.closed and not connection.broken:
+                    try:
+                        connection.execute(
+                            "SELECT pg_advisory_unlock(hashtextextended(%s || chr(31) || %s, %s))",
+                            params,
+                        )
+                    except psycopg.Error:
+                        logger.warning(
+                            "high-scale service advisory lock release failed; discarding session connection",
+                            extra={"service_id": service_id, "lock_name": name},
+                            exc_info=True,
+                        )
+                        connection.close()
+                if not connection.closed and not connection.broken:
+                    connection.autocommit = autocommit
+        yield False
 
     def create_schema(self) -> None:
         with self.transaction() as connection:
