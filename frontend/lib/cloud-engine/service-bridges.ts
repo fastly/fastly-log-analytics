@@ -36,8 +36,23 @@ export async function cloudServiceStatus(
   } catch {
     return Response.json({ detail: { error: "invalid_service_id" } }, { status: 400 });
   }
-  const service = payload.services?.find((item) => item.service_id === targetServiceId);
+  let service = payload.services?.find((item) => item.service_id === targetServiceId);
   if (!service) return Response.json({ detail: { error: "service_not_found" } }, { status: 404 });
+  const role = options?.role ?? "analyst_masked";
+  const isAnalyst = Boolean(options?.isAnalyst || role === "analyst" || role === "analyst_masked");
+  if (
+    service.capture === "attached" &&
+    (service.rum?.enabled === true || service.rum_enabled === true) &&
+    (match[2] === "versions" || !isAnalyst)
+  ) {
+    // Bootstrap skips live snippet probes, so bypass its seeded metadata entry for attached faro_version.
+    const live = await fetch("/api/services", { signal: request.signal });
+    if (!live.ok) return live;
+    const livePayload = await live.json() as typeof payload;
+    const liveService = livePayload.services?.find((item) => item.service_id === targetServiceId);
+    if (!liveService) return Response.json({ detail: { error: "service_not_found" } }, { status: 404 });
+    service = liveService;
+  }
   if (match[2] === "versions") {
     const versions = await fetch(versionedCloudStaticUrl("/api/rum/versions"), { signal: request.signal });
     if (!versions.ok) return versions;
@@ -54,8 +69,6 @@ export async function cloudServiceStatus(
   }
   const config = service.rum;
   const enabled = config?.enabled === true || service.rum_enabled === true;
-  const role = options?.role ?? "analyst_masked";
-  const isAnalyst = Boolean(options?.isAnalyst || role === "analyst" || role === "analyst_masked");
   const enabledAt = (config?.enabled_at as string | null | undefined) ?? null;
   if (isAnalyst) {
     return Response.json({

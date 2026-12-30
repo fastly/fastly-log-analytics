@@ -57,6 +57,18 @@ pub fn handle(runtime: &impl Runtime, actor: &str, request: &Request) -> Respons
     handle_audited(runtime, actor, request).0
 }
 
+pub(crate) fn services_for_bootstrap(runtime: &impl Runtime) -> Response {
+    let context = Context::new(runtime);
+    let (status, body) = match services(&context, false) {
+        Ok(body) => (200, body),
+        Err(error) => (
+            error.status,
+            json!({"detail":error.code,"error":error.code}),
+        ),
+    };
+    Response::json(status, &body)
+}
+
 /// The response plus the `(action, target)` the shell records in the admin audit log.
 pub fn handle_audited(
     runtime: &impl Runtime,
@@ -221,7 +233,7 @@ fn route(
     let path = path.trim_end_matches('/');
     let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
     match (request.method.as_str(), parts.as_slice()) {
-        ("GET", ["api", "services"] | ["api", "admin", "services"]) => services(context),
+        ("GET", ["api", "services"] | ["api", "admin", "services"]) => services(context, true),
         ("GET", ["api", "admin", "services", sid]) => {
             let (record, service) = load_service(context, sid)?;
             let job = service
@@ -571,7 +583,7 @@ fn attached_live_faro_version(
     crate::logging::rum::faro_version_from_snippets(items)
 }
 
-fn services(context: &Context<'_, impl Runtime>) -> Result<Value, Error> {
+fn services(context: &Context<'_, impl Runtime>, include_live_faro: bool) -> Result<Value, Error> {
     let (_, install) = install(context)?;
     let mut result = Vec::new();
     if let Some(sid) = install.service_id {
@@ -579,10 +591,12 @@ fn services(context: &Context<'_, impl Runtime>) -> Result<Value, Error> {
             Ok((record, service)) => {
                 let mut value = service_value(&service, &record.generation);
                 value["active_log_field_ids"] = json!(service.active_log_field_ids());
-                if let Some(live_version) = attached_live_faro_version(context, &service) {
-                    value["faro_version"] = json!(live_version);
-                    if let Some(rum_obj) = value.get_mut("rum").and_then(Value::as_object_mut) {
-                        rum_obj.insert("faro_version".into(), json!(live_version));
+                if include_live_faro {
+                    if let Some(live_version) = attached_live_faro_version(context, &service) {
+                        value["faro_version"] = json!(live_version);
+                        if let Some(rum_obj) = value.get_mut("rum").and_then(Value::as_object_mut) {
+                            rum_obj.insert("faro_version".into(), json!(live_version));
+                        }
                     }
                 }
                 result.push(value);
@@ -3648,8 +3662,9 @@ impl StageRow {
 /// Short fallback so a skipped or failed purge can only leave status stale briefly.
 pub const STATUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Short fallback for per-role `/api/bootstrap` entries; KV writes purge them via `fla-kv-*`.
-pub const BOOTSTRAP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Fallback TTL for per-role `/api/bootstrap` entries; KV writes purge them via `fla-kv-*`.
+/// Matches `KV_READ_CACHE_TTL_S` and front `Surrogate-Control: max-age=300`.
+pub const BOOTSTRAP_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub fn status_surrogate(service_id: &str) -> String {
     format!("fla-status-{service_id}")
