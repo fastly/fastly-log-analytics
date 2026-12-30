@@ -1001,3 +1001,101 @@ def test_cmcd_session_weighted_only_fast_path_and_lightweight_after_check() -> N
     assert csh.build_cmcd_session_hour(mix_client, _SERVICE_ID, hour, now=now).status == "rebuilt"
     mix_inserts = [sql for sql, _ in mix_client.executed if sql.startswith("INSERT INTO ")]
     assert all("if(semantic_version >= 2" in sql for sql in mix_inserts)
+
+
+def test_partial_sealed_boundary_hour_uses_core_minute_with_exact_clipping(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    h0 = datetime(2026, 12, 23, 10, 0, tzinfo=UTC)
+    h1 = h0 + timedelta(hours=1)
+    h2 = h0 + timedelta(hours=2)
+    h3 = h0 + timedelta(hours=3)
+    win_start = h0 + timedelta(minutes=15)
+    win_end = h2
+    wires_h0 = [
+        _cmcd_wire(
+            h0 + timedelta(minutes=5),
+            sid="s-excluded",
+            cid="c-excluded",
+            country="JP",
+            asn=2516,
+            sf="h",
+            st="v",
+            br="500",
+            bl="500",
+            mtp="1000",
+            bs="true",
+        ),
+        _cmcd_wire(
+            h0 + timedelta(minutes=20),
+            sid="s-kept-h0",
+            cid="c-kept",
+            country="US",
+            asn=13335,
+            sf="h",
+            st="v",
+            br="4000",
+            bl="2000",
+            mtp="8000",
+            bs="false",
+        ),
+    ]
+    wires_h1 = [
+        _cmcd_wire(
+            h1 + timedelta(minutes=10),
+            sid="s-kept-h1",
+            cid="c-h1",
+            country="DE",
+            asn=3320,
+            sf="s",
+            st="v",
+            br="6000",
+            bl="3000",
+            mtp="10000",
+            bs="true",
+        ),
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "pb-h0", wires_h0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "pb-h1", wires_h1)
+        client = _WritableChdbClient(db)
+        monkeypatch.setattr(csh, "_load_retired_batch_uuids", lambda *_a, **_kw: frozenset())
+        assert csh.build_cmcd_session_hour(client, _SERVICE_ID, h0, now=h3).status == "rebuilt"
+        assert csh.build_cmcd_session_hour(client, _SERVICE_ID, h1, now=h3).status == "rebuilt"
+
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=300, top_n=10)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, win_start.isoformat(), win_end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        _clear_cmcd_caches()
+        client.calls.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, win_start.isoformat(), win_end.isoformat(), _ALL_SECTIONS, False)
+
+        sql_by_tag = {
+            tag: [sql for sql, _ in client.calls if f"/* cmcd_rollup:{tag} */" in sql]
+            for tag in (
+                "coverage",
+                "sessions_life_ts",
+                "top_content",
+                "session_dims",
+                "rebuffer_by_country",
+                "rebuffer_by_asn",
+            )
+        }
+        start_ts = int(win_start.timestamp())
+        for tag in ("coverage", "sessions_life_ts", "top_content", "session_dims"):
+            assert len(sql_by_tag[tag]) == 1, tag
+            sql = sql_by_tag[tag][0]
+            assert csh.CMCD_SESSION_CORE_MINUTE_V1_TABLE in sql, tag
+            assert f"toDateTime({start_ts}, 'UTC')" in sql, tag
+            assert CMCD_SESSION_MINUTE_TABLE not in sql, tag
+        assert csh.CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE in sql_by_tag["rebuffer_by_country"][0]
+        assert CMCD_SESSION_MINUTE_TABLE in sql_by_tag["rebuffer_by_country"][0]
+        assert csh.CMCD_SESSION_HOURLY_ASN_V1_TABLE in sql_by_tag["rebuffer_by_asn"][0]
+        assert CMCD_SESSION_MINUTE_TABLE in sql_by_tag["rebuffer_by_asn"][0]
+        content_ids = {row["content_id"] for row in roll_res["top_content"]}
+        assert content_ids == {"c-kept", "c-h1"}
+        _assert_response_parity(roll_res, raw_res)

@@ -343,6 +343,7 @@ _MAX_QUERY_EXECUTION_TIME_S = 300.0
 _SETTING_REFUSED_CODES = frozenset({"115", "164", "452", "673"})
 _DECIMAL_SETTING_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _INT_SETTING_RE = re.compile(r"[0-9]+")
+_MAX_BLOCK_SIZE = 65536
 _MAX_EXTERNAL_GROUP_BY_BYTES = 64 * 1024 * 1024 * 1024
 _PENDING_BATCHES_TLS = threading.local()
 
@@ -361,6 +362,15 @@ def _background_max_threads(raw_query_max_threads: str) -> str:
     query_threads = _parse_positive_int(raw_query_max_threads, 2)
     bg_threads = _parse_positive_int(os.getenv("CLICKHOUSE_BACKGROUND_MAX_THREADS"), 2)
     return str(min(query_threads, bg_threads))
+
+
+def _parse_max_block_size(value: str) -> int:
+    if not _INT_SETTING_RE.fullmatch(value):
+        raise ValueError(f"ClickHouse query setting 'max_block_size' must be an integer in [1, {_MAX_BLOCK_SIZE}]")
+    parsed = int(value)
+    if not 1 <= parsed <= _MAX_BLOCK_SIZE:
+        raise ValueError(f"ClickHouse query setting 'max_block_size' must be an integer in [1, {_MAX_BLOCK_SIZE}]")
+    return parsed
 
 
 def _parse_max_bytes_setting(name: str, value: str) -> int:
@@ -1290,6 +1300,8 @@ class ClickHouseClient:
                 raise ValueError("ClickHouse query setting 'optimize_read_in_order' must be '0' or '1'")
             if name == "ignore_data_skipping_indices" and not re.fullmatch(r"[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*", value):
                 raise ValueError("ClickHouse query setting 'ignore_data_skipping_indices' contains invalid index names")
+            if name == "max_block_size":
+                _parse_max_block_size(value)
             if name == "max_execution_time":
                 _parse_max_execution_time(value)
             if name == "max_bytes_before_external_group_by":

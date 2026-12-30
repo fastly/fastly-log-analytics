@@ -1027,6 +1027,25 @@ def test_max_execution_time_setting_extends_http_timeout_bounded(settings, query
 
 
 @pytest.mark.no_postgres
+def test_max_block_size_setting_allowlisted_and_validated(settings):
+    seen: list[httpx.Request] = []
+
+    def handler(request):
+        seen.append(request)
+        return response()
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(handler))
+    try:
+        c.execute("SELECT 1", settings={"max_threads": "1", "max_block_size": "8192"})
+        assert seen[0].url.params["max_block_size"] == "8192"
+        for bad in ("0", "-1", "1.5", "abc", "65537"):
+            with pytest.raises(ValueError, match="max_block_size"):
+                c.execute("SELECT 1", settings={"max_block_size": bad})
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
 def test_max_bytes_before_external_group_by_setting_allowlisted_and_validated(settings):
     seen: list[httpx.Request] = []
 
