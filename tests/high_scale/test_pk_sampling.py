@@ -1532,3 +1532,189 @@ def test_security_pk_sample_clause_spreads_6h_stride_100_across_span() -> None:
     assert sum(hi - lo for lo, hi in pairs) == target_s
     assert pairs[-1][1] > int(start.timestamp()) + span_s // 2
     assert all(pairs[i][1] <= pairs[i + 1][0] for i in range(len(pairs) - 1))
+
+
+def test_scatter_time_slices_shrink_proportionally_and_cap_cold() -> None:
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    start_30d = end - timedelta(days=30)
+
+    baseline_24h = hs_network._scatter_time_slices(start_24h, end, cap_cold=False)
+    cold_24h = hs_network._scatter_time_slices(start_24h, end)
+    high_24h = hs_network._scatter_time_slices(start_24h, end, est_rows=100_000_000)
+    mid_24h = hs_network._scatter_time_slices(start_24h, end, est_rows=10_000_000)
+    high_30d = hs_network._scatter_time_slices(start_30d, end, est_rows=100_000_000)
+
+    assert len(baseline_24h) == len(cold_24h) == len(high_24h) == len(mid_24h) == len(high_30d) == 16
+    assert sum(hi - lo for lo, hi in baseline_24h) == 16 * 337
+    assert sum(hi - lo for lo, hi in cold_24h) == 16 * 30
+    assert sum(hi - lo for lo, hi in high_24h) == 16 * 2
+    assert sum(hi - lo for lo, hi in mid_24h) == 16 * 18
+    assert sum(hi - lo for lo, hi in high_30d) == 16 * 52
+    for windows in (cold_24h, high_24h, mid_24h, high_30d):
+        assert all(windows[i][1] <= windows[i + 1][0] for i in range(len(windows) - 1))
+
+
+def test_scatter_widens_on_sparse_and_bursty_windows_and_respects_filters() -> None:
+    from backend.models.analytics import NetworkQualityRequest
+    from backend.models.common.base import FilterSpec
+
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    sample_row = {"rtt_ms": 10.0, "ttfb_ms": 20.0, "cache_state": "HIT"}
+
+    def _seed_win_rows(client: FakeRealCHClient, sid: str, total: float) -> None:
+        key_info = hs_network._window_rows_cache_key(client, sid, start_24h, end)
+        assert key_info is not None
+        hs_network._window_rows_cache[key_info[0]] = total
+
+    # 1. High-volume 24h window with full shrunk sample runs a single narrow query.
+    clear_network_caches()
+    c_dense = FakeRealCHClient(lambda sql, _p: [sample_row] * 2000 if "AS ttfb_ms" in sql else [])
+    _seed_win_rows(c_dense, "svc-sc-dense", 100_000_000.0)
+    res_dense = hs_network.network_quality(
+        make_ch_test_service(c_dense, "svc-sc-dense", b"secret"),
+        NetworkQualityRequest(),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    sc_dense = [sql for sql, _, _ in c_dense.calls if "AS ttfb_ms" in sql]
+    assert len(sc_dense) == 1
+    assert sum(hi - lo for lo, hi in _parse_windows(sc_dense[0].split("PREWHERE", 1)[1])) == 32
+    assert len(res_dense.scatter) == 2000
+
+    # 2. Sparse result on shrunk slices widens to baseline 1/16th slices and recovers full points.
+    clear_network_caches()
+    attempts: list[int] = []
+
+    def _sparse_then_full(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS ttfb_ms" not in sql:
+            return []
+        width = sum(hi - lo for lo, hi in _parse_windows(sql.split("PREWHERE", 1)[1]))
+        attempts.append(width)
+        return [sample_row] * 80 if width < 1000 else [sample_row] * 2000
+
+    c_sparse = FakeRealCHClient(_sparse_then_full)
+    _seed_win_rows(c_sparse, "svc-sc-sparse", 10_000_000.0)
+    res_sparse = hs_network.network_quality(
+        make_ch_test_service(c_sparse, "svc-sc-sparse", b"secret"),
+        NetworkQualityRequest(),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert attempts == [16 * 18, 16 * 337]
+    assert len(res_sparse.scatter) == 2000
+
+    # 3. Burst missing both shrunk and baseline slices falls back to unsliced query.
+    clear_network_caches()
+    burst_calls: list[str] = []
+
+    def _burst_miss_slices(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS ttfb_ms" not in sql:
+            return []
+        burst_calls.append(sql)
+        return [] if "BY _sl" in sql else [sample_row] * 150
+
+    c_burst = FakeRealCHClient(_burst_miss_slices)
+    _seed_win_rows(c_burst, "svc-sc-burst", 10_000_000.0)
+    res_burst = hs_network.network_quality(
+        make_ch_test_service(c_burst, "svc-sc-burst", b"secret"),
+        NetworkQualityRequest(),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert len(burst_calls) == 3
+    assert sum(hi - lo for lo, hi in _parse_windows(burst_calls[0].split("PREWHERE", 1)[1])) == 16 * 18
+    assert sum(hi - lo for lo, hi in _parse_windows(burst_calls[1].split("PREWHERE", 1)[1])) == 16 * 337
+    assert "BY _sl" not in burst_calls[2]
+    assert len(res_burst.scatter) == 150
+
+    # 4. Very small window skips LIMIT per slice BY _sl so a single-burst window is never capped.
+    clear_network_caches()
+    c_tiny = FakeRealCHClient(lambda sql, _p: [sample_row] * 400 if "AS ttfb_ms" in sql else [])
+    _seed_win_rows(c_tiny, "svc-sc-tiny", 1_500.0)
+    res_tiny = hs_network.network_quality(
+        make_ch_test_service(c_tiny, "svc-sc-tiny", b"secret"),
+        NetworkQualityRequest(),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    sc_tiny = [sql for sql, _, _ in c_tiny.calls if "AS ttfb_ms" in sql]
+    assert len(sc_tiny) == 1 and "BY _sl" not in sc_tiny[0]
+    assert len(res_tiny.scatter) == 400
+
+    # 5. Filtered high-volume query ignores unfiltered est_rows and uses the cold cap.
+    clear_network_caches()
+    c_filt = FakeRealCHClient(lambda sql, _p: [sample_row] * 2000 if "AS ttfb_ms" in sql else [])
+    _seed_win_rows(c_filt, "svc-sc-filt", 100_000_000.0)
+    hs_network.network_quality(
+        make_ch_test_service(c_filt, "svc-sc-filt", b"secret"),
+        NetworkQualityRequest(filters={"country": FilterSpec(mode="include", values=["US"])}),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    sc_filt = [sql for sql, _, _ in c_filt.calls if "AS ttfb_ms" in sql]
+    assert len(sc_filt) == 1
+    assert sum(hi - lo for lo, hi in _parse_windows(sc_filt[0].split("PREWHERE", 1)[1])) == 16 * 30
+
+
+def test_network_bundle_runs_scatter_concurrently_with_v2_coverage() -> None:
+    import threading
+    import time
+
+    from backend.models.analytics import NetworkBundleRequest, NetworkQualityRequest
+
+    clear_network_caches()
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    barrier = threading.Barrier(2, timeout=3.0)
+    started_at: dict[str, float] = {}
+    lock = threading.Lock()
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* network:v2_coverage */" in sql:
+            with lock:
+                started_at["v2_coverage"] = time.monotonic()
+            barrier.wait()
+            return [{"dim_legacy": 0, "dim_pre_v3": 0, "summary_rows": 0, "uncovered_minutes": 0, "gap_buckets": []}]
+        if "AS ttfb_ms" in sql:
+            with lock:
+                started_at["scatter"] = time.monotonic()
+            barrier.wait()
+            return [{"rtt_ms": 12.5, "ttfb_ms": 34.0, "cache_state": "HIT"}] * 60
+        return []
+
+    client = FakeRealCHClient(_handler)
+    svc = make_ch_test_service(client, "svc-bundle-parallel", b"secret")
+    resp = hs_network.network_bundle(
+        svc,
+        NetworkBundleRequest(sections=["quality"], bucket_seconds=300, top_n=10),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert "v2_coverage" in started_at and "scatter" in started_at
+    assert resp.quality is not None and len(resp.quality.scatter) == 60
+    assert any(t.section == "network.quality.scatter" for t in resp.section_timings)
+    assert any(t.section == "network.quality.scatter" for t in resp.quality.section_timings)
+
+    # When hs_network_quality is already memo-cached, bundle does not prefetch scatter.
+    hs_network._network_v2_plan_cache.clear()
+    c_warm = FakeRealCHClient(
+        lambda sql, _p: (
+            [{"dim_legacy": 0, "dim_pre_v3": 0, "summary_rows": 0, "uncovered_minutes": 0, "gap_buckets": []}]
+            if "/* network:v2_coverage */" in sql
+            else [{"rtt_ms": 12.5, "ttfb_ms": 34.0, "cache_state": "HIT"}] * 60
+            if "AS ttfb_ms" in sql
+            else []
+        )
+    )
+    svc_warm = make_ch_test_service(c_warm, "svc-bundle-qwarm", b"secret")
+    hs_network.network_quality(svc_warm, NetworkQualityRequest(), start_24h.isoformat(), end.isoformat())
+    assert sum(1 for sql, _, _ in c_warm.calls if "AS ttfb_ms" in sql) == 1
+    hs_network.network_bundle(
+        svc_warm,
+        NetworkBundleRequest(sections=["quality"], bucket_seconds=300, top_n=10),
+        start_24h.isoformat(),
+        end.isoformat(),
+    )
+    assert sum(1 for sql, _, _ in c_warm.calls if "AS ttfb_ms" in sql) == 1
