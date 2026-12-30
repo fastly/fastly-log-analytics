@@ -47,7 +47,8 @@ keeper:
 
 config:
   backgroundPoolSize: 8
-  backgroundMergesMutationsConcurrencyRatio: 2
+  # ClickHouse 26.9 checks PROJECTION DDL against compiled-in defaults (20/25), so pool * ratio must be >= 25.
+  backgroundMergesMutationsConcurrencyRatio: 4
   mergeTree:
     # Keep all free-entry thresholds <= backgroundPoolSize * ratio (ClickHouse 26.9 Code 36 otherwise).
     numberOfFreeEntriesInPoolToLowerMaxSizeOfMerge: 4
