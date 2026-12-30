@@ -148,6 +148,176 @@ def _insert_auth(
 
 
 @pytest.mark.no_postgres
+def test_publication_manifests_autovacuum_ddl_catalog_guarded() -> None:
+    ddl = cp_mod.SCHEMA_DDL
+    create_pos = ddl.index("CREATE TABLE IF NOT EXISTS high_scale_publication_manifests (")
+    alter_pos = ddl.index("ALTER TABLE high_scale_publication_manifests SET (")
+    assert alter_pos > create_pos
+    block = ddl[alter_pos : ddl.index("END $$;", alter_pos)]
+    guard = ddl[ddl.rindex("IF NOT EXISTS (", create_pos, alter_pos) : alter_pos]
+    assert "oid = 'high_scale_publication_manifests'::regclass" in guard
+    assert "'autovacuum_vacuum_scale_factor=0.02'" in guard
+    assert "'autovacuum_analyze_scale_factor=0.02'" in guard
+    assert "autovacuum_vacuum_scale_factor = 0.02" in block
+    assert "autovacuum_analyze_scale_factor = 0.02" in block
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    ("stale_rows", "expected_blocked_pubs", "expected_parents", "expected_early_bases"),
+    [
+        (
+            [("performance_scatter",)],
+            {"performance_scatter", "request"},
+            ("request",),
+            ["rum_errors", "rum_vitals"],
+        ),
+        (
+            [("rum_vitals_aggregate",)],
+            {"rum_vitals_aggregate"},
+            ("rum_errors", "rum_vitals"),
+            ["request"],
+        ),
+        (
+            [("request",)],
+            {"request"},
+            ("request",),
+            ["rum_errors", "rum_vitals"],
+        ),
+    ],
+)
+def test_prune_stale_pending_isolates_unrelated_publication_domains(
+    stale_rows: list[tuple[str]],
+    expected_blocked_pubs: set[str],
+    expected_parents: tuple[str, ...],
+    expected_early_bases: list[str],
+) -> None:
+    executed: list[tuple[str, Any]] = []
+
+    class _FakeCur:
+        rowcount = 0
+
+        def __init__(self, rows: list[Any] | None = None) -> None:
+            self._rows = rows or []
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+        def fetchone(self) -> tuple[int]:
+            return (0,)
+
+    class _FakeConn:
+        def execute(self, sql: str, params: Any = None) -> _FakeCur:
+            executed.append((sql, params))
+            if sql.startswith("SELECT DISTINCT domain FROM high_scale_publication_manifests"):
+                return _FakeCur(stale_rows)
+            return _FakeCur()
+
+    class _FakeControl:
+        def __init__(self) -> None:
+            self._manifest_sources_pruned_before: dict[Any, Any] = {}
+            self._last_stale_pending_parents: dict[str, tuple[str, ...]] = {}
+            self._last_stale_pending_domains: dict[str, tuple[str, ...]] = {}
+
+        @contextmanager
+        def transaction(self) -> Iterator[_FakeConn]:
+            yield _FakeConn()
+
+        prune_expired_ledger_rows = cp_mod.PostgresControlPlane.prune_expired_ledger_rows
+        last_stale_pending_parents = cp_mod.PostgresControlPlane.last_stale_pending_parents
+        last_stale_pending_domains = cp_mod.PostgresControlPlane.last_stale_pending_domains
+
+    control = _FakeControl()
+    control.prune_expired_ledger_rows("svc-iso", {"request": 30, "rum_vitals": 30, "rum_errors": 30}, limit=50)
+
+    early_pub_domains = {params[1] for sql, params in executed if "AND pm.status = 'visible'" in sql}
+    assert early_pub_domains == set(cp_mod._PUBLICATION_PARENT_DOMAINS) - expected_blocked_pubs
+
+    early_ms_bases = [
+        params[1]
+        for sql, params in executed
+        if "DELETE FROM high_scale_archive_manifest_sources target" in sql and "am.sources_json IS NOT NULL" in sql
+    ]
+    assert early_ms_bases == [expected_early_bases]
+
+    early_rollup_bases = [
+        params[1] for sql, params in executed if "INSERT INTO high_scale_source_deleted_rollups" in sql
+    ]
+    assert early_rollup_bases == expected_early_bases
+
+    assert control.last_stale_pending_parents("svc-iso") == expected_parents
+    assert control.last_stale_pending_domains("svc-iso") == tuple(sorted(dom for (dom,) in stale_rows))
+
+
+@pytest.mark.no_postgres
+def test_archive_expirer_logs_pruned_counts_and_stale_pending_blockers(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+    from unittest.mock import MagicMock
+
+    from backend.high_scale.postgres_control.deletion import HighScaleArchiveExpirer
+
+    target_logger = "backend.high_scale.postgres_control"
+
+    # Case 1: active stale blockers log warning with aggregated counts and blocker domains.
+    blocked_control = MagicMock()
+    blocked_control.expirable_archive_manifests.return_value = ()
+    blocked_control.prune_expired_ledger_rows.side_effect = [
+        {"publication_manifests": 50, "source_deleted_rolled_up": 10},
+        {"publication_manifests": 12, "source_deleted_rolled_up": 0},
+    ]
+    blocked_control.last_stale_pending_parents.return_value = ("request",)
+    blocked_control.last_stale_pending_domains.return_value = ("performance_scatter",)
+    expirer = HighScaleArchiveExpirer(
+        control=blocked_control,
+        archive=MagicMock(),
+        retention_loader=lambda _s: {"request": 30},
+    )
+    with caplog.at_level(logging.INFO, logger=target_logger):
+        assert expirer.expire("svc-obs", limit=50) == 0
+    assert len(caplog.records) == 1
+    rec = caplog.records[0]
+    assert rec.levelno == logging.WARNING
+    assert rec.service_id == "svc-obs"  # type: ignore[attr-defined]
+    assert rec.pruned == {"publication_manifests": 62, "source_deleted_rolled_up": 10}  # type: ignore[attr-defined]
+    assert rec.batches == 2  # type: ignore[attr-defined]
+    assert rec.stale_pending_parents == ["request"]  # type: ignore[attr-defined]
+    assert rec.stale_pending_domains == ["performance_scatter"]  # type: ignore[attr-defined]
+
+    # Case 2: clean prune with rows logs info and empty blockers.
+    caplog.clear()
+    clean_control = MagicMock()
+    clean_control.expirable_archive_manifests.return_value = ()
+    clean_control.prune_expired_ledger_rows.return_value = {"publication_manifests": 7}
+    clean_control.last_stale_pending_parents.return_value = ()
+    clean_control.last_stale_pending_domains.return_value = ()
+    clean_expirer = HighScaleArchiveExpirer(
+        control=clean_control,
+        archive=MagicMock(),
+        retention_loader=lambda _s: {"request": 30},
+    )
+    with caplog.at_level(logging.INFO, logger=target_logger):
+        assert clean_expirer.expire("svc-clean", limit=50) == 0
+    assert len(caplog.records) == 1
+    assert caplog.records[0].levelno == logging.INFO
+    assert caplog.records[0].pruned == {"publication_manifests": 7}  # type: ignore[attr-defined]
+    assert caplog.records[0].stale_pending_parents == []  # type: ignore[attr-defined]
+
+    # Case 3: idle sweep with zero pruned rows and non-sequence mock getters emits no log spam.
+    caplog.clear()
+    idle_control = MagicMock()
+    idle_control.expirable_archive_manifests.return_value = ()
+    idle_control.prune_expired_ledger_rows.return_value = {"publication_manifests": 0}
+    idle_expirer = HighScaleArchiveExpirer(
+        control=idle_control,
+        archive=MagicMock(),
+        retention_loader=lambda _s: {"request": 30},
+    )
+    with caplog.at_level(logging.INFO, logger=target_logger):
+        assert idle_expirer.expire("svc-idle", limit=50) == 0
+    assert caplog.records == []
+
+
+@pytest.mark.no_postgres
 def test_source_deleted_prune_partial_indexes_registered_outside_schema_ddl() -> None:
     idx_map = dict(cp_mod._CONCURRENT_BILLING_INDEXES)
     expected = {

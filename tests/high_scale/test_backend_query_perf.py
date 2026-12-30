@@ -207,12 +207,22 @@ def test_prune_expired_ledger_rows_fails_closed_for_stale_pending_domains() -> N
         prune_expired_ledger_rows = cp_mod.PostgresControlPlane.prune_expired_ledger_rows
 
     _FakeControl().prune_expired_ledger_rows("svc-1", {"request": 30, "rum_vitals": 30, "rum_errors": 30}, limit=50)
-    # Both request and both RUM source domains are protected by stale pending publications;
+    # Stale pending publications keep their base source domains protected for manifest sources and rollups;
     # consumed deletion authorizations still prune because they do not depend on publications.
     assert any("da.consumed_at IS NOT NULL" in sql for sql, _ in executed)
     assert not any("am.state = 'source_deleted' AND am.sources_json IS NOT NULL" in sql for sql, _ in executed)
     assert not any("INSERT INTO high_scale_source_deleted_rollups" in sql for sql, _ in executed)
-    assert not any("AND pm.status = 'visible'" in sql for sql, _ in executed)
+    # Early visible publication pruning only pauses the stale domains themselves plus "request" (for
+    # _prove_republished_siblings); unrelated request-derived and RUM domains still prune.
+    early_pub_domains = {params[1] for sql, params in executed if "AND pm.status = 'visible'" in sql}
+    assert "performance_scatter" not in early_pub_domains
+    assert "request" not in early_pub_domains
+    assert "rum_vitals_aggregate" not in early_pub_domains
+    assert early_pub_domains == set(cp_mod._PUBLICATION_PARENT_DOMAINS) - {
+        "performance_scatter",
+        "request",
+        "rum_vitals_aggregate",
+    }
 
 
 def test_archive_expirer_drains_multiple_prune_batches_only_when_hitting_limit() -> None:

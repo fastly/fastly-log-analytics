@@ -375,6 +375,12 @@ class HighScaleArchiveExpirer:
         prune = getattr(self._control, "prune_expired_ledger_rows", None)
         if callable(prune):
             deadline = time.monotonic() + self.PRUNE_BUDGET_SECONDS
+            total_pruned: dict[str, int] = {}
+            batches = 0
+            stale_pending_parents: tuple[str, ...] = ()
+            stale_pending_domains: tuple[str, ...] = ()
+            stale_parents_getter = getattr(self._control, "last_stale_pending_parents", None)
+            stale_domains_getter = getattr(self._control, "last_stale_pending_domains", None)
             for _ in range(self.PRUNE_MAX_BATCHES):
                 try:
                     pruned = prune(service_id, domain_retention, limit=limit)
@@ -385,12 +391,43 @@ class HighScaleArchiveExpirer:
                         exc_info=True,
                     )
                     break
+                batches += 1
+                if isinstance(pruned, Mapping):
+                    for table, count in pruned.items():
+                        key = str(table)
+                        total_pruned[key] = total_pruned.get(key, 0) + int(count or 0)
+                if callable(stale_parents_getter):
+                    raw_parents = stale_parents_getter(service_id)
+                    if isinstance(raw_parents, (list, tuple, set, frozenset)):
+                        stale_pending_parents = tuple(sorted(str(d) for d in raw_parents))
+                if callable(stale_domains_getter):
+                    raw_domains = stale_domains_getter(service_id)
+                    if isinstance(raw_domains, (list, tuple, set, frozenset)):
+                        stale_pending_domains = tuple(sorted(str(d) for d in raw_domains))
                 if (
                     not isinstance(pruned, Mapping)
                     or not any(int(v or 0) >= limit for v in pruned.values())
                     or time.monotonic() >= deadline
                 ):
                     break
+            if batches > 0 and (sum(total_pruned.values()) > 0 or stale_pending_parents or stale_pending_domains):
+                log_fn = logger.warning if (stale_pending_parents or stale_pending_domains) else logger.info
+                log_fn(
+                    "high-scale ledger retention prune for %s: pruned=%s batches=%d "
+                    "stale_pending_parents=%s stale_pending_domains=%s",
+                    service_id,
+                    total_pruned,
+                    batches,
+                    list(stale_pending_parents),
+                    list(stale_pending_domains),
+                    extra={
+                        "service_id": service_id,
+                        "pruned": total_pruned,
+                        "batches": batches,
+                        "stale_pending_parents": list(stale_pending_parents),
+                        "stale_pending_domains": list(stale_pending_domains),
+                    },
+                )
         return expired
 
 
