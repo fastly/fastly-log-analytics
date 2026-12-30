@@ -42,6 +42,7 @@ from backend.core.clickhouse.constants import (
     CMCD_DIMS_TABLE,
     CMCD_SESSION_MINUTE_TABLE,
     CMCD_SUMMARY_TABLE,
+    MATERIALIZED_CMCD_COLS,
     MAX_ARTIFACT_BYTES,
     MAX_BATCH_ROWS,
     PAYLOAD_COLUMNS,
@@ -57,6 +58,8 @@ from backend.core.clickhouse.constants import (
     ClickHouseError,
     Dataset,
     DurableBatch,
+    _validate_join_algorithm,
+    _validate_max_bytes_before_external_join,
     agg_v2_dual_write_enabled,
     agg_v2_read_enabled,
     perf_dims_v2_dual_write_enabled,
@@ -192,23 +195,6 @@ def _domain_tables(domain: str) -> tuple[str, ...]:
     return tables
 
 
-MATERIALIZED_CMCD_COLS: frozenset[str] = frozenset(
-    {
-        "_cmcd_sid",
-        "_cmcd_sid_h",
-        "_cmcd_cid",
-        "_cmcd_ot",
-        "_cmcd_sf",
-        "_cmcd_st",
-        "_cmcd_bl",
-        "_cmcd_br",
-        "_cmcd_mtp",
-        "_cmcd_tb",
-        "_cmcd_bs",
-        "_cmcd_su",
-        "_cmcd_has_event",
-    }
-)
 _CF_LITERAL_RE = re.compile(r"custom_fields\['([a-zA-Z0-9_]+)'\]")
 _REQUEST_FACTS_V1_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts(?![A-Za-z0-9_])")
 _REQUEST_FACTS_V2_WORD_RE = re.compile(r"(?<![A-Za-z0-9_])request_facts_v2(?![A-Za-z0-9_])")
@@ -1171,6 +1157,10 @@ class ClickHouseClient:
                 _parse_max_execution_time(value)
             if name == "max_bytes_before_external_group_by":
                 _parse_max_bytes_setting(name, value)
+            if name == "join_algorithm":
+                _validate_join_algorithm(value)
+            if name == "max_bytes_before_external_join":
+                _validate_max_bytes_before_external_join(value)
         if re.search(r"\{[^{}]+:\s*Identifier\s*\}", sql, re.IGNORECASE):
             raise ValueError("ClickHouse identifier parameters are forbidden")
         sql = self.rewrite_publication_fence(sql, params, rewrite_cf=rewrite_cf)

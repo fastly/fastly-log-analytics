@@ -337,6 +337,23 @@ CLICKHOUSE_HIGH_SCALE_TABLES = frozenset(
         "slo_burn_hourly",
     }
 )
+MATERIALIZED_CMCD_COLS: frozenset[str] = frozenset(
+    {
+        "_cmcd_sid",
+        "_cmcd_sid_h",
+        "_cmcd_cid",
+        "_cmcd_ot",
+        "_cmcd_sf",
+        "_cmcd_st",
+        "_cmcd_bl",
+        "_cmcd_br",
+        "_cmcd_mtp",
+        "_cmcd_tb",
+        "_cmcd_bs",
+        "_cmcd_su",
+        "_cmcd_has_event",
+    }
+)
 CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
     {
         "batch_id",
@@ -695,6 +712,7 @@ CLICKHOUSE_HIGH_SCALE_COLUMNS = frozenset(
         "w_value_sum",
         "w_error_count",
         "url_is_probe",
+        *MATERIALIZED_CMCD_COLS,
         *PROMOTED_CF_COLUMNS,
     }
 )
@@ -905,6 +923,7 @@ __all__ = [
     "Dataset",
     "DurableBatch",
     "FACT_TYPES",
+    "MATERIALIZED_CMCD_COLS",
     "MAX_ARTIFACT_BYTES",
     "MAX_BATCH_ROWS",
     "MAX_DATASET_ROWS",
