@@ -6,8 +6,7 @@ import { parseAsString, useQueryState } from 'nuqs'
 import { client, unwrapClient, queryKeys } from '@/lib/api'
 import { showToastWithAction, formatCount } from '@/lib/utils'
 import { useSSE, useSyncStatus } from '@/hooks/useSSE'
-import { useEffectiveServiceId, useBootstrapSettled, useLogFieldsCatalog } from '@/hooks/useBootstrap'
-import { IS_CLOUD_MODE, isCloudMode } from '@/lib/cloud-engine/mode'
+import { useEffectiveServiceId, useBootstrapSettled, useCapabilities, useLogFieldsCatalog } from '@/hooks/useBootstrap'
 import type { components } from '@/types/api.generated'
 import type { CronClock } from './LogsCronTab'
 
@@ -105,7 +104,7 @@ function mergeRunningJobs(prev: CronRun[], entries: CronRun[]): CronRun[] {
 export function useLogsPageState(initialTab?: string) {
   const activeServiceId = useEffectiveServiceId() ?? null
   const bootstrapSettled = useBootstrapSettled()
-  const cloudMode = IS_CLOUD_MODE || isCloudMode()
+  const cloudMode = useCapabilities().edition === 'cloud'
   const queryClient = useQueryClient()
   const [activeTab, setActiveTab] = useQueryState('tab', parseAsString.withDefault(initialTab || 'cron'))
   const provisionalCloudCron = cloudMode && !activeServiceId && !bootstrapSettled && activeTab === 'cron'

@@ -61,12 +61,8 @@ let mockCloudMode = false
 vi.mock('@/hooks/useBootstrap', () => ({
   useEffectiveServiceId: () => mockActiveServiceId,
   useBootstrapSettled: () => mockBootstrapSettled,
+  useCapabilities: () => ({ edition: mockCloudMode ? 'cloud' : 'high_scale' }),
   useLogFieldsCatalog: () => ({ data: undefined }),
-}))
-
-vi.mock('@/lib/cloud-engine/mode', () => ({
-  IS_CLOUD_MODE: false,
-  isCloudMode: () => mockCloudMode,
 }))
 
 vi.mock('@/lib/utils', async (importOriginal) => {

@@ -51,11 +51,6 @@ vi.mock('@/hooks/useBootstrap', async (importOriginal) => ({
   useMounted: () => true,
 }))
 
-vi.mock('@/lib/cloud-engine/mode', () => ({
-  IS_CLOUD_MODE: false,
-  isCloudMode: () => state.cloudMode,
-}))
-
 vi.mock('@/hooks/useSSE', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/hooks/useSSE')>()),
   useSSE: () => ({
