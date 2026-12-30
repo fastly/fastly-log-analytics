@@ -1,3 +1,10 @@
+export type SummaryIndex = {
+  footer_len: number;
+  rg: readonly (readonly string[])[];
+  rg_bytes: readonly (readonly [number, number])[];
+  ins_source?: readonly string[];
+};
+
 export type ManifestFile = {
   key: string;
   start: string;
@@ -8,6 +15,8 @@ export type ManifestFile = {
   schema_version?: string | number;
   /** Row-group [min_ms, max_ms] bounds exposed for day-level compacts. */
   row_group_spans?: readonly (readonly [number, number])[];
+  /** Compact footer length and per-row-group layout/byte offsets for summary bundles. */
+  summary_index?: SummaryIndex;
   /** view=summary only. */
   kind?: "day" | "hour" | "window";
   sources?: number;

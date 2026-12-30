@@ -1,7 +1,57 @@
 use super::*;
 
 pub const COVERAGE_LIMIT: usize = 2 * 1024 * 1024;
+pub const SUMMARY_INDEX_MAX_BYTES: usize = 4096;
 const MAX_SOURCES: usize = 16_384;
+
+/// Compact Parquet footer length and per-row-group layout/byte offsets stored on `Coverage`
+/// so readers can fetch needed row groups and the exact footer concurrently in 1 RTT.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SummaryIndex {
+    pub footer_len: u64,
+    pub rg: Vec<Vec<String>>,
+    pub rg_bytes: Vec<(u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ins_source: Option<Vec<String>>,
+}
+
+impl SummaryIndex {
+    pub fn is_valid_for(&self, file_size: u64) -> bool {
+        if self.footer_len == 0
+            || self
+                .footer_len
+                .checked_add(12)
+                .is_none_or(|n| n > file_size)
+            || self.rg.is_empty()
+            || self.rg.len() != self.rg_bytes.len()
+        {
+            return false;
+        }
+        let data_end = file_size - self.footer_len - 8;
+        if !self
+            .rg
+            .iter()
+            .all(|groups| groups.iter().all(|g| !g.is_empty()))
+        {
+            return false;
+        }
+        if !self
+            .rg_bytes
+            .iter()
+            .all(|&(start, end)| start >= 4 && start < end && end <= data_end)
+        {
+            return false;
+        }
+        if self
+            .ins_source
+            .as_ref()
+            .is_some_and(|fields| fields.iter().any(String::is_empty))
+        {
+            return false;
+        }
+        serde_json::to_vec(self).is_ok_and(|bytes| bytes.len() <= SUMMARY_INDEX_MAX_BYTES)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Coverage {
@@ -13,6 +63,8 @@ pub struct Coverage {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hour_window_counts: BTreeMap<i64, u64>,
     pub built_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_index: Option<SummaryIndex>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1743,6 +1795,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
 
         let supplied = rt.admin_get(WATERMARK_KEY).unwrap().unwrap();
@@ -1964,6 +2017,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation,
+            summary_index: None,
         };
         let initial_head = Head {
             version: VERSION,
@@ -2194,6 +2248,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let body = serde_json::to_vec(&coverage).unwrap();
         let reference = Reference {
@@ -2274,6 +2329,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let hour_json = serde_json::to_string(&cov).unwrap();
         assert!(!hour_json.contains("hour_window_counts"));
@@ -2480,6 +2536,7 @@ mod tests {
             hours: BTreeMap::from([(h0, hour_ref.clone())]),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let (outcome, wm_after_legacy) =
             publish_with_watermark(&store, &legacy, 0, None, None).unwrap();
@@ -2699,6 +2756,7 @@ mod tests {
             hours: BTreeMap::new(),
             hour_window_counts: BTreeMap::new(),
             built_generation: 1,
+            summary_index: None,
         };
         let PublishOutcome::Published(after) = publish(&store, &cov, 0).unwrap() else {
             panic!("expected Published for sub_bundle");
@@ -2716,5 +2774,48 @@ mod tests {
             .unwrap()
             .expect("drop_missing committed");
         assert!(after_drop.sub_bundles.is_empty());
+    }
+
+    #[test]
+    fn summary_index_validates_bounds_and_size_cap() {
+        let valid = SummaryIndex {
+            footer_len: 100,
+            rg: vec![vec!["overview".into()], vec!["urls".into()]],
+            rg_bytes: vec![(4, 200), (200, 392)],
+            ins_source: Some(vec!["!sampling:unsampled_v2".into()]),
+        };
+        assert!(valid.is_valid_for(500));
+        assert!(!valid.is_valid_for(499));
+        assert!(!valid.is_valid_for(111));
+        assert!(!SummaryIndex {
+            footer_len: 0,
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            rg: vec![vec!["overview".into()]],
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            rg_bytes: vec![(3, 200), (200, 392)],
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            rg_bytes: vec![(200, 200), (200, 392)],
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            ins_source: Some(vec!["".into()]),
+            ..valid.clone()
+        }
+        .is_valid_for(500));
+        assert!(!SummaryIndex {
+            ins_source: Some(vec!["x".repeat(SUMMARY_INDEX_MAX_BYTES)]),
+            ..valid
+        }
+        .is_valid_for(500));
     }
 }

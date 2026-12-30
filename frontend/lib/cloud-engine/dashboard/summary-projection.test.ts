@@ -2,7 +2,7 @@
 import { parquetMetadata } from "hyparquet";
 import { parquetWriteBuffer } from "hyparquet-writer";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ManifestFile } from "./manifest";
+import type { ManifestFile, SummaryIndex } from "./manifest";
 import * as parquetMod from "./parquet";
 import { readColumns } from "./parquet";
 import { loadSummaryFixtures } from "./summary-fixtures";
@@ -1668,6 +1668,206 @@ describe("R28 flp_ins_source footer metadata", () => {
       expect(data, label).toHaveLength(2);
       const insRg = spans(bundle, 1);
       expect(data.some((range) => overlaps(range, insRg)), label).toBe(true);
+    }
+  });
+});
+
+describe("R37 summary_index 1-RTT concurrent fetch", () => {
+  const buildBundle = (insMeta?: string) => {
+    const groups = ["overview", "ins_source", "middle_gap", "filtered_net", "asset_urls"];
+    const kvMetadata = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+      ...(insMeta !== undefined ? [{ key: "flp_ins_source", value: insMeta }] : []),
+    ];
+    return parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata,
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", "!sampling:unsampled_v2", "", "status:country", ""] },
+        { name: "value", type: "STRING", data: ["", "ins_source", "", "US", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(10), BigInt(0), BigInt(99), BigInt(7), BigInt(1)] },
+        { name: "payload", type: "STRING", data: ["o".repeat(8 * 1024), "i".repeat(4 * 1024), "m".repeat(1200 * 1024), "n".repeat(120 * 1024), "a".repeat(400 * 1024)] },
+      ],
+    });
+  };
+
+  const makeIndex = (bytes: ArrayBuffer, insSource?: string[]): SummaryIndex => {
+    const view = new DataView(bytes);
+    const footerLen = view.getUint32(bytes.byteLength - 8, true);
+    const meta = metaOf(bytes);
+    const rg = JSON.parse(
+      meta.key_value_metadata!.find((kv) => kv.key === "flp_summary_layout")!.value!,
+    ).rg as string[][];
+    const rgBytes = meta.row_groups.map((_, i) => {
+      const s = spans(bytes, i);
+      return [s.start, s.end] as const;
+    });
+    return {
+      footer_len: footerLen,
+      rg,
+      rg_bytes: rgBytes,
+      ...(insSource !== undefined ? { ins_source: insSource } : {}),
+    };
+  };
+
+  const spec = defineSummarySpec({
+    groups: ["filtered_net", "ins_source", "dim_totals"],
+    columns: ["requests", "payload"],
+    only: { requests: ["filtered_net"], payload: ["filtered_net"] },
+  });
+
+  it("fetches exact needed data range and exact footer tail concurrently in 1 RTT without speculative probe", async () => {
+    const insFields = ["!sampling:unsampled_v2", "country"];
+    const bundle = buildBundle(JSON.stringify({ v: 1, f: insFields }));
+    const idx = makeIndex(bundle, insFields);
+    const filteredRg = spans(bundle, 3);
+    const insRg = spans(bundle, 1);
+    const tailStart = bundle.byteLength - idx.footer_len - 8;
+
+    const seen: [number, number][] = [];
+    let bothInFlight!: () => void;
+    const barrier = new Promise<void>((resolve) => { bothInFlight = resolve; });
+    const base = fakeSource(bundle);
+    const source: SummaryProjectionSource = {
+      ...base,
+      fetchRange: async (_f, start, end) => {
+        seen.push([start, end]);
+        if (seen.length === 2) bothInFlight();
+        await barrier;
+        return bundle.slice(start, end);
+      },
+    };
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r37-1rtt"',
+      summary_index: idx,
+    };
+    const read = await Promise.race([
+      readSummaryProjection(source, file, spec),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`expected 2 concurrent ranges, saw ${JSON.stringify(seen)}`)), 500),
+      ),
+    ]);
+    expect(read.whole).toBe(false);
+    expect(read.cached).toBe(false);
+    expect(seen).toEqual([
+      [filteredRg.start, filteredRg.end],
+      [tailStart, bundle.byteLength],
+    ]);
+    expect(overlaps(seen[0], insRg)).toBe(false);
+    expect(read.downloadedBytes).toBe((filteredRg.end - filteredRg.start) + (bundle.byteLength - tailStart));
+    expect(await readSummaryColumns(read.parts, ["bundle", "requests"], true, spec))
+      .toEqual({
+        rows: 1,
+        columns: new Map<string, unknown[]>([
+          ["bundle", ["filtered_net"]],
+          ["requests", [BigInt(7)]],
+        ]),
+      });
+  });
+
+  it("uses cached footer without re-fetching footer tail over network when summary_index is present", async () => {
+    const insFields = ["!sampling:unsampled_v2"];
+    const bundle = buildBundle(JSON.stringify({ v: 1, f: insFields }));
+    const idx = makeIndex(bundle, insFields);
+    const tailStart = bundle.byteLength - idx.footer_len - 8;
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r37-warm-footer"',
+      summary_index: idx,
+    };
+    const source = fakeSource(bundle);
+    const footerKey = `["parquet-footer-v1","test","${KEY}","\\"r37-warm-footer\\"",${bundle.byteLength},"","strong-etag-v1"]`;
+    await source.writeDerivedFile(KEY, footerKey, bundle.slice(tailStart), String(tailStart));
+    const read = await readSummaryProjection(source, file, spec);
+    expect(read.whole).toBe(false);
+    expect(source.net.ranges.some(([s, e]) => s === tailStart && e === bundle.byteLength)).toBe(false);
+    expect(await readSummaryColumns(read.parts, ["bundle", "requests"], true, spec))
+      .toEqual({
+        rows: 1,
+        columns: new Map<string, unknown[]>([
+          ["bundle", ["filtered_net"]],
+          ["requests", [BigInt(7)]],
+        ]),
+      });
+  });
+
+  it("falls back seamlessly when summary_index is absent, invalid, or stale/mismatched", async () => {
+    const insFields = ["!sampling:unsampled_v2"];
+    const bundle = buildBundle(JSON.stringify({ v: 1, f: insFields }));
+    const validIdx = makeIndex(bundle, insFields);
+    const bundleWithoutInsMeta = buildBundle(undefined);
+    const validNoMetaIdx = makeIndex(bundleWithoutInsMeta, insFields);
+
+    const cases: { name: string; bytes: ArrayBuffer; idx: SummaryIndex | undefined; checkSpec?: SummarySpec }[] = [
+      { name: "absent", bytes: bundle, idx: undefined },
+      { name: "wrong-footer-len", bytes: bundle, idx: { ...validIdx, footer_len: validIdx.footer_len + 16 } },
+      { name: "stale-rg-bytes", bytes: bundle, idx: { ...validIdx, rg_bytes: validIdx.rg_bytes.map(() => [4, 20] as const) } },
+      { name: "stale-rg-map", bytes: bundle, idx: { ...validIdx, rg: [["filtered_net"], ["ins_source"], ["middle_gap"], ["overview"], ["asset_urls"]] } },
+      { name: "false-ins-source-claim", bytes: bundleWithoutInsMeta, idx: validNoMetaIdx },
+      {
+        name: "required-group-missing-in-stale-index",
+        bytes: bundle,
+        idx: { ...validIdx, rg: [["overview"], ["ins_source"], ["middle_gap"], ["overview"], ["asset_urls"]] },
+        checkSpec: defineSummarySpec({
+          groups: ["filtered_net"],
+          columns: ["requests"],
+          requiredGroups: ["filtered_net"],
+        }),
+      },
+      { name: "negative-offset", bytes: bundle, idx: { ...validIdx, rg_bytes: [[-1, 10], ...validIdx.rg_bytes.slice(1)] } },
+      { name: "empty-rg", bytes: bundle, idx: { ...validIdx, rg: [], rg_bytes: [] } },
+      { name: "length-mismatch", bytes: bundle, idx: { ...validIdx, rg_bytes: validIdx.rg_bytes.slice(1) } },
+      { name: "empty-ins-source-field", bytes: bundle, idx: { ...validIdx, ins_source: [""] } },
+      {
+        name: "oversized-gap-falls-back-to-footer",
+        bytes: bundle,
+        idx: validIdx,
+        checkSpec: defineSummarySpec({
+          groups: ["overview", "filtered_net"],
+          columns: ["requests"],
+        }),
+      },
+    ];
+
+    for (const tc of cases) {
+      resetSummaryProjectionRangeCache();
+      resetSharedFooterCache();
+      const targetSpec = tc.checkSpec ?? spec;
+      const baselineSource = fakeSource(tc.bytes);
+      const baseline = await readSummaryProjection(
+        baselineSource,
+        { ...manifestFile(tc.bytes), size: tc.bytes.byteLength, etag: `"r37-base-${tc.name}"` },
+        targetSpec,
+      );
+      resetSummaryProjectionRangeCache();
+      resetSharedFooterCache();
+      const source = fakeSource(tc.bytes);
+      const file: ManifestFile = {
+        ...manifestFile(tc.bytes),
+        size: tc.bytes.byteLength,
+        etag: `"r37-${tc.name}"`,
+        ...(tc.idx !== undefined ? { summary_index: tc.idx } : {}),
+      };
+      const read = await readSummaryProjection(source, file, targetSpec);
+      expect(await readSummaryColumns(read.parts, ["bundle", "requests"], true, targetSpec), tc.name)
+        .toEqual(await readSummaryColumns(baseline.parts, ["bundle", "requests"], true, targetSpec));
+      if (tc.name === "oversized-gap-falls-back-to-footer") {
+        // Gap is 1.2 MB (> 512 KiB), so it must not bridge middle_gap in one range.
+        const data = dataRanges(source.net, tc.bytes);
+        expect(data, tc.name).toHaveLength(2);
+      }
+      if (tc.name === "false-ins-source-claim") {
+        const insRg = spans(tc.bytes, 1);
+        expect(dataRanges(source.net, tc.bytes).some((r) => overlaps(r, insRg)), tc.name).toBe(true);
+      }
     }
   });
 });

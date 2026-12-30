@@ -1831,11 +1831,8 @@ fn layout_rg_mask(groups: &[String]) -> Option<(u128, bool)> {
     Some((mask, shield_join))
 }
 
-fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> {
-    let raw = metadata
-        .metadata()
-        .file_metadata()
-        .key_value_metadata()?
+fn parse_layout_rgs_from_kv(kv: &[KeyValue]) -> Option<Vec<Vec<String>>> {
+    let raw = kv
         .iter()
         .find(|kv| kv.key == "flp_summary_layout")?
         .value
@@ -1855,6 +1852,87 @@ fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> 
         out.push(names);
     }
     Some(out)
+}
+
+fn parse_ins_source_from_kv(kv: &[KeyValue]) -> Option<Vec<String>> {
+    let raw = kv
+        .iter()
+        .find(|kv| kv.key == INS_SOURCE_META_KEY)?
+        .value
+        .as_deref()?;
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if val["v"].as_u64() != Some(1) {
+        return None;
+    }
+    val["f"]
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect()
+}
+
+fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> {
+    parse_layout_rgs_from_kv(metadata.metadata().file_metadata().key_value_metadata()?)
+}
+
+/// Extracts a compact [`SummaryIndex`](crate::ingest::catalog::bundles::SummaryIndex) from a
+/// finished request summary bundle. Returns `None` when `flp_summary_layout` is absent (such as
+/// CMCD/RUM bundles), byte ranges are invalid, or the serialized index exceeds
+/// [`SUMMARY_INDEX_MAX_BYTES`](crate::ingest::catalog::bundles::SUMMARY_INDEX_MAX_BYTES).
+pub(super) fn extract_summary_index(
+    bytes: &[u8],
+) -> Option<crate::ingest::catalog::bundles::SummaryIndex> {
+    use crate::ingest::catalog::bundles::{SummaryIndex, SUMMARY_INDEX_MAX_BYTES};
+    let size = bytes.len() as u64;
+    if bytes.len() < 12 || &bytes[bytes.len() - 4..] != b"PAR1" {
+        return None;
+    }
+    let footer_len =
+        u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().ok()?) as u64;
+    if footer_len == 0 || footer_len.checked_add(12).is_none_or(|n| n > size) {
+        return None;
+    }
+    let data_end = size - footer_len - 8;
+    let footer_bytes = &bytes[data_end as usize..bytes.len() - 8];
+    let pq_meta =
+        parquet::file::metadata::ParquetMetaDataReader::decode_metadata(footer_bytes).ok()?;
+    let kv = pq_meta.file_metadata().key_value_metadata()?;
+    let rg = parse_layout_rgs_from_kv(kv)?;
+    if rg.is_empty() || rg.len() != pq_meta.num_row_groups() {
+        return None;
+    }
+    let mut rg_bytes = Vec::with_capacity(pq_meta.num_row_groups());
+    for rg_meta in pq_meta.row_groups() {
+        let mut min_start = u64::MAX;
+        let mut max_end = 0u64;
+        for col_idx in 0..rg_meta.num_columns() {
+            let (start, length) = rg_meta.column(col_idx).byte_range();
+            if length == 0 {
+                continue;
+            }
+            let end = start.checked_add(length)?;
+            if start < 4 || end > data_end {
+                return None;
+            }
+            min_start = min_start.min(start);
+            max_end = max_end.max(end);
+        }
+        if min_start >= max_end {
+            return None;
+        }
+        rg_bytes.push((min_start, max_end));
+    }
+    let ins_source = parse_ins_source_from_kv(kv);
+    let mut index = SummaryIndex {
+        footer_len,
+        rg,
+        rg_bytes,
+        ins_source,
+    };
+    if serde_json::to_vec(&index).ok()?.len() > SUMMARY_INDEX_MAX_BYTES {
+        index.ins_source = None;
+    }
+    index.is_valid_for(size).then_some(index)
 }
 
 const BIN_ASSET_GROUPS: &[&str] = &["bins", "assets"];
@@ -5263,6 +5341,91 @@ mod layout_tests {
             read_ins_source_rows(&nonzero_bytes),
             vec!["!prid:none_v1".to_owned()]
         );
+    }
+
+    #[test]
+    fn extract_summary_index_matches_parquet_footer_and_enforces_size_cap() {
+        let start = 1_800_000_000i64;
+        let mut acc = Acc::new(Unit::Hour);
+        acc.sources = 1;
+        let src_idx = group_index("ins_source").unwrap();
+        acc.groups[src_idx].insert(
+            "!sampling:unsampled_v2".into(),
+            GroupAcc {
+                sources: 1,
+                total: 0.0,
+                ..Default::default()
+            },
+        );
+        let url_idx = group_index("urls").unwrap();
+        acc.groups[url_idx].insert(
+            "/index.html".into(),
+            GroupAcc {
+                sources: 1,
+                total: 3.0,
+                ..Default::default()
+            },
+        );
+        let bytes = acc.write(start, Some(Unit::Hour), "hour").unwrap();
+        let idx = extract_summary_index(&bytes).expect("summary_index emitted");
+        let pq = bytes::Bytes::from(bytes.clone());
+        let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
+        let expected_footer_len =
+            u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap()) as u64;
+        let data_end = bytes.len() as u64 - expected_footer_len - 8;
+        assert_eq!(idx.footer_len, expected_footer_len);
+        assert_eq!(idx.rg, parse_layout_rgs(&meta).unwrap());
+        assert_eq!(idx.rg_bytes.len(), meta.metadata().num_row_groups());
+        for (i, &(lo, hi)) in idx.rg_bytes.iter().enumerate() {
+            let rg_meta = meta.metadata().row_group(i);
+            let mut want_lo = u64::MAX;
+            let mut want_hi = 0u64;
+            for c in 0..rg_meta.num_columns() {
+                let (s, l) = rg_meta.column(c).byte_range();
+                if l > 0 {
+                    want_lo = want_lo.min(s);
+                    want_hi = want_hi.max(s + l);
+                }
+            }
+            assert_eq!((lo, hi), (want_lo, want_hi));
+            assert!(lo >= 4 && lo < hi && hi <= data_end);
+        }
+        assert_eq!(idx.ins_source, Some(vec!["!sampling:unsampled_v2".into()]));
+        assert!(idx.is_valid_for(bytes.len() as u64));
+        assert!(serde_json::to_vec(&idx).unwrap().len() <= 4096);
+
+        let cmcd_bytes = cmcd_summary::BundleAcc::default().write().unwrap();
+        assert_eq!(extract_summary_index(&cmcd_bytes), None);
+
+        // Large flp_ins_source drops ins_source from summary_index while keeping footer_len/rg/rg_bytes.
+        let mut big_acc = Acc::new(Unit::Hour);
+        big_acc.sources = 1;
+        big_acc.groups[src_idx].insert(
+            summary::SOURCE_CAPTURE_PROOF.into(),
+            GroupAcc {
+                sources: 1,
+                total: 0.0,
+                ..Default::default()
+            },
+        );
+        for i in 0..160 {
+            big_acc.groups[src_idx].insert(
+                format!("very_long_dimension_field_name_for_cap_{i:03}"),
+                GroupAcc {
+                    sources: 1,
+                    total: 0.0,
+                    ..Default::default()
+                },
+            );
+        }
+        let big_bytes = big_acc.write(start, Some(Unit::Hour), "hour").unwrap();
+        assert!(raw_ins_source_kv_len(&big_bytes).is_some_and(|n| n > 4096));
+        let big_idx = extract_summary_index(&big_bytes).expect("summary_index without ins_source");
+        assert_eq!(big_idx.ins_source, None);
+        assert!(big_idx.is_valid_for(big_bytes.len() as u64));
+        assert!(serde_json::to_vec(&big_idx).unwrap().len() <= 4096);
+
+        assert_eq!(extract_summary_index(b"PAR1bad"), None);
     }
 }
 
