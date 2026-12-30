@@ -183,6 +183,7 @@ def _scoped_effective_rollup_branches(
     *,
     columns: Sequence[str] | None = None,
     extra_prewhere: str = "",
+    extra_where: str = "",
     ts_type: str = "DateTime64(3)",
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
@@ -212,10 +213,11 @@ def _scoped_effective_rollup_branches(
     if settled_pairs:
         settled_pairs_sql = ", ".join(f"(toDateTime({h}, 'UTC'), toUInt64({g}))" for h, g in settled_pairs)
         settled_shape = f"shape = '{shape}' AND " if shape is not None else ""
+        settled_where_sql = f" WHERE {extra_where}" if extra_where else ""
         settled_sql = (
             f"SELECT {cols} FROM {SETTLED_ROLLUP_TABLE} AS s "
             f"PREWHERE service_id={{service_id:String}} AND {settled_shape}"
-            f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}"
+            f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}{settled_where_sql}"
         )
         if not unsettled_spans:
             return settled_sql, "", ""
@@ -230,10 +232,15 @@ def _scoped_effective_rollup_branches(
     repair_pk, _ = split_visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE)
     base_pub_scope = " AND ".join(c for c in base_pk.split(" AND ") if c and c != "service_id={service_id:String}")
     repair_pub_scope = " AND ".join(c for c in repair_pk.split(" AND ") if c and c != "service_id={service_id:String}")
-    base_where_parts = ([base_pub_scope] if base_pub_scope else []) + [
-        "(b.bucket_start, b.batch_id) NOT IN (SELECT bucket_start, batch_id FROM latest_markers)"
-    ]
-    repair_where_sql = f" WHERE {repair_pub_scope}" if repair_pub_scope else ""
+    base_where_parts = (
+        ([base_pub_scope] if base_pub_scope else [])
+        + ([f"({extra_where})"] if extra_where else [])
+        + ["(b.bucket_start, b.batch_id) NOT IN (SELECT bucket_start, batch_id FROM latest_markers)"]
+    )
+    repair_where_parts = ([repair_pub_scope] if repair_pub_scope else []) + (
+        [f"({extra_where})"] if extra_where else []
+    )
+    repair_where_sql = f" WHERE {' AND '.join(repair_where_parts)}" if repair_where_parts else ""
     unsettled_out_cols = tuple(dict.fromkeys((*out_cols, "batch_id")))
     unsettled_cols_sql = ", ".join(unsettled_out_cols)
     repair_inner_cols = ", ".join(dict.fromkeys(("bucket_start", "batch_id", "repair_generation", *unsettled_out_cols)))

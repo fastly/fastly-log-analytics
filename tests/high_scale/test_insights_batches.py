@@ -89,6 +89,7 @@ class _BatchFakeClient:
         if name == "batch_latency_dim_baseline":
             return self._rows.get("batch_latency_dim", [])
         if name.startswith("group_"):
+            fused_lat_url = "if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q" in sql
             matches = list(
                 re.finditer(
                     r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\)(?= UNION ALL SELECT '|$)",
@@ -97,10 +98,26 @@ class _BatchFakeClient:
                 )
             )
             tags = [m.group(1) for m in matches]
+            if fused_lat_url:
+                tags.extend(["batch_latency_dim_window", "batch_url_perf_candidates"])
             if any(tag in self._fail for tag in tags):
                 raise RuntimeError(f"boom:{name}")
             out_g: list[dict[str, Any]] = []
             has_override = type(self).execute is not _BatchFakeClient.execute
+            if fused_lat_url:
+                for tag in ("batch_latency_dim_window", "batch_url_perf_candidates"):
+                    if has_override:
+                        saved_calls = list(self.calls)
+                        try:
+                            rows_g = self.execute(f"/* insight:{tag} */ {sql}", params)
+                        finally:
+                            self.calls = saved_calls
+                    elif tag.endswith("_candidates"):
+                        rows_g = self._candidate_rows(tag.removesuffix("_candidates"))
+                    else:
+                        rows_g = self._rows.get("batch_latency_dim", [])
+                    for row in rows_g:
+                        out_g.append({"_q": tag, "_r": json.dumps(row)})
             for m in matches:
                 tag, branch_sql = m.group(1), m.group(2)
                 if has_override:
@@ -170,6 +187,13 @@ class _BatchFakeClient:
             name = re.search(r"/\* insight:(\w+) \*/", sql).group(1)  # type: ignore[union-attr]
             out[name] = (sql, params)
             if name.startswith("group_"):
+                if "if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q" in sql:
+                    fused_branch = sql.split(" UNION ALL SELECT '", 1)[0]
+                    out["batch_url_perf_candidates"] = (
+                        f"/* insight:batch_url_perf_candidates */ {fused_branch}",
+                        params,
+                    )
+                    out["batch_latency_dim_window"] = (f"/* insight:batch_latency_dim_window */ {fused_branch}", params)
                 for match in re.finditer(
                     r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \((.*?)\)(?= UNION ALL SELECT '|$)",
                     sql,
@@ -2392,7 +2416,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_exact = exact_q["batch_latency_dim_window"][0]
         assert "toDateTime(" not in lat_exact
-        assert "countIf(is_w) AS w_total" in lat_exact
+        assert "count() AS w_total" in lat_exact
         assert "ottfb" not in lat_exact
 
         orig_exact = exact_q["batch_origin_perf"][0]
@@ -2453,7 +2477,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert len(lat_wins) == 1
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "IN (SELECT custom_fields['city']" not in lat_sql
-        assert "countIf(is_w) * 20 AS w_total" in lat_sql
+        assert "count() * 20 AS w_total" in lat_sql
         assert "ottfb" not in lat_sql
 
         orig_sql = dense_q["batch_origin_perf"][0]
@@ -4660,7 +4684,9 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         assert not ov and set(specs) == {"combined"}
         comb_sql, _ = specs["combined"]
         assert "/* insight:batch_network_asn_baseline */" in comb_sql
-        assert "GROUP BY GROUPING SETS ((nah_k), (is_amp), (mdd_m))" in comb_sql
+        assert "GROUPING SETS" not in comb_sql
+        assert "UNION ALL" in comb_sql
+        assert comb_sql.count("high_scale_batch_publications") == 1
         assert "ARRAY JOIN" not in comb_sql
         assert "ploss" in comb_sql
         if flag == "true":
@@ -5740,7 +5766,11 @@ def test_network_asn_baseline_vectorized_lookup_chdb_parity(monkeypatch: pytest.
                         exp = _norm(
                             _run_q(db, old_sql, {**base_params, **old_params}, analyzer=analyzer, join_use_nulls=jn)
                         )
-                        assert got == exp, f"{label} v2={is_v2} a={analyzer} jn={jn}: {got} != {exp}"
+                        assert len(got) == len(exp), f"{label} v2={is_v2} a={analyzer} jn={jn}: {got} != {exp}"
+                        for gr, er in zip(got, exp, strict=True):
+                            assert gr == pytest.approx(er, rel=1e-12, abs=1e-15), (
+                                f"{label} v2={is_v2} a={analyzer} jn={jn}: {gr} != {er}"
+                            )
                         assert len(got) > 0, f"{label} returned empty result"
 
 

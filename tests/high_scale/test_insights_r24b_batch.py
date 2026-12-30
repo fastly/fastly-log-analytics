@@ -455,7 +455,7 @@ def test_latency_dim_2phase_chdb_parity_and_overflow(
         win_sql, _ = batches._build_latency_dim_window(
             active, filter_clause="", window_hours=1.0, window_start=w_start, window_end=now
         )
-        assert "quantileIf(0.95)" in win_sql and "quantileTDigestIf" not in win_sql
+        assert "quantile(0.95)" in win_sql and "quantileTDigest" not in win_sql
         win_rows = _run_chdb(
             db,
             rewrite_materialized_cf(win_sql, base_params, use_cf=use_v2, table=table),
@@ -699,12 +699,15 @@ def test_network_asn_baseline_grouping_sets_and_alias_dedupe() -> None:
     assert not ov and set(specs) == {"combined"}
     sql, params = specs["combined"]
     assert "ARRAY JOIN" not in sql
-    assert "GROUP BY GROUPING SETS ((nah_k), (is_amp), (mdd_m))" in sql
+    assert "GROUPING SETS" not in sql
+    assert "UNION ALL" in sql
+    assert sql.count("high_scale_batch_publications") == 1
+    assert "WITH vis AS (" in sql or ", vis AS (" in sql
     for pname in params:
         assert sql.count(pname) == 1
-    pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert "AS is_nah" in pre and "AS _amp_match" in pre and "AS _mdd_match" in pre
-    assert "batch_id" not in pre and ("batch_id" in where or "high_scale_batch_publications" in where)
+    for branch in sql.split(" UNION ALL "):
+        pre, where = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in pre and "batch_id IN (SELECT batch_id FROM vis)" in where
 
 
 def test_multiplex_groups_parity_error_isolation_and_round_trip_reduction(monkeypatch: pytest.MonkeyPatch) -> None:

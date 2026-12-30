@@ -401,13 +401,17 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "replaceRegexpOne" not in sql_full
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_full
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_full
-    assert "multiSearchAny(_ua_stem, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
-    assert "multiSearchAny(_ref_dom, JSONExtract({cb3:String}, 'Array(String)'))" in sql_full
-    assert "arrayMax(arrayMap(bs -> length(bs), JSONExtract({cb3:String}, 'Array(String)')))" in sql_full
-    assert "arrayStringConcat(JSONExtract({cb3:String}, 'Array(String)'), char(0))" in sql_full
+    assert "WITH JSONExtract({cb:String}, 'Array(String)') AS _cd_bots" in sql_full
+    assert "JSONExtract({cb3:String}, 'Array(String)') AS _cd_bots3" in sql_full
+    assert "JSONExtract({cc3:String}, 'Array(String)') AS _cd_cons3" in sql_full
+    assert "multiSearchAny(_ua_stem, _cd_bots3)" in sql_full
+    assert "multiSearchAny(_ref_dom, _cd_bots3)" in sql_full
+    assert "arrayMax(arrayMap(bs -> length(bs), _cd_bots3))" in sql_full
+    assert "arrayStringConcat(_cd_bots3, char(0))" in sql_full
     assert "_ref != '' AND _ref != '-'" in sql_full
-    assert "translate(_ua_stem, 'aeiou', '') IN JSONExtract({cc3:String}, 'Array(String)')" in sql_full
-    assert "translate(_ref_dom, 'aeiou', '') IN JSONExtract({cc3:String}, 'Array(String)')" in sql_full
+    assert "translate(_ua_stem, 'aeiou', '') IN _cd_cons3" in sql_full
+    assert "translate(_ref_dom, 'aeiou', '') IN _cd_cons3" in sql_full
+    assert sql_full.count("JSONExtract({cb3:String}, 'Array(String)')") == 1
     assert "has(" not in sql_full
     assert "if(_ua_stem != '', _ua_stem, _ref_dom) AS ref_stem" in sql_full
     assert "cutWWW(" not in sql_min
