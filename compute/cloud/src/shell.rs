@@ -2378,13 +2378,7 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
 
         let mut base_headers = request.headers.clone();
         base_headers.insert("content-type".into(), "application/json".into());
-        let service_request = Request {
-            method: "GET".into(),
-            path: "/api/services".into(),
-            headers: base_headers.clone(),
-            body: Vec::new(),
-        };
-        let service_response = crate::admin::handle(self.runtime, &user.id, &service_request);
+        let service_response = crate::admin::services_for_bootstrap(self.runtime);
         let service_response = if user.role == Role::Admin {
             service_response
         } else {
@@ -7934,5 +7928,152 @@ mod tests {
         let on_shell = Shell::new(&on_rt, &state, &[]);
         assert_eq!(on_shell.beacon(&invalid).status, 400);
         assert_eq!(on_rt.settings_reads.get(), 1);
+    }
+
+    #[test]
+    fn bootstrap_skips_live_faro_lookup_while_services_route_stays_live_and_uses_300s_ttl() {
+        struct AttachedRt {
+            inner: Platform,
+            cache_ttls: RefCell<BTreeMap<String, std::time::Duration>>,
+            api_paths: RefCell<Vec<String>>,
+        }
+        impl SetupStores for AttachedRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for AttachedRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Runtime::random(&self.inner)
+            }
+            fn now(&self) -> u64 {
+                Runtime::now(&self.inner)
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.inner.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                Runtime::admin_get(&self.inner, key)
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                ttl: std::time::Duration,
+                _update: &dyn Fn(Option<CoreCacheEntry>) -> CoreCacheEntry,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_ttls.borrow_mut().insert(key.into(), ttl);
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                _key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(None)
+            }
+            fn admin_api(
+                &self,
+                req: crate::admin::ApiRequest<'_>,
+            ) -> Result<crate::admin::ApiResponse, String> {
+                self.api_paths.borrow_mut().push(req.path.to_owned());
+                let body = if req.path == "/service/fixtureService/version" {
+                    json!([{"number": 3, "active": true}])
+                } else if req.path == "/service/fixtureService/version/3/snippet" {
+                    json!([{"name": "rum_fetch", "content": "set bereq.url = \"/rum/faro-web-sdk-v2.18.0.iife.js\";"}])
+                } else {
+                    json!([])
+                };
+                Ok(crate::admin::ApiResponse {
+                    status: 200,
+                    body,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let mut inner = platform(true);
+        inner
+            .secrets
+            .insert("fastly_token.PRIVATE_TOKEN".into(), "tok-test".into());
+        seed_bootstrap_service(&inner);
+        {
+            let mut records = inner.records.borrow_mut();
+            let svc = records.get_mut("svc:fixtureService").expect("svc");
+            svc.value["capture"] = json!("attached");
+            svc.value["rum"] = json!({"enabled": true, "faro_version": "2.17.0"});
+        }
+        let rt = AttachedRt {
+            inner,
+            cache_ttls: RefCell::new(BTreeMap::new()),
+            api_paths: RefCell::new(Vec::new()),
+        };
+        let (state, cookie) = signed_bootstrap_state(Role::Admin);
+        let shell = Shell::new(&rt, &state, &[]);
+        let cookie_hdr = format!("fla_session={cookie}");
+
+        let boot = shell.handle(&bootstrap_request("/api/bootstrap", Some(&cookie_hdr)));
+        assert_eq!(boot.status, 200);
+        assert!(
+            rt.api_paths.borrow().is_empty(),
+            "bootstrap must not call Fastly Control API: {:?}",
+            rt.api_paths.borrow()
+        );
+        let boot_body: Value = serde_json::from_slice(&boot.body).unwrap();
+        assert_eq!(boot_body["services"][0]["faro_version"], "2.17.0");
+        assert_eq!(boot_body["services"][0]["rum"]["faro_version"], "2.17.0");
+
+        let boot_key = crate::admin::bootstrap_cache_key("fixtureService", Role::Admin.variant());
+        assert_eq!(
+            rt.cache_ttls.borrow().get(&boot_key).copied(),
+            Some(std::time::Duration::from_secs(300))
+        );
+
+        let shared = shell.handle(&bootstrap_request(
+            "/api/bootstrap/shared",
+            Some(&cookie_hdr),
+        ));
+        assert_eq!(shared.status, 200);
+        assert!(
+            rt.api_paths.borrow().is_empty(),
+            "bootstrap/shared must not call Fastly Control API: {:?}",
+            rt.api_paths.borrow()
+        );
+
+        let services = shell.handle(&bootstrap_request("/api/services", Some(&cookie_hdr)));
+        assert_eq!(services.status, 200);
+        assert_eq!(
+            rt.api_paths.borrow().as_slice(),
+            [
+                "/service/fixtureService/version",
+                "/service/fixtureService/version/3/snippet",
+            ]
+        );
+        let services_body: Value = serde_json::from_slice(&services.body).unwrap();
+        assert_eq!(services_body["services"][0]["faro_version"], "2.18.0");
+        assert_eq!(
+            services_body["services"][0]["rum"]["faro_version"],
+            "2.18.0"
+        );
     }
 }
