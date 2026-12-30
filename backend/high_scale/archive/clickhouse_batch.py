@@ -614,6 +614,62 @@ def _ensure_round9_weighted_columns(client: HttpClickHouseClient, log: logging.L
             log.warning("Failed to add Round 9 weighted columns to %s: %s", table, exc)
 
 
+_REQUEST_AGGREGATES_1H_V2_PROJECTIONS: tuple[tuple[str, str], ...] = (
+    (
+        "proj_client_ip_ge_100",
+        "SELECT service_id, dimension, bucket_start, generation, value, request_count, w_request_count "
+        "WHERE dimension = 'client_ip' "
+        "AND if(w_request_count > 0, w_request_count, toFloat64(request_count)) >= 100.0 "
+        "ORDER BY (service_id, bucket_start, generation, value)",
+    ),
+    (
+        "proj_hour_totals",
+        "SELECT service_id, dimension, bucket_start, generation, "
+        "sum(if(w_request_count > 0, w_request_count, toFloat64(request_count))) "
+        "GROUP BY service_id, dimension, bucket_start, generation",
+    ),
+)
+
+
+def _ensure_request_aggregates_1h_v2_projections(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        table_rows = (
+            client.execute(
+                "SELECT name FROM system.tables "
+                "WHERE database = currentDatabase() AND name = 'request_aggregates_1h_v2'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect request_aggregates_1h_v2 existence: %s", exc)
+        return
+    if not table_rows:
+        return
+    try:
+        proj_rows = (
+            client.execute(
+                "SELECT name FROM system.projections "
+                "WHERE database = currentDatabase() AND table = 'request_aggregates_1h_v2'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect request_aggregates_1h_v2 projections: %s", exc)
+        return
+    existing = {str(row.get("name") or "") for row in proj_rows if isinstance(row, Mapping)}
+    for name, body in _REQUEST_AGGREGATES_1H_V2_PROJECTIONS:
+        if name in existing:
+            continue
+        try:
+            client.execute(f"ALTER TABLE request_aggregates_1h_v2 ADD PROJECTION IF NOT EXISTS {name} ({body})")
+            client.execute(
+                f"ALTER TABLE request_aggregates_1h_v2 MATERIALIZE PROJECTION {name} SETTINGS mutations_sync = 0"
+            )
+            log.info("Added and scheduled materialization of %s on request_aggregates_1h_v2", name)
+        except Exception as exc:
+            log.warning("Failed to add projection %s to request_aggregates_1h_v2: %s", name, exc)
+
+
 # CREATE TABLE IF NOT EXISTS never reaches an installed table, so these are added to it when it has no value of its own.
 _UPGRADED_TABLE_SETTINGS = ("ttl_only_drop_parts", "min_bytes_for_wide_part", "merge_selector_base")
 
@@ -867,6 +923,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     _ensure_network_dimension_columns(client, active_log)
     _ensure_network_by_dim_projection_dropped(client, active_log)
     _ensure_round9_weighted_columns(client, active_log)
+    _ensure_request_aggregates_1h_v2_projections(client, active_log)
     _ensure_table_settings(client, active_log)
     _ensure_map_basic_settings(client, active_log)
     _ensure_r44_bloom_index_granularity(client, active_log)
