@@ -1827,13 +1827,60 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
       { name: "length-mismatch", bytes: bundle, idx: { ...validIdx, rg_bytes: validIdx.rg_bytes.slice(1) } },
       { name: "empty-ins-source-field", bytes: bundle, idx: { ...validIdx, ins_source: [""] } },
       {
-        name: "oversized-gap-falls-back-to-footer",
+        name: "oversized-share-falls-back-to-footer",
         bytes: bundle,
         idx: validIdx,
         checkSpec: defineSummarySpec({
-          groups: ["overview", "filtered_net"],
-          columns: ["requests"],
+          groups: ["overview", "middle_gap"],
+          columns: ["requests", "payload"],
         }),
+      },
+      {
+        name: "cols-without-rg-cols",
+        bytes: bundle,
+        idx: { ...validIdx, cols: ["payload"] },
+      },
+      {
+        name: "rg-cols-out-of-bounds-col",
+        bytes: bundle,
+        idx: {
+          ...validIdx,
+          cols: ["payload"],
+          rg_cols: validIdx.rg_bytes.map(() => [[1, 0, 1]] as const),
+        },
+      },
+      {
+        name: "rg-cols-outside-rg-bounds",
+        bytes: bundle,
+        idx: {
+          ...validIdx,
+          cols: ["payload"],
+          rg_cols: validIdx.rg_bytes.map(([s, e], i) =>
+            i === 3 ? [[0, s - 1, e]] as const : [] as const
+          ),
+        },
+      },
+      {
+        name: "rg-cols-overlapping",
+        bytes: bundle,
+        idx: {
+          ...validIdx,
+          cols: ["payload"],
+          rg_cols: validIdx.rg_bytes.map(([s, e], i) =>
+            i === 3 && e - s > 20 ? [[0, s, s + 10], [0, s + 5, s + 15]] as const : [] as const
+          ),
+        },
+      },
+      {
+        name: "stale-rg-cols-omits-wanted-chunk",
+        bytes: bundle,
+        idx: {
+          ...validIdx,
+          cols: ["unused_col"],
+          rg_cols: validIdx.rg_bytes.map(([s, e], i) =>
+            i === 3 ? [[0, s, Math.min(e, s + 64 * 1024)]] as const : [] as const
+          ),
+        },
       },
     ];
 
@@ -1859,15 +1906,235 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
       const read = await readSummaryProjection(source, file, targetSpec);
       expect(await readSummaryColumns(read.parts, ["bundle", "requests"], true, targetSpec), tc.name)
         .toEqual(await readSummaryColumns(baseline.parts, ["bundle", "requests"], true, targetSpec));
-      if (tc.name === "oversized-gap-falls-back-to-footer") {
-        // Gap is 1.2 MB (> 512 KiB), so it must not bridge middle_gap in one range.
-        const data = dataRanges(source.net, tc.bytes);
-        expect(data, tc.name).toHaveLength(2);
-      }
       if (tc.name === "false-ins-source-claim") {
         const insRg = spans(tc.bytes, 1);
         expect(dataRanges(source.net, tc.bytes).some((r) => overlaps(r, insRg)), tc.name).toBe(true);
       }
+      if (tc.name === "oversized-share-falls-back-to-footer") {
+        expect(read.whole, tc.name).toBe(true);
+      }
     }
+  });
+
+  const makeColumnIndex = (bytes: ArrayBuffer, minBytes: number, insSource?: string[]): SummaryIndex => {
+    const base = makeIndex(bytes, insSource);
+    const meta = metaOf(bytes);
+    const cols: string[] = [];
+    const colIds = new Map<string, number>();
+    const rgCols: [number, number, number][][] = meta.row_groups.map((rg) => {
+      const entries: [number, number, number][] = [];
+      for (const chunk of rg.columns) {
+        const cm = chunk.meta_data;
+        if (!cm || cm.path_in_schema.length !== 1) continue;
+        const data = Number(cm.data_page_offset);
+        const dict = cm.dictionary_page_offset === undefined ? NaN : Number(cm.dictionary_page_offset);
+        const start = dict >= 4 && dict < data ? dict : data;
+        const length = Number(cm.total_compressed_size);
+        if (length < minBytes) continue;
+        const name = cm.path_in_schema[0];
+        let id = colIds.get(name);
+        if (id === undefined) {
+          id = cols.length;
+          colIds.set(name, id);
+          cols.push(name);
+        }
+        entries.push([id, start, start + length]);
+      }
+      entries.sort((a, b) => a[1] - b[1] || a[2] - b[2]);
+      return entries;
+    });
+    return { ...base, cols, rg_cols: rgCols };
+  };
+
+  it("fetches disjoint row-group spans in 1 RTT without bridging >512 KiB gaps (old SummaryIndex without cols/rg_cols)", async () => {
+    const insFields = ["!sampling:unsampled_v2"];
+    const bundle = buildBundle(JSON.stringify({ v: 1, f: insFields }));
+    const oldIdx = makeIndex(bundle, insFields);
+    const overviewRg = spans(bundle, 0);
+    const filteredRg = spans(bundle, 3);
+    const middleRg = spans(bundle, 2);
+    const tailStart = bundle.byteLength - oldIdx.footer_len - 8;
+    const disjointSpec = defineSummarySpec({
+      groups: ["overview", "filtered_net"],
+      columns: ["requests"],
+    });
+
+    const seen: [number, number][] = [];
+    let allInFlight!: () => void;
+    const barrier = new Promise<void>((resolve) => { allInFlight = resolve; });
+    const base = fakeSource(bundle);
+    const source: SummaryProjectionSource = {
+      ...base,
+      fetchRange: async (_f, start, end) => {
+        seen.push([start, end]);
+        if (seen.length === 3) allInFlight();
+        await barrier;
+        return bundle.slice(start, end);
+      },
+    };
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r44-disjoint-legacy-index"',
+      summary_index: oldIdx,
+    };
+    const read = await Promise.race([
+      readSummaryProjection(source, file, disjointSpec),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error(`expected 3 concurrent ranges, saw ${JSON.stringify(seen)}`)), 500),
+      ),
+    ]);
+    expect(read.whole).toBe(false);
+    expect(seen).toEqual([
+      [overviewRg.start, overviewRg.end],
+      [filteredRg.start, filteredRg.end],
+      [tailStart, bundle.byteLength],
+    ]);
+    expect(seen.some((r) => overlaps(r, middleRg))).toBe(false);
+    expect(await readSummaryColumns(read.parts, ["bundle", "requests"], true, disjointSpec)).toEqual({
+      rows: 2,
+      columns: new Map<string, unknown[]>([
+        ["bundle", ["overview", "filtered_net"]],
+        ["requests", [BigInt(10), BigInt(7)]],
+      ]),
+    });
+  });
+
+  it("prunes unwanted heavy columns on /insights and /network shapes via cols/rg_cols in 1 RTT without footer probes", async () => {
+    const groups = ["all_fields", "urls", "origin", "series5", "dims", "shield_routes", "transport", "ins_url", "asset_urls"];
+    const insFields = ["!sampling:unsampled_v2"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+        { key: "flp_ins_source", value: JSON.stringify({ v: 1, f: insFields }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: groups.map((g) => g) },
+        { name: "value", type: "STRING", data: groups.map(() => "v") },
+        { name: "truncated", type: "BOOLEAN", data: groups.map(() => false) },
+        { name: "requests", type: "INT64", data: groups.map((_, i) => BigInt(i + 1)) },
+        { name: "ttfb_hist", type: "STRING", data: groups.map((g) => (["series5", "dims", "urls", "origin"].includes(g) ? "t".repeat(180 * 1024) : "")) },
+        { name: "elapsed_hist", type: "STRING", data: groups.map((g) => (["series5", "urls"].includes(g) ? "e".repeat(180 * 1024) : "")) },
+        { name: "rtt_hist", type: "STRING", data: groups.map((g) => (["series5", "dims", "transport"].includes(g) ? "r".repeat(180 * 1024) : "")) },
+        { name: "ottfb_hist", type: "STRING", data: groups.map((g) => (["series5", "dims"].includes(g) ? "f".repeat(220 * 1024) : "")) },
+        { name: "ottlb_hist", type: "STRING", data: groups.map((g) => (["series5", "dims", "origin"].includes(g) ? "l".repeat(220 * 1024) : "")) },
+        { name: "pad_origin", type: "STRING", data: groups.map((g) => (g === "origin" ? "o".repeat(260 * 1024) : "")) },
+        { name: "pad_assets", type: "STRING", data: groups.map((g) => (g === "asset_urls" ? "a".repeat(2000 * 1024) : "")) },
+      ],
+    });
+    const idx = makeColumnIndex(bundle, 4096, insFields);
+    const tailStart = bundle.byteLength - idx.footer_len - 8;
+
+    const netLikeSpec = defineSummarySpec({
+      groups: ["dims", "series5", "shield_routes", "transport", "dim_totals", "ins_source"],
+      columns: ["requests", "rtt_hist", "ttfb_hist"],
+      only: {
+        requests: ["dims", "series5", "shield_routes", "transport"],
+        rtt_hist: ["dims", "series5", "transport"],
+        ttfb_hist: ["dims"],
+      },
+    });
+    const insightsLikeSpec = defineSummarySpec({
+      groups: ["all_fields", "urls", "series5", "dims", "shield_routes", "ins_url", "dim_totals", "ins_source"],
+      columns: ["requests", "elapsed_hist"],
+      only: {
+        requests: ["series5", "dims", "shield_routes", "ins_url"],
+        elapsed_hist: ["urls"],
+      },
+    });
+
+    const netRgSpanBytes =
+      spans(bundle, groups.indexOf("transport")).end - spans(bundle, groups.indexOf("series5")).start;
+    const insRgSpanBytes =
+      spans(bundle, groups.indexOf("ins_url")).end - spans(bundle, groups.indexOf("all_fields")).start;
+
+    for (const [label, targetSpec, fullRgBytes] of [
+      ["network", netLikeSpec, netRgSpanBytes],
+      ["insights", insightsLikeSpec, insRgSpanBytes],
+    ] as const) {
+      resetSummaryProjectionRangeCache();
+      resetSharedFooterCache();
+      const source = fakeSource(bundle);
+      const file: ManifestFile = {
+        ...manifestFile(bundle),
+        size: bundle.byteLength,
+        etag: `"r44-${label}"`,
+        summary_index: idx,
+      };
+      const read = await readSummaryProjection(source, file, targetSpec);
+      expect(read.whole, label).toBe(false);
+      // Exact footer tail fetched, no speculative FOOTER_PROBE_BYTES tail.
+      expect(source.net.ranges.filter(([_s, e]) => e === bundle.byteLength), label).toEqual([
+        [tailStart, bundle.byteLength],
+      ]);
+      const dataBytes = read.downloadedBytes - (bundle.byteLength - tailStart);
+      expect(dataBytes, label).toBeLessThan(fullRgBytes * 0.45);
+      // Also verify exact decoded rows match whole-file read (parts are grouped by column set).
+      const rowsFor = async (parts: readonly ArrayBuffer[]) => {
+        const { rows, columns } = await readSummaryColumns(parts, ["bundle", "requests"], true, targetSpec);
+        return Array.from({ length: rows }, (_, i) => ({
+          bundle: columns.get("bundle")?.[i] ?? null,
+          requests: columns.get("requests")?.[i] ?? null,
+        })).sort((a, b) => String(a.bundle).localeCompare(String(b.bundle)));
+      };
+      expect(await rowsFor(read.parts), label).toEqual(await rowsFor([bundle]));
+    }
+  });
+
+  it("reuses preloaded disjoint ranges without re-fetching a skipped hole that planSummary would bridge", async () => {
+    const groups = ["dims", "tail_pad"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", ""] },
+        { name: "value", type: "STRING", data: ["", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(42), BigInt(1)] },
+        // 60 KiB hole: > RANGE_REQUEST_COST_BYTES (32 KiB) so planSummaryIndexRead skips it,
+        // but <= SUMMARY_SOFT_MERGE_MAX_GAP (128 KiB) so planSummary coalesces across it.
+        { name: "skipped_hist", type: "STRING", data: ["h".repeat(60 * 1024), ""] },
+        { name: "wanted_col", type: "STRING", data: ["w".repeat(40 * 1024), ""] },
+        { name: "pad_tail", type: "STRING", data: ["", "z".repeat(2000 * 1024)] },
+      ],
+    });
+    const idx = makeColumnIndex(bundle, 4096);
+    const tailStart = bundle.byteLength - idx.footer_len - 8;
+    const bridgeSpec = defineSummarySpec({
+      groups: ["dims"],
+      columns: ["requests", "wanted_col"],
+    });
+    const source = fakeSource(bundle);
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r44-no-bridge-refetch"',
+      summary_index: idx,
+    };
+    const read = await readSummaryProjection(source, file, bridgeSpec);
+    expect(read.whole).toBe(false);
+    const data = dataRanges(source.net, bundle);
+    expect(data).toHaveLength(2);
+    expect(read.downloadedBytes - (bundle.byteLength - tailStart)).toBeLessThan(
+      spans(bundle, 0).end - spans(bundle, 0).start - 40 * 1024,
+    );
+    expect(await readSummaryColumns(read.parts, ["bundle", "requests", "wanted_col"], true, bridgeSpec)).toEqual({
+      rows: 1,
+      columns: new Map<string, unknown[]>([
+        ["bundle", ["dims"]],
+        ["requests", [BigInt(42)]],
+        ["wanted_col", ["w".repeat(40 * 1024)]],
+      ]),
+    });
   });
 });

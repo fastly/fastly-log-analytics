@@ -1875,6 +1875,78 @@ fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> 
     parse_layout_rgs_from_kv(metadata.metadata().file_metadata().key_value_metadata()?)
 }
 
+const SUMMARY_INDEX_COL_THRESHOLDS: &[u64] = &[4 * 1024, 8 * 1024, 16 * 1024, 32 * 1024, 64 * 1024];
+
+fn build_summary_index_col_spans(
+    pq_meta: &parquet::file::metadata::ParquetMetaData,
+    rg_bytes: &[(u64, u64)],
+    min_col_bytes: u64,
+) -> Option<(Vec<String>, Vec<Vec<(usize, u64, u64)>>)> {
+    let mut cols: Vec<String> = Vec::new();
+    let mut col_ids: HashMap<&str, usize> = HashMap::new();
+    let mut rg_cols: Vec<Vec<(usize, u64, u64)>> = Vec::with_capacity(pq_meta.num_row_groups());
+    for (rg_meta, &(rg_start, rg_end)) in pq_meta.row_groups().iter().zip(rg_bytes) {
+        let mut raw: Vec<(&str, u64, u64)> = Vec::new();
+        for col_idx in 0..rg_meta.num_columns() {
+            let col_meta = rg_meta.column(col_idx);
+            let path = col_meta.column_descr().path().parts();
+            if path.len() != 1 {
+                continue;
+            }
+            let (start, length) = col_meta.byte_range();
+            if length < min_col_bytes {
+                continue;
+            }
+            let end = start.checked_add(length)?;
+            if start < rg_start || end > rg_end {
+                return None;
+            }
+            raw.push((path[0].as_str(), start, end));
+        }
+        raw.sort_unstable_by_key(|&(_, start, end)| (start, end));
+        let mut entries = Vec::with_capacity(raw.len());
+        let mut prev_end = rg_start;
+        for (name, start, end) in raw {
+            if start < prev_end {
+                return None;
+            }
+            let id = *col_ids.entry(name).or_insert_with(|| {
+                let next = cols.len();
+                cols.push(name.to_owned());
+                next
+            });
+            entries.push((id, start, end));
+            prev_end = end;
+        }
+        rg_cols.push(entries);
+    }
+    (!cols.is_empty()).then_some((cols, rg_cols))
+}
+
+fn attach_col_spans_within_budget(
+    index: &mut crate::ingest::catalog::bundles::SummaryIndex,
+    pq_meta: &parquet::file::metadata::ParquetMetaData,
+) -> bool {
+    use crate::ingest::catalog::bundles::SUMMARY_INDEX_MAX_BYTES;
+    for &threshold in SUMMARY_INDEX_COL_THRESHOLDS {
+        let Some((cols, rg_cols)) =
+            build_summary_index_col_spans(pq_meta, &index.rg_bytes, threshold)
+        else {
+            index.cols = None;
+            index.rg_cols = None;
+            return serde_json::to_vec(index).is_ok_and(|b| b.len() <= SUMMARY_INDEX_MAX_BYTES);
+        };
+        index.cols = Some(cols);
+        index.rg_cols = Some(rg_cols);
+        if serde_json::to_vec(index).is_ok_and(|b| b.len() <= SUMMARY_INDEX_MAX_BYTES) {
+            return true;
+        }
+    }
+    index.cols = None;
+    index.rg_cols = None;
+    serde_json::to_vec(index).is_ok_and(|b| b.len() <= SUMMARY_INDEX_MAX_BYTES)
+}
+
 /// Extracts a compact [`SummaryIndex`](crate::ingest::catalog::bundles::SummaryIndex) from a
 /// finished request summary bundle. Returns `None` when `flp_summary_layout` is absent (such as
 /// CMCD/RUM bundles), byte ranges are invalid, or the serialized index exceeds
@@ -1882,7 +1954,7 @@ fn parse_layout_rgs(metadata: &ArrowReaderMetadata) -> Option<Vec<Vec<String>>> 
 pub(super) fn extract_summary_index(
     bytes: &[u8],
 ) -> Option<crate::ingest::catalog::bundles::SummaryIndex> {
-    use crate::ingest::catalog::bundles::{SummaryIndex, SUMMARY_INDEX_MAX_BYTES};
+    use crate::ingest::catalog::bundles::SummaryIndex;
     let size = bytes.len() as u64;
     if bytes.len() < 12 || &bytes[bytes.len() - 4..] != b"PAR1" {
         return None;
@@ -1928,9 +2000,12 @@ pub(super) fn extract_summary_index(
         rg,
         rg_bytes,
         ins_source,
+        cols: None,
+        rg_cols: None,
     };
-    if serde_json::to_vec(&index).ok()?.len() > SUMMARY_INDEX_MAX_BYTES {
+    if !attach_col_spans_within_budget(&mut index, &pq_meta) && index.ins_source.is_some() {
         index.ins_source = None;
+        attach_col_spans_within_budget(&mut index, &pq_meta);
     }
     index.is_valid_for(size).then_some(index)
 }
@@ -5426,6 +5501,99 @@ mod layout_tests {
         assert!(serde_json::to_vec(&big_idx).unwrap().len() <= 4096);
 
         assert_eq!(extract_summary_index(b"PAR1bad"), None);
+    }
+
+    #[test]
+    fn extract_summary_index_emits_large_column_spans_matching_parquet_footer() {
+        let start = 1_800_000_000i64;
+        let mut acc = Acc::new(Unit::Hour);
+        acc.sources = 1;
+        let bucket = start * 1000;
+        let make_hist = |seed: usize| {
+            let mut h = Hist::default();
+            for b in 0..200 {
+                h.add((((seed + b * 37) % 1000) as i64) * 100);
+            }
+            h
+        };
+        for group_name in ["series5", "dims", "origin", "urls", "transport"] {
+            let g_idx = group_index(group_name).unwrap();
+            let field = if group_name == "dims" {
+                "city"
+            } else if group_name == "series5" {
+                "overall"
+            } else if group_name == "urls" {
+                "url"
+            } else {
+                "origin"
+            };
+            let g_acc = acc.group_acc(g_idx, field);
+            g_acc.sources = 1;
+            for i in 0..120 {
+                let key = format!("{group_name}-value-{i:04}");
+                let mut cells = vec![Cell::Null; GROUPS[g_idx].cols.len()];
+                for (c_idx, &(col, op)) in GROUPS[g_idx].cols.iter().enumerate() {
+                    cells[c_idx] = match op {
+                        Op::Merge => Cell::H(Box::new(make_hist(i * 17 + c_idx))),
+                        Op::Sum => Cell::F((i + 1) as f64),
+                        Op::Min => Cell::S(key.clone()),
+                        _ => Cell::Null,
+                    };
+                    if matches!(col, C::Requests) {
+                        cells[c_idx] = Cell::F((i + 1) as f64);
+                    }
+                }
+                if GROUPS[g_idx].timed {
+                    if let GroupRows::Timed(ref mut map) = g_acc.values {
+                        map.entry(key)
+                            .or_default()
+                            .insert(bucket + (i as i64) * 300_000, cells);
+                    }
+                } else if let GroupRows::Untimed(ref mut map) = g_acc.values {
+                    map.insert(key, cells);
+                }
+            }
+        }
+        let bytes = acc.write(start, Some(Unit::Hour), "hour").unwrap();
+        let idx = extract_summary_index(&bytes).expect("summary_index emitted");
+        let json_len = serde_json::to_vec(&idx).unwrap().len();
+        assert!(json_len <= 4096, "summary_index json {json_len} > 4096");
+        let cols = idx
+            .cols
+            .as_ref()
+            .expect("cols emitted for large histograms");
+        let rg_cols = idx.rg_cols.as_ref().expect("rg_cols emitted");
+        assert_eq!(rg_cols.len(), idx.rg.len());
+        let pq = bytes::Bytes::from(bytes.clone());
+        let meta = ArrowReaderMetadata::load(&pq, Default::default()).unwrap();
+        let mut total_entries = 0usize;
+        for (rg_idx, entries) in rg_cols.iter().enumerate() {
+            let rg_meta = meta.metadata().row_group(rg_idx);
+            for &(col_id, s, e) in entries {
+                total_entries += 1;
+                let col_name = &cols[col_id];
+                let pos = (0..rg_meta.num_columns())
+                    .find(|&c| {
+                        let p = rg_meta.column(c).column_descr().path().parts();
+                        p.len() == 1 && p[0] == col_name.as_str()
+                    })
+                    .unwrap_or_else(|| panic!("missing col {col_name} in rg {rg_idx}"));
+                let (want_s, want_len) = rg_meta.column(pos).byte_range();
+                assert_eq!((s, e), (want_s, want_s + want_len));
+            }
+        }
+        assert!(total_entries > 0);
+        assert!(cols.iter().any(|c| c == "ttfb_hist"));
+        assert!(cols.iter().any(|c| c == "ottlb_hist"));
+        assert!(idx.is_valid_for(bytes.len() as u64));
+        eprintln!(
+            "summary_index bundle={}B footer={}B json={}B cols={} entries={}",
+            bytes.len(),
+            idx.footer_len,
+            json_len,
+            cols.len(),
+            total_entries
+        );
     }
 }
 

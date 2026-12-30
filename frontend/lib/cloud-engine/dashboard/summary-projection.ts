@@ -9,8 +9,8 @@ import type { ManifestFile, SummaryIndex } from "./manifest";
 import { readColumns, type DecodedColumns } from "./parquet";
 import {
   assembleProjectedParquet, defaultFooterProbeBytes, fetchCoalescedProjectedRanges, FOOTER_PROBE_BYTES,
-  parquetFooterIdentity, planCoalescedProjectedRanges, planParquetProjection, SMALL_FOOTER_PROBE_BYTES,
-  SOFT_MERGE_MAX_FILE_RATIO, type CoalesceOptions, type ParquetFooter,
+  parquetFooterIdentity, planCoalescedProjectedRanges, planParquetProjection, RANGE_REQUEST_COST_BYTES,
+  SMALL_FOOTER_PROBE_BYTES, SOFT_MERGE_MAX_FILE_RATIO, type CoalesceOptions, type ParquetFooter,
 } from "./parquet-projection";
 import type { DerivedFile } from "./sources";
 import { evictCachedFooters, readSharedParquetFooter, wholeFileIdentity } from "./projected-read";
@@ -285,22 +285,36 @@ function planCachedRange(fileId: string, start: number, end: number): {
 const LAYOUT_KEY = "flp_summary_layout";
 export const INS_SOURCE_META_KEY = "flp_ins_source";
 
+const SUMMARY_INDEX_MERGE_GAP = RANGE_REQUEST_COST_BYTES;
+const SUMMARY_INDEX_MAX_RANGES = 8;
+
 type ValidSummaryIndex = {
   footerLen: number;
   dataEnd: number;
   rg: Set<string>[];
   rgBytes: readonly (readonly [number, number])[];
   hasInsSource: boolean;
+  cols: readonly string[] | null;
+  rgCols: readonly (readonly (readonly [number, number, number])[])[] | null;
 };
 
 function parseSummaryIndex(index: SummaryIndex | undefined, fileSize: number): ValidSummaryIndex | null {
   if (!index || typeof index !== "object" || Array.isArray(index)) return null;
   if (!Number.isSafeInteger(fileSize) || fileSize < 12) return null;
-  const { footer_len: footerLen, rg, rg_bytes: rgBytes, ins_source: insSource } = index as {
+  const {
+    footer_len: footerLen,
+    rg,
+    rg_bytes: rgBytes,
+    ins_source: insSource,
+    cols,
+    rg_cols: rgCols,
+  } = index as {
     footer_len?: unknown;
     rg?: unknown;
     rg_bytes?: unknown;
     ins_source?: unknown;
+    cols?: unknown;
+    rg_cols?: unknown;
   };
   if (typeof footerLen !== "number" || !Number.isSafeInteger(footerLen) || footerLen <= 0 || footerLen + 12 > fileSize) {
     return null;
@@ -333,12 +347,55 @@ function parseSummaryIndex(index: SummaryIndex | undefined, fileSize: number): V
       return null;
     }
   }
+  let validCols: readonly string[] | null = null;
+  let validRgCols: readonly (readonly (readonly [number, number, number])[])[] | null = null;
+  if (cols !== undefined || rgCols !== undefined) {
+    if (
+      !Array.isArray(cols) ||
+      cols.length === 0 ||
+      !cols.every((name) => typeof name === "string" && name.length > 0) ||
+      !Array.isArray(rgCols) ||
+      rgCols.length !== rg.length
+    ) {
+      return null;
+    }
+    for (let i = 0; i < rgCols.length; i++) {
+      const entries = rgCols[i];
+      if (!Array.isArray(entries)) return null;
+      const [rgStart, rgEnd] = (rgBytes as readonly (readonly [number, number])[])[i];
+      let prevEnd = rgStart;
+      for (const entry of entries) {
+        if (
+          !Array.isArray(entry) ||
+          entry.length !== 3 ||
+          typeof entry[0] !== "number" ||
+          typeof entry[1] !== "number" ||
+          typeof entry[2] !== "number" ||
+          !Number.isSafeInteger(entry[0]) ||
+          !Number.isSafeInteger(entry[1]) ||
+          !Number.isSafeInteger(entry[2]) ||
+          entry[0] < 0 ||
+          entry[0] >= cols.length ||
+          entry[1] < prevEnd ||
+          entry[1] >= entry[2] ||
+          entry[2] > rgEnd
+        ) {
+          return null;
+        }
+        prevEnd = entry[2];
+      }
+    }
+    validCols = cols as readonly string[];
+    validRgCols = rgCols as readonly (readonly (readonly [number, number, number])[])[];
+  }
   return {
     footerLen,
     dataEnd,
     rg: (rg as string[][]).map((groups) => new Set(groups)),
     rgBytes: rgBytes as readonly (readonly [number, number])[],
     hasInsSource: insSource !== undefined,
+    cols: validCols,
+    rgCols: validRgCols,
   };
 }
 
@@ -346,7 +403,7 @@ function planSummaryIndexRead(
   idx: ValidSummaryIndex,
   spec: SummarySpec,
   fileSize: number,
-): { minStart: number; maxEnd: number; tailStart: number; footerLen: number } | null {
+): { ranges: { start: number; end: number }[]; tailStart: number; footerLen: number } | null {
   if (spec.requiredGroups?.size) {
     for (const group of spec.requiredGroups) {
       if (group === "ins_source" && idx.hasInsSource) continue;
@@ -362,35 +419,64 @@ function planSummaryIndexRead(
     if (intersects(idx.rg[i], wanted)) keep.push(i);
   }
   if (!keep.length) keep.push(0);
-  const spans = keep
-    .map((i) => idx.rgBytes[i])
-    .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
-  const minStart = spans[0][0];
-  let maxEnd = spans[0][1];
-  let keptBytes = 0;
-  let curStart = spans[0][0];
-  let curEnd = spans[0][1];
-  for (let i = 1; i < spans.length; i++) {
-    const [s, e] = spans[i];
-    if (e > maxEnd) maxEnd = e;
-    if (s <= curEnd) {
-      if (e > curEnd) curEnd = e;
+  const rawSpans: { start: number; end: number }[] = [];
+  for (const i of keep) {
+    const [rgStart, rgEnd] = idx.rgBytes[i];
+    const colEntries = idx.rgCols?.[i];
+    if (!idx.cols || !colEntries || colEntries.length === 0) {
+      rawSpans.push({ start: rgStart, end: rgEnd });
+      continue;
+    }
+    const wantedCols = new Set([...spec.columns].filter((column) => {
+      const of = spec.only.get(column);
+      return !of || intersects(idx.rg[i], of);
+    }));
+    let cursor = rgStart;
+    for (const [colIdx, s, e] of colEntries) {
+      if (wantedCols.has(idx.cols[colIdx])) continue;
+      if (s > cursor) rawSpans.push({ start: cursor, end: s });
+      if (e > cursor) cursor = e;
+    }
+    if (cursor < rgEnd) rawSpans.push({ start: cursor, end: rgEnd });
+  }
+  if (rawSpans.length === 0) return null;
+  rawSpans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const ranges: { start: number; end: number }[] = [{ ...rawSpans[0] }];
+  for (let i = 1; i < rawSpans.length; i++) {
+    const next = rawSpans[i];
+    const last = ranges[ranges.length - 1];
+    if (next.start - last.end <= SUMMARY_INDEX_MERGE_GAP) {
+      if (next.end > last.end) last.end = next.end;
     } else {
-      keptBytes += curEnd - curStart;
-      curStart = s;
-      curEnd = e;
+      ranges.push({ ...next });
     }
   }
-  keptBytes += curEnd - curStart;
-  const spanBytes = maxEnd - minStart;
   const maxShare = summaryProjectionLimits.wholeAboveShare;
-  if (Number.isFinite(maxShare) && spanBytes + idx.footerLen + 12 > maxShare * fileSize) {
+  let totalBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+  while (ranges.length > SUMMARY_INDEX_MAX_RANGES) {
+    let minIndex = 0;
+    let minGap = Infinity;
+    for (let i = 0; i < ranges.length - 1; i++) {
+      const gap = ranges[i + 1].start - ranges[i].end;
+      if (gap < minGap) {
+        minGap = gap;
+        minIndex = i;
+      }
+    }
+    if (
+      minGap > SUMMARY_SOFT_MERGE_MAX_GAP ||
+      (Number.isFinite(maxShare) && totalBytes + minGap + idx.footerLen + 12 > maxShare * fileSize)
+    ) {
+      break;
+    }
+    ranges[minIndex].end = ranges[minIndex + 1].end;
+    ranges.splice(minIndex + 1, 1);
+    totalBytes += minGap;
+  }
+  if (Number.isFinite(maxShare) && totalBytes + idx.footerLen + 12 > maxShare * fileSize) {
     return null;
   }
-  if (spanBytes - keptBytes > SUMMARY_LARGE_SOFT_MERGE_MAX_GAP) {
-    return null;
-  }
-  return { minStart, maxEnd, tailStart: idx.dataEnd, footerLen: idx.footerLen };
+  return { ranges, tailStart: idx.dataEnd, footerLen: idx.footerLen };
 }
 
 /**
@@ -890,7 +976,7 @@ export async function readSummaryProjection(
     return out.buffer;
   };
   let footer: ParquetFooter | null = null;
-  let preloadedRange: { start: number; end: number; bytes: ArrayBuffer } | null = null;
+  let preloadedRanges: { start: number; end: number; bytes: ArrayBuffer }[] | null = null;
   const cachedFooterStart = cachedFooter ? Number(cachedFooter.meta) : NaN;
   const hasUsableCachedFooter =
     cachedFooter !== null &&
@@ -899,18 +985,15 @@ export async function readSummaryProjection(
     cachedFooterStart < file.size &&
     cachedFooter.byteLength === file.size - cachedFooterStart;
   if (indexedPlan && !hasUsableCachedFooter) {
-    const [dataBuf, footerBuf] = await Promise.all([
-      fetchLanes.run("summary", async () => {
-        assertProjectionActive();
-        return fetchRange(file, indexedPlan.minStart, indexedPlan.maxEnd, signal, "high");
-      }),
+    const [rangeBufs, footerBuf] = await Promise.all([
+      Promise.all(indexedPlan.ranges.map((range) => read(range.start, range.end))),
       fetchLanes.run("summary", async () => {
         assertProjectionActive();
         return fetchRange(file, indexedPlan.tailStart, file.size, signal, "high");
       }),
     ]);
     assertProjectionActive();
-    downloadedBytes += dataBuf.byteLength + footerBuf.byteLength;
+    downloadedBytes += footerBuf.byteLength;
     if (footerBuf.byteLength === indexedPlan.footerLen + 8) {
       const view = new DataView(footerBuf);
       if (
@@ -928,24 +1011,16 @@ export async function readSummaryProjection(
           if (!signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
             void writeDerivedFile(file.key, footerId, footerBuf, String(indexedPlan.tailStart)).catch(() => {});
           }
-          if (dataBuf.byteLength === indexedPlan.maxEnd - indexedPlan.minStart) {
-            preloadedRange = { start: indexedPlan.minStart, end: indexedPlan.maxEnd, bytes: dataBuf };
-            if (file.etag) {
-              syncRangeCacheEpoch();
-              rememberRange(
-                footerId,
-                indexedPlan.minStart,
-                indexedPlan.maxEnd,
-                dataBuf,
-                entryStoreEpoch,
-                summaryRangeCacheEpoch,
-                signal,
-              );
-            }
+          if (indexedPlan.ranges.every((range, i) => rangeBufs[i].byteLength === range.end - range.start)) {
+            preloadedRanges = indexedPlan.ranges.map((range, i) => ({
+              start: range.start,
+              end: range.end,
+              bytes: rangeBufs[i],
+            }));
           }
         } catch {
           footer = null;
-          preloadedRange = null;
+          preloadedRanges = null;
         }
       }
     }
@@ -1005,10 +1080,8 @@ export async function readSummaryProjection(
     if (knownTail.start === 0) {
       full = knownTail.bytes;
     } else {
-      const head =
-        preloadedRange && preloadedRange.start === 0 && preloadedRange.end === knownTail.start
-          ? preloadedRange.bytes
-          : await read(0, knownTail.start);
+      const fullHead = preloadedRanges?.find((pr) => pr.start === 0 && pr.end === knownTail.start);
+      const head = fullHead ? fullHead.bytes : await read(0, knownTail.start);
       assertProjectionActive();
       const combined = new Uint8Array(head.byteLength + knownTail.bytes.byteLength);
       combined.set(new Uint8Array(head), 0);
@@ -1028,49 +1101,46 @@ export async function readSummaryProjection(
     }
   }
   const canUsePreloaded =
-    preloadedRange !== null &&
-    plan.plans.every(
-      (projection) =>
-        projection.chunks.every(
-          (chunk) =>
-            chunk.start >= preloadedRange!.start &&
-            chunk.start + chunk.length <= preloadedRange!.end,
-        ) &&
-        projection.ranges.every(
-          (range) =>
-            range.start >= preloadedRange!.start && range.end <= preloadedRange!.end,
+    preloadedRanges !== null &&
+    plan.plans.every((projection) =>
+      projection.chunks.every((chunk) =>
+        preloadedRanges!.some(
+          (pr) => pr.start <= chunk.start && chunk.start + chunk.length <= pr.end,
         ),
+      ),
     );
-  const grouped = canUsePreloaded
+  const parts = canUsePreloaded
     ? plan.plans.map((projection) =>
-        projection.ranges.map((range) =>
-          preloadedRange!.bytes.slice(
-            range.start - preloadedRange!.start,
-            range.end - preloadedRange!.start,
-          ),
+        assembleProjectedParquet(
+          { ...projection, ranges: preloadedRanges!.map(({ start, end }) => ({ start, end })) },
+          preloadedRanges!.map((pr) => pr.bytes),
         ),
       )
-    : await fetchCoalescedProjectedRanges(plan.plans, read, plan.coalesceOptions);
+    : (await fetchCoalescedProjectedRanges(plan.plans, read, plan.coalesceOptions)).map(
+        (rangeBytes, index) => assembleProjectedParquet(plan.plans[index], rangeBytes),
+      );
   if (
     canUsePreloaded &&
-    preloadedRange &&
+    preloadedRanges &&
     persistInsSource &&
     insSpan &&
     insId &&
     !insSourcePersisted &&
-    preloadedRange.start <= insSpan.start &&
-    preloadedRange.end >= insSpan.end &&
     !signal?.aborted &&
     entryStoreEpoch === currentStoreMetaEpoch()
   ) {
-    insSourcePersisted = true;
-    const insSlice = preloadedRange.bytes.slice(
-      insSpan.start - preloadedRange.start,
-      insSpan.end - preloadedRange.start,
+    const insContainer = preloadedRanges.find(
+      (pr) => pr.start <= insSpan!.start && pr.end >= insSpan!.end,
     );
-    void writeDerivedFile(file.key, insId, insSlice, "ins-source-v1").catch(() => {});
+    if (insContainer) {
+      insSourcePersisted = true;
+      const insSlice = insContainer.bytes.slice(
+        insSpan.start - insContainer.start,
+        insSpan.end - insContainer.start,
+      );
+      void writeDerivedFile(file.key, insId, insSlice, "ins-source-v1").catch(() => {});
+    }
   }
-  const parts = plan.plans.map((projection, index) => assembleProjectedParquet(projection, grouped[index]));
   assertProjectionActive();
   const joined = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
   let offset = 0;

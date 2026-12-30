@@ -3,6 +3,8 @@ export type SummaryIndex = {
   rg: readonly (readonly string[])[];
   rg_bytes: readonly (readonly [number, number])[];
   ins_source?: readonly string[];
+  cols?: readonly string[];
+  rg_cols?: readonly (readonly (readonly [number, number, number])[])[];
 };
 
 export type ManifestFile = {
