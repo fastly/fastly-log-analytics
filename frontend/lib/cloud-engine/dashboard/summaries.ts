@@ -168,6 +168,7 @@ const RAW_DAY_COMPACT =
   /(?:^|\/)processed\/request\/(year=\d+\/month=\d+\/day=\d+\/)(?:catalog1\/[0-9a-f]{64}\/)?compact=(\d+-\d+-c(\d+)-n(\d+)(?:-[0-9a-f]+)?)\.parquet$/;
 
 export const isDayCompactKey = (key: string): boolean => RAW_DAY_COMPACT.test(key);
+export const isHourCompactKey = (key: string): boolean => RAW_COMPACT.test(key);
 const HOUR_MS = 3_600_000;
 
 function utcHourKey(ms: number): string {

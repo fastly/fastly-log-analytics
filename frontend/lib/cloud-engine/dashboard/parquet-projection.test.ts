@@ -1841,6 +1841,50 @@ describe("query schemas from footers", () => {
     expect(planCoalescedProjectedRanges([largePlan])).toEqual(ranges);
   });
 
+  it("coalesces fragmented <= 4 MiB files with >= 6 ranges and 256-512 KiB gaps down to TARGET_RANGES_PER_FILE without touching > 4 MiB or < 6-range plans", () => {
+    const buildRanges = (count: number, chunkLen: number, gap: number) => {
+      const out: { start: number; end: number }[] = [];
+      let cursor = 4;
+      for (let i = 0; i < count; i++) {
+        out.push({ start: cursor, end: cursor + chunkLen });
+        cursor += chunkLen + gap;
+      }
+      return out;
+    };
+    const ranges8 = buildRanges(8, 40 * 1024, 300 * 1024);
+    const smallFileSize = Math.floor(3.8 * 1024 * 1024);
+    const mergedSmall = planCoalescedProjectedRanges([
+      { footer: { size: smallFileSize }, ranges: ranges8 } as ParquetProjection,
+    ]);
+    const mergedBytes = mergedSmall.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(mergedSmall.length).toBeLessThanOrEqual(TARGET_RANGES_PER_FILE);
+    expect(mergedBytes).toBeLessThanOrEqual(Math.floor(smallFileSize * 0.45));
+    for (const orig of ranges8) {
+      expect(mergedSmall.some((r) => r.start <= orig.start && orig.end <= r.end)).toBe(true);
+    }
+
+    const over4MiB = 5 * 1024 * 1024;
+    expect(planCoalescedProjectedRanges([
+      { footer: { size: over4MiB }, ranges: ranges8 } as ParquetProjection,
+    ])).toEqual(ranges8);
+
+    const ranges5 = buildRanges(5, 40 * 1024, 300 * 1024);
+    expect(planCoalescedProjectedRanges([
+      { footer: { size: smallFileSize }, ranges: ranges5 } as ParquetProjection,
+    ])).toEqual(ranges5);
+
+    const wideGapRanges = buildRanges(8, 40 * 1024, 520 * 1024);
+    expect(planCoalescedProjectedRanges([
+      { footer: { size: 4 * 1024 * 1024 }, ranges: wideGapRanges } as ParquetProjection,
+    ])).toEqual(wideGapRanges);
+
+    const twoMiB = 2 * 1024 * 1024;
+    const pctCapRanges = buildRanges(7, 20 * 1024, 240 * 1024);
+    expect(planCoalescedProjectedRanges([
+      { footer: { size: twoMiB }, ranges: pctCapRanges } as ParquetProjection,
+    ])).toEqual(pctCapRanges);
+  });
+
   it("checks isPartialCompactWindow and forwards columns/preferRanges to readsWholeFirst in projectedReader", async () => {
     const startMs = Date.parse("2026-11-25T04:00:00Z");
     const endMs = startMs + 3_600_000;

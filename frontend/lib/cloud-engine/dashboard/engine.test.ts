@@ -3277,4 +3277,245 @@ describe("unfiltered dashboard summary-first discovery", () => {
     expect(result.totalRequests).toBe(801);
     expect(requests.some((u) => new URL(u, "http://x").searchParams.get("summaries") === "1")).toBe(false);
   });
+
+  it("accepts boundary-hour sub_bundle files over a bridging hour compact and clips the compact to the uncovered edge", async () => {
+    clearDashboardMemo();
+    const hourStart = Date.parse("2027-01-15T07:00:00Z");
+    const q30Start = hourStart + 30 * 60_000;
+    const q45Start = hourStart + 45 * 60_000;
+    const hourEnd = hourStart + 3_600_000;
+    const fromMs = hourStart + 24 * 60_000;
+
+    const makeSubBuf = (bucketMs: number, count: number) => parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "4" }, { key: "flp_summary_weights_exact", value: "1" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["time_series"] },
+        { name: "bucket", type: "INT64", data: [BigInt(bucketMs)] },
+        { name: "field", type: "STRING", data: ["all"] },
+        { name: "value", type: "STRING", data: ["all"] },
+        { name: "truncated", type: "BOOLEAN", data: [false] },
+        { name: "requests", type: "DOUBLE", data: [count] },
+        { name: "cache_state_v2_requests", type: "DOUBLE", data: [count] },
+        { name: "status_4xx", type: "DOUBLE", data: [0] },
+        { name: "status_5xx", type: "DOUBLE", data: [0] },
+        { name: "hits", type: "DOUBLE", data: [count] },
+        { name: "miss_requests", type: "DOUBLE", data: [0] },
+        { name: "cache_total", type: "DOUBLE", data: [count] },
+        { name: "resp_bytes_sum", type: "DOUBLE", data: [count * 100] },
+      ],
+    });
+    const sub30Buf = makeSubBuf(q30Start, 3);
+    const sub45Buf = makeSubBuf(q45Start, 5);
+    const sub30 = {
+      key: `processed/summary_bundle/request/sha256=${"c".repeat(64)}/year=2027/month=01/day=15/sub_bundle=07-30-c2-n3-h0000000000000030.parquet`,
+      start: new Date(q30Start).toISOString(),
+      end: new Date(q45Start).toISOString(),
+      size: sub30Buf.byteLength,
+      rows: 3,
+      sources: 2,
+      kind: "hour" as const,
+      etag: '"sub-07-30"',
+    };
+    const sub45 = {
+      key: `processed/summary_bundle/request/sha256=${"c".repeat(64)}/year=2027/month=01/day=15/sub_bundle=07-45-c2-n5-h0000000000000045.parquet`,
+      start: new Date(q45Start).toISOString(),
+      end: new Date(hourEnd).toISOString(),
+      size: sub45Buf.byteLength,
+      rows: 5,
+      sources: 2,
+      kind: "hour" as const,
+      etag: '"sub-07-45"',
+    };
+    const compactBuf = await parquetFixture([
+      { timestamp: hourStart + 25 * 60_000, status: 200, cache: "HIT", resp_bytes: 100, host: "edge.example", country: "US" },
+      { timestamp: q30Start + 5 * 60_000, status: 200, cache: "HIT", resp_bytes: 100, host: "dup30.example", country: "US" },
+      { timestamp: q45Start + 5 * 60_000, status: 200, cache: "HIT", resp_bytes: 100, host: "dup45.example", country: "US" },
+    ]);
+    const compactFile = {
+      key: `processed/request/year=2027/month=01/day=15/hour=07/compact=${hourStart / 1000}-${hourEnd / 1000}-c6-n3-deadbeefcafe0007.parquet`,
+      start: new Date(hourStart).toISOString(),
+      end: new Date(hourEnd).toISOString(),
+      size: compactBuf.byteLength,
+      rows: 3,
+      etag: '"cmp-07-bridge"',
+    };
+    const base = fixtureSource(
+      [],
+      { [sub30.key]: sub30Buf, [sub45.key]: sub45Buf, [compactFile.key]: compactBuf },
+      { json: [], files: [], summary: [] },
+      [],
+    );
+    const requests: string[] = [];
+    const result = await runDashboard(
+      {
+        ...base,
+        async fetchJson(url) {
+          requests.push(url);
+          const params = new URL(url, "http://x").searchParams;
+          if (params.get("view") === "summary") {
+            return { files: [sub30, sub45], next_cursor: null, complete: true };
+          }
+          return { files: [compactFile], next_cursor: null, complete: true };
+        },
+      },
+      {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(hourEnd + 30 * 60_000).toISOString(),
+        builtinFields: [],
+        concurrency: 1,
+      },
+    );
+    // 1 row from [07:24, 07:30) + 3 from sub_bundle=07-30 + 5 from sub_bundle=07-45.
+    expect(result.totalRequests).toBe(9);
+    const rawCalls = requests.filter((u) => new URL(u, "http://x").searchParams.get("view") !== "summary");
+    expect(rawCalls).toHaveLength(2);
+    expect(Date.parse(new URL(rawCalls[0], "http://x").searchParams.get("from")!)).toBe(fromMs);
+    expect(Date.parse(new URL(rawCalls[0], "http://x").searchParams.get("to")!)).toBe(q30Start);
+    expect(Date.parse(new URL(rawCalls[1], "http://x").searchParams.get("from")!)).toBe(hourEnd);
+    expect(Date.parse(new URL(rawCalls[1], "http://x").searchParams.get("to")!)).toBe(hourEnd + 30 * 60_000);
+  });
+
+  it("projects boundary-hour request compacts via ranges instead of blind whole-file HTTP 200s on wide dashboard scans", async () => {
+    clearDashboardMemo();
+    const hourStart = Date.parse("2026-10-29T10:00:00Z");
+    const hourEnd = hourStart + 3_600_000;
+    const fromMs = hourStart + 24 * 60_000;
+    const n = 1200;
+    const at = (i: number) => hourStart + Math.floor(i / 200) * 600_000 + (i % 200) * 3000;
+    let seed = 13;
+    const hex = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed.toString(16).padStart(8, "0");
+    }).join("");
+    const compactBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 200,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: n }, (_, i) => new Date(at(i))) },
+        { name: "status", type: "INT32", data: Array.from({ length: n }, () => 200) },
+        { name: "cache", type: "STRING", data: Array.from({ length: n }, () => "HIT") },
+        { name: "resp_bytes", type: "INT64", data: Array.from({ length: n }, () => BigInt(100)) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: n }, () => true) },
+        { name: "url", type: "STRING", data: Array.from({ length: n }, () => `/${hex(16)}`) },
+        { name: "unused_wide", type: "STRING", data: Array.from({ length: n }, () => hex(64)) },
+      ],
+    });
+    expect(compactBuf.byteLength).toBeGreaterThan(256 * 1024);
+    expect(compactBuf.byteLength).toBeLessThan(6 * 1024 * 1024);
+    const compactFile = {
+      key: `processed/request/year=2026/month=10/day=29/hour=10/compact=${hourStart / 1000}-${hourEnd / 1000}-c6-n${n}-deadbeefcafe0010.parquet`,
+      start: new Date(hourStart).toISOString(),
+      end: new Date(hourEnd).toISOString(),
+      size: compactBuf.byteLength,
+      rows: n,
+      etag: '"boundary-wide-1"',
+    };
+    const expectedCount = Array.from({ length: n }, (_, i) => at(i)).filter((ts) => ts >= fromMs && ts < hourEnd).length;
+    const http = async (file: { key: string }) => ({
+      kind: "http" as const,
+      url: `https://fla.example/api/file/${file.key}`,
+      cached: false,
+    });
+
+    // 1. Unbundled boundary compact (readEdge, 60% overlap).
+    const baseEdge = fixtureSource(
+      [{ files: [compactFile], next_cursor: null, complete: true }],
+      { [compactFile.key]: compactBuf },
+      undefined,
+      [{ files: [], next_cursor: null, complete: true }],
+    );
+    const edgeFetchFile = vi.spyOn(baseEdge, "fetchFile");
+    let edgeRanges = 0;
+    const edgeResult = await runDashboard(
+      {
+        ...baseEdge,
+        openParquet: http,
+        fetchRange: async (_file, start, end) => {
+          edgeRanges++;
+          return compactBuf.slice(start, end);
+        },
+      },
+      {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(hourEnd + 3_600_000).toISOString(),
+        concurrency: 1,
+      },
+    );
+    expect(edgeResult.totalRequests).toBe(expectedCount);
+    expect(edgeFetchFile).not.toHaveBeenCalled();
+    expect(edgeRanges).toBeGreaterThan(0);
+
+    // 2. Clipped boundary compact alongside an accepted sub_bundle (getClippedReader, 60% overlap).
+    clearDashboardMemo();
+    const hour11Start = hourEnd;
+    const q11End = hour11Start + 15 * 60_000;
+    const sub11Buf = parquetWriteBuffer({
+      kvMetadata: [{ key: "flp_summary", value: "4" }, { key: "flp_summary_weights_exact", value: "1" }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["time_series"] },
+        { name: "bucket", type: "INT64", data: [BigInt(hour11Start)] },
+        { name: "field", type: "STRING", data: ["all"] },
+        { name: "value", type: "STRING", data: ["all"] },
+        { name: "truncated", type: "BOOLEAN", data: [false] },
+        { name: "requests", type: "DOUBLE", data: [4] },
+        { name: "cache_state_v2_requests", type: "DOUBLE", data: [4] },
+        { name: "status_4xx", type: "DOUBLE", data: [0] },
+        { name: "status_5xx", type: "DOUBLE", data: [0] },
+        { name: "hits", type: "DOUBLE", data: [4] },
+        { name: "miss_requests", type: "DOUBLE", data: [0] },
+        { name: "cache_total", type: "DOUBLE", data: [4] },
+        { name: "resp_bytes_sum", type: "DOUBLE", data: [400] },
+      ],
+    });
+    const sub11 = {
+      key: `processed/summary_bundle/request/sha256=${"d".repeat(64)}/year=2026/month=10/day=29/sub_bundle=11-00-c2-n4-h0000000000000011.parquet`,
+      start: new Date(hour11Start).toISOString(),
+      end: new Date(q11End).toISOString(),
+      size: sub11Buf.byteLength,
+      rows: 4,
+      sources: 2,
+      kind: "hour" as const,
+      etag: '"sub-11-00"',
+    };
+    const bridgeFile = {
+      ...compactFile,
+      key: `processed/request/year=2026/month=10/day=29/hour=10/compact=${hourStart / 1000}-${q11End / 1000}-c6-n${n}-deadbeefcafe0011.parquet`,
+      end: new Date(q11End).toISOString(),
+      etag: '"boundary-clip-1"',
+    };
+    const baseClip = fixtureSource(
+      [],
+      { [bridgeFile.key]: compactBuf, [sub11.key]: sub11Buf },
+      { json: [], files: [], summary: [] },
+      [],
+    );
+    const clipFetchFile = vi.spyOn(baseClip, "fetchFile");
+    let clipRanges = 0;
+    const clipResult = await runDashboard(
+      {
+        ...baseClip,
+        openParquet: http,
+        async fetchJson(url) {
+          const params = new URL(url, "http://x").searchParams;
+          if (params.get("view") === "summary") {
+            return { files: [sub11], next_cursor: null, complete: true };
+          }
+          return { files: [bridgeFile], next_cursor: null, complete: true };
+        },
+        fetchRange: async (_file, start, end) => {
+          clipRanges++;
+          return compactBuf.slice(start, end);
+        },
+      },
+      {
+        from: new Date(fromMs).toISOString(),
+        to: new Date(hour11Start + 30 * 60_000).toISOString(),
+        builtinFields: [],
+        concurrency: 1,
+      },
+    );
+    expect(clipResult.totalRequests).toBe(expectedCount + 4);
+    expect(clipFetchFile.mock.calls.map(([key]) => key)).not.toContain(bridgeFile.key);
+    expect(clipRanges).toBeGreaterThan(0);
+  });
 });
