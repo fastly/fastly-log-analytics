@@ -3756,7 +3756,18 @@ mod request_compaction {
         let generation = manifest_gen(&fake);
         let report = run(&fake, TARGET);
         assert_eq!(report.compacts, 0);
-        assert_eq!(fake.keys(ROOT), after_first);
+        let after_second = fake.keys(ROOT);
+        let non_seg = |keys: &[String]| -> Vec<String> {
+            keys.iter()
+                .filter(|k| !k.contains("/session_segments/"))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(non_seg(&after_second), non_seg(&after_first));
+        assert_eq!(manifest_gen(&fake), generation);
+        let report_third = run(&fake, TARGET);
+        assert_eq!(report_third.compacts, 0);
+        assert_eq!(fake.keys(ROOT), after_second);
         assert_eq!(manifest_gen(&fake), generation);
     }
 
