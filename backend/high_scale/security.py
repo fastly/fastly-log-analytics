@@ -1113,7 +1113,13 @@ def _wellknown_bots(service: HighScaleService, scope: _Scope, *, stride: int = 1
         if hourly_bounds is not None:
             h_start, h_end = hourly_bounds
             edge_clause = _hourly_edge_time_clause(scope.start, scope.end, h_start, h_end)
-            plan = _resolve_hourly_rollup_plan(service.client, service.service_id, h_start, h_end)
+            plan = _resolve_hourly_rollup_plan(
+                service.client,
+                service.service_id,
+                h_start,
+                h_end,
+                query_tag="hs_security:wellknown_bots_uas_plan",
+            )
             cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
             ua_union = (
                 _hourly_rollup_v2_sql(

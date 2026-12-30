@@ -345,6 +345,8 @@ def _resolve_hourly_rollup_plan(
     service_id: str,
     h_start: datetime,
     h_end: datetime,
+    *,
+    query_tag: str | None = None,
 ) -> _HourlyRollupPlan | None:
     """Snapshot clean sealed hours and merge complement dirty/unbuilt spans for PK pruning."""
     if not is_real_clickhouse_client(client):
@@ -374,6 +376,8 @@ def _resolve_hourly_rollup_plan(
             "SELECT toUInt64(toUnixTimestamp(bucket_start)) AS hour_ts, max_generation "
             f"FROM ({_hourly_rollup_clean_pairs_sql()}) ORDER BY hour_ts"
         )
+        if query_tag:
+            sql = f"/* {query_tag} */ {sql}"
         try:
             rows = client.execute(
                 sql,

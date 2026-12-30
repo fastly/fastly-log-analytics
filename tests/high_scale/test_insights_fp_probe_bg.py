@@ -37,7 +37,8 @@ def test_fingerprint_spread_samples_long_baseline_and_168h_window() -> None:
         window_end=now,
     )
     assert "((event_timestamp >= toDateTime(" in sql_24_168
-    assert "countIf(is_w) AS w_reqs" in sql_24_168
+    assert "countIf(is_w) * 4 AS w_reqs" in sql_24_168
+    assert "countIf(d = 0 AND is_w AND p_type != 'hosting') * 4 AS res_w_reqs" in sql_24_168
 
     w_start_168 = now - timedelta(hours=168)
     b_start_168 = w_start_168 - timedelta(hours=720)
