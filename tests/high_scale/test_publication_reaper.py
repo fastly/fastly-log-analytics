@@ -3343,7 +3343,7 @@ def test_derived_batch_promoter_chdb_promotes_four_live_domains_and_is_idempoten
     chdb = pytest.importorskip("chdb.session")
     monkeypatch.delenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", raising=False)
     monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", raising=False)
-    sid = "cVnu9mYB3Cvmob3lsqjQU3"
+    sid = "svc-promote-demo"
     now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
     cases = [
         ("b-origin", "origin_summary", "origin_minute_summary", 1, "sha256:origin", 1),
