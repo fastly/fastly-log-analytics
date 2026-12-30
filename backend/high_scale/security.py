@@ -464,6 +464,10 @@ def _query_sec_agg_rollup(
     include_total_rows: bool = False,
 ) -> dict[str, Any]:
     from backend.high_scale.aggregate_query import (
+        _CLEAN_PAIRS_REF,
+        _hourly_rollup_plan_cte,
+        _hourly_rollup_v2_sql,
+        _resolve_hourly_rollup_plan,
         can_use_hourly_rollup,
         hourly_rollup_params,
         hourly_rollup_sql,
@@ -532,15 +536,34 @@ def _query_sec_agg_rollup(
     allow_hourly = (not want_vb) or _vb_hourly_eligible(bs)
     hourly_bounds = can_use_hourly_rollup(service.client, "request", int_start, int_end) if allow_hourly else None
     extra_params: dict[str, Any] = {}
+    cte_prefix = ""
     if hourly_bounds is not None:
         h_start, h_end = hourly_bounds
         agg_edge_clause = _int_agg_edge_clause(int_start, int_end, h_start, h_end, extra_params)
-        union_sql = hourly_rollup_sql(
+        plan = _resolve_hourly_rollup_plan(
             service.client,
             service.service_id,
-            select=select_sql,
-            where=where_filter,
-            group_by="dimension, bucket_ts, key",
+            h_start,
+            h_end,
+            query_tag=f"hs_security:{tag}_plan",
+        )
+        cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
+        union_sql = (
+            _hourly_rollup_v2_sql(
+                select=select_sql,
+                where=where_filter,
+                group_by="dimension, bucket_ts, key",
+                plan=plan,
+                clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
+            )
+            if plan is not None
+            else hourly_rollup_sql(
+                service.client,
+                service.service_id,
+                select=select_sql,
+                where=where_filter,
+                group_by="dimension, bucket_ts, key",
+            )
         )
         if agg_edge_clause is not None:
             union_sql += (
@@ -568,12 +591,12 @@ def _query_sec_agg_rollup(
         if raw_branches:
             union_sql = f"{union_sql} UNION ALL {' UNION ALL '.join(raw_branches)}"
         sql = (
-            "SELECT dimension, bucket_ts, key, sum(cnt) AS cnt, sum(cnt2) AS cnt2 "
+            f"{cte_prefix}SELECT dimension, bucket_ts, key, sum(cnt) AS cnt, sum(cnt2) AS cnt2 "
             f"FROM ({union_sql}) GROUP BY dimension, bucket_ts, key ORDER BY dimension, bucket_ts, key"
         )
     elif hourly_bounds is not None:
         sql = (
-            "SELECT dimension, bucket_ts, key, sum(cnt) AS cnt, sum(cnt2) AS cnt2 "
+            f"{cte_prefix}SELECT dimension, bucket_ts, key, sum(cnt) AS cnt, sum(cnt2) AS cnt2 "
             f"FROM ({union_sql}) GROUP BY dimension, bucket_ts, key ORDER BY dimension, bucket_ts, key"
         )
     else:
@@ -2416,9 +2439,39 @@ def security_aggregates(
         )
         trace = HighScaleSections(service.service_id, "security")
         res: dict[str, Any] = {}
-        prefetch_agg_rollup = (
+        span_s = (
+            (scope.end - scope.start).total_seconds() if (scope.start is not None and scope.end is not None) else 0.0
+        )
+        stride = (
+            _security_sample_stride(span_s)
+            if (
+                need_stride
+                and is_real_ch
+                and span_s > 0
+                and (span_s >= 259_200 or not os.getenv("PYTEST_CURRENT_TEST"))
+            )
+            else 1
+        )
+        can_prefetch_agg_rollup = (
             need_stride and is_real_ch and use_combined_agg_rollup and "fingerprint_coverage" in wanted_agg_rollup
         )
+        est_rows: float | None = None
+        if need_stride and is_real_ch:
+            from backend.high_scale.network import (
+                _cached_window_rows,
+                _hs_estimated_window_rows,
+                _network_row_count_stride,
+                _window_rows_cache,
+                _window_rows_cache_key,
+            )
+
+            est_rows = _cached_window_rows(service.client, service.service_id, scope.start, scope.end)
+            if est_rows is None and span_s > 86400.0:
+                est_rows = _hs_estimated_window_rows(
+                    service.client, service.service_id, scope.start, scope.end, query_aggregates=False
+                )
+        defer_agg_rollup = can_prefetch_agg_rollup and span_s > 86400.0 and stride > 1
+        prefetch_agg_rollup = can_prefetch_agg_rollup and est_rows is None and not defer_agg_rollup
         prefetched_total_rows: int | None = None
         if prefetch_agg_rollup:
             agg_bundle = trace.run(
@@ -2437,34 +2490,14 @@ def security_aggregates(
             if raw_total is not None:
                 prefetched_total_rows = int(raw_total)
             res.update(agg_bundle)
-        span_s = (
-            (scope.end - scope.start).total_seconds() if (scope.start is not None and scope.end is not None) else 0.0
-        )
-        stride = (
-            _security_sample_stride(span_s)
-            if (
-                need_stride
-                and is_real_ch
-                and span_s > 0
-                and (span_s >= 259_200 or not os.getenv("PYTEST_CURRENT_TEST"))
-            )
-            else 1
-        )
         if need_stride and is_real_ch:
-            from backend.high_scale.network import (
-                _hs_estimated_window_rows,
-                _network_row_count_stride,
-                _window_rows_cache,
-                _window_rows_cache_key,
-            )
-
             if prefetched_total_rows is not None:
-                est_rows: float | None = float(prefetched_total_rows)
+                est_rows = float(prefetched_total_rows)
                 if (
                     key_info := _window_rows_cache_key(service.client, service.service_id, scope.start, scope.end)
                 ) is not None:
                     _window_rows_cache[key_info[0]] = est_rows
-            else:
+            elif est_rows is None and not defer_agg_rollup:
                 est_rows = _hs_estimated_window_rows(
                     service.client, service.service_id, scope.start, scope.end, query_aggregates=True
                 )
@@ -2509,6 +2542,7 @@ def security_aggregates(
                     wanted_agg_rollup,
                     sec_base_key,
                     bucket_seconds=bucket_seconds,
+                    include_total_rows=can_prefetch_agg_rollup and not prefetch_agg_rollup,
                 ),
             ),
             (
@@ -2648,7 +2682,17 @@ def security_aggregates(
                     if bk in ("req_size_dist", "conn_reuse_dist") and not want(bk):
                         continue
                     res[bk] = bv
-            elif k in ("_combined_agg_rollup", "_combined_ngwaf", "_combined_tls_ips"):
+            elif k == "_combined_agg_rollup":
+                raw_total = val.pop("_total_rows", None)
+                if raw_total is not None and is_real_ch:
+                    from backend.high_scale.network import _window_rows_cache, _window_rows_cache_key
+
+                    if (
+                        key_info := _window_rows_cache_key(service.client, service.service_id, scope.start, scope.end)
+                    ) is not None:
+                        _window_rows_cache[key_info[0]] = float(raw_total)
+                res.update(val)
+            elif k in ("_combined_ngwaf", "_combined_tls_ips"):
                 res.update(val)
             else:
                 res[k] = val

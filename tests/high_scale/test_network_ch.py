@@ -383,9 +383,11 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
     start_6h = end - timedelta(hours=6)
 
     # 2a: Complete unfiltered proto rollup omits proto from request_facts and serves exact distribution.
-    def _proto_hit(sql: str, _p: dict) -> list[dict]:
+    def _proto_hit(sql: str, params: dict) -> list[dict]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 1000}]
+        if "/* hs_network:proto_rollup_plan */" in sql:
+            return [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
         if "/* hs_network:proto_rollup */" in sql:
             return [{"proto_clean": "HTTP/2", "reqs": 700}, {"proto_clean": "HTTP/3", "reqs": 300}]
         if "FROM request_facts" in sql:
@@ -409,6 +411,8 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
     res_hit = get_transport_metrics(s_hit, start_6h.isoformat(), end.isoformat(), {})
     proto_6h_sql = next(s for s, _, _ in c_hit.calls if "/* hs_network:proto_rollup */" in s)
     assert "request_aggregates_1h_v2" in proto_6h_sql
+    assert "request_aggregates_1h_v2_marker" not in proto_6h_sql
+    assert "request_aggregates_1h_v2_dirty" not in proto_6h_sql
     fact_sqls = [s for s, _, _ in c_hit.calls if "FROM request_facts" in s]
     assert len(fact_sqls) == 1
     assert "custom_fields['proto']" not in fact_sqls[0]
@@ -545,9 +549,11 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
     hs_network._invalidate_network_caches("all")
     start_45m = end - timedelta(minutes=45)
 
-    def _proto_45m(sql: str, _p: dict) -> list[dict]:
+    def _proto_45m(sql: str, params: dict) -> list[dict]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 1000}]
+        if "/* hs_network:proto_rollup_plan */" in sql:
+            return [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
         if "/* hs_network:proto_rollup */" in sql:
             return [{"proto_clean": "HTTP/2", "reqs": 1000}]
         return [
@@ -584,6 +590,8 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
     res_1h = get_transport_metrics(s_1h, start_1h.isoformat(), end.isoformat(), {})
     proto_1h_sql = next(s for s, _, _ in c_1h.calls if "/* hs_network:proto_rollup */" in s)
     assert "request_aggregates_1h_v2" in proto_1h_sql
+    assert "request_aggregates_1h_v2_marker" not in proto_1h_sql
+    assert "request_aggregates_1h_v2_dirty" not in proto_1h_sql
     assert [(p.protocol, p.requests) for p in res_1h.protocol_distribution] == [("HTTP/2", 1000)]
 
 
@@ -617,9 +625,11 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
         ]
 
     # 3a: Warm <20d window_rows (as populated by network_health) proves zero edge='false' rows -> zero request_facts queries.
-    def _all_edge(sql: str, _p: dict) -> list[dict]:
+    def _all_edge(sql: str, params: dict) -> list[dict]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 5000}]
+        if "/* hs_network:shield_edge_rollup_plan */" in sql:
+            return [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
         if "/* hs_network:shield_edge_rollup */" in sql:
             return _hour_rows(start_6h, [(1000, 1000, 0, 1000)] * 5)
         raise AssertionError(f"unexpected request_facts query: {sql}")
@@ -633,6 +643,8 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
     assert res_edge.rows == []
     edge_6h_sql = next(s for s, _, _ in c_edge.calls if "/* hs_network:shield_edge_rollup */" in s)
     assert "request_aggregates_1h_v2" in edge_6h_sql
+    assert "request_aggregates_1h_v2_marker" not in edge_6h_sql
+    assert "request_aggregates_1h_v2_dirty" not in edge_6h_sql
     assert "dimension IN ('cache', 'edge')" in edge_6h_sql
     assert not any("FROM request_facts" in s for s, _, _ in c_edge.calls)
     win_key = (
@@ -1303,10 +1315,14 @@ def test_shielding_analysis_cold_24h_uses_window_rows_fn_and_falls_back_safely(
         return 24_000.0
 
     c_edge = _RecordingCHClient(
-        lambda sql, _p: (
-            _hour_rows([(1000, 1000, 0, 1000)] * 24)
-            if "/* hs_network:shield_edge_rollup */" in sql
-            else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+        lambda sql, params: (
+            [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+            if "/* hs_network:shield_edge_rollup_plan */" in sql
+            else (
+                _hour_rows([(1000, 1000, 0, 1000)] * 24)
+                if "/* hs_network:shield_edge_rollup */" in sql
+                else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+            )
         )
     )
     s_edge = HighScaleService(service_id="svc-sh-cold-24h", client=c_edge, cursor_secret=b"s", request_watermark=None)
@@ -1430,13 +1446,17 @@ def test_network_health_standalone_passes_window_rows_fn_for_cold_24h_shield_ski
     hs_network._invalidate_network_caches("all")
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     c_cold = _RecordingCHClient(
-        lambda sql, _p: (
+        lambda sql, params: (
             [{"total_rows": 24_000}]
             if "/* hs_network:window_rows */" in sql
             else (
-                _edge_hour_rows()
-                if "/* hs_network:shield_edge_rollup */" in sql
-                else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+                if "/* hs_network:shield_edge_rollup_plan */" in sql
+                else (
+                    _edge_hour_rows()
+                    if "/* hs_network:shield_edge_rollup */" in sql
+                    else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                )
             )
         )
     )
@@ -1456,13 +1476,17 @@ def test_network_health_standalone_passes_window_rows_fn_for_cold_24h_shield_ski
     # Warm _window_rows_cache avoids issuing a second window_rows query.
     hs_network._invalidate_network_caches("all")
     c_warm = _RecordingCHClient(
-        lambda sql, _p: (
+        lambda sql, params: (
             [{"total_rows": 24_000}]
             if "/* hs_network:window_rows */" in sql
             else (
-                _edge_hour_rows()
-                if "/* hs_network:shield_edge_rollup */" in sql
-                else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+                if "/* hs_network:shield_edge_rollup_plan */" in sql
+                else (
+                    _edge_hour_rows()
+                    if "/* hs_network:shield_edge_rollup */" in sql
+                    else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                )
             )
         )
     )

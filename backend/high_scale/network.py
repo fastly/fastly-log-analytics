@@ -1229,8 +1229,12 @@ def _execute_request_aggregate_rollup(
     if start is None or end is None:
         return None
     from backend.high_scale.aggregate_query import (
+        _CLEAN_PAIRS_REF,
         _hourly_edge_time_clause,
+        _hourly_rollup_plan_cte,
+        _hourly_rollup_v2_sql,
         _is_partial_minute_window,
+        _resolve_hourly_rollup_plan,
         can_use_hourly_rollup,
         hourly_rollup_params,
         hourly_rollup_sql,
@@ -1259,12 +1263,30 @@ def _execute_request_aggregate_rollup(
         if h_start_end is not None:
             h_start, h_end = h_start_end
             edge_clause = _hourly_edge_time_clause(start_utc, end_utc, h_start, h_end)
-            union_sql = hourly_rollup_sql(
+            plan = _resolve_hourly_rollup_plan(
                 client,
                 service_id,
-                select=inner_select,
-                where=where,
-                group_by=group_by,
+                h_start,
+                h_end,
+                query_tag=f"{comment}_plan" if comment else None,
+            )
+            cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
+            union_sql = (
+                _hourly_rollup_v2_sql(
+                    select=inner_select,
+                    where=where,
+                    group_by=group_by,
+                    plan=plan,
+                    clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
+                )
+                if plan is not None
+                else hourly_rollup_sql(
+                    client,
+                    service_id,
+                    select=inner_select,
+                    where=where,
+                    group_by=group_by,
+                )
             )
             if edge_clause is not None:
                 union_sql += (
@@ -1272,7 +1294,7 @@ def _execute_request_aggregate_rollup(
                     f"WHERE service_id={{service_id:String}} AND {where} "
                     f"AND {edge_clause} AND {agg_fence}{grouping}"
                 )
-            sql = f"{prefix}SELECT {outer_select} FROM ({union_sql}){grouping}{ordering}"
+            sql = f"{prefix}{cte_prefix}SELECT {outer_select} FROM ({union_sql}){grouping}{ordering}"
             return client.execute(
                 sql,
                 {

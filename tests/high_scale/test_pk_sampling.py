@@ -977,6 +977,8 @@ def test_transport_6h_burst_fallback_uses_active_minutes_before_full_scan(
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 5_000_000}]
+        if "/* hs_network:proto_rollup_plan */" in sql:
+            return []
         if "/* hs_network:proto_rollup */" in sql:
             return [{"proto_clean": "HTTP/2", "reqs": 5_000_000}]
         if "/* hs_network:active_minutes */" in sql:
@@ -1024,6 +1026,8 @@ def test_transport_6h_burst_fallback_uses_active_minutes_before_full_scan(
         def _empty_active_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
             if "/* hs_network:window_rows */" in sql:
                 return [{"total_rows": 5_000_000}]
+            if "/* hs_network:proto_rollup_plan */" in sql:
+                return []
             if "/* hs_network:proto_rollup */" in sql:
                 return [{"proto_clean": "HTTP/2", "reqs": 5_000_000}]
             if "/* hs_network:active_minutes */" in sql:
