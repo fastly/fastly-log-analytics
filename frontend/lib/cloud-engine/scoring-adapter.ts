@@ -64,7 +64,8 @@ export function isScoringScanRoute(subPath: string): boolean {
   return CLOUD_SCORING_SCAN_ROUTES.has(subPath) || /^sessions\/[^/]+\/events$/.test(subPath);
 }
 
-const SCORING_WHOLE_FIRST_MAX_BYTES = 2 * 1024 * 1024;
+// Match defaultFooterProbeBytes (256 KiB at >=300 KiB) so <=512 KiB compacts avoid >50% footer probes.
+const SCORING_WHOLE_FIRST_MAX_BYTES = 512 * 1024;
 
 export function scoringProjectionExtras(
   requireAnyColumns: readonly string[],
@@ -93,8 +94,11 @@ export function attachScoringScan(
   deps: Pick<ScoringAdapterDeps, "assertAdapterEpoch">,
 ): void {
   if (!/^\/api\/services\/[^/]+\/scoring\/(?:analytics|top-flagged)$/.test(ctx.pathname)) return;
-  scoringScans.set(prepared, async (fromMs, toMs, columns) => {
+  scoringScans.set(prepared, async (fromMs, toMs, columns, rowGroupFilters) => {
     deps.assertAdapterEpoch(ctx.request, ctx.entryMetaEpoch);
+    const combinedFilters = rowGroupFilters?.length
+      ? [...ctx.rowGroupFilters, ...rowGroupFilters]
+      : ctx.rowGroupFilters;
     const loaded = await ensureCloudRange(
       new Date(fromMs).toISOString(),
       new Date(toMs).toISOString(),
@@ -108,7 +112,7 @@ export function attachScoringScan(
               projection: {
                 columns: [...columns],
                 ...scoringProjectionExtras(ctx.scoringRequireAny),
-                ...(ctx.rowGroupFilters.length ? { filters: [...ctx.rowGroupFilters] } : {}),
+                ...(combinedFilters.length ? { filters: [...combinedFilters] } : {}),
               },
             }
           : {}),

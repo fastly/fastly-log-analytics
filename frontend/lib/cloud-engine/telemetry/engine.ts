@@ -15,7 +15,6 @@ import {
   parquetFooterIdentity,
   planParquetProjection,
   timestampBoundsFromFooter,
-  wholeReadLimits,
   type RowGroupFilterPredicate,
 } from "../dashboard/parquet-projection";
 import {
@@ -2568,7 +2567,7 @@ export async function readIngestLifecycle(
   const isHistoricalFile = (file: ManifestFile): boolean =>
     hasOutputsCutoff
     && manifestFileEndMs(file, parseKey(file.key)) < outputsFromMs
-    && file.size > wholeReadLimits.anyUpToBytes;
+    && file.size > OPS_PROJECTED_MIN_BYTES;
   const mayNeedDeletedOutputs = (file: ManifestFile): boolean =>
     !hasDeletedSinceCutoff || manifestFileEndMs(file, parseKey(file.key)) >= deletedParquetSinceMs;
   const outputStrippedFolds = new WeakSet<IngestLifecycleFold>();
@@ -2646,7 +2645,7 @@ export async function readIngestLifecycle(
           requestedColumns: rawColumns,
           cachedKeys,
           rangeProject: true,
-          minBytes: wholeReadLimits.anyUpToBytes,
+          minBytes: OPS_PROJECTED_MIN_BYTES,
           maxRatio: 0.85,
           footerProbeBytes: 32 * 1024,
           stats,
@@ -2681,7 +2680,7 @@ export async function readIngestLifecycle(
             requestedColumns: ["output_keys_json"],
             cachedKeys,
             rangeProject: true,
-            minBytes: wholeReadLimits.anyUpToBytes,
+            minBytes: OPS_PROJECTED_MIN_BYTES,
             secondaryPass: true,
             stats,
             progress,
