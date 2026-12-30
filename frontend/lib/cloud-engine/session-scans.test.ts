@@ -556,6 +556,45 @@ describe("Cloud session scans against actual Parquet", () => {
       ]);
     });
 
+    it("does not collapse enrichment spans across empty intervening hours up to the hard cap, and prefers zero-extra-file merges", () => {
+      const hour = 3_600_000;
+      const base = Date.parse("2026-11-25T00:00:00Z");
+      const sparse = Array.from({ length: 10 }, (_, i) => ({
+        startMs: base + i * 3 * hour + 10 * 60_000,
+        endMs: base + i * 3 * hour + 12 * 60_000,
+      }));
+      // Every adjacent pair skips 2 full UTC hours, so all 10 stay split instead of bridging empty hours.
+      expect(sessionsEnrichSpans(sparse)).toEqual(sparse);
+
+      // Above the hard cap (16), collapsing stays bounded at 16 spans.
+      const many = Array.from({ length: 20 }, (_, i) => ({
+        startMs: base + i * 3 * hour + 10 * 60_000,
+        endMs: base + i * 3 * hour + 12 * 60_000,
+      }));
+      expect(sessionsEnrichSpans(many)).toHaveLength(16);
+
+      // With fileBounds, consecutive-file spans (0 extra files) merge before bridging an empty intermediate file.
+      const fileBounds = Array.from({ length: 16 }, (_, h) => ({
+        startMs: base + h * hour,
+        endMs: base + (h + 1) * hour,
+      }));
+      const withFreeMerge = [
+        { startMs: base + 0 * hour + 5 * 60_000, endMs: base + 0 * hour + 6 * 60_000 },
+        { startMs: base + 1 * hour + 50 * 60_000, endMs: base + 1 * hour + 51 * 60_000 },
+        ...[3, 5, 7, 9, 11, 13, 15].map((h) => ({
+          startMs: base + h * hour + 5 * 60_000,
+          endMs: base + h * hour + 6 * 60_000,
+        })),
+      ];
+      expect(sessionsEnrichSpans(withFreeMerge, { fileBounds })).toEqual([
+        { startMs: base + 0 * hour + 5 * 60_000, endMs: base + 1 * hour + 51 * 60_000 },
+        ...[3, 5, 7, 9, 11, 13, 15].map((h) => ({
+          startMs: base + h * hour + 5 * 60_000,
+          endMs: base + h * hour + 6 * 60_000,
+        })),
+      ]);
+    });
+
     it("stops newest-first chunked scans early with loaded_slice scope while preserving boundary-straddling sessions", async () => {
       const base = Date.parse("2026-11-01T00:00:00Z");
       const min = 60_000;

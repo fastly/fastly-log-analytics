@@ -2319,15 +2319,17 @@ describe("adapter.ts domain route dispatching", () => {
       }
     });
 
-    it("stops chunked newest-first /api/sessions early with loaded_slice scope and sets preferWholeUpToBytes", async () => {
+    it("stops chunked newest-first /api/sessions early with loaded_slice scope and sets preferRanges", async () => {
       const chunkStart = Date.parse("2026-11-05T00:00:00Z");
       const chunkEnd = Date.parse("2026-11-06T00:00:00Z");
       const chunkSizeMs = 3_600_000;
+      const seenPreferRanges: Array<boolean | undefined> = [];
       const seenWholeCap: Array<number | undefined> = [];
       const seenChunks: string[] = [];
       vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
         const release = vi.fn();
         loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
+        seenPreferRanges.push(options?.projection?.preferRanges);
         seenWholeCap.push(options?.projection?.preferWholeUpToBytes);
         const fromMs = Date.parse(String(from));
         const toMs = Date.parse(String(to));
@@ -2381,7 +2383,8 @@ describe("adapter.ts domain route dispatching", () => {
       expect(body.total_scope).toBe("loaded_slice");
       expect(body.sessions).toHaveLength(100);
       expect(seenChunks).toEqual(["2026-11-05T23:00:00.000Z", "2026-11-05T22:00:00.000Z"]);
-      expect(seenWholeCap.every((cap) => cap === 6 * 1024 * 1024)).toBe(true);
+      expect(seenPreferRanges.every((flag) => flag === true)).toBe(true);
+      expect(seenWholeCap.every((cap) => cap === undefined)).toBe(true);
     });
   });
 
@@ -4650,22 +4653,22 @@ describe("adapter.ts domain route dispatching", () => {
     const range = { start_time: "2026-11-05T00:00:00Z", end_time: "2026-11-06T00:00:00Z" };
     const listed = SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url" && column !== "tcp_rtt");
     expect(await options("/api/sessions", range))
-      .toEqual({ columns: listed, preferWholeUpToBytes: 6 * 1024 * 1024 });
+      .toEqual({ columns: listed, preferRanges: true });
     expect(await options("/api/sessions", { ...range, filters: { host: ["example.com"] } }))
       .toEqual({
         columns: [...listed, "host"],
-        preferWholeUpToBytes: 6 * 1024 * 1024,
+        preferRanges: true,
         filters: [{ field: "host", mode: "include", values: ["example.com"] }],
       });
     expect(await options("/api/sessions", { ...range, sort_by: "unique_urls" }))
       .toEqual({
         columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "tcp_rtt"),
-        preferWholeUpToBytes: 6 * 1024 * 1024,
+        preferRanges: true,
       });
     expect(await options("/api/sessions", { ...range, sort_by: "median_rtt_ms" }))
       .toEqual({
         columns: SESSIONS_SCAN_COLUMNS.filter((column) => column !== "ua" && column !== "url"),
-        preferWholeUpToBytes: 6 * 1024 * 1024,
+        preferRanges: true,
       });
     expect(await options("/api/sessions", { ...range, filters: [filters] })).toBeUndefined();
   });
