@@ -1383,7 +1383,12 @@ def test_clickhouse_batch_has_no_rows_batches_by_domain_and_fails_closed() -> No
     checker = publication_reaper.clickhouse_batch_has_no_rows(_BatchClient())
     empty = checker.batch("svc-b", {"request": req_uuids, "rum_vitals": rum_uuids})  # type: ignore[attr-defined]
     assert len(calls) == 2
-    assert all("SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `" in sql for sql, _ in calls)
+    for sql, params in calls:
+        assert "SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `" in sql
+        assert "PREWHERE service_id={service_id:String} AND batch_id IN {batch_ids:Array(UUID)}" in sql
+        assert params is not None and params["service_id"] == "svc-b"
+        assert "batch_ids" in params
+        assert not any(bid in sql for bid in (req_uuids | rum_uuids))
     assert empty == frozenset((req_uuids | rum_uuids) - set(present_req) - set(present_rum))
 
     # Unknown domain fails closed without issuing a query.
@@ -1418,74 +1423,81 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
     from uuid import UUID
 
     b1, b2, b3 = (str(UUID(int=i)) for i in (1, 2, 3))
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, dict | None]] = []
     single_counts = {"request_aggregates": 0, "request_aggregates_v2": 0}
     batch_present: dict[str, set[str]] = {"request_aggregates": {b1}, "request_aggregates_v2": {b2}}
     override: dict[str, object] = {}
 
     class _Client:
-        def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
+        def execute(self, sql: str, params: dict | None = None):
             table = sql.split("`")[1]
-            calls.append((table, sql))
+            calls.append((table, sql, params))
             if "SELECT count() AS row_count" in sql:
                 if table in override:
                     return override[table]
                 return [{"row_count": single_counts[table]}]
             if table in override:
                 return override[table]
-            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in raw_ids]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
 
     monkeypatch.delenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", raising=False)
     assert checker("svc-b", "request_aggregate", b3) is True
-    assert [t for t, _ in calls] == ["request_aggregates"]
+    assert [t for t, _, _ in calls] == ["request_aggregates"]
     calls.clear()
     assert checker.batch("svc-b", {"request_aggregate": {b1, b2, b3}}) == frozenset({b2, b3})  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_aggregates"]
+    assert [t for t, _, _ in calls] == ["request_aggregates"]
+    assert (
+        "PREWHERE service_id={service_id:String} AND dimension IN ('cache', 'status') "
+        "AND batch_id IN {batch_ids:Array(UUID)}"
+    ) in calls[0][1]
+    assert not any(bid in calls[0][1] for bid in (b1, b2, b3))
 
     monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "1")
     calls.clear()
     assert checker("svc-b", "request_aggregate", b3) is True
-    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
+    assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
     calls.clear()
     single_counts["request_aggregates_v2"] = 4
     assert checker("svc-b", "request_aggregate", b3) is False
-    assert [t for t, _ in calls] == ["request_aggregates_v2"]
+    assert [t for t, _, _ in calls] == ["request_aggregates_v2"]
 
     calls.clear()
     single_counts.update(request_aggregates_v2=0, request_aggregates=2)
     assert checker("svc-b", "request_aggregate", b3) is False
-    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
+    assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
     single_counts["request_aggregates"] = 0
     for bad_table, checked in (("request_aggregates_v2", 1), ("request_aggregates", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": "bad"}]}
         assert checker("svc-b", "request_aggregate", b3) is False
-        assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
+        assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
 
     override = {}
     calls.clear()
     assert checker.batch("svc-b", {"request_aggregate": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
-    assert b2 not in calls[1][1]
-    assert b1 in calls[1][1] and b3 in calls[1][1]
+    assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
+    assert calls[1][2] is not None
+    assert b2 not in calls[1][2]["batch_ids"]
+    assert b1 in calls[1][2]["batch_ids"] and b3 in calls[1][2]["batch_ids"]
 
     calls.clear()
     assert checker.batch("svc-b", {"request_aggregate": {b1}}) == frozenset()  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
+    assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
     calls.clear()
     assert checker.batch("svc-b", {"request_aggregate": {b2}}) == frozenset()  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["request_aggregates_v2"]
+    assert [t for t, _, _ in calls] == ["request_aggregates_v2"]
 
     for bad_table, checked in (("request_aggregates_v2", 1), ("request_aggregates", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": 0}]}
         assert checker.batch("svc-b", {"request_aggregate": {b1, b3}}) == frozenset()  # type: ignore[attr-defined]
-        assert [t for t, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
+        assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
 
 
 @pytest.mark.no_postgres
@@ -1500,12 +1512,13 @@ def test_clickhouse_batch_has_no_rows_request_facts_dual_write_checks_v1_and_v2(
     batch_present: dict[str, set[str]] = {"request_facts": {b1}, "request_facts_v2": {b2}}
 
     class _Client:
-        def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
+        def execute(self, sql: str, params: dict | None = None):
             table = sql.split("`")[1]
             calls.append((table, sql))
             if "SELECT count() AS row_count" in sql:
                 return [{"row_count": single_counts[table]}]
-            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in raw_ids]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
 
@@ -1533,7 +1546,7 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
     from uuid import UUID
 
     b1, b2, b3 = (str(UUID(int=i)) for i in (1, 2, 3))
-    calls: list[tuple[str, str]] = []
+    calls: list[tuple[str, str, dict | None]] = []
     single_counts = {"performance_minute_dimensions": 0, "performance_minute_dimensions_v2": 0}
     batch_present: dict[str, set[str]] = {
         "performance_minute_dimensions": {b1},
@@ -1542,68 +1555,74 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
     override: dict[str, object] = {}
 
     class _Client:
-        def execute(self, sql: str, params: dict | None = None):  # noqa: ARG002
+        def execute(self, sql: str, params: dict | None = None):
             table = sql.split("`")[1]
-            calls.append((table, sql))
+            calls.append((table, sql, params))
             if "SELECT count() AS row_count" in sql:
                 if table in override:
                     return override[table]
                 return [{"row_count": single_counts[table]}]
             if table in override:
                 return override[table]
-            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in sql]
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": bid} for bid in sorted(batch_present[table]) if bid in raw_ids]
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
 
     monkeypatch.delenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", raising=False)
     assert checker("svc-b", "performance_dimensions", b3) is True
-    assert [t for t, _ in calls] == ["performance_minute_dimensions"]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions"]
     calls.clear()
     assert checker.batch("svc-b", {"performance_dimensions": {b1, b2, b3}}) == frozenset({b2, b3})  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["performance_minute_dimensions"]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions"]
 
     monkeypatch.setenv("HIGH_SCALE_PERF_DIMS_V2_DUAL_WRITE", "1")
     calls.clear()
     assert checker("svc-b", "performance_dimensions", b3) is True
-    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
 
     calls.clear()
     single_counts["performance_minute_dimensions_v2"] = 4
     assert checker("svc-b", "performance_dimensions", b3) is False
-    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2"]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2"]
 
     calls.clear()
     single_counts.update(performance_minute_dimensions_v2=0, performance_minute_dimensions=2)
     assert checker("svc-b", "performance_dimensions", b3) is False
-    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
 
     single_counts["performance_minute_dimensions"] = 0
     for bad_table, checked in (("performance_minute_dimensions_v2", 1), ("performance_minute_dimensions", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": "bad"}]}
         assert checker("svc-b", "performance_dimensions", b3) is False
-        assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][:checked]
+        assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][
+            :checked
+        ]
 
     override = {}
     calls.clear()
     assert checker.batch("svc-b", {"performance_dimensions": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
-    assert b2 not in calls[1][1]
-    assert b1 in calls[1][1] and b3 in calls[1][1]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
+    assert calls[1][2] is not None
+    assert b2 not in calls[1][2]["batch_ids"]
+    assert b1 in calls[1][2]["batch_ids"] and b3 in calls[1][2]["batch_ids"]
 
     calls.clear()
     assert checker.batch("svc-b", {"performance_dimensions": {b1}}) == frozenset()  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
 
     calls.clear()
     assert checker.batch("svc-b", {"performance_dimensions": {b2}}) == frozenset()  # type: ignore[attr-defined]
-    assert [t for t, _ in calls] == ["performance_minute_dimensions_v2"]
+    assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2"]
 
     for bad_table, checked in (("performance_minute_dimensions_v2", 1), ("performance_minute_dimensions", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": 0}]}
         assert checker.batch("svc-b", {"performance_dimensions": {b1, b3}}) == frozenset()  # type: ignore[attr-defined]
-        assert [t for t, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][:checked]
+        assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][
+            :checked
+        ]
 
 
 @pytest.mark.no_postgres
@@ -2268,14 +2287,15 @@ def test_clickhouse_batch_has_no_rows_caches_frozen_v1_empty_and_backs_off_unind
     class _RealLikeClient:
         _http = SimpleNamespace(_transport=object())
 
-        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):
             calls.append((sql, settings))
             if "system.data_skipping_indices" in sql:
                 return [{"table": "request_aggregates_v2"}]
             if "`request_aggregates_v2`" in sql:
                 return []
             if "`request_aggregates`" in sql:
-                return [{"batch_id_str": b_present}] if b_present in sql else []
+                raw_ids = (params or {}).get("batch_ids", "")
+                return [{"batch_id_str": b_present}] if b_present in raw_ids else []
             return []
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_RealLikeClient())
@@ -2345,7 +2365,8 @@ def test_clickhouse_batch_has_no_rows_backs_off_slow_successful_scans(monkeypatc
             now += durations.pop(0)
             if "row_count" in sql:
                 return [{"row_count": 0}]
-            return [{"batch_id_str": b_present}] if b_present in sql else []
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": b_present}] if b_present in raw_ids else []
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_SlowClient())
 
@@ -2989,21 +3010,25 @@ def test_clickhouse_batch_has_no_rows_large_indexed_timeout_and_exponential_back
     now = 100.0
     monkeypatch.setattr(publication_reaper.time, "monotonic", lambda: now)
     seen_settings: list[object] = []
+    seen_chunk_sizes: list[int] = []
 
     class _IndexedTimeoutClient:
         _http = SimpleNamespace(_transport=object())
 
-        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):
             if "system.data_skipping_indices" in sql:
                 return [{"table": "request_facts"}]
             seen_settings.append(settings)
+            raw_ids = (params or {}).get("batch_ids", "")
+            seen_chunk_sizes.append(len([tok for tok in raw_ids.strip("[]").split(",") if tok]))
             raise ClickHouseError("timeout", query_id="qid-bloom", status_code=500, ch_code=159)
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_IndexedTimeoutClient())
-    # Timeout #1: indexed table with >25 UUIDs gets 120s timeout and 600s backoff.
+    # Chunking caps indexed probes at 25 UUIDs (no 120s bloom-saturation timeout needed), and timeouts back off 600s -> 1200s -> 2400s.
     with pytest.raises(ClickHouseError):
         checker.batch("svc-exp", {"request": large_bids})  # type: ignore[attr-defined]
-    assert seen_settings == [{"max_execution_time": "120"}]
+    assert seen_settings == [None]
+    assert seen_chunk_sizes == [25]
     now = 699.0
     assert checker.batch("svc-exp", {"request": large_bids}) == frozenset()  # type: ignore[attr-defined]
     assert len(seen_settings) == 1
@@ -3023,6 +3048,215 @@ def test_clickhouse_batch_has_no_rows_large_indexed_timeout_and_exponential_back
     now = 4301.0
     assert checker.batch("svc-exp", {"request": large_bids}) == frozenset()  # type: ignore[attr-defined]
     assert len(seen_settings) == 3
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_chunks_and_rotates_bounded_sweeps(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from uuid import UUID
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    ordered_bids = [str(UUID(int=100 + i + 1)) for i in range(65)]
+    seen_chunks: list[list[str]] = []
+
+    class _RecordingClient:
+        def execute(self, sql: str, params: dict | None = None):
+            assert "PREWHERE service_id={service_id:String} AND batch_id IN {batch_ids:Array(UUID)}" in sql
+            assert params is not None and params["service_id"] == "svc-rot"
+            assert not any(bid in sql for bid in ordered_bids)
+            chunk = json.loads(params["batch_ids"].replace("'", '"'))
+            assert len(chunk) <= 25
+            seen_chunks.append(chunk)
+            return []
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_RecordingClient())
+    with pytest.raises(ValueError, match="max_chunks must be positive"):
+        checker.batch("svc-rot", {"request": set(ordered_bids)}, max_chunks=0)  # type: ignore[attr-defined]
+
+    # Sweep 1 checks only 2 chunks (50 UUIDs); unchecked tail 15 are never reported empty.
+    empty_1 = checker.batch("svc-rot", {"request": set(ordered_bids)}, max_chunks=2)  # type: ignore[attr-defined]
+    assert [len(c) for c in seen_chunks] == [25, 25]
+    assert empty_1 == frozenset(ordered_bids[:50])
+
+    # Even after the first 50 disappear and 20 smaller UUIDs arrive, cursor continues at the remaining tail 15.
+    new_head = [str(UUID(int=1 + i)) for i in range(20)]
+    seen_chunks.clear()
+    empty_2 = checker.batch(  # type: ignore[attr-defined]
+        "svc-rot", {"request": set(new_head + ordered_bids[50:])}, max_chunks=2
+    )
+    assert seen_chunks == [ordered_bids[50:]]
+    assert empty_2 == frozenset(ordered_bids[50:])
+
+    # Reaching the end cleared the cursor so sweep 3 wraps to the new head.
+    seen_chunks.clear()
+    empty_3 = checker.batch("svc-rot", {"request": set(new_head)}, max_chunks=2)  # type: ignore[attr-defined]
+    assert seen_chunks == [new_head]
+    assert empty_3 == frozenset(new_head)
+
+    # Without max_chunks, every passed batch is checked in chunks of <= 25.
+    seen_chunks.clear()
+    empty_all = checker.batch("svc-rot", {"request": set(ordered_bids)})  # type: ignore[attr-defined]
+    assert [len(c) for c in seen_chunks] == [25, 25, 15]
+    assert empty_all == frozenset(ordered_bids)
+
+
+@pytest.mark.no_postgres
+def test_reaper_zero_rows_for_batches_passes_max_chunks_only_without_abandon() -> None:
+    from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+
+    seen_budgets: list[int | None] = []
+    b_ids = [f"b-{i}" for i in range(60)]
+    u_map = {b: publication_batch_uuid("svc-b", "request", "1", b) for b in b_ids}
+
+    def _checker(service_id: str, domain: str, batch_uuid: str) -> bool:  # noqa: ARG001
+        return False
+
+    def _batch(service_id: str, by_domain: dict[str, set[str]], *, max_chunks: int | None = None) -> frozenset[str]:  # noqa: ARG001
+        seen_budgets.append(max_chunks)
+        ordered = sorted(by_domain["request"])
+        return frozenset(ordered[:50] if max_chunks == 2 else ordered)
+
+    _batch._supports_max_chunks = True  # type: ignore[attr-defined]
+    _checker.batch = _batch  # type: ignore[attr-defined]
+
+    reaper = PublicationReaper(control=MagicMock(), visible_receipts=_no_receipts, zero_rows_checker=_checker)
+    candidates = [(b, "request", "1") for b in b_ids]
+    res_budgeted = reaper._zero_rows_for_batches("svc-b", candidates)
+    assert seen_budgets == [2]
+    assert len(res_budgeted) == 50
+    assert res_budgeted == {b for b, u in u_map.items() if u in sorted(u_map.values())[:50]}
+
+    res_full = reaper._zero_rows_for_batches("svc-b", candidates, max_chunks=None)
+    assert seen_budgets == [2, None]
+    assert res_full == set(b_ids)
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_request_aggregates_chdb_predicate_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from uuid import UUID
+
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_AGG_V2_DUAL_WRITE", "1")
+    monkeypatch.delenv("HIGH_SCALE_AGG_V1_WRITE", raising=False)
+
+    b_status, b_cache_only, b_other_svc, b_empty, b_v1_cache_only = (str(UUID(int=i)) for i in range(1, 6))
+    session = chdb.Session()
+    try:
+        for table in ("request_aggregates", "request_aggregates_v2"):
+            session.query(f"DROP TABLE IF EXISTS {table}")
+        session.query(
+            "CREATE TABLE request_aggregates ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), dimension LowCardinality(String), "
+            "value String, request_count UInt64, batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), w_request_count Float64 DEFAULT 0"
+            ") ENGINE = MergeTree() ORDER BY (service_id, bucket_start, dimension, value, batch_id)"
+        )
+        session.query(
+            "CREATE TABLE request_aggregates_v2 ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), dimension LowCardinality(String), "
+            "value String, request_count UInt64, batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), w_request_count Float64 DEFAULT 0, "
+            "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1"
+            ") ENGINE = MergeTree() ORDER BY (service_id, dimension, bucket_start, value, batch_id)"
+        )
+        ts = "2026-12-01 12:00:00"
+        session.query(
+            "INSERT INTO request_aggregates VALUES "
+            f"('svc-a', '{ts}', 'status', '200', 5, '{b_status}', 'pending', 5.0), "
+            f"('svc-a', '{ts}', 'cache', 'HIT', 3, '{b_v1_cache_only}', 'pending', 3.0), "
+            f"('svc-other', '{ts}', 'status', '200', 9, '{b_other_svc}', 'pending', 9.0)"
+        )
+        session.query(
+            "INSERT INTO request_aggregates_v2 VALUES "
+            f"('svc-a', '{ts}', 'status', '200', 5, '{b_status}', 'pending', 5.0), "
+            f"('svc-a', '{ts}', 'cache', 'MISS', 2, '{b_cache_only}', 'pending', 2.0), "
+            f"('svc-other', '{ts}', 'status', '200', 9, '{b_other_svc}', 'pending', 9.0)"
+        )
+
+        queries: list[tuple[str, dict]] = []
+
+        class _ChdbClient:
+            def execute(self, sql: str, params: dict | None = None):
+                assert params is not None
+                queries.append((sql, dict(params)))
+                rendered = sql.replace("{service_id:String}", "'" + params["service_id"] + "'").replace(
+                    "{batch_ids:Array(UUID)}", params["batch_ids"]
+                )
+                raw = session.query(rendered, "JSON")
+                return json.loads(raw.bytes())["data"]
+
+        checker = publication_reaper.clickhouse_batch_has_no_rows(_ChdbClient())
+        all_bids = {b_status, b_cache_only, b_other_svc, b_empty, b_v1_cache_only}
+        empty = checker.batch("svc-a", {"request_aggregate": all_bids})  # type: ignore[attr-defined]
+        assert empty == frozenset({b_other_svc, b_empty})
+        assert len(queries) == 2
+        assert "`request_aggregates_v2`" in queries[0][0]
+        assert "`request_aggregates`" in queries[1][0]
+        for sql, params in queries:
+            assert (
+                "PREWHERE service_id={service_id:String} AND dimension IN ('cache', 'status') "
+                "AND batch_id IN {batch_ids:Array(UUID)}"
+            ) in sql
+            assert not any(bid in sql for bid in all_bids)
+            assert params["service_id"] == "svc-a"
+
+        # Verify real ClickHouseClient.execute preserves param_batch_ids verbatim over multipart encoding.
+        from email.parser import BytesParser
+        from email.policy import default as email_default
+
+        import httpx
+
+        from backend.config import ClickHouseConfig
+        from backend.core.clickhouse import ClickHouseClient
+
+        wire_forms: list[dict[str, list[str]]] = []
+
+        def _transport(request: httpx.Request) -> httpx.Response:
+            message = BytesParser(policy=email_default).parsebytes(
+                b"Content-Type: " + request.headers["content-type"].encode() + b"\r\n\r\n" + request.content
+            )
+            form = {
+                part.get_param("name", header="content-disposition"): [part.get_payload(decode=True).decode()]
+                for part in message.iter_parts()
+            }
+            wire_forms.append(form)
+            sql_text = form["query"][0]
+            if "system.data_skipping_indices" in sql_text:
+                return httpx.Response(200, json={"data": [{"table": "request_aggregates_v2"}]})
+            rendered = sql_text.replace("{service_id:String}", "'" + form["param_service_id"][0] + "'").replace(
+                "{batch_ids:Array(UUID)}", form["param_batch_ids"][0]
+            )
+            raw = session.query(rendered, "JSON")
+            data = json.loads(raw.bytes())["data"]
+            return httpx.Response(200, json={"data": data})
+
+        real_ch = ClickHouseClient(
+            ClickHouseConfig(
+                host="localhost",
+                port=8123,
+                database="default",
+                user="default",
+                password="",
+                secure=False,
+                pool_max_size=1,
+                pool_timeout_s=0.05,
+            ),
+            transport=httpx.MockTransport(_transport),
+        )
+        try:
+            real_checker = publication_reaper.clickhouse_batch_has_no_rows(real_ch)
+            assert real_checker.batch("svc-a", {"request_aggregate": all_bids}) == frozenset({b_other_svc, b_empty})  # type: ignore[attr-defined]
+        finally:
+            real_ch.close()
+        agg_forms = [f for f in wire_forms if "system.data_skipping_indices" not in f["query"][0]]
+        assert len(agg_forms) == 2
+        assert all(not any(bid in f["query"][0] for bid in all_bids) for f in agg_forms)
+        assert all("param_batch_ids" in f and f["param_service_id"] == ["svc-a"] for f in agg_forms)
+    finally:
+        session.close()
 
 
 @pytest.mark.no_postgres

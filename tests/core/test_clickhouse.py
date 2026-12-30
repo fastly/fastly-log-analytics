@@ -2319,12 +2319,11 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
         c.close()
 
     boundary_bids = [str(UUID(int=i + 1)) for i in range(26)]
-    boundary_non_empty = {boundary_bids[10], boundary_bids[25]}
     boundary_calls: list[tuple[str, dict]] = []
 
     def _boundary_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
         boundary_calls.append((data["query"], dict(data)))
-        return [{"batch_id": bid} for bid in sorted(boundary_non_empty)]
+        return []
 
     monkeypatch.setattr(
         ch,
@@ -2334,7 +2333,30 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
     c_agg = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
     try:
         monkeypatch.setattr(c_agg, "_request", _boundary_request)
-        empty = c_agg._filter_empty_stale_batches("svc_alpha", "request_aggregate", dict.fromkeys(boundary_bids, 1))
+        agg_versions = dict.fromkeys(boundary_bids, 1)
+        assert c_agg._has_uncached_stale_batches("svc_alpha", "request_aggregate", agg_versions) is False
+        empty = c_agg._filter_empty_stale_batches("svc_alpha", "request_aggregate", agg_versions)
+        assert boundary_calls == []
+        assert empty == set()
+        assert all(
+            ("svc_alpha", "request_aggregate", bid, 1) not in c_agg._empty_stale_batches for bid in boundary_bids
+        )
+        assert all(
+            ("svc_alpha", "request_aggregate", bid) not in c_agg._non_empty_stale_batches for bid in boundary_bids
+        )
+
+        # At the threshold (25 uncached UUIDs), derived domains still probe directly.
+        direct_agg_bids = boundary_bids[:25]
+        direct_agg_non_empty = {direct_agg_bids[10], direct_agg_bids[24]}
+
+        def _direct_agg_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+            boundary_calls.append((data["query"], dict(data)))
+            return [{"batch_id": bid} for bid in sorted(direct_agg_non_empty)]
+
+        monkeypatch.setattr(c_agg, "_request", _direct_agg_request)
+        empty_25 = c_agg._filter_empty_stale_batches(
+            "svc_alpha", "request_aggregate", dict.fromkeys(direct_agg_bids, 1)
+        )
         assert len(boundary_calls) == 2
         for tbl, (agg_sql, agg_data) in zip(
             ("request_aggregates", "request_aggregates_v2"), boundary_calls, strict=True
@@ -2345,8 +2367,8 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
             ) in agg_sql
             assert "stale_bid" not in agg_sql
             assert "param_domain" not in agg_data
-            assert len(json.loads(agg_data["param_batch_ids"].replace("'", '"'))) == 26
-        assert empty == set(boundary_bids) - boundary_non_empty
+            assert len(json.loads(agg_data["param_batch_ids"].replace("'", '"'))) == 25
+        assert empty_25 == set(direct_agg_bids) - direct_agg_non_empty
     finally:
         c_agg.close()
 
@@ -3997,3 +4019,49 @@ def test_filter_empty_stale_batches_exponential_backoff_slow_scan_and_ingest_ski
     finally:
         ch.client._PENDING_BATCHES_TLS.defer_stale_probe = False
         wc.close()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "request_aggregate",
+        "performance_dimensions",
+        "network_dimensions",
+        "security_dimensions",
+        "assets_dims",
+        "cmcd_summary",
+        "value_summary",
+        "session_gap_buckets",
+    ],
+)
+def test_filter_empty_stale_batches_skips_bloom_saturated_derived_domains(settings, monkeypatch, domain: str) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(60)]
+    versions = dict.fromkeys(stale_bids, 1)
+    cached_empty_bid = stale_bids[0]
+    probe_calls: list[dict] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        if "high_scale_batch_publications" in data["query"]:
+            return [{"domain": domain, "batch_id": bid, "latest_version": 1, "is_stale": 1} for bid in stale_bids]
+        probe_calls.append(dict(data))
+        return []
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        c._empty_stale_batches[("svc_alpha", domain, cached_empty_bid, 1)] = True
+        assert c._has_uncached_stale_batches("svc_alpha", domain, versions) is False
+        assert c._filter_empty_stale_batches("svc_alpha", domain, versions) == {cached_empty_bid}
+        assert probe_calls == []
+
+        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = True
+        snap = c._compute_pending_batches("svc_alpha")
+        assert snap is not None
+        assert len(snap.by_domain[domain]) == 59
+        assert cached_empty_bid not in snap.by_domain[domain]
+        assert ch.client._PENDING_BATCHES_TLS.needs_bg_probe is False
+        assert probe_calls == []
+    finally:
+        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = False
+        c.close()
