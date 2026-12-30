@@ -1,5 +1,6 @@
 //! RowBinary + zstd and canonical SHA-256 digest encoders for derived aggregate tables and CMCD.
 
+use crate::cityhash::cityhash64;
 use crate::phase_b::{
     write_canonical_json_value, write_json_str, write_pydantic_float, JsonValue, PreparedRow,
 };
@@ -147,6 +148,7 @@ pub(crate) struct DerivedRbOutput {
     pub(crate) max_ts_ms: i64,
     pub(crate) touched_hours_ms: Option<Vec<i64>>,
     pub(crate) weighted: bool,
+    pub(crate) cmcd_cols: bool,
 }
 
 impl DerivedRbOutput {
@@ -177,6 +179,9 @@ impl DerivedRbOutput {
         }
         if self.weighted {
             out.extend_from_slice(b",\"weighted\":true");
+        }
+        if self.cmcd_cols {
+            out.extend_from_slice(b",\"cmcd_cols\":true");
         }
         out.push(b'}');
     }
@@ -233,6 +238,7 @@ pub(crate) fn finalize_derived_output_weighted(
         max_ts_ms,
         touched_hours_ms,
         weighted,
+        cmcd_cols: false,
     }))
 }
 
@@ -576,9 +582,78 @@ pub(crate) fn parse_cmcd_asn(val: Option<&JsonValue>) -> Result<Option<u32>, &'s
     }
 }
 
+/// Matches ClickHouse `toFloat64OrNull(String)` including `inf`, `-inf`, and `nan([A-Za-z0-9_]*)`.
+pub(crate) fn parse_ch_f64_or_null(value: &str) -> Option<f64> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || !value.is_ascii()
+        || bytes[0].is_ascii_whitespace()
+        || bytes[bytes.len() - 1].is_ascii_whitespace()
+    {
+        return None;
+    }
+    let (neg, body) = match bytes[0] {
+        b'-' => (true, &bytes[1..]),
+        b'+' => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if body.len() >= 5
+        && body[..4].eq_ignore_ascii_case(b"nan(")
+        && body[body.len() - 1] == b')'
+        && body[4..body.len() - 1]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        let bits = if neg {
+            0xfff8_0000_0000_0000u64
+        } else {
+            0x7ff8_0000_0000_0000u64
+        };
+        return Some(f64::from_bits(bits));
+    }
+    if bytes.iter().any(|&b| b == b'_' || b == b'x' || b == b'X') {
+        return None;
+    }
+    value.parse::<f64>().ok()
+}
+
+#[inline]
+fn parse_cmcd_bool(value: &str) -> Option<u8> {
+    if value.is_empty() {
+        None
+    } else if matches!(value, "true" | "1" | "True" | "TRUE") {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
+#[inline]
+fn write_rb_opt_f64_ch(out: &mut Vec<u8>, val: Option<f64>) {
+    match val {
+        None => out.push(1u8),
+        Some(f) => {
+            out.push(0u8);
+            out.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn write_rb_opt_u8(out: &mut Vec<u8>, val: Option<u8>) {
+    match val {
+        None => out.push(1u8),
+        Some(u) => {
+            out.push(0u8);
+            out.push(u);
+        }
+    }
+}
+
 /// Streaming encoder for `cmcd_projection_facts` RowBinary+zstd and canonical batch digest.
 pub(crate) struct CmcdTableEncoder {
     batch_uuid_rb: [u8; 16],
+    emit_cmcd_cols: bool,
     rb: Vec<u8>,
     digest: DigestWriter,
     fields_buf: Vec<u8>,
@@ -589,9 +664,10 @@ pub(crate) struct CmcdTableEncoder {
 }
 
 impl CmcdTableEncoder {
-    pub(crate) fn new(batch_uuid_rb: [u8; 16]) -> Self {
+    pub(crate) fn new(batch_uuid_rb: [u8; 16], emit_cmcd_cols: bool) -> Self {
         Self {
             batch_uuid_rb,
+            emit_cmcd_cols,
             rb: Vec::new(),
             digest: DigestWriter::new(),
             fields_buf: Vec::with_capacity(256),
@@ -688,14 +764,70 @@ impl CmcdTableEncoder {
         self.rb.extend_from_slice(&self.batch_uuid_rb);
         self.rb.push(2u8); // publication_state = 'visible'
         write_varuint(&mut self.rb, non_null_count);
+        let mut sid = "";
+        let mut cid = "";
+        let mut ot = "";
+        let mut sf = "";
+        let mut st = "";
+        let mut bl = "";
+        let mut br = "";
+        let mut mtp = "";
+        let mut tb = "";
+        let mut bs = "";
+        let mut su = "";
+        let mut has_br = false;
+        let mut has_bl = false;
+        let mut has_ot = false;
         for k in &self.keys_buf {
             if let JsonValue::Str(s) = &cm[k.as_str()] {
                 write_str(&mut self.rb, k);
                 write_str(&mut self.rb, s);
+                if self.emit_cmcd_cols {
+                    match k.as_str() {
+                        "sid" => sid = s.as_str(),
+                        "cid" => cid = s.as_str(),
+                        "ot" => {
+                            ot = s.as_str();
+                            has_ot = true;
+                        }
+                        "sf" => sf = s.as_str(),
+                        "st" => st = s.as_str(),
+                        "bl" => {
+                            bl = s.as_str();
+                            has_bl = true;
+                        }
+                        "br" => {
+                            br = s.as_str();
+                            has_br = true;
+                        }
+                        "mtp" => mtp = s.as_str(),
+                        "tb" => tb = s.as_str(),
+                        "bs" => bs = s.as_str(),
+                        "su" => su = s.as_str(),
+                        _ => {}
+                    }
+                }
             }
         }
         write_str(&mut self.rb, country);
         write_rb_opt_u32(&mut self.rb, asn);
+        if self.emit_cmcd_cols {
+            write_str(&mut self.rb, sid);
+            self.rb
+                .extend_from_slice(&cityhash64(sid.as_bytes()).to_le_bytes());
+            write_str(&mut self.rb, cid);
+            write_str(&mut self.rb, ot);
+            write_str(&mut self.rb, sf);
+            write_str(&mut self.rb, st);
+            write_rb_opt_f64_ch(&mut self.rb, parse_ch_f64_or_null(bl));
+            write_rb_opt_f64_ch(&mut self.rb, parse_ch_f64_or_null(br));
+            write_rb_opt_f64_ch(&mut self.rb, parse_ch_f64_or_null(mtp));
+            write_rb_opt_f64_ch(&mut self.rb, parse_ch_f64_or_null(tb));
+            write_rb_opt_u8(&mut self.rb, parse_cmcd_bool(bs));
+            write_rb_opt_u8(&mut self.rb, parse_cmcd_bool(su));
+            self.rb
+                .push(u8::from(!sid.is_empty() || has_br || has_bl || has_ot));
+        }
 
         self.row_count += 1;
         self.min_ts_ms = self.min_ts_ms.min(base_event_ms);
@@ -704,7 +836,7 @@ impl CmcdTableEncoder {
     }
 
     pub(crate) fn finish(self, zstd_level: i32) -> Result<Option<DerivedRbOutput>, &'static str> {
-        finalize_derived_output(
+        let mut out = finalize_derived_output(
             "cmcd",
             self.digest,
             self.rb,
@@ -713,7 +845,11 @@ impl CmcdTableEncoder {
             self.max_ts_ms,
             None,
             zstd_level,
-        )
+        )?;
+        if let Some(ref mut derived) = out {
+            derived.cmcd_cols = self.emit_cmcd_cols;
+        }
+        Ok(out)
     }
 }
 
@@ -794,5 +930,49 @@ mod tests {
             std::str::from_utf8(&dw.buf).unwrap(),
             r#"{"w_hist":{"5":4.0,"20":1.5}}"#
         );
+    }
+
+    #[test]
+    fn parse_ch_f64_or_null_matches_clickhouse_edge_cases() {
+        assert_eq!(
+            parse_ch_f64_or_null("0").unwrap().to_bits(),
+            0x0000_0000_0000_0000
+        );
+        assert_eq!(
+            parse_ch_f64_or_null("-0").unwrap().to_bits(),
+            0x8000_0000_0000_0000
+        );
+        assert_eq!(
+            parse_ch_f64_or_null("inf").unwrap().to_bits(),
+            0x7ff0_0000_0000_0000
+        );
+        assert_eq!(
+            parse_ch_f64_or_null("-inf").unwrap().to_bits(),
+            0xfff0_0000_0000_0000
+        );
+        assert_eq!(
+            parse_ch_f64_or_null("nan").unwrap().to_bits(),
+            0x7ff8_0000_0000_0000
+        );
+        assert_eq!(
+            parse_ch_f64_or_null("-nan").unwrap().to_bits(),
+            0xfff8_0000_0000_0000
+        );
+        assert_eq!(
+            parse_ch_f64_or_null("nan(123)").unwrap().to_bits(),
+            0x7ff8_0000_0000_0000
+        );
+        assert_eq!(
+            parse_ch_f64_or_null("-nan(a_1)").unwrap().to_bits(),
+            0xfff8_0000_0000_0000
+        );
+        for bad in [
+            "", " 1", "1 ", "1_0", "0x10", "nan(a-b)", "nan(a b)", "nan(", "①",
+        ] {
+            assert!(
+                parse_ch_f64_or_null(bad).is_none(),
+                "expected None for {bad:?}"
+            );
+        }
     }
 }

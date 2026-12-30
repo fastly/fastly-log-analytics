@@ -168,6 +168,34 @@ def _enc_nullable_f64(out: bytearray, value: Any) -> None:
 _IPV4_MAPPED_PREFIX = b"\x00" * 10 + b"\xff\xff"
 _CH_UINT_RE = re.compile(r"\+?[0-9]+")
 _CH_INT_RE = re.compile(r"[+-]?[0-9]+")
+_CH_NAN_PAYLOAD_RE = re.compile(r"([+-]?)nan\([A-Za-z0-9_]*\)", re.IGNORECASE)
+_CH_POS_NAN = struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000000))[0]
+_CH_NEG_NAN = struct.unpack("<d", struct.pack("<Q", 0xFFF8000000000000))[0]
+_CMCD_TRUE_VALUES = frozenset({"true", "1", "True", "TRUE"})
+_U64_MASK = 0xFFFFFFFFFFFFFFFF
+_CITY_K0 = 0xC3A5C85C97CB3127
+_CITY_K1 = 0xB492B66FBE98F273
+_CITY_K2 = 0x9AE16A3B2F90404F
+_CITY_K3 = 0xC949D7C7509E6557
+_CITY_KMUL = 0x9DDFEA08EB382D69
+_UNPACK_Q = struct.Struct("<Q").unpack_from
+_UNPACK_I = struct.Struct("<I").unpack_from
+
+CMCD_DERIVED_COLUMNS: tuple[str, ...] = (
+    "_cmcd_sid",
+    "_cmcd_sid_h",
+    "_cmcd_cid",
+    "_cmcd_ot",
+    "_cmcd_sf",
+    "_cmcd_st",
+    "_cmcd_bl",
+    "_cmcd_br",
+    "_cmcd_mtp",
+    "_cmcd_tb",
+    "_cmcd_bs",
+    "_cmcd_su",
+    "_cmcd_has_event",
+)
 
 
 def _parse_ch_ipv6_or_null(value: str) -> bytes | None:
@@ -206,12 +234,144 @@ def _parse_ch_i64_or_null(value: str) -> int | None:
 def _parse_ch_f64_or_null(value: str) -> float | None:
     if not value or not value.isascii() or value[0].isspace() or value[-1].isspace():
         return None
+    if (nan_match := _CH_NAN_PAYLOAD_RE.fullmatch(value)) is not None:
+        return _CH_NEG_NAN if nan_match.group(1) == "-" else _CH_POS_NAN
     if "_" in value or "x" in value.lower():
         return None
     try:
         return float(value)
     except ValueError:
         return None
+
+
+def _rotr64(val: int, shift: int) -> int:
+    return val if shift == 0 else ((val >> shift) | ((val << (64 - shift)) & _U64_MASK))
+
+
+def _city_shift_mix(val: int) -> int:
+    return val ^ (val >> 47)
+
+
+def _city_hash_len_16(u: int, v: int) -> int:
+    a = ((u ^ v) * _CITY_KMUL) & _U64_MASK
+    a ^= a >> 47
+    b = ((v ^ a) * _CITY_KMUL) & _U64_MASK
+    b ^= b >> 47
+    return (b * _CITY_KMUL) & _U64_MASK
+
+
+def _city_weak_hash_len_32(buf: bytes, off: int, a: int, b: int) -> tuple[int, int]:
+    w = _UNPACK_Q(buf, off)[0]
+    x = _UNPACK_Q(buf, off + 8)[0]
+    y = _UNPACK_Q(buf, off + 16)[0]
+    z = _UNPACK_Q(buf, off + 24)[0]
+    a = (a + w) & _U64_MASK
+    b = _rotr64((b + a + z) & _U64_MASK, 21)
+    c = a
+    a = (a + x + y) & _U64_MASK
+    b = (b + _rotr64(a, 44)) & _U64_MASK
+    return ((a + z) & _U64_MASK, (b + c) & _U64_MASK)
+
+
+def cityhash64(data: bytes) -> int:
+    """CityHash64 v1.0.2 matching ClickHouse ``cityHash64(String)`` byte-for-byte."""
+    n = len(data)
+    if n <= 16:
+        if n > 8:
+            a = _UNPACK_Q(data, 0)[0]
+            b = _UNPACK_Q(data, n - 8)[0]
+            return _city_hash_len_16(a, _rotr64((b + n) & _U64_MASK, n)) ^ b
+        if n >= 4:
+            a = _UNPACK_I(data, 0)[0]
+            return _city_hash_len_16((n + (a << 3)) & _U64_MASK, _UNPACK_I(data, n - 4)[0])
+        if n > 0:
+            y = (data[0] + (data[n >> 1] << 8)) & 0xFFFFFFFF
+            z = (n + (data[n - 1] << 2)) & 0xFFFFFFFF
+            return (_city_shift_mix(((y * _CITY_K2) & _U64_MASK) ^ ((z * _CITY_K3) & _U64_MASK)) * _CITY_K2) & _U64_MASK
+        return _CITY_K2
+    if n <= 32:
+        a = (_UNPACK_Q(data, 0)[0] * _CITY_K1) & _U64_MASK
+        b = _UNPACK_Q(data, 8)[0]
+        c = (_UNPACK_Q(data, n - 8)[0] * _CITY_K2) & _U64_MASK
+        d = (_UNPACK_Q(data, n - 16)[0] * _CITY_K0) & _U64_MASK
+        return _city_hash_len_16(
+            (_rotr64((a - b) & _U64_MASK, 43) + _rotr64(c, 30) + d) & _U64_MASK,
+            (a + _rotr64(b ^ _CITY_K3, 20) - c + n) & _U64_MASK,
+        )
+    if n <= 64:
+        z = _UNPACK_Q(data, 24)[0]
+        a = (_UNPACK_Q(data, 0)[0] + ((n + _UNPACK_Q(data, n - 16)[0]) * _CITY_K0)) & _U64_MASK
+        b = _rotr64((a + z) & _U64_MASK, 52)
+        c = _rotr64(a, 37)
+        a = (a + _UNPACK_Q(data, 8)[0]) & _U64_MASK
+        c = (c + _rotr64(a, 7)) & _U64_MASK
+        a = (a + _UNPACK_Q(data, 16)[0]) & _U64_MASK
+        vf = (a + z) & _U64_MASK
+        vs = (b + _rotr64(a, 31) + c) & _U64_MASK
+        a = (_UNPACK_Q(data, 16)[0] + _UNPACK_Q(data, n - 32)[0]) & _U64_MASK
+        z = _UNPACK_Q(data, n - 8)[0]
+        b = _rotr64((a + z) & _U64_MASK, 52)
+        c = _rotr64(a, 37)
+        a = (a + _UNPACK_Q(data, n - 24)[0]) & _U64_MASK
+        c = (c + _rotr64(a, 7)) & _U64_MASK
+        a = (a + _UNPACK_Q(data, n - 16)[0]) & _U64_MASK
+        wf = (a + z) & _U64_MASK
+        ws = (b + _rotr64(a, 31) + c) & _U64_MASK
+        r = _city_shift_mix((((vf + ws) * _CITY_K2) + ((wf + vs) * _CITY_K0)) & _U64_MASK)
+        return (_city_shift_mix(((r * _CITY_K0) + vs) & _U64_MASK) * _CITY_K2) & _U64_MASK
+    x = _UNPACK_Q(data, 0)[0]
+    y = _UNPACK_Q(data, n - 16)[0] ^ _CITY_K1
+    z = _UNPACK_Q(data, n - 56)[0] ^ _CITY_K0
+    v = _city_weak_hash_len_32(data, n - 64, n, y)
+    w = _city_weak_hash_len_32(data, n - 32, (n * _CITY_K1) & _U64_MASK, _CITY_K0)
+    z = (z + ((_city_shift_mix(v[1]) * _CITY_K1) & _U64_MASK)) & _U64_MASK
+    x = (_rotr64((z + x) & _U64_MASK, 39) * _CITY_K1) & _U64_MASK
+    y = (_rotr64(y, 33) * _CITY_K1) & _U64_MASK
+    rem = (n - 1) & ~63
+    off = 0
+    while True:
+        x = (_rotr64((x + y + v[0] + _UNPACK_Q(data, off + 16)[0]) & _U64_MASK, 37) * _CITY_K1) & _U64_MASK
+        y = (_rotr64((y + v[1] + _UNPACK_Q(data, off + 48)[0]) & _U64_MASK, 42) * _CITY_K1) & _U64_MASK
+        x ^= w[1]
+        y ^= v[0]
+        z = _rotr64(z ^ w[0], 33)
+        v = _city_weak_hash_len_32(data, off, (v[1] * _CITY_K1) & _U64_MASK, (x + w[0]) & _U64_MASK)
+        w = _city_weak_hash_len_32(data, off + 32, (z + w[1]) & _U64_MASK, y)
+        z, x = x, z
+        off += 64
+        rem -= 64
+        if rem == 0:
+            break
+    return _city_hash_len_16(
+        (_city_hash_len_16(v[0], w[0]) + ((_city_shift_mix(y) * _CITY_K1) & _U64_MASK) + z) & _U64_MASK,
+        (_city_hash_len_16(v[1], w[1]) + x) & _U64_MASK,
+    )
+
+
+def _parse_cmcd_bool(value: str) -> int | None:
+    if not value:
+        return None
+    return 1 if value in _CMCD_TRUE_VALUES else 0
+
+
+def cmcd_derived_values(cmcd: Mapping[str, str]) -> tuple[Any, ...]:
+    """Compute the 13 ``_cmcd_*`` columns matching legacy ClickHouse MATERIALIZED expressions."""
+    sid = cmcd.get("sid", "")
+    return (
+        sid,
+        cityhash64(sid.encode("utf-8")),
+        cmcd.get("cid", ""),
+        cmcd.get("ot", ""),
+        cmcd.get("sf", ""),
+        cmcd.get("st", ""),
+        _parse_ch_f64_or_null(cmcd.get("bl", "")),
+        _parse_ch_f64_or_null(cmcd.get("br", "")),
+        _parse_ch_f64_or_null(cmcd.get("mtp", "")),
+        _parse_ch_f64_or_null(cmcd.get("tb", "")),
+        _parse_cmcd_bool(cmcd.get("bs", "")),
+        _parse_cmcd_bool(cmcd.get("su", "")),
+        1 if (sid != "" or "br" in cmcd or "bl" in cmcd or "ot" in cmcd) else 0,
+    )
 
 
 def _parse_ch_bool(value: str) -> int | None:
@@ -511,6 +671,19 @@ _TABLE_ENCODERS: dict[str, dict[str, _Encoder]] = {
         "country": _enc_str,
         "asn": _enc_nullable_u32,
         "sample_prob": _enc_f64,
+        "_cmcd_sid": _enc_str,
+        "_cmcd_sid_h": _enc_u64,
+        "_cmcd_cid": _enc_str,
+        "_cmcd_ot": _enc_str,
+        "_cmcd_sf": _enc_str,
+        "_cmcd_st": _enc_str,
+        "_cmcd_bl": _enc_nullable_f64_ch,
+        "_cmcd_br": _enc_nullable_f64_ch,
+        "_cmcd_mtp": _enc_nullable_f64_ch,
+        "_cmcd_tb": _enc_nullable_f64_ch,
+        "_cmcd_bs": _enc_nullable_u8,
+        "_cmcd_su": _enc_nullable_u8,
+        "_cmcd_has_event": _enc_u8,
     },
     "origin_minute_summary": {
         "service_id": _enc_str,

@@ -995,7 +995,7 @@ class ClickHouseClient:
                 for r in col_rows
                 if isinstance(r, Mapping)
                 and str(r.get("name") or "").startswith("_cmcd_")
-                and r.get("default_kind") == "MATERIALIZED"
+                and r.get("default_kind") in {"MATERIALIZED", "DEFAULT"}
             }
             mut_rows = (
                 self._request(
