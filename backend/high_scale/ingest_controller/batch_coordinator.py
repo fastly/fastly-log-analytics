@@ -1251,6 +1251,9 @@ class HighScaleIngestController:
                     dict.fromkeys(wid for idx in healthy_indices for wid in prepared.sources[idx].waf_req_ids)
                 )
                 ngwaf_bots = _lookup_high_scale_ngwaf_bots_by_ids(surviving_waf_ids)
+                emit_cmcd_cols = callable(getattr(serving_adapter, "_cmcd_direct_columns_ready", None)) and bool(
+                    serving_adapter._cmcd_direct_columns_ready()
+                )
                 finalized_res = self._finalize_native_request_batch(
                     service_id=service_id,
                     domain=domain,
@@ -1264,6 +1267,7 @@ class HighScaleIngestController:
                     max_chunk_bytes=max_chunk_bytes,
                     emit_v2=emit_v2,
                     can_use_derived_rb=can_use_derived_rb,
+                    emit_cmcd_cols=emit_cmcd_cols,
                 )
                 if finalized_res is None:
                     return None
@@ -1612,6 +1616,7 @@ class HighScaleIngestController:
         emit_v2: bool,
         can_use_derived_rb: bool,
         require_derived_rb: bool = False,
+        emit_cmcd_cols: bool = False,
     ) -> _FinalizedNativeRequest | None:
         emit_assets = assets_rollup_write_enabled()
         emit_value = value_rollup_write_enabled()
@@ -1683,6 +1688,7 @@ class HighScaleIngestController:
                 emit_cmcd_rollup=emit_cmcd_rollup,
                 emit_session_rollup=emit_session_rollup,
                 emit_weighted_rollups=emit_weighted_rollups,
+                emit_cmcd_cols=emit_cmcd_cols,
             )
             used_derived_rb = finalized is not None
         elif emit_value or emit_cmcd_rollup:
@@ -1716,6 +1722,7 @@ class HighScaleIngestController:
                     emit_cmcd_rollup=emit_cmcd_rollup,
                     emit_session_rollup=emit_session_rollup,
                     emit_weighted_rollups=emit_weighted_rollups,
+                    emit_cmcd_cols=emit_cmcd_cols,
                 )
                 used_derived_rb = finalized is not None
             elif not require_derived_rb:
@@ -2034,6 +2041,9 @@ class HighScaleIngestController:
             emit_v2 = self._serving.supports_request_facts_v2_dual_write()
             max_chunk_bytes = self._serving.request_facts_max_chunk_bytes()
             batch_uuid = publication_batch_uuid(service_id, domain, str(owner_epoch), batch_id)
+            emit_cmcd_cols = callable(getattr(serving_adapter, "_cmcd_direct_columns_ready", None)) and bool(
+                serving_adapter._cmcd_direct_columns_ready()
+            )
             finalized_res = self._finalize_native_request_batch(
                 service_id=service_id,
                 domain=domain,
@@ -2048,6 +2058,7 @@ class HighScaleIngestController:
                 emit_v2=emit_v2,
                 can_use_derived_rb=can_use_derived_rb,
                 require_derived_rb=True,
+                emit_cmcd_cols=emit_cmcd_cols,
             )
             if finalized_res is None:
                 return None

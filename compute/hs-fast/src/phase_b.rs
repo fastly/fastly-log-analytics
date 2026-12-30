@@ -2798,6 +2798,7 @@ pub(crate) fn finalize_request_batch(
     flags: u32,
     network_v2: bool,
     v2_url_is_probe: bool,
+    emit_cmcd_cols: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let emit_v2 = (flags & FINALIZE_FLAG_EMIT_V2) != 0;
     let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
@@ -2858,7 +2859,7 @@ pub(crate) fn finalize_request_batch(
         derived_uuids
             .get("cmcd")
             .copied()
-            .map(CmcdTableEncoder::new)
+            .map(|uuid| CmcdTableEncoder::new(uuid, emit_cmcd_cols))
     } else {
         None
     };
@@ -3186,6 +3187,7 @@ pub(crate) fn finalize_request_object(
         &[],
         max_chunk_bytes,
         0,
+        false,
         false,
         false,
     )

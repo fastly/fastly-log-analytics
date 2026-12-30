@@ -3551,11 +3551,20 @@ def test_probe_materialized_cmcd_cols_excludes_missing_non_materialized_and_muta
         assert c._probe_materialized_cmcd_cols() == ch.MATERIALIZED_CMCD_COLS
 
         state["cols"] = [
-            {"name": name, "default_kind": "DEFAULT" if name == "_cmcd_sid" else "MATERIALIZED"} for name in cols[1:]
+            {
+                "name": name,
+                "default_kind": "DEFAULT"
+                if name == "_cmcd_sid"
+                else "ALIAS"
+                if name == "_cmcd_cid"
+                else "MATERIALIZED",
+            }
+            for name in cols[1:]
         ]
         state["muts"] = [{"command": "MATERIALIZE COLUMN `_cmcd_ot`"}]
         got = c._probe_materialized_cmcd_cols()
-        assert "_cmcd_sid" not in got
+        assert "_cmcd_sid" in got
+        assert "_cmcd_cid" not in got
         assert cols[0] not in got
         assert "_cmcd_ot" not in got
         assert "_cmcd_has_event" in got

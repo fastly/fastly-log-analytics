@@ -186,8 +186,8 @@ def _find_library() -> Path | None:
     return None
 
 
-_HS_FAST_ABI_VERSION = 11
-_SUPPORTED_ABI_VERSIONS = (6, 7, 8, 9, 10, 11)
+_HS_FAST_ABI_VERSION = 12
+_SUPPORTED_ABI_VERSIONS = (6, 7, 8, 9, 10, 11, 12)
 FINALIZE_FLAG_EMIT_V2 = 1 << 0
 FINALIZE_FLAG_EMIT_PROJECTIONS = 1 << 1
 FINALIZE_FLAG_EMIT_ASSETS_ROLLUP = 1 << 2
@@ -197,6 +197,7 @@ FINALIZE_FLAG_EMIT_VALUE_ROLLUP = 1 << 5
 FINALIZE_FLAG_EMIT_CMCD_ROLLUP = 1 << 6
 FINALIZE_FLAG_EMIT_SESSION_ROLLUP = 1 << 7
 FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS = 1 << 8
+FINALIZE_FLAG_EMIT_CMCD_COLS = 1 << 9
 _DEFAULT_MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024
 _DEFAULT_MAX_CHUNK_BYTES = 17 * 512 * 1024
 _NGWAF_CORE_AND_EXTRA_PROJECTION_KEYS = (
@@ -496,6 +497,9 @@ def _bind_abi(lib: ctypes.CDLL, abi_version: int = _HS_FAST_ABI_VERSION) -> None
     if abi_version >= 11:
         lib.hs_fast_finalize_request_batch_v11.argtypes = lib.hs_fast_finalize_request_batch_v7.argtypes
         lib.hs_fast_finalize_request_batch_v11.restype = ctypes.c_int32
+    if abi_version >= 12:
+        lib.hs_fast_finalize_request_batch_v12.argtypes = lib.hs_fast_finalize_request_batch_v7.argtypes
+        lib.hs_fast_finalize_request_batch_v12.restype = ctypes.c_int32
 
 
 def _load_library() -> tuple[ctypes.CDLL, ctypes.c_void_p] | None:
@@ -816,6 +820,7 @@ class PreEncodedDerivedTable:
     max_ts: datetime
     touched_hours: tuple[datetime, ...] = ()
     weighted: bool = False
+    cmcd_cols: bool = False
 
 
 @dataclass(frozen=True)
@@ -1019,6 +1024,7 @@ def finalize_request_batch(
     emit_cmcd_rollup: bool = False,
     emit_session_rollup: bool = False,
     emit_weighted_rollups: bool = False,
+    emit_cmcd_cols: bool = False,
 ) -> FinalizedRequestObject | None:
     """Run Phase B/C/D step 2 in Rust for surviving ``source_indices`` without re-preparing."""
     ptr = prepared._ptr
@@ -1031,8 +1037,10 @@ def finalize_request_batch(
         raise ValueError("derived_batch_uuids requires emit_projections=True")
     if omit_projections_json and not want_derived:
         raise ValueError("omit_projections_json requires derived_batch_uuids")
-    if (emit_value_rollup or emit_cmcd_rollup or emit_session_rollup) and not want_derived:
-        raise ValueError("emit_value_rollup/emit_cmcd_rollup/emit_session_rollup require derived_batch_uuids")
+    if (emit_value_rollup or emit_cmcd_rollup or emit_session_rollup or emit_cmcd_cols) and not want_derived:
+        raise ValueError(
+            "emit_value_rollup/emit_cmcd_rollup/emit_session_rollup/emit_cmcd_cols require derived_batch_uuids"
+        )
     if emit_weighted_rollups and not emit_projections:
         raise ValueError("emit_weighted_rollups requires emit_projections=True")
     if (want_derived or omit_projections_json) and prepared._abi_version < 7:
@@ -1044,6 +1052,8 @@ def finalize_request_batch(
     if emit_weighted_rollups and prepared._abi_version < 10:
         return None
     if emit_v2 and prepared._abi_version < 11:
+        return None
+    if emit_cmcd_cols and prepared._abi_version < 12:
         return None
     indices_arr = (ctypes.c_size_t * len(source_indices))(*source_indices)
     batch_uuid_bytes = uuid.UUID(batch_uuid).bytes
@@ -1067,6 +1077,8 @@ def finalize_request_batch(
         flags |= FINALIZE_FLAG_EMIT_SESSION_ROLLUP
     if emit_weighted_rollups:
         flags |= FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS
+    if emit_cmcd_cols:
+        flags |= FINALIZE_FLAG_EMIT_CMCD_COLS
     out_ptr = ctypes.c_void_p()
     out_len = ctypes.c_size_t()
     if prepared._abi_version >= 7:
@@ -1074,7 +1086,9 @@ def finalize_request_batch(
             _fast_to_json({str(k): str(v) for k, v in derived_batch_uuids.items()}) if derived_batch_uuids else b""
         )
         fn = (
-            prepared._lib.hs_fast_finalize_request_batch_v11
+            prepared._lib.hs_fast_finalize_request_batch_v12
+            if prepared._abi_version >= 12
+            else prepared._lib.hs_fast_finalize_request_batch_v11
             if prepared._abi_version >= 11
             else prepared._lib.hs_fast_finalize_request_batch_v10
             if prepared._abi_version >= 10
@@ -1157,6 +1171,7 @@ def finalize_request_batch(
                 max_ts=_EPOCH + timedelta(milliseconds=int(entry["max_ts_ms"])),
                 touched_hours=hours,
                 weighted=bool(entry.get("weighted", False)),
+                cmcd_cols=bool(entry.get("cmcd_cols", False)),
             )
             offset += zlen
     if offset != len(envelope):
@@ -1227,6 +1242,7 @@ def finalize_request_object(
     emit_cmcd_rollup: bool = False,
     emit_session_rollup: bool = False,
     emit_weighted_rollups: bool = False,
+    emit_cmcd_cols: bool = False,
 ) -> FinalizedRequestObject | None:
     """Single-source wrapper around ``finalize_request_batch``."""
     return finalize_request_batch(
