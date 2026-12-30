@@ -198,7 +198,9 @@ def _zero_row_check_tables(domain: str) -> tuple[str, ...]:
 
 
 _NO_ROWS_UNINDEXED_TIMEOUT_S = "120"
+_NO_ROWS_BLOOM_PROBE_THRESHOLD = 25
 _NO_ROWS_TIMEOUT_BACKOFF_S = 600.0
+_NO_ROWS_TIMEOUT_BACKOFF_MAX_S = 3600.0
 _NO_ROWS_SLOW_SCAN_THRESHOLD_S = 2.0
 _NO_ROWS_SLOW_BACKOFF_MIN_S = 30.0
 _NO_ROWS_SLOW_BACKOFF_MAX_S = 300.0
@@ -232,6 +234,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table(s); fail closed otherwise."""
     frozen_empty: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
     retry_after: dict[tuple[str, str], float] = {}
+    timeout_failures: dict[tuple[str, str], int] = {}
     batch_id_indexed: dict[str, bool] | None = None
 
     def _has_batch_id_index(table: str) -> bool:
@@ -251,14 +254,25 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 return True
         return batch_id_indexed.get(table, False)
 
-    def _execute_table_query(table: str, sql: str, params: dict[str, Any]) -> Any:
-        if is_real_clickhouse_client(client) and not _has_batch_id_index(table):
+    def _execute_table_query(table: str, sql: str, params: dict[str, Any], *, batch_size: int = 1) -> Any:
+        # bloom_filter(0.01) saturates past ~25 UUIDs, so large indexed probes need the same timeout budget.
+        if is_real_clickhouse_client(client) and (
+            not _has_batch_id_index(table) or batch_size > _NO_ROWS_BLOOM_PROBE_THRESHOLD
+        ):
             return client.execute(sql, params, settings={"max_execution_time": _NO_ROWS_UNINDEXED_TIMEOUT_S})
         return client.execute(sql, params)
+
+    def _record_timeout(service_id: str, table: str) -> None:
+        key = (service_id, table)
+        failures = timeout_failures.get(key, 0) + 1
+        timeout_failures[key] = failures
+        backoff_s = min(_NO_ROWS_TIMEOUT_BACKOFF_MAX_S, _NO_ROWS_TIMEOUT_BACKOFF_S * (2 ** (failures - 1)))
+        retry_after[key] = time.monotonic() + backoff_s
 
     def _record_query_duration(service_id: str, table: str, started: float) -> None:
         finished = time.monotonic()
         elapsed = finished - started
+        timeout_failures.pop((service_id, table), None)
         if elapsed >= _NO_ROWS_SLOW_SCAN_THRESHOLD_S:
             backoff_s = min(
                 _NO_ROWS_SLOW_BACKOFF_MAX_S,
@@ -299,7 +313,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 )
             except Exception as exc:
                 if _is_timeout_error(exc):
-                    retry_after[(service_id, table)] = time.monotonic() + _NO_ROWS_TIMEOUT_BACKOFF_S
+                    _record_timeout(service_id, table)
                 raise
             _record_query_duration(service_id, table, started)
             if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
@@ -342,10 +356,11 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                             f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
                             f"WHERE service_id={{service_id:String}} AND batch_id IN ({literals})",
                             {"service_id": service_id},
+                            batch_size=len(to_query),
                         )
                     except Exception as exc:
                         if _is_timeout_error(exc):
-                            retry_after[(service_id, table)] = time.monotonic() + _NO_ROWS_TIMEOUT_BACKOFF_S
+                            _record_timeout(service_id, table)
                         raise
                     _record_query_duration(service_id, table, started)
                     if not isinstance(rows, list) or not all(
@@ -854,16 +869,17 @@ class PublicationReaper:
                 batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
                 uuid_to_batches.setdefault((domain, batch_uuid), []).append(batch_id)
                 by_domain.setdefault(domain, set()).add(batch_uuid)
-            try:
-                empty_uuids = batch_fn(service_id, by_domain)
-            except Exception:
-                logger.warning(
-                    "high-scale publication reaper batched zero-row check failed",
-                    extra={"service_id": service_id, "domains": sorted(by_domain), "batches": len(candidates)},
-                    exc_info=True,
-                )
-                return set()
-            return {b for (_dom, uid), bs in uuid_to_batches.items() if uid in empty_uuids for b in bs}
+            empty_by_domain: dict[str, AbstractSet[str]] = {}
+            for dom, dom_uuids in by_domain.items():
+                try:
+                    empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids})
+                except Exception:
+                    logger.warning(
+                        "high-scale publication reaper batched zero-row check failed",
+                        extra={"service_id": service_id, "domains": [dom], "batches": len(dom_uuids)},
+                        exc_info=True,
+                    )
+            return {b for (dom, uid), bs in uuid_to_batches.items() if uid in empty_by_domain.get(dom, ()) for b in bs}
         return {
             batch_id
             for batch_id, domain, generation in candidates

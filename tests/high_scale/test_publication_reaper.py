@@ -2973,3 +2973,78 @@ def test_worker_and_cli_reapers_settle_derived_siblings_from_real_clickhouse_rec
         for table in tables:
             session.query(f"DROP TABLE IF EXISTS {table}")
         session.close()
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_large_indexed_timeout_and_exponential_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from backend.core.clickhouse.constants import ClickHouseError
+
+    large_bids = {str(UUID(int=i + 1)) for i in range(30)}
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    now = 100.0
+    monkeypatch.setattr(publication_reaper.time, "monotonic", lambda: now)
+    seen_settings: list[object] = []
+
+    class _IndexedTimeoutClient:
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            if "system.data_skipping_indices" in sql:
+                return [{"table": "request_facts"}]
+            seen_settings.append(settings)
+            raise ClickHouseError("timeout", query_id="qid-bloom", status_code=500, ch_code=159)
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_IndexedTimeoutClient())
+    # Timeout #1: indexed table with >25 UUIDs gets 120s timeout and 600s backoff.
+    with pytest.raises(ClickHouseError):
+        checker.batch("svc-exp", {"request": large_bids})  # type: ignore[attr-defined]
+    assert seen_settings == [{"max_execution_time": "120"}]
+    now = 699.0
+    assert checker.batch("svc-exp", {"request": large_bids}) == frozenset()  # type: ignore[attr-defined]
+    assert len(seen_settings) == 1
+    # Timeout #2: doubles to 1200s backoff.
+    now = 701.0
+    with pytest.raises(ClickHouseError):
+        checker.batch("svc-exp", {"request": large_bids})  # type: ignore[attr-defined]
+    assert len(seen_settings) == 2
+    now = 1900.0
+    assert checker.batch("svc-exp", {"request": large_bids}) == frozenset()  # type: ignore[attr-defined]
+    assert len(seen_settings) == 2
+    # Timeout #3: doubles to 2400s backoff.
+    now = 1902.0
+    with pytest.raises(ClickHouseError):
+        checker.batch("svc-exp", {"request": large_bids})  # type: ignore[attr-defined]
+    assert len(seen_settings) == 3
+    now = 4301.0
+    assert checker.batch("svc-exp", {"request": large_bids}) == frozenset()  # type: ignore[attr-defined]
+    assert len(seen_settings) == 3
+
+
+@pytest.mark.no_postgres
+def test_reaper_zero_rows_for_batches_isolates_domain_timeouts() -> None:
+    from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+
+    req_uuid = publication_batch_uuid("svc-iso", "request", "1", "b-req")
+    cmcd_uuid = publication_batch_uuid("svc-iso", "cmcd", "1", "b-cmcd")
+
+    def _checker(service_id: str, domain: str, batch_uuid: str) -> bool:  # noqa: ARG001
+        return False
+
+    def _batch(service_id: str, by_domain: dict[str, set[str]]) -> frozenset[str]:  # noqa: ARG001
+        if "request" in by_domain:
+            raise RuntimeError("request_facts timed out")
+        return frozenset({cmcd_uuid})
+
+    _checker.batch = _batch  # type: ignore[attr-defined]
+    reaper = PublicationReaper(control=MagicMock(), visible_receipts=_no_receipts, zero_rows_checker=_checker)
+    empty = reaper._zero_rows_for_batches(
+        "svc-iso",
+        [("b-req", "request", "1"), ("b-cmcd", "cmcd", "1")],
+    )
+    assert req_uuid != cmcd_uuid
+    assert empty == {"b-cmcd"}

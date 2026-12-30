@@ -3859,3 +3859,141 @@ def test_join_algorithm_and_external_join_settings_allowlisted_and_validated() -
     for bad_bytes in ("", "-1", "1.5", "abc", str(max_allowed + 1), 1024):
         with pytest.raises(ValueError, match="max_bytes_before_external_join"):
             ch_const._validate_max_bytes_before_external_join(bad_bytes)  # type: ignore[arg-type]
+
+
+@pytest.mark.no_postgres
+def test_validate_insert_target_rejects_bad_tables_and_columns() -> None:
+    from backend.core.clickhouse.client import validate_insert_target
+
+    validate_insert_target("request_facts_v2", ("service_id", "batch_id"))
+    with pytest.raises(ValueError, match="ClickHouse table is not internally allowlisted"):
+        validate_insert_target("not_a_table", ("service_id",))
+    with pytest.raises(ValueError, match="ClickHouse columns must be unique internal identifiers"):
+        validate_insert_target("request_facts_v2", ())
+    with pytest.raises(ValueError, match="ClickHouse columns must be unique internal identifiers"):
+        validate_insert_target("request_facts_v2", ("service_id", "service_id"))
+    with pytest.raises(ValueError, match="ClickHouse columns must be unique internal identifiers"):
+        validate_insert_target("request_facts_v2", ("service_id", "unallowlisted_col"))
+
+
+@pytest.mark.no_postgres
+def test_filter_empty_stale_batches_short_circuits_above_max_kept(settings, monkeypatch) -> None:
+    stale_bids = [str(UUID(int=i + 1)) for i in range(2500)]
+    non_empty_bids = set(stale_bids[:300])
+    calls: list[tuple[str, int]] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        tbl = data["query"].split("`")[1]
+        chunk_ids = json.loads(data["param_batch_ids"].replace("'", '"'))
+        calls.append((tbl, len(chunk_ids)))
+        return [{"batch_id": bid} for bid in chunk_ids if bid in non_empty_bids]
+
+    monkeypatch.setattr(
+        ch,
+        "_DOMAIN_TABLES",
+        {**ch._DOMAIN_TABLES, "request": ("request_facts", "request_facts_v2")},
+    )
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        versions = dict.fromkeys(stale_bids, 1)
+        empty = c._filter_empty_stale_batches(
+            "svc_alpha", "request", versions, non_stale_count=0, max_kept=ch.client._PUB_FENCE_MAX_IDS
+        )
+        # First chunk of request_facts already proves >250 non-empty; skips request_facts_v2 and chunk 2.
+        assert calls == [("request_facts", 2000)]
+        assert empty == set()
+        assert all(("svc_alpha", "request", bid) in c._non_empty_stale_batches for bid in non_empty_bids)
+        assert all(("svc_alpha", "request", bid, 1) not in c._empty_stale_batches for bid in stale_bids[300:])
+        # Subsequent checks see >250 known non-empty and skip probing altogether.
+        assert c._has_uncached_stale_batches("svc_alpha", "request", versions, non_stale_count=0) is False
+        assert (
+            c._filter_empty_stale_batches(
+                "svc_alpha", "request", versions, non_stale_count=0, max_kept=ch.client._PUB_FENCE_MAX_IDS
+            )
+            == set()
+        )
+        assert len(calls) == 1
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_filter_empty_stale_batches_exponential_backoff_slow_scan_and_ingest_skip(settings, monkeypatch) -> None:
+    from backend.core.clickhouse.workload import INGEST_WORKLOAD
+
+    stale_bids = [str(UUID(int=i + 1)) for i in range(60)]
+    versions = dict.fromkeys(stale_bids, 1)
+    now = 100.0
+    monkeypatch.setattr(ch.time, "monotonic", lambda: now)
+    calls = 0
+
+    def _always_timeout(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        nonlocal calls
+        calls += 1
+        raise ClickHouseError("timeout", query_id=f"qid-{calls}", status_code=500, ch_code=159)
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _always_timeout)
+        # Timeout #1 -> 120s backoff
+        c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert calls == 1
+        now = 219.0
+        c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert calls == 1
+        # Timeout #2 -> 240s backoff
+        now = 221.0
+        c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert calls == 2
+        now = 460.0
+        c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert calls == 2
+        # Timeout #3 -> 480s backoff
+        now = 462.0
+        c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert calls == 3
+        now = 941.0
+        c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert calls == 3
+
+        # Slow successful scan resets timeout failure count and applies slow-scan backoff.
+        def _slow_ok(_op: str, *, data=None, settings=None):  # noqa: ARG001
+            nonlocal calls, now
+            calls += 1
+            now += 5.0
+            return []
+
+        monkeypatch.setattr(c, "_request", _slow_ok)
+        now = 943.0
+        empty = c._filter_empty_stale_batches("svc_alpha", "request", versions)
+        assert calls == 4
+        assert empty == set(stale_bids)
+        assert ("svc_alpha", "request") not in c._stale_probe_failures
+        assert c._stale_probe_retry_after[("svc_alpha", "request")] == pytest.approx(now + 50.0)
+    finally:
+        c.close()
+
+    # Workers (INGEST_WORKLOAD) skip stale-batch probing and never schedule bg probes.
+    worker_calls = 0
+
+    def _worker_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        nonlocal worker_calls
+        worker_calls += 1
+        return [{"domain": "request", "batch_id": bid, "latest_version": 1, "is_stale": 1} for bid in stale_bids]
+
+    wc = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        wc.default_workload = INGEST_WORKLOAD
+        monkeypatch.setattr(wc, "_request", _worker_request)
+        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = True
+        snap = wc._compute_pending_batches("svc_alpha")
+        assert snap is not None and len(snap.by_domain["request"]) == 60
+        assert worker_calls == 1
+        assert ch.client._PENDING_BATCHES_TLS.needs_bg_probe is False
+        assert wc._has_uncached_stale_batches("svc_alpha", "request", versions) is False
+        assert wc._filter_empty_stale_batches("svc_alpha", "request", versions) == set()
+        assert worker_calls == 1
+    finally:
+        ch.client._PENDING_BATCHES_TLS.defer_stale_probe = False
+        wc.close()

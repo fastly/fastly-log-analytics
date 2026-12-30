@@ -10,7 +10,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
@@ -81,7 +81,13 @@ from backend.core.clickhouse.params import (
     utc,
 )
 from backend.core.clickhouse.rowbinary import can_encode_rowbinary, encode_rowbinary
-from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, PAGE_WORKLOAD, current_workload, workload_scope
+from backend.core.clickhouse.workload import (
+    BACKGROUND_WORKLOAD,
+    INGEST_WORKLOAD,
+    PAGE_WORKLOAD,
+    current_workload,
+    workload_scope,
+)
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
 from backend.utils.telemetry import record_call, track_query
@@ -374,6 +380,18 @@ def _parse_max_execution_time(value: str) -> float:
     return parsed
 
 
+def validate_insert_target(table: str, columns: Sequence[str]) -> None:
+    """Validate an insert table and column list against the internal allowlists."""
+    if table not in CLICKHOUSE_ALLOWED_TABLES:
+        raise ValueError("ClickHouse table is not internally allowlisted")
+    if (
+        not columns
+        or any(c not in CLICKHOUSE_TABLE_COLUMNS[table] for c in columns)
+        or len(set(columns)) != len(columns)
+    ):
+        raise ValueError("ClickHouse columns must be unique internal identifiers")
+
+
 class ClickHouseClient:
     """One reusable HTTP pool; bounded admission also applies to injected transports."""
 
@@ -403,6 +421,8 @@ class ClickHouseClient:
         self._empty_stale_batches: LRUCache[tuple[str, str, str, int], bool] = LRUCache(maxsize=32768)
         self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
         self._stale_probe_retry_after: dict[tuple[str, str], float] = {}
+        self._stale_probe_failures: dict[tuple[str, str], int] = {}
+        self._stale_probe_exec_lock = threading.Lock()
         self._cf_materialized_cache: tuple[float, frozenset[str]] | None = None
         self._cf_materialized_refreshing: bool = False
         self._cf_materialized_flight: threading.Event | None = None
@@ -432,6 +452,14 @@ class ClickHouseClient:
     _STALE_BATCH_ARRAY_CHUNK_SIZE = 2000
     _STALE_BATCH_SUBQUERY_TIMEOUT_S = "120"
     _STALE_BATCH_TIMEOUT_BACKOFF_S = 120.0
+    _STALE_BATCH_TIMEOUT_BACKOFF_MAX_S = 1800.0
+    _STALE_BATCH_SLOW_SCAN_THRESHOLD_S = 2.0
+    _STALE_BATCH_SLOW_BACKOFF_MIN_S = 30.0
+    _STALE_BATCH_SLOW_BACKOFF_MAX_S = 300.0
+    _STALE_BATCH_SLOW_BACKOFF_MULTIPLIER = 10.0
+
+    def _stale_probe_disabled(self) -> bool:
+        return self.default_workload == INGEST_WORKLOAD
 
     def known_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
         with self._stale_batch_lock:
@@ -441,111 +469,198 @@ class ClickHouseClient:
                 if (service_id, domain, bid, version) in self._empty_stale_batches
             }
 
-    def _has_uncached_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> bool:
+    def _has_uncached_stale_batches(
+        self,
+        service_id: str,
+        domain: str,
+        stale_versions: Mapping[str, int],
+        *,
+        non_stale_count: int = 0,
+    ) -> bool:
+        if self._stale_probe_disabled():
+            return False
         probe_key = (service_id, domain)
         now = time.monotonic()
         with self._stale_batch_lock:
             if self._stale_probe_retry_after.get(probe_key, 0.0) > now:
                 return False
+            known_non_empty = 0
+            has_uncached = False
             for bid, version in stale_versions.items():
                 key = (service_id, domain, bid)
-                if key in self._non_empty_stale_batches or (*key, version) in self._empty_stale_batches:
+                if key in self._non_empty_stale_batches:
+                    known_non_empty += 1
+                    continue
+                if (*key, version) in self._empty_stale_batches:
                     continue
                 try:
                     UUID(bid)
                 except ValueError:
+                    known_non_empty += 1
                     continue
-                return True
-        return False
+                has_uncached = True
+            if non_stale_count + known_non_empty > _PUB_FENCE_MAX_IDS:
+                return False
+        return has_uncached
 
     @workload_scope(BACKGROUND_WORKLOAD)
-    def _filter_empty_stale_batches(self, service_id: str, domain: str, stale_versions: Mapping[str, int]) -> set[str]:
-        valid_pairs: list[tuple[str, str]] = []
-        probe_key = (service_id, domain)
-        now = time.monotonic()
-        with self._stale_batch_lock:
-            retry_after = self._stale_probe_retry_after.get(probe_key, 0.0)
-            if retry_after > now:
+    def _filter_empty_stale_batches(
+        self,
+        service_id: str,
+        domain: str,
+        stale_versions: Mapping[str, int],
+        *,
+        non_stale_count: int = 0,
+        max_kept: int | None = None,
+    ) -> set[str]:
+        def _cached_empty() -> set[str]:
+            with self._stale_batch_lock:
                 return {
                     bid
                     for bid, version in stale_versions.items()
                     if (service_id, domain, bid, version) in self._empty_stale_batches
                 }
-            for bid, version in stale_versions.items():
-                key = (service_id, domain, bid)
-                if key in self._non_empty_stale_batches or (*key, version) in self._empty_stale_batches:
-                    continue
-                try:
-                    normalized = str(UUID(bid))
-                except ValueError:
-                    self._non_empty_stale_batches[key] = True
-                    continue
-                valid_pairs.append((bid, normalized))
+
+        if self._stale_probe_disabled():
+            return _cached_empty()
+        probe_key = (service_id, domain)
+
+        def _collect_uncached() -> tuple[list[tuple[str, str]], int, bool]:
+            now = time.monotonic()
+            pairs: list[tuple[str, str]] = []
+            known_non_empty = 0
+            with self._stale_batch_lock:
+                if self._stale_probe_retry_after.get(probe_key, 0.0) > now:
+                    return [], 0, True
+                for bid, version in stale_versions.items():
+                    key = (service_id, domain, bid)
+                    if key in self._non_empty_stale_batches:
+                        known_non_empty += 1
+                        continue
+                    if (*key, version) in self._empty_stale_batches:
+                        continue
+                    try:
+                        normalized = str(UUID(bid))
+                    except ValueError:
+                        self._non_empty_stale_batches[key] = True
+                        known_non_empty += 1
+                        continue
+                    pairs.append((bid, normalized))
+            return pairs, known_non_empty, False
+
+        valid_pairs, known_non_empty, backed_off = _collect_uncached()
+        if backed_off or (max_kept is not None and non_stale_count + known_non_empty > max_kept):
+            return _cached_empty()
         if valid_pairs and (tables := _domain_tables(domain)):
-            is_large = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
-            probe_settings = {"max_execution_time": self._STALE_BATCH_SUBQUERY_TIMEOUT_S} if is_large else None
-            encoded_service_id = _parameter(service_id)
-            queries = [
-                (
-                    f"SELECT DISTINCT batch_id FROM `{tbl}` "
-                    + (
-                        "PREWHERE service_id = {service_id:String} AND dimension = 'status' "
-                        "AND batch_id IN {batch_ids:Array(UUID)}"
-                        if tbl in {"request_aggregates", "request_aggregates_v2"}
-                        else "PREWHERE service_id = {service_id:String} AND batch_id IN {batch_ids:Array(UUID)}"
-                    )
-                )
-                for tbl in tables
-            ]
-            ok = True
+            if not self._stale_probe_exec_lock.acquire(blocking=False):
+                return _cached_empty()
             try:
-                for start in range(0, len(valid_pairs), self._STALE_BATCH_ARRAY_CHUNK_SIZE):
-                    chunk = valid_pairs[start : start + self._STALE_BATCH_ARRAY_CHUNK_SIZE]
-                    param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in chunk) + "]"
-                    chunk_non_empty: set[str] = set()
-                    # Check every domain table for this chunk before caching so a later chunk timeout keeps progress.
-                    for query in queries:
-                        rows = self._request(
-                            "execute",
-                            data={
-                                "query": query,
-                                "param_batch_ids": param_batch_ids,
-                                "param_service_id": encoded_service_id,
-                            },
-                            settings=probe_settings,
+                valid_pairs, known_non_empty, backed_off = _collect_uncached()
+                if (
+                    backed_off
+                    or not valid_pairs
+                    or (max_kept is not None and non_stale_count + known_non_empty > max_kept)
+                ):
+                    return _cached_empty()
+                is_large = len(valid_pairs) > self._STALE_BATCH_DIRECT_PROBE_THRESHOLD
+                probe_settings = {"max_execution_time": self._STALE_BATCH_SUBQUERY_TIMEOUT_S} if is_large else None
+                encoded_service_id = _parameter(service_id)
+                queries = [
+                    (
+                        f"SELECT DISTINCT batch_id FROM `{tbl}` "
+                        + (
+                            "PREWHERE service_id = {service_id:String} AND dimension = 'status' "
+                            "AND batch_id IN {batch_ids:Array(UUID)}"
+                            if tbl in {"request_aggregates", "request_aggregates_v2"}
+                            else "PREWHERE service_id = {service_id:String} AND batch_id IN {batch_ids:Array(UUID)}"
                         )
-                        for r in rows or []:
-                            if b := str(r.get("batch_id") or ""):
-                                chunk_non_empty.add(b)
+                    )
+                    for tbl in tables
+                ]
+                ok = True
+                short_circuited = False
+                probe_started = time.monotonic()
+                try:
+                    for start in range(0, len(valid_pairs), self._STALE_BATCH_ARRAY_CHUNK_SIZE):
+                        if max_kept is not None and non_stale_count + known_non_empty > max_kept:
+                            short_circuited = True
+                            break
+                        chunk = valid_pairs[start : start + self._STALE_BATCH_ARRAY_CHUNK_SIZE]
+                        param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in chunk) + "]"
+                        chunk_non_empty: set[str] = set()
+                        # Check every domain table for this chunk before caching so a later chunk timeout keeps progress.
+                        for query in queries:
+                            rows = self._request(
+                                "execute",
+                                data={
+                                    "query": query,
+                                    "param_batch_ids": param_batch_ids,
+                                    "param_service_id": encoded_service_id,
+                                },
+                                settings=probe_settings,
+                            )
+                            for r in rows or []:
+                                if b := str(r.get("batch_id") or ""):
+                                    chunk_non_empty.add(b)
+                            if max_kept is not None:
+                                matched_pairs = [
+                                    (raw_bid, norm_bid)
+                                    for raw_bid, norm_bid in chunk
+                                    if raw_bid in chunk_non_empty or norm_bid in chunk_non_empty
+                                ]
+                                if non_stale_count + known_non_empty + len(matched_pairs) > max_kept:
+                                    # Only matched rows are proven non-empty; leave unprobed rows uncached.
+                                    with self._stale_batch_lock:
+                                        for raw_bid, _ in matched_pairs:
+                                            self._non_empty_stale_batches[(service_id, domain, raw_bid)] = True
+                                    short_circuited = True
+                                    break
+                        if short_circuited:
+                            break
+                        with self._stale_batch_lock:
+                            for raw_bid, norm_bid in chunk:
+                                key = (service_id, domain, raw_bid)
+                                if raw_bid not in chunk_non_empty and norm_bid not in chunk_non_empty:
+                                    self._empty_stale_batches[(*key, stale_versions[raw_bid])] = True
+                                else:
+                                    self._non_empty_stale_batches[key] = True
+                                    known_non_empty += 1
+                except Exception as exc:
+                    ok = False
+                    if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:
+                        with self._stale_batch_lock:
+                            failures = self._stale_probe_failures.get(probe_key, 0) + 1
+                            self._stale_probe_failures[probe_key] = failures
+                            backoff_s = min(
+                                self._STALE_BATCH_TIMEOUT_BACKOFF_MAX_S,
+                                self._STALE_BATCH_TIMEOUT_BACKOFF_S * (2 ** (failures - 1)),
+                            )
+                            self._stale_probe_retry_after[probe_key] = time.monotonic() + backoff_s
+                    structlog.get_logger(__name__).warning(
+                        "clickhouse_empty_stale_batch_probe_failed",
+                        error=str(exc),
+                        ch_code=getattr(exc, "ch_code", None),
+                        chunk_size=len(valid_pairs),
+                    )
+                if ok:
+                    finished = time.monotonic()
+                    elapsed = finished - probe_started
                     with self._stale_batch_lock:
-                        for raw_bid, norm_bid in chunk:
-                            key = (service_id, domain, raw_bid)
-                            if raw_bid not in chunk_non_empty and norm_bid not in chunk_non_empty:
-                                self._empty_stale_batches[(*key, stale_versions[raw_bid])] = True
-                            else:
-                                self._non_empty_stale_batches[key] = True
-            except Exception as exc:
-                ok = False
-                if getattr(exc, "reason", None) == "timeout" or getattr(exc, "ch_code", None) == 159:
-                    with self._stale_batch_lock:
-                        self._stale_probe_retry_after[probe_key] = (
-                            time.monotonic() + self._STALE_BATCH_TIMEOUT_BACKOFF_S
-                        )
-                structlog.get_logger(__name__).warning(
-                    "clickhouse_empty_stale_batch_probe_failed",
-                    error=str(exc),
-                    ch_code=getattr(exc, "ch_code", None),
-                    chunk_size=len(valid_pairs),
-                )
-            if ok:
-                with self._stale_batch_lock:
-                    self._stale_probe_retry_after.pop(probe_key, None)
-        with self._stale_batch_lock:
-            return {
-                bid
-                for bid, version in stale_versions.items()
-                if (service_id, domain, bid, version) in self._empty_stale_batches
-            }
+                        self._stale_probe_failures.pop(probe_key, None)
+                        if not short_circuited and elapsed >= self._STALE_BATCH_SLOW_SCAN_THRESHOLD_S:
+                            backoff_s = min(
+                                self._STALE_BATCH_SLOW_BACKOFF_MAX_S,
+                                max(
+                                    self._STALE_BATCH_SLOW_BACKOFF_MIN_S,
+                                    elapsed * self._STALE_BATCH_SLOW_BACKOFF_MULTIPLIER,
+                                ),
+                            )
+                            self._stale_probe_retry_after[probe_key] = finished + backoff_s
+                        else:
+                            self._stale_probe_retry_after.pop(probe_key, None)
+            finally:
+                self._stale_probe_exec_lock.release()
+        return _cached_empty()
 
     def _compute_pending_batches(self, service_id: str) -> PendingBatchSnapshot | None:
         taken_at = datetime.now(UTC)
@@ -588,13 +703,25 @@ class ClickHouseClient:
                     for dom, bids in stale_by_dom.items()
                     if len(candidates_by_dom.get(dom, ())) > 50
                 }
-                _PENDING_BATCHES_TLS.needs_bg_probe = any(
-                    len(candidates_by_dom.get(dom, ())) > 50 and self._has_uncached_stale_batches(service_id, dom, bids)
+                _PENDING_BATCHES_TLS.needs_bg_probe = not self._stale_probe_disabled() and any(
+                    len(candidates_by_dom.get(dom, ())) > 50
+                    and self._has_uncached_stale_batches(
+                        service_id,
+                        dom,
+                        bids,
+                        non_stale_count=len(candidates_by_dom[dom]) - len(bids),
+                    )
                     for dom, bids in stale_by_dom.items()
                 )
             else:
                 empty_stale_by_dom = {
-                    dom: self._filter_empty_stale_batches(service_id, dom, bids)
+                    dom: self._filter_empty_stale_batches(
+                        service_id,
+                        dom,
+                        bids,
+                        non_stale_count=len(candidates_by_dom[dom]) - len(bids),
+                        max_kept=_PUB_FENCE_MAX_IDS,
+                    )
                     for dom, bids in stale_by_dom.items()
                     if len(candidates_by_dom.get(dom, ())) > 50
                 }
@@ -1209,14 +1336,7 @@ class ClickHouseClient:
         compressed: bool = False,
     ) -> int | None:
         """Insert a pre-encoded ClickHouse RowBinary batch without automatic retry."""
-        if table not in CLICKHOUSE_ALLOWED_TABLES:
-            raise ValueError("ClickHouse table is not internally allowlisted")
-        if (
-            not columns
-            or any(c not in CLICKHOUSE_TABLE_COLUMNS[table] for c in columns)
-            or len(set(columns)) != len(columns)
-        ):
-            raise ValueError("ClickHouse columns must be unique internal identifiers")
+        validate_insert_target(table, columns)
         if rows_written <= 0 or not body:
             return None
         headers: dict[str, str] | None = None
@@ -1242,14 +1362,7 @@ class ClickHouseClient:
 
     def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> int | None:
         """Insert a caller-bounded batch synchronously, without any automatic retry."""
-        if table not in CLICKHOUSE_ALLOWED_TABLES:
-            raise ValueError("ClickHouse table is not internally allowlisted")
-        if (
-            not columns
-            or any(c not in CLICKHOUSE_TABLE_COLUMNS[table] for c in columns)
-            or len(set(columns)) != len(columns)
-        ):
-            raise ValueError("ClickHouse columns must be unique internal identifiers")
+        validate_insert_target(table, columns)
         if any(len(row) != len(columns) for row in rows):
             raise ValueError("ClickHouse row width does not match columns")
         if not rows:
