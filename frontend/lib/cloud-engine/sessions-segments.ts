@@ -28,7 +28,7 @@ import {
   type SessionsListResponse,
   type SessionSummaryRow,
 } from "./sessions";
-import { SESSIONS_GAP_MS } from "./sessions-window";
+import { SESSIONS_FIRST_SLICE_MS, SESSIONS_GAP_MS } from "./sessions-window";
 import { statusCoverageSql } from "./source-coverage";
 
 const HOUR_S = 3_600;
@@ -37,6 +37,7 @@ const MINUTE_MS = 60_000;
 const MAX_LIST_PAGES = 64;
 const SESSION_SEGMENT_PAGE_HOURS = 20;
 const SESSION_SEGMENT_LIST_CONCURRENCY = 4;
+const SESSION_SEGMENT_FETCH_CONCURRENCY = 4;
 
 export const SESSION_SEGMENT_SCALAR_SORTS = new Set([
   "session_start",
@@ -448,6 +449,104 @@ export type MaterializedSessionRow = {
   flagged: boolean | null;
 };
 
+function isSegmentFlagged(
+  s: SessionSegmentRow,
+  minReqsFlag: number,
+  min4xxPctFlag: number,
+): boolean | null {
+  return s.req_count >= minReqsFlag || (s.req_count > 0 && (s.obs_4xx * 100.0) / s.req_count >= min4xxPctFlag)
+    ? true
+    : s.status_known < s.req_count
+      ? null
+      : false;
+}
+
+function isNewestFirstSort(body: SessionsListRequest): boolean {
+  const sortCol = body.sort_by && SESSION_SEGMENT_SCALAR_SORTS.has(body.sort_by) ? body.sort_by : "session_start";
+  const sortDir = body.sort_dir === "asc" ? 1 : -1;
+  return sortCol === "session_start" && sortDir === -1;
+}
+
+function splitRawSpanByHour(span: { fromMs: number; toMs: number }): Array<{ fromMs: number; toMs: number }> {
+  const out: Array<{ fromMs: number; toMs: number }> = [];
+  let cursor = span.fromMs;
+  while (cursor < span.toMs) {
+    const nextHourMs = (Math.floor(cursor / HOUR_MS) + 1) * HOUR_MS;
+    const end = Math.min(span.toMs, nextHourMs);
+    out.push({ fromMs: cursor, toMs: end });
+    cursor = end;
+  }
+  return out;
+}
+
+type SegmentFetchResult =
+  | { ok: true; key: string; bytes: ArrayBuffer; hasJa4: boolean }
+  | { ok: false };
+
+async function fetchAndVerifySegments(
+  items: SegmentCoveragePlan["segments"],
+  deps: Pick<SessionSegmentsDeps, "fetchFile">,
+  signal?: AbortSignal,
+): Promise<SegmentFetchResult[]> {
+  const results: SegmentFetchResult[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      const seg = items[idx];
+      try {
+        const fetched = await deps.fetchFile(seg.file.key, signal);
+        const check = await verifySegmentFooter(fetched.bytes, seg.hourS, seg.fullDigest);
+        results[idx] = check.ok
+          ? { ok: true, key: seg.file.key, bytes: fetched.bytes, hasJa4: check.hasJa4 }
+          : { ok: false };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        results[idx] = { ok: false };
+      }
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(SESSION_SEGMENT_FETCH_CONCURRENCY, items.length) }, worker),
+  );
+  return results;
+}
+
+async function loadRawSpanWithFallback(
+  span: { fromMs: number; toMs: number },
+  deps: Pick<SessionSegmentsDeps, "loadRawRange" | "streamRawRange">,
+  collected: SessionSegmentRow[],
+  observedRawCols: Set<string>,
+): Promise<void> {
+  try {
+    const rawRead = await deps.loadRawRange(span.fromMs, span.toMs, RAW_SEGMENT_COLUMNS);
+    try {
+      const cols = (await rawRead.presentColumns?.()) ?? new Set<string>();
+      for (const c of cols) observedRawCols.add(c);
+      if (!cols.has("ip")) return;
+      const rows = await rawRead.runSql(buildRawSegmentsSql("requests", span.fromMs, span.toMs, cols));
+      for (const r of rows) collected.push(toSegmentRow(r));
+    } finally {
+      rawRead.release?.();
+    }
+  } catch (error) {
+    if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !deps.streamRawRange) {
+      throw error;
+    }
+    await deps.streamRawRange(span.fromMs, span.toMs, RAW_SEGMENT_COLUMNS, async (chunkRead) => {
+      try {
+        const cols = (await chunkRead.presentColumns?.()) ?? new Set<string>();
+        for (const c of cols) observedRawCols.add(c);
+        if (!cols.has("ip")) return;
+        const rows = await chunkRead.runSql(buildRawSegmentsSql("requests", span.fromMs, span.toMs, cols));
+        for (const r of rows) collected.push(toSegmentRow(r));
+      } finally {
+        chunkRead.release?.();
+      }
+    });
+  }
+}
+
 export function finalizeSegmentSessions(
   segments: readonly SessionSegmentRow[],
   body: SessionsListRequest,
@@ -462,12 +561,7 @@ export function finalizeSegmentSessions(
 
   const filtered: MaterializedSessionRow[] = [];
   for (const s of segments) {
-    const flagged: boolean | null =
-      s.req_count >= minReqsFlag || (s.req_count > 0 && (s.obs_4xx * 100.0) / s.req_count >= min4xxPctFlag)
-        ? true
-        : s.status_known < s.req_count
-          ? null
-          : false;
+    const flagged = isSegmentFlagged(s, minReqsFlag, min4xxPctFlag);
     if (body.flagged_only && flagged !== true) continue;
     if (body.streaming_only && s.streaming_reqs <= 0) continue;
     filtered.push({
@@ -651,66 +745,166 @@ export async function handleSessionsListFromSegments(
   );
   if (plan.segments.length === 0) return null;
 
-  const verifiedFiles: Array<{ key: string; bytes: ArrayBuffer }> = [];
-  const rejectedSpans: Array<{ fromMs: number; toMs: number }> = [];
+  const minReqsFlag = Math.max(1, Number(body.min_reqs_flag ?? SESSIONS_DEFAULT_MIN_REQS_FLAG));
+  const min4xxPctFlag = Math.max(0, Number(body.min_4xx_pct_flag ?? SESSIONS_DEFAULT_MIN_4XX_PCT_FLAG));
+  const page = Math.max(1, Number(body.page ?? 1));
+  const limit = Math.max(1, Math.min(Number(body.limit ?? 50), 500));
+  const targetCount = (page - 1) * limit + limit;
+  const countCompleteMatching = (rows: readonly SessionSegmentRow[], safeCutoffMs: number): number => {
+    let count = 0;
+    for (const s of rows) {
+      if (s.first_ts <= safeCutoffMs) continue;
+      const flagged = isSegmentFlagged(s, minReqsFlag, min4xxPctFlag);
+      if (body.flagged_only && flagged !== true) continue;
+      if (body.streaming_only && s.streaming_reqs <= 0) continue;
+      count += 1;
+      if (count >= targetCount) return count;
+    }
+    return count;
+  };
+
   let anySegHasJa4 = false;
-  for (const seg of plan.segments) {
-    try {
-      const fetched = await deps.fetchFile(seg.file.key, ctx.signal);
-      const check = await verifySegmentFooter(fetched.bytes, seg.hourS, seg.fullDigest);
-      if (check.ok) {
-        verifiedFiles.push({ key: seg.file.key, bytes: fetched.bytes });
-        anySegHasJa4 ||= check.hasJa4;
+  let collected: SessionSegmentRow[] = [];
+  const observedRawCols = new Set<string>();
+  let totalScope: "full" | "loaded_slice" = "full";
+
+  if (isNewestFirstSort(body)) {
+    type CoverageUnit =
+      | { kind: "segment"; fromMs: number; toMs: number; seg: SegmentCoveragePlan["segments"][number] }
+      | { kind: "raw"; fromMs: number; toMs: number };
+    const units: CoverageUnit[] = [
+      ...plan.segments.map((seg) => ({
+        kind: "segment" as const,
+        fromMs: seg.hourMs,
+        toMs: seg.hourMs + HOUR_MS,
+        seg,
+      })),
+      ...plan.rawSpans.flatMap((span) =>
+        splitRawSpanByHour(span).map((u) => ({ kind: "raw" as const, fromMs: u.fromMs, toMs: u.toMs }))),
+    ].sort((a, b) => b.toMs - a.toMs || b.fromMs - a.fromMs);
+
+    const initialFloorMs = endMs - SESSIONS_FIRST_SLICE_MS - SESSIONS_GAP_MS;
+    let nextIdx = 0;
+    let stoppedEarly = false;
+    let safeCutoffMs = Number.NEGATIVE_INFINITY;
+
+    while (nextIdx < units.length) {
+      let waveEnd: number;
+      if (nextIdx === 0) {
+        waveEnd = 0;
+        while (waveEnd < units.length && units[waveEnd].toMs > initialFloorMs) waveEnd++;
+        waveEnd = Math.max(waveEnd, 1);
+      } else if (units[nextIdx].kind === "raw") {
+        waveEnd = nextIdx + 1;
+      } else {
+        waveEnd = nextIdx;
+        while (
+          waveEnd < units.length &&
+          waveEnd - nextIdx < SESSION_SEGMENT_FETCH_CONCURRENCY &&
+          units[waveEnd].kind === "segment"
+        ) {
+          waveEnd++;
+        }
+      }
+
+      const wave = units.slice(nextIdx, waveEnd);
+      const segPositions: number[] = [];
+      const segItems: SegmentCoveragePlan["segments"] = [];
+      for (let i = 0; i < wave.length; i++) {
+        const u = wave[i];
+        if (u.kind === "segment") {
+          segPositions.push(i);
+          segItems.push(u.seg);
+        }
+      }
+      const segResults = segItems.length > 0
+        ? await fetchAndVerifySegments(segItems, deps, ctx.signal)
+        : [];
+      const segResultByPos = new Map<number, SegmentFetchResult>();
+      for (let i = 0; i < segPositions.length; i++) segResultByPos.set(segPositions[i], segResults[i]);
+
+      let pendingRaw: Array<{ fromMs: number; toMs: number }> = [];
+      const flushPendingRaw = async () => {
+        if (pendingRaw.length === 0) return;
+        for (const span of mergeRawSpans(pendingRaw)) {
+          await loadRawSpanWithFallback(span, deps, collected, observedRawCols);
+        }
+        pendingRaw = [];
+      };
+
+      for (let i = 0; i < wave.length; i++) {
+        const unit = wave[i];
+        if (unit.kind === "raw") {
+          pendingRaw.push({ fromMs: unit.fromMs, toMs: unit.toMs });
+          nextIdx += 1;
+          continue;
+        }
+        const fetched = segResultByPos.get(i)!;
+        if (fetched.ok) {
+          anySegHasJa4 ||= fetched.hasJa4;
+          const segRows = await readParquetRows(fetched.bytes, SEGMENT_COLUMNS);
+          for (const r of segRows) collected.push(toSegmentRow(r));
+          nextIdx += 1;
+        } else {
+          // Avoid falling back to raw for a corrupt older segment once newer units already fill the page.
+          await flushPendingRaw();
+          collected = coalesceSessionSegments(collected, SESSIONS_GAP_MS);
+          const cutoffMs = unit.toMs + SESSIONS_GAP_MS;
+          if (countCompleteMatching(collected, cutoffMs) >= targetCount) {
+            stoppedEarly = true;
+            safeCutoffMs = cutoffMs;
+            break;
+          }
+          pendingRaw.push({ fromMs: unit.fromMs, toMs: unit.toMs });
+          nextIdx += 1;
+        }
+      }
+      if (stoppedEarly) break;
+
+      await flushPendingRaw();
+      collected = coalesceSessionSegments(collected, SESSIONS_GAP_MS);
+      if (nextIdx < units.length) {
+        const cutoffMs = units[nextIdx].toMs + SESSIONS_GAP_MS;
+        if (countCompleteMatching(collected, cutoffMs) >= targetCount) {
+          stoppedEarly = true;
+          safeCutoffMs = cutoffMs;
+          break;
+        }
+      }
+    }
+
+    if (stoppedEarly) {
+      collected = collected.filter((s) => s.first_ts > safeCutoffMs);
+      totalScope = "loaded_slice";
+    }
+  } else {
+    const segResults = await fetchAndVerifySegments(plan.segments, deps, ctx.signal);
+    const verifiedFiles: Array<{ key: string; bytes: ArrayBuffer }> = [];
+    const rejectedSpans: Array<{ fromMs: number; toMs: number }> = [];
+    for (let i = 0; i < plan.segments.length; i++) {
+      const seg = plan.segments[i];
+      const fetched = segResults[i];
+      if (fetched.ok) {
+        verifiedFiles.push({ key: fetched.key, bytes: fetched.bytes });
+        anySegHasJa4 ||= fetched.hasJa4;
       } else {
         rejectedSpans.push({ fromMs: seg.hourMs, toMs: seg.hourMs + HOUR_MS });
       }
-    } catch {
-      rejectedSpans.push({ fromMs: seg.hourMs, toMs: seg.hourMs + HOUR_MS });
     }
-  }
-  if (verifiedFiles.length === 0) return null;
+    if (verifiedFiles.length === 0) return null;
 
-  const allRawSpans = mergeRawSpans([...plan.rawSpans, ...rejectedSpans]);
-  const collected: SessionSegmentRow[] = [];
-
-  for (const file of verifiedFiles) {
-    const segRows = await readParquetRows(file.bytes, SEGMENT_COLUMNS);
-    for (const r of segRows) collected.push(toSegmentRow(r));
-  }
-
-  const observedRawCols = new Set<string>();
-  for (const span of allRawSpans) {
-    try {
-      const rawRead = await deps.loadRawRange(span.fromMs, span.toMs, RAW_SEGMENT_COLUMNS);
-      try {
-        const cols = (await rawRead.presentColumns?.()) ?? new Set<string>();
-        for (const c of cols) observedRawCols.add(c);
-        if (!cols.has("ip")) continue;
-        const rows = await rawRead.runSql(buildRawSegmentsSql("requests", span.fromMs, span.toMs, cols));
-        for (const r of rows) collected.push(toSegmentRow(r));
-      } finally {
-        rawRead.release?.();
-      }
-    } catch (error) {
-      if ((!(error instanceof CloudBudgetError) && !isDuckDbOomError(error)) || !deps.streamRawRange) {
-        throw error;
-      }
-      await deps.streamRawRange(span.fromMs, span.toMs, RAW_SEGMENT_COLUMNS, async (chunkRead) => {
-        try {
-          const cols = (await chunkRead.presentColumns?.()) ?? new Set<string>();
-          for (const c of cols) observedRawCols.add(c);
-          if (!cols.has("ip")) return;
-          const rows = await chunkRead.runSql(buildRawSegmentsSql("requests", span.fromMs, span.toMs, cols));
-          for (const r of rows) collected.push(toSegmentRow(r));
-        } finally {
-          chunkRead.release?.();
-        }
-      });
+    const allRawSpans = mergeRawSpans([...plan.rawSpans, ...rejectedSpans]);
+    for (const file of verifiedFiles) {
+      const segRows = await readParquetRows(file.bytes, SEGMENT_COLUMNS);
+      for (const r of segRows) collected.push(toSegmentRow(r));
     }
+    for (const span of allRawSpans) {
+      await loadRawSpanWithFallback(span, deps, collected, observedRawCols);
+    }
+    collected = coalesceSessionSegments(collected, SESSIONS_GAP_MS);
   }
 
-  const coalesced = coalesceSessionSegments(collected, SESSIONS_GAP_MS);
-  const { pageRows, total } = finalizeSegmentSessions(coalesced, body);
+  const { pageRows, total } = finalizeSegmentSessions(collected, body);
   const activeFields = await cloudActiveLogFieldIds(
     body.service_id ?? ctx.serviceId,
     ctx.signal ?? new AbortController().signal,
@@ -786,7 +980,7 @@ export async function handleSessionsListFromSegments(
     body: {
       sessions,
       total,
-      total_scope: "full",
+      total_scope: totalScope,
       page: Math.max(1, Number(body.page ?? 1)),
       limit: Math.max(1, Math.min(Number(body.limit ?? 50), 500)),
       has_rtt: activeFields.has("tcp_rtt") || activeFields.has("client_rtt_us"),

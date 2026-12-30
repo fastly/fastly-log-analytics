@@ -15,6 +15,7 @@ export const SESSIONS_FIRST_SLICE_MS = 15 * 60_000;
 /** Pass-2 loads per page: page spans closer than this share one load. */
 const ENRICH_MERGE_GAP_MS = SESSIONS_FIRST_SLICE_MS;
 const MAX_ENRICH_LOADS = 8;
+const HARD_MAX_ENRICH_LOADS = 16;
 
 /** Request columns only page rows need. */
 export const SESSIONS_PAGE_ONLY_COLUMNS = ["ua", "url", "tcp_rtt"] as const;
@@ -64,12 +65,40 @@ export function sessionsLoadFrom(body: { sort_by?: unknown; sort_dir?: unknown }
 
 const HOUR_MS = 3_600_000;
 
+export interface SessionsEnrichSpansOptions {
+  /** Actual overlapping file bounds; when supplied, collapse prefers zero extra files over clock gap. */
+  fileBounds?: readonly { startMs: number; endMs: number }[];
+  maxLoads?: number;
+  hardMaxLoads?: number;
+}
+
+function enrichCollapseCost(
+  left: { startMs: number; endMs: number },
+  right: { startMs: number; endMs: number },
+  fileBounds?: readonly { startMs: number; endMs: number }[],
+): number {
+  if (fileBounds) {
+    let extra = 0;
+    for (const file of fileBounds) {
+      if (file.startMs > left.endMs && file.endMs < right.startMs) extra += 1;
+    }
+    return extra;
+  }
+  return Math.max(0, Math.floor(right.startMs / HOUR_MS) - Math.floor(left.endMs / HOUR_MS) - 1);
+}
+
 /**
- * Groups page sessions' [start, end] spans into at most MAX_ENRICH_LOADS
- * disjoint spans, each covering whole sessions, so pass 2 loads a few files.
- * Spans sharing a UTC hour are merged so hourly catalog1 compacts are never loaded twice.
+ * Groups page sessions' [start, end] spans into disjoint spans, each covering whole sessions.
+ * Spans within ENRICH_MERGE_GAP_MS or the same UTC hour share a load; beyond MAX_ENRICH_LOADS,
+ * zero-extra-file (or consecutive-hour) pairs collapse first, and pairs that pull in empty
+ * intervening hours/files stay split up to HARD_MAX_ENRICH_LOADS.
  */
-export function sessionsEnrichSpans(spans: readonly { startMs: number; endMs: number }[]): { startMs: number; endMs: number }[] {
+export function sessionsEnrichSpans(
+  spans: readonly { startMs: number; endMs: number }[],
+  options?: SessionsEnrichSpansOptions,
+): { startMs: number; endMs: number }[] {
+  const maxLoads = options?.maxLoads ?? MAX_ENRICH_LOADS;
+  const hardMaxLoads = Math.max(maxLoads, options?.hardMaxLoads ?? HARD_MAX_ENRICH_LOADS);
   const merged: { startMs: number; endMs: number }[] = [];
   for (const span of [...spans].sort((a, b) => a.startMs - b.startMs)) {
     const last = merged.at(-1);
@@ -78,13 +107,22 @@ export function sessionsEnrichSpans(spans: readonly { startMs: number; endMs: nu
       last.endMs = Math.max(last.endMs, span.endMs);
     } else merged.push({ ...span });
   }
-  while (merged.length > MAX_ENRICH_LOADS) {
-    let closest = 0;
+  while (merged.length > maxLoads) {
+    let bestIdx = 0;
+    let bestCost = enrichCollapseCost(merged[0], merged[1], options?.fileBounds);
+    let bestGap = merged[1].startMs - merged[0].endMs;
     for (let i = 1; i < merged.length - 1; i++) {
-      if (merged[i + 1].startMs - merged[i].endMs < merged[closest + 1].startMs - merged[closest].endMs) closest = i;
+      const cost = enrichCollapseCost(merged[i], merged[i + 1], options?.fileBounds);
+      const gap = merged[i + 1].startMs - merged[i].endMs;
+      if (cost < bestCost || (cost === bestCost && gap < bestGap)) {
+        bestIdx = i;
+        bestCost = cost;
+        bestGap = gap;
+      }
     }
-    merged[closest].endMs = Math.max(merged[closest].endMs, merged[closest + 1].endMs);
-    merged.splice(closest + 1, 1);
+    if (bestCost > 0 && merged.length <= hardMaxLoads) break;
+    merged[bestIdx].endMs = Math.max(merged[bestIdx].endMs, merged[bestIdx + 1].endMs);
+    merged.splice(bestIdx + 1, 1);
   }
   return merged;
 }

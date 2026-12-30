@@ -465,4 +465,275 @@ describe("Cloud session_segments lossless rollup", () => {
     );
     expect(res).toBeNull();
   });
+
+  it("preserves newest-first early-stop with partial session_segments coverage without fetching old uncovered hours", async () => {
+    const startMs = Date.UTC(2026, 0, 1, 0, 0, 0);
+    const totalHours = 22;
+    const endMs = startMs + totalHours * 3_600_000;
+    const min = 60_000;
+
+    // Only hour 5 has a session_segments file; the other 21 hours are uncovered raw files.
+    const rawByHour = new Map<number, ArrayBuffer>();
+    const allRows: RawRow[] = [];
+    const reqFiles: ManifestFile[] = [];
+    for (let h = 0; h < totalHours; h++) {
+      const hourMs = startMs + h * 3_600_000;
+      const rows: RawRow[] = [
+        { ts: hourMs + 10 * min, ip: `192.0.2.${h}`, ja4: `j${h}`, cmcd_sid: null, edge_sid: null, edge: true, asn: 64500 + h, country: "US", status: 200, resp_bytes: 100, tcp_rtt: 10_000, ua: `ua-${h}`, url: `/h/${h}`, marker: covered },
+        { ts: hourMs + 35 * min, ip: `198.51.100.${h}`, ja4: `k${h}`, cmcd_sid: null, edge_sid: null, edge: true, asn: 64500 + h, country: "US", status: 200, resp_bytes: 200, tcp_rtt: 12_000, ua: `ub-${h}`, url: `/k/${h}`, marker: covered },
+        { ts: hourMs + 45 * min, ip: `203.0.113.${h}`, ja4: `m${h}`, cmcd_sid: null, edge_sid: null, edge: true, asn: 64500 + h, country: "US", status: 200, resp_bytes: 300, tcp_rtt: 14_000, ua: `uc-${h}`, url: `/m/${h}`, marker: covered },
+      ];
+      allRows.push(...rows);
+      const buf = writeRawParquet(rows);
+      rawByHour.set(hourMs, buf);
+      reqFiles.push({
+        key: `processed/request/h-${h}.parquet`,
+        start: new Date(hourMs).toISOString(),
+        end: new Date(hourMs + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: rows.length,
+      });
+    }
+    const h5Ms = startMs + 5 * 3_600_000;
+    const h5Rows = allRows.filter((r) => r.ts >= h5Ms && r.ts < h5Ms + 3_600_000);
+    const h5Digest = await computeHourSourceDigest([reqFiles[5]]);
+    const h5SegKey = `processed/request/session_segments/year=2026/month=01/day=01/hour=05/seg-${h5Digest.slice(0, 16)}-n${h5Rows.length}.parquet`;
+    const h5SegBytes = writeSegmentParquet(h5Ms / 1_000, h5Digest, summarizeFromRows(h5Rows));
+    const segFiles: SessionSegmentFile[] = [{
+      key: h5SegKey,
+      start: new Date(h5Ms).toISOString(),
+      end: new Date(h5Ms + 3_600_000).toISOString(),
+      size: h5SegBytes.byteLength,
+      rows: h5Rows.length,
+      hour: h5Ms / 1_000,
+      digest16: h5Digest.slice(0, 16),
+    }];
+
+    const fetchedSegs: string[] = [];
+    const loadedRawSpans: Array<{ fromMs: number; toMs: number }> = [];
+    const loadRawSubset = async (fromMs: number, toMs: number) => {
+      loadedRawSpans.push({ fromMs, toMs });
+      const overlapping = reqFiles
+        .map((f, idx) => ({ key: f.key, hourMs: startMs + idx * 3_600_000 }))
+        .filter((f) => f.hourMs < toMs && f.hourMs + 3_600_000 > fromMs);
+      const lease = engine.lease([], "svc");
+      for (const f of overlapping) {
+        await lease.ingestFile(f.key, f.key, rawByHour.get(f.hourMs)!, undefined, undefined, "request", { deferView: true });
+      }
+      await lease.publishView();
+      const ctx = lease.readContext();
+      return {
+        runSql: (sql: string) => ctx.executeSql<Record<string, unknown>>(sql),
+        presentColumns: () => ctx.getPresentColumns(),
+        release: () => ctx.release?.(),
+      };
+    };
+
+    const actual = await handleSessionsListFromSegments(
+      {
+        start_time: new Date(startMs).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        sort_by: "session_start",
+        sort_dir: "desc",
+        page: 1,
+        limit: 2,
+      },
+      { serviceId: "svc" },
+      {
+        nowMs: () => endMs,
+        fetchJson: async (path) => ({
+          files: path.includes("dataset=session_segments") ? segFiles : reqFiles,
+          complete: true,
+          next_cursor: null,
+        }),
+        fetchFile: async (key) => {
+          fetchedSegs.push(key);
+          return { bytes: h5SegBytes.slice(0), cached: true };
+        },
+        loadRawRange: loadRawSubset,
+      },
+    );
+
+    expect(actual).not.toBeNull();
+    // Only the newest hour (hour 21) is scanned; hour 5 segment and hours 0..20 raw are untouched.
+    expect(loadedRawSpans).toEqual([{ fromMs: endMs - 3_600_000, toMs: endMs }]);
+    expect(fetchedSegs).toEqual([]);
+    expect(actual!.body.total_scope).toBe("loaded_slice");
+    expect(actual!.body.sessions.map((s) => s.ip)).toEqual(["203.0.113.21", "198.51.100.21"]);
+    expect(actual!.body.total).toBe(2);
+  });
+
+  it("stitches sessions exactly across mixed raw and segment boundaries when stopping early, and skips raw fallback for corrupt older segments", async () => {
+    const startMs = H0;
+    const endMs = H4;
+    const min = 60_000;
+    // H0: raw; H1: corrupt segment; H2: valid segment; H3: raw.
+    // H2->H3 has an exact 30m merge (1_800_000ms) and H1->H2 has a 1_800_001ms split.
+    const allRows: RawRow[] = [
+      { ts: H0 + 10 * min, ip: "192.0.2.1", ja4: "a", cmcd_sid: null, edge_sid: null, edge: true, asn: 1, country: "US", status: 200, resp_bytes: 10, tcp_rtt: 1_000, ua: "ua0", url: "/0", marker: covered },
+      // Corrupt segment target (H1) must not trigger raw fallback once H2+H3 satisfy limit=3.
+      { ts: H1 + 50 * min, ip: "192.0.2.2", ja4: "b", cmcd_sid: null, edge_sid: null, edge: true, asn: 2, country: "US", status: 200, resp_bytes: 20, tcp_rtt: 2_000, ua: "ua1", url: "/1", marker: covered },
+      // Exact 1_800_001ms gap into H2 -> separate sessions.
+      { ts: H2 + 20 * min + 1, ip: "192.0.2.2", ja4: "b", cmcd_sid: null, edge_sid: null, edge: true, asn: 2, country: "US", status: 200, resp_bytes: 30, tcp_rtt: 3_000, ua: "ua2", url: "/2", marker: covered },
+      // Straddles H2->H3 with exact 30m gap -> MUST coalesce into one session starting at H2+40m.
+      { ts: H2 + 40 * min, ip: "192.0.2.3", ja4: "c", cmcd_sid: null, edge_sid: null, edge: true, asn: 3, country: "US", status: 200, resp_bytes: 40, tcp_rtt: 4_000, ua: "uaZ", url: "/3a", marker: covered },
+      { ts: H3 + 10 * min, ip: "192.0.2.3", ja4: "c", cmcd_sid: null, edge_sid: null, edge: true, asn: 2, country: "CA", status: 404, resp_bytes: 50, tcp_rtt: 5_000, ua: "uaA", url: "/3b", marker: covered },
+      // Strictly newer than H2+30m cutoff -> complete after scanning H3 + H2.
+      { ts: H3 + 35 * min, ip: "192.0.2.4", ja4: "d", cmcd_sid: null, edge_sid: null, edge: true, asn: 4, country: "US", status: 200, resp_bytes: 60, tcp_rtt: 6_000, ua: "ua4", url: "/4", marker: covered },
+      { ts: H3 + 45 * min, ip: "192.0.2.5", ja4: "e", cmcd_sid: null, edge_sid: null, edge: true, asn: 5, country: "US", status: 200, resp_bytes: 70, tcp_rtt: 7_000, ua: "ua5", url: "/5", marker: covered },
+    ];
+    const hours = [H0, H1, H2, H3];
+    const rawByHour = new Map(hours.map((h) => [h, writeRawParquet(allRows.filter((r) => r.ts >= h && r.ts < h + 3_600_000))]));
+    const reqFiles: ManifestFile[] = hours.map((h) => ({
+      key: `processed/request/h-${h}.parquet`,
+      start: new Date(h).toISOString(),
+      end: new Date(h + 3_600_000).toISOString(),
+      size: rawByHour.get(h)!.byteLength,
+      rows: allRows.filter((r) => r.ts >= h && r.ts < h + 3_600_000).length,
+    }));
+    const h1Digest = await computeHourSourceDigest([reqFiles[1]]);
+    const h2Digest = await computeHourSourceDigest([reqFiles[2]]);
+    const h1SegKey = `processed/request/session_segments/year=2026/month=01/day=01/hour=01/seg-${h1Digest.slice(0, 16)}-n1.parquet`;
+    const h2SegKey = `processed/request/session_segments/year=2026/month=01/day=01/hour=02/seg-${h2Digest.slice(0, 16)}-n2.parquet`;
+    const segBuffers = new Map<string, ArrayBuffer>([
+      // Corrupt footer digest for H1.
+      [h1SegKey, writeSegmentParquet(H1 / 1_000, "f".repeat(64), summarizeFromRows(allRows.filter((r) => r.ts >= H1 && r.ts < H2)))],
+      [h2SegKey, writeSegmentParquet(H2 / 1_000, h2Digest, summarizeFromRows(allRows.filter((r) => r.ts >= H2 && r.ts < H3)))],
+    ]);
+    const segFiles: SessionSegmentFile[] = [
+      { key: h1SegKey, start: new Date(H1).toISOString(), end: new Date(H2).toISOString(), size: segBuffers.get(h1SegKey)!.byteLength, rows: 1, hour: H1 / 1_000, digest16: h1Digest.slice(0, 16) },
+      { key: h2SegKey, start: new Date(H2).toISOString(), end: new Date(H3).toISOString(), size: segBuffers.get(h2SegKey)!.byteLength, rows: 2, hour: H2 / 1_000, digest16: h2Digest.slice(0, 16) },
+    ];
+
+    const loadedRawSpans: Array<{ fromMs: number; toMs: number }> = [];
+    const loadRawSubset = async (fromMs: number, toMs: number) => {
+      loadedRawSpans.push({ fromMs, toMs });
+      const overlapping = hours.filter((h) => h < toMs && h + 3_600_000 > fromMs);
+      const lease = engine.lease([], "svc");
+      for (const h of overlapping) {
+        await lease.ingestFile(`raw-${h}`, `raw-${h}`, rawByHour.get(h)!, undefined, undefined, "request", { deferView: true });
+      }
+      await lease.publishView();
+      const ctx = lease.readContext();
+      return {
+        runSql: (sql: string) => ctx.executeSql<Record<string, unknown>>(sql),
+        presentColumns: () => ctx.getPresentColumns(),
+        release: () => ctx.release?.(),
+      };
+    };
+
+    const normalize = (res: SessionsListResponse) =>
+      res.sessions.map(({ session_token: _tok, ...rest }) => rest);
+    const body = {
+      start_time: new Date(startMs).toISOString(),
+      end_time: new Date(endMs).toISOString(),
+      sort_by: "session_start",
+      sort_dir: "desc" as const,
+      page: 1,
+      limit: 3,
+      min_reqs_flag: 100,
+      min_4xx_pct_flag: 50,
+    };
+
+    const fullRead = await loadRawSubset(startMs, endMs);
+    const expected = await handleSessionsList(body, {
+      serviceId: "svc",
+      availableColumns: await fullRead.presentColumns(),
+      runSql: fullRead.runSql,
+    });
+    fullRead.release?.();
+    loadedRawSpans.length = 0;
+
+    const actual = await handleSessionsListFromSegments(
+      body,
+      { serviceId: "svc", loadRange: loadRawSubset },
+      {
+        nowMs: () => endMs,
+        fetchJson: async (path) => ({
+          files: path.includes("dataset=session_segments") ? segFiles : reqFiles,
+          complete: true,
+          next_cursor: null,
+        }),
+        fetchFile: async (key) => ({ bytes: segBuffers.get(key)!.slice(0), cached: true }),
+        loadRawRange: loadRawSubset,
+      },
+    );
+
+    expect(actual).not.toBeNull();
+    expect(actual!.body.total_scope).toBe("loaded_slice");
+    // Pass 1 loads raw H3 (and NOT H1 or H0); Pass 2 enriches the page rows.
+    expect(loadedRawSpans.filter((s) => s.toMs === H2)).toEqual([]);
+    expect(loadedRawSpans.filter((s) => s.toMs === H1)).toEqual([]);
+    expect(normalize(actual!.body)).toEqual(normalize(expected.body as SessionsListResponse));
+  });
+
+  it("parallelizes segment file fetches on non-newest-first scalar sorts", async () => {
+    const startMs = H0;
+    const endMs = H3;
+    const hours = [H0, H1, H2];
+    const reqFiles: ManifestFile[] = [];
+    const segFiles: SessionSegmentFile[] = [];
+    const segBuffers = new Map<string, ArrayBuffer>();
+    for (let i = 0; i < hours.length; i++) {
+      const h = hours[i];
+      const rows: RawRow[] = [
+        { ts: h + 10 * 60_000, ip: `192.0.2.${i}`, ja4: "j", cmcd_sid: null, edge_sid: null, edge: true, asn: 1, country: "US", status: 200, resp_bytes: (i + 1) * 100, tcp_rtt: 1_000, ua: "u", url: "/", marker: covered },
+      ];
+      const req: ManifestFile = {
+        key: `processed/request/h-${h}.parquet`,
+        start: new Date(h).toISOString(),
+        end: new Date(h + 3_600_000).toISOString(),
+        size: 100,
+        rows: 1,
+      };
+      reqFiles.push(req);
+      const digest = await computeHourSourceDigest([req]);
+      const segKey = `processed/request/session_segments/year=2026/month=01/day=01/hour=0${i}/seg-${digest.slice(0, 16)}-n1.parquet`;
+      const buf = writeSegmentParquet(h / 1_000, digest, summarizeFromRows(rows));
+      segBuffers.set(segKey, buf);
+      segFiles.push({
+        key: segKey,
+        start: new Date(h).toISOString(),
+        end: new Date(h + 3_600_000).toISOString(),
+        size: buf.byteLength,
+        rows: 1,
+        hour: h / 1_000,
+        digest16: digest.slice(0, 16),
+      });
+    }
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const res = await handleSessionsListFromSegments(
+      {
+        start_time: new Date(startMs).toISOString(),
+        end_time: new Date(endMs).toISOString(),
+        sort_by: "total_bytes",
+        sort_dir: "desc",
+      },
+      { serviceId: "svc" },
+      {
+        nowMs: () => endMs,
+        fetchJson: async (path) => ({
+          files: path.includes("dataset=session_segments") ? segFiles : reqFiles,
+          complete: true,
+          next_cursor: null,
+        }),
+        fetchFile: async (key) => {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          inFlight -= 1;
+          return { bytes: segBuffers.get(key)!.slice(0), cached: true };
+        },
+        loadRawRange: async () => {
+          throw new Error("all hours covered by segments");
+        },
+      },
+    );
+
+    expect(res).not.toBeNull();
+    expect(maxInFlight).toBe(3);
+    expect(res!.body.sessions.map((s) => s.total_bytes)).toEqual([300, 200, 100]);
+  });
 });

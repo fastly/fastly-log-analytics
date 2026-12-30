@@ -1,6 +1,6 @@
 import { streamCloudRange, type EnsureCloudRangeOptions, type RangeChunkInfo } from "./chunk-runner";
 import type { DuckDBReadContext } from "./dashboard/duckdb";
-import { wholeReadLimits, type RowGroupFilterPredicate } from "./dashboard/parquet-projection";
+import { type RowGroupFilterPredicate } from "./dashboard/parquet-projection";
 import { browserSource } from "./dashboard/sources";
 import type { CustomField } from "./dashboard/summaries";
 import { explicitBodyOrHeaderServiceId, readRequestParams } from "./query-params";
@@ -120,10 +120,8 @@ export function sessionsInitialFrom(
 
 export function sessionsProjectionExtras(
   pathname: string,
-): { preferWholeUpToBytes?: number } {
-  return pathname === "/api/sessions" && wholeReadLimits.closedHourUpToBytes > 0
-    ? { preferWholeUpToBytes: wholeReadLimits.closedHourUpToBytes }
-    : {};
+): { preferRanges?: boolean } {
+  return pathname === "/api/sessions" ? { preferRanges: true } : {};
 }
 
 export interface AttachSessionScanContext {
