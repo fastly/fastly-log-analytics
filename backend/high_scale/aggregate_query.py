@@ -1216,7 +1216,7 @@ def query_clickhouse_aggregates_batch(
             top_items_expr = f"arrayConcat({', '.join(parts)})"
         sql = (
             "SELECT dimension, tupleElement(_top_item, 2) AS value, "
-            "if(tupleElement(_top_item, 1) = 0, 0.0, -tupleElement(_top_item, 1)) AS aggregate_count, "
+            "if(tupleElement(_top_item, 1) = 0, 0.0, -toFloat64(tupleElement(_top_item, 1))) AS aggregate_count, "
             "dim_total FROM ("
             f"SELECT dimension, sum(item_count) AS dim_total, {top_items_expr} AS _top_items FROM ("
             f"SELECT dimension, {val_sql} AS value, sum({metric}) AS item_count "
