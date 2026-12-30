@@ -555,9 +555,13 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
 
     def _mux_branch(sql: str, tag: str) -> str | None:
         prefix = f"SELECT '{tag}' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
-        if prefix not in sql:
-            return None
-        return sql.split(prefix, 1)[1].split(") UNION ALL SELECT '", 1)[0]
+        if prefix in sql:
+            return sql.split(prefix, 1)[1].split(") UNION ALL SELECT '", 1)[0]
+        if tag in ("batch_latency_dim_window", "batch_url_perf_candidates"):
+            fused = "SELECT if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q,"
+            if fused in sql:
+                return fused + sql.split(fused, 1)[1].split(" UNION ALL SELECT '", 1)[0]
+        return None
 
     group_cand_call = next(q for q, _, _ in eval_client.calls if "/* insight:group_candidates */" in q)
     url_cand_call = _mux_branch(group_cand_call, "batch_url_perf_candidates")

@@ -3934,6 +3934,8 @@ class _InsightsClient:
             return [{"ip": row["ip"]} for row in self._rows.get("low_and_slow", []) if row.get("ip")]
         if name.startswith("group_"):
             tags = re.findall(r"SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r", sql)
+            if "if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q" in sql:
+                tags.extend(["batch_latency_dim_window", "batch_url_perf_candidates"])
             if any(tag in self._fail or tag.removesuffix("_candidates") in self._fail for tag in tags):
                 raise RuntimeError("clickhouse unavailable")
             out_group: list[dict[str, Any]] = []
@@ -3977,6 +3979,11 @@ class _InsightsClient:
             out[name] = (sql, params)
             if name.startswith("group_"):
                 body = sql.split("*/", 1)[1].strip()
+                fused_marker = "SELECT if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q,"
+                if fused_marker in body:
+                    fused_branch = fused_marker + body.split(fused_marker, 1)[1].split(" UNION ALL SELECT '", 1)[0]
+                    out["batch_url_perf_candidates"] = (fused_branch, dict(params))
+                    out["batch_latency_dim_window"] = (fused_branch, dict(params))
                 parts = re.split(
                     r"(?:^|\bUNION ALL\s+)SELECT '(\w+)' AS _q, formatRow\('JSONEachRow', \*\) AS _r FROM \(", body
                 )
@@ -4276,9 +4283,11 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
         assert "GROUP BY bot_stem" in refs_sql
         assert "translate(_ua_stem, 'aeiou', '') IN " in refs_sql
         assert "translate(_ref_dom, 'aeiou', '') IN " in refs_sql
-        assert "multiSearchAny(_ua_stem, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
-        assert "multiSearchAny(_ref_dom, JSONExtract({b3:String}, 'Array(String)'))" in refs_sql
-        assert "arrayStringConcat(JSONExtract({b3:String}, 'Array(String)'), char(0))" in refs_sql
+        assert "JSONExtract({b3:String}, 'Array(String)') AS _cd_bots3" in refs_sql
+        assert refs_sql.count("JSONExtract({b3:String}, 'Array(String)')") == 1
+        assert "multiSearchAny(_ua_stem, _cd_bots3)" in refs_sql
+        assert "multiSearchAny(_ref_dom, _cd_bots3)" in refs_sql
+        assert "arrayStringConcat(_cd_bots3, char(0))" in refs_sql
         refs_pre, refs_where = refs_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
         assert "batch_id" not in refs_pre
         assert "batch_id" in refs_where or "high_scale_batch_publications" in refs_where
