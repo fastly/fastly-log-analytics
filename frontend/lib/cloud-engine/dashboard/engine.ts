@@ -41,6 +41,7 @@ import {
   customFieldsKey,
   integerScalar,
   isDayCompactKey,
+  isHourCompactKey,
   normalizeDashboardValue,
   groupByCovers,
   planCoarsestFirst,
@@ -1940,8 +1941,22 @@ async function collectAggregator(
                 Date.parse(f.start) < bEnd,
             );
             if (!hasExtraWindowSummary) {
+              const allBridgingHourCompacts =
+                b.key.includes("/sub_bundle=") &&
+                nonDayCompacts.every((f) => {
+                  const fs = Date.parse(f.start);
+                  const fe = Date.parse(f.end);
+                  return (
+                    isHourCompactKey(f.key) &&
+                    Number.isFinite(fs) &&
+                    Number.isFinite(fe) &&
+                    (fs < bStart || fe > bEnd)
+                  );
+                });
               if (overlapping.length === 0) accepted = true;
-              else if (nonDayCompacts.length === 0) accepted = dayCompactsMatch();
+              else if (nonDayCompacts.length === 0 || allBridgingHourCompacts) {
+                accepted = dayCompacts.length === 0 || dayCompactsMatch();
+              }
             }
           } else if (dayCompacts.length === 0) {
             if (nonDayCompacts.length > 0) {
@@ -2470,7 +2485,7 @@ async function collectAggregator(
     ? (scanColumns ?? coverageProjection)
     : null;
   const readEdge = edgeColumns
-    ? projectedReader(source, edgeColumns, signal, { fromMs, toMs })
+    ? projectedReader(source, edgeColumns, signal, { fromMs, toMs }, "request", { preferRanges: true })
     : null;
   // A 2-minute window is one small row group: a footer round trip would only
   // delay it. Compacts span many windows, each its own row groups.
@@ -3110,7 +3125,7 @@ async function collectAggregator(
         fromMs: intervals[0].startMs,
         toMs: intervals[intervals.length - 1].endMs,
         intervals,
-      });
+      }, "request", { preferRanges: true });
       clippedReaders.set(key, reader);
     }
     return reader;

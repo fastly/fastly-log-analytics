@@ -39,6 +39,10 @@ export const SOFT_MERGE_MAX_GAP = 128 * 1024;
 export const SMALL_FILE_SOFT_MERGE_MAX_GAP = 256 * 1024;
 /** File-size ceiling for [`SMALL_FILE_SOFT_MERGE_MAX_GAP`]. */
 export const SMALL_FILE_SOFT_MERGE_MAX_BYTES = 6 * 1024 * 1024;
+/** Minimum fragmented range count on <= 4 MiB files before relaxing the soft-merge gap cap. */
+export const SMALL_FRAGMENTED_MIN_RANGES = 6;
+/** Relaxed soft-merge gap cap for fragmented <= 4 MiB files, still bounded by 10% of file size and [`SOFT_MERGE_MAX_FILE_RATIO`]. */
+export const SMALL_FRAGMENTED_SOFT_MERGE_MAX_GAP = 512 * 1024;
 /** Maximum fraction of file size Pass 2 may reach while coalescing toward [`TARGET_RANGES_PER_FILE`]. */
 export const SOFT_MERGE_MAX_FILE_RATIO = 0.45;
 /**
@@ -595,7 +599,6 @@ function coalesceRanges(
   const defaultSoftMergeGapCap = fileSize <= SMALL_FILE_SOFT_MERGE_MAX_BYTES
     ? SMALL_FILE_SOFT_MERGE_MAX_GAP
     : SOFT_MERGE_MAX_GAP;
-  const softMergeMaxGap = options?.softMergeMaxGap ?? Math.min(defaultSoftMergeGapCap, Math.floor(fileSize * 0.10));
   const softMergeMaxFileRatio = options?.softMergeMaxFileRatio ?? SOFT_MERGE_MAX_FILE_RATIO;
   const smallFootprintMaxFileRatio = options?.smallFootprintMaxFileRatio ?? SMALL_FOOTPRINT_MERGE_FILE_RATIO;
   // Merging any gap <= max(RANGE_MERGE_GAP, RANGE_REQUEST_COST_BYTES) strictly lowers or
@@ -610,6 +613,14 @@ function coalesceRanges(
       ranges.push({ start: chunk.start, end: chunk.start + chunk.length });
     }
   }
+  const isSmallFragmented =
+    !options
+    && fileSize <= WHOLE_FALLBACK_MANY_RANGES_SMALL_FILE_MAX_BYTES
+    && ranges.length >= SMALL_FRAGMENTED_MIN_RANGES;
+  const softMergeMaxGap = options?.softMergeMaxGap ?? Math.min(
+    isSmallFragmented ? SMALL_FRAGMENTED_SOFT_MERGE_MAX_GAP : defaultSoftMergeGapCap,
+    Math.floor(fileSize * 0.10),
+  );
   let totalBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
   const pass1Ranges = options ? null : ranges.map((r) => ({ ...r }));
   const pass1Bytes = totalBytes;
