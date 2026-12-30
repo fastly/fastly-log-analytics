@@ -603,3 +603,135 @@ def test_build_active_slices_from_buckets_properties() -> None:
     s_clause, s_scale = hs_network._build_active_slices_from_buckets(small, max_rows=1_500_000, max_slices=32)
     assert s_scale == 1.0
     _assert_bounded_pk_ranges(s_clause, max_windows=32)
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+@pytest.mark.parametrize("clean_hours", [4, 52])
+def test_request_aggregate_rollup_pinned_plan_inline_and_cte_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    enable_analyzer: int,
+    clean_hours: int,
+) -> None:
+    from backend.high_scale import aggregate_query as aq
+    from backend.high_scale import hourly_rollup as hr
+
+    chdb_session = pytest.importorskip("chdb.session")
+    _clear_caches()
+    aq._agg_hourly_plan_cache.clear()
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+
+    start = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    dirty_hour = start + timedelta(hours=clean_hours)
+    h_end = dirty_hour + timedelta(hours=1)
+    end = h_end + timedelta(minutes=15)
+    vis = "11111111-1111-1111-1111-111111111111"
+
+    class _PlanChdbClient:
+        enable_hourly_rollups = True
+        _http = SimpleNamespace(_transport=object())
+
+        def __init__(self, db: Any) -> None:
+            self._db = db
+            self.sqls: list[str] = []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+            from backend.core.clickhouse.params import _date_value
+
+            self.sqls.append(sql)
+            bound = {k: _date_value(v) if isinstance(v, datetime) else str(v) for k, v in (params or {}).items()}
+            raw = str(self._db.query(sql, "JSON", params=bound))
+            return json.loads(raw)["data"] if raw.strip() else []
+
+    with chdb_session.Session(str(tmp_path / f"net-plan-{clean_hours}-{enable_analyzer}")) as db:
+        db.query(f"""
+            SET session_timezone='UTC';
+            SET date_time_input_format='best_effort';
+            SET enable_analyzer={enable_analyzer};
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UUID,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version)
+                ORDER BY (service_id, domain, generation, batch_id);
+            CREATE TABLE request_aggregates
+                (service_id String, bucket_start DateTime64(3, 'UTC'), dimension String,
+                 value String, request_count UInt64, w_request_count Float64 DEFAULT 0,
+                 batch_id UUID, publication_state String)
+                ENGINE = MergeTree() ORDER BY (service_id, bucket_start);
+            CREATE TABLE {hr.HOURLY_V2_TABLE}
+                (service_id String, bucket_start DateTime64(3, 'UTC'), dimension String,
+                 value String, request_count UInt64, generation UInt64, w_request_count Float64 DEFAULT 0)
+                ENGINE = MergeTree() ORDER BY (service_id, bucket_start, generation);
+            CREATE TABLE {hr.HOURLY_V2_MARKER_TABLE}
+                (service_id String, bucket_start DateTime64(3, 'UTC'), generation UInt64, built_at UInt64)
+                ENGINE = MergeTree() ORDER BY (service_id, bucket_start);
+            CREATE TABLE {hr.HOURLY_V2_DIRTY_TABLE}
+                (service_id String, bucket_start DateTime64(3, 'UTC'), dirty_at UInt64)
+                ENGINE = MergeTree() ORDER BY (service_id, bucket_start);
+            INSERT INTO high_scale_batch_publications VALUES
+                ('{_SVC}', 'request_aggregate', '1', '{vis}', 'visible', 1);
+        """)
+        sealed_vals: list[str] = []
+        marker_vals: list[str] = []
+        for h in range(clean_hours):
+            ts = (start + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S")
+            gen = 1 if clean_hours <= 48 else (1 if h % 2 == 0 else 2)
+            sealed_vals.extend(
+                [
+                    f"('{_SVC}', '{ts}', 'proto', '2.0', 6, {gen}, 0)",
+                    f"('{_SVC}', '{ts}', 'proto', '3.0', 4, {gen}, 0)",
+                    f"('{_SVC}', '{ts}', 'cache', 'HIT', 10, {gen}, 0)",
+                    f"('{_SVC}', '{ts}', 'edge', 'true', 10, {gen}, 0)",
+                ]
+            )
+            marker_vals.append(f"('{_SVC}', '{ts}', {gen}, 200)")
+        dirty_ts = dirty_hour.strftime("%Y-%m-%d %H:%M:%S")
+        edge_ts = (h_end + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        marker_vals.append(f"('{_SVC}', '{dirty_ts}', 1, 200)")
+        db.query(f"INSERT INTO {hr.HOURLY_V2_TABLE} VALUES " + ", ".join(sealed_vals))
+        db.query(f"INSERT INTO {hr.HOURLY_V2_MARKER_TABLE} VALUES " + ", ".join(marker_vals))
+        db.query(f"INSERT INTO {hr.HOURLY_V2_DIRTY_TABLE} VALUES ('{_SVC}', '{dirty_ts}', 300)")
+        db.query(
+            "INSERT INTO request_aggregates VALUES "
+            f"('{_SVC}', '{dirty_ts}', 'proto', '1.1', 7, 0, '{vis}', 'visible'), "
+            f"('{_SVC}', '{dirty_ts}', 'cache', 'MISS', 7, 0, '{vis}', 'visible'), "
+            f"('{_SVC}', '{dirty_ts}', 'edge', 'true', 7, 0, '{vis}', 'visible'), "
+            f"('{_SVC}', '{edge_ts}', 'proto', '3.0', 3, 0, '{vis}', 'visible'), "
+            f"('{_SVC}', '{edge_ts}', 'cache', 'HIT', 3, 0, '{vis}', 'visible'), "
+            f"('{_SVC}', '{edge_ts}', 'edge', 'true', 3, 0, '{vis}', 'visible')"
+        )
+
+        client = _PlanChdbClient(db)
+        expected_total = float(clean_hours * 10 + 7 + 3)
+        win_key = hs_network._window_rows_cache_key(client, _SVC, start, end)
+        assert win_key is not None
+        hs_network._window_rows_cache[win_key[0]] = expected_total
+
+        pinned_proto = hs_network._fetch_proto_rollup(client, _SVC, start, end)
+        pinned_shield = hs_network._shield_edge_rollup_windows(client, _SVC, start, end, window_rows=expected_total)
+        assert any("/* hs_network:proto_rollup_plan */" in s for s in client.sqls)
+        proto_sql = next(s for s in client.sqls if "/* hs_network:proto_rollup */" in s)
+        shield_sql = next(s for s in client.sqls if "/* hs_network:shield_edge_rollup */" in s)
+        for sql in (proto_sql, shield_sql):
+            assert "request_aggregates_1h_v2_marker" not in sql
+            assert "request_aggregates_1h_v2_dirty" not in sql
+            if clean_hours <= 48:
+                assert "WITH _clean_pairs AS" not in sql
+                assert "generation = toUInt64(1)" in sql
+            else:
+                assert "WITH _clean_pairs AS (SELECT toDateTime(tupleElement(p, 1)" in sql
+
+        client.sqls.clear()
+        monkeypatch.setattr(aq, "_resolve_hourly_rollup_plan", lambda *_a, **_kw: None)
+        unpinned_proto = hs_network._fetch_proto_rollup(client, _SVC, start, end)
+        unpinned_shield = hs_network._shield_edge_rollup_windows(client, _SVC, start, end, window_rows=expected_total)
+        unpinned_proto_sql = next(s for s in client.sqls if "/* hs_network:proto_rollup */" in s)
+        assert "request_aggregates_1h_v2_marker" in unpinned_proto_sql
+        assert pinned_proto == unpinned_proto
+        assert pinned_shield == unpinned_shield == (True, None)
+        assert pinned_proto is not None and pinned_proto[1] == int(expected_total)
+        assert pinned_proto[0] == [
+            {"proto_clean": "HTTP/2", "reqs": clean_hours * 6},
+            {"proto_clean": "HTTP/3", "reqs": clean_hours * 4 + 3},
+            {"proto_clean": "HTTP/1.1", "reqs": 7},
+        ]

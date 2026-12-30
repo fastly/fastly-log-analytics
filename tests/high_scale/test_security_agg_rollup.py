@@ -15,8 +15,10 @@ from uuid import UUID
 import pytest
 
 from backend.core.clickhouse.constants import REQUEST_AGGREGATES_TABLE, REQUEST_AGGREGATES_V2_TABLE
+from backend.high_scale import aggregate_query as aq
 from backend.high_scale import hourly_rollup as hr
 from backend.high_scale import ingest_controller as ic
+from backend.high_scale import network as hs_network
 from backend.high_scale import security as hs_security
 from backend.high_scale.archive import ServingWatermark
 from backend.high_scale.ingest_controller import HighScaleService
@@ -33,6 +35,8 @@ _V2_RE = re.compile(r"\brequest_aggregates_v2\b")
 def _clear_caches() -> None:
     hs_security._security_memo.cache.clear()
     hs_security._security_memo._telemetry_cache.clear()
+    aq._agg_hourly_plan_cache.clear()
+    hs_network._window_rows_cache.clear()
 
 
 def _watermark(service_id: str = _SERVICE_ID) -> ServingWatermark:
@@ -87,9 +91,14 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
     start_1h = "2026-12-20T01:00:00Z"
     end_1h = "2026-12-20T02:00:00Z"
 
+    def _plan_handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* hs_security:security_agg_rollup_plan */" in sql:
+            return [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+        return []
+
     # 1. All 4 rollup metrics alone hit zero request_facts queries and stay exact even on 30d.
     _clear_caches()
-    client = _RecordingRealClient()
+    client = _RecordingRealClient(_plan_handler)
     res_30d = hs_security.security_aggregates(
         _service(client),
         SimpleNamespace(filters={}, bucket_seconds=3600),
@@ -97,10 +106,13 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
         "2026-12-20T00:00:00Z",
         sections={"fingerprint_coverage", "proxy_dist", "ipv6_adoption", "verified_bots_ts"},
     ).model_dump(by_alias=True)
-    assert len(client.calls) == 1
-    sql_30d = client.calls[0][0]
+    assert len(client.calls) == 2
+    plan_sql_30d, sql_30d = client.calls[0][0], client.calls[1][0]
+    assert "/* hs_security:security_agg_rollup_plan */" in plan_sql_30d
     assert "/* hs_security:security_agg_rollup */" in sql_30d
     assert "request_aggregates_1h_v2" in sql_30d
+    assert "request_aggregates_1h_v2_marker" not in sql_30d
+    assert "request_aggregates_1h_v2_dirty" not in sql_30d
     assert "request_facts" not in sql_30d
     assert "domain='request_aggregate'" in sql_30d
     assert "argMax(publication_state, manifest_version) = 'visible'" in sql_30d
@@ -108,7 +120,7 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
 
     # 2. 5-min bucket_seconds on a >2h window keeps fp/proxy/ipv6 on hourly rollup and verified_bots_ts on minute table.
     _clear_caches()
-    client = _RecordingRealClient()
+    client = _RecordingRealClient(_plan_handler)
     hs_security.security_aggregates(
         _service(client),
         SimpleNamespace(filters={}, bucket_seconds=300),
@@ -117,10 +129,16 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
         sections={"fingerprint_coverage", "proxy_dist", "ipv6_adoption", "verified_bots_ts"},
     )
     tags = {sql.split("*/", 1)[0].strip() for sql, _ in client.calls}
-    assert tags == {"/* hs_security:security_agg_rollup", "/* hs_security:verified_bots_ts"}
+    assert tags == {
+        "/* hs_security:security_agg_rollup_plan",
+        "/* hs_security:security_agg_rollup",
+        "/* hs_security:verified_bots_ts",
+    }
     rollup_sql = next(sql for sql, _ in client.calls if "/* hs_security:security_agg_rollup */" in sql)
     vb_sql = next(sql for sql, _ in client.calls if "/* hs_security:verified_bots_ts */" in sql)
     assert "request_aggregates_1h_v2" in rollup_sql
+    assert "request_aggregates_1h_v2_marker" not in rollup_sql
+    assert "request_aggregates_1h_v2_dirty" not in rollup_sql
     assert "waf_sig_ind" not in rollup_sql
     assert "FROM request_aggregates " in vb_sql
     assert "request_aggregates_1h_v2" not in vb_sql
@@ -128,7 +146,7 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
 
     # 3. Aligned 1h window with 5-min bucket_seconds keeps fp/proxy/ipv6 on hourly rollup and verified_bots_ts on minute table.
     _clear_caches()
-    client = _RecordingRealClient()
+    client = _RecordingRealClient(_plan_handler)
     hs_security.security_aggregates(
         _service(client),
         SimpleNamespace(filters={}, bucket_seconds=300),
@@ -137,14 +155,36 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
         sections={"fingerprint_coverage", "proxy_dist", "ipv6_adoption", "verified_bots_ts"},
     )
     tags = {sql.split("*/", 1)[0].strip() for sql, _ in client.calls}
-    assert tags == {"/* hs_security:security_agg_rollup", "/* hs_security:verified_bots_ts"}
+    assert tags == {
+        "/* hs_security:security_agg_rollup_plan",
+        "/* hs_security:security_agg_rollup",
+        "/* hs_security:verified_bots_ts",
+    }
     rollup_sql = next(sql for sql, _ in client.calls if "/* hs_security:security_agg_rollup */" in sql)
     vb_sql = next(sql for sql, _ in client.calls if "/* hs_security:verified_bots_ts */" in sql)
     assert "request_aggregates_1h_v2" in rollup_sql
+    assert "request_aggregates_1h_v2_marker" not in rollup_sql
+    assert "request_aggregates_1h_v2_dirty" not in rollup_sql
     assert "waf_sig_ind" not in rollup_sql
     assert "FROM request_aggregates " in vb_sql
     assert "request_aggregates_1h_v2" not in vb_sql
     assert "request_facts" not in vb_sql
+
+    # 3a. When _resolve_hourly_rollup_plan returns None, fall back to unpinned hourly_rollup_sql.
+    _clear_caches()
+    client = _RecordingRealClient()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(aq, "_resolve_hourly_rollup_plan", lambda *_a, **_kw: None)
+        hs_security.security_aggregates(
+            _service(client),
+            SimpleNamespace(filters={}, bucket_seconds=3600),
+            start_1h,
+            end_1h,
+            sections={"fingerprint_coverage", "proxy_dist"},
+        )
+    assert len(client.calls) == 1
+    assert "request_aggregates_1h_v2_marker" in client.calls[0][0]
+    assert "request_aggregates_1h_v2_dirty" in client.calls[0][0]
 
     # 3b. Sub-hour window with 5-min bucket_seconds folds all 4 into one minute-level rollup query.
     _clear_caches()
@@ -227,9 +267,13 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
     _clear_caches()
     client = _RecordingRealClient(
         lambda sql, _p: (
-            [{"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 9, "cnt2": 0}]
-            if _V2_RE.search(sql)
-            else [{"dimension": "p_type", "bucket_ts": 0, "key": "anonymous", "cnt": 2, "cnt2": 0}]
+            []
+            if "/* hs_security:proxy_dist_plan */" in sql
+            else (
+                [{"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 9, "cnt2": 0}]
+                if _V2_RE.search(sql)
+                else [{"dimension": "p_type", "bucket_ts": 0, "key": "anonymous", "cnt": 2, "cnt2": 0}]
+            )
         )
     )
     svc = _service(client)
@@ -241,8 +285,10 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
         sections={"proxy_dist"},
     ).model_dump()
     assert v1_res["proxy_dist"] == [{"type": "anonymous", "count": 2}]
-    assert _BARE_V1_RE.search(client.calls[0][0]) and not _V2_RE.search(client.calls[0][0])
+    v1_sql = next(sql for sql, _ in client.calls if "/* hs_security:proxy_dist */" in sql)
+    assert _BARE_V1_RE.search(v1_sql) and not _V2_RE.search(v1_sql)
 
+    client.calls.clear()
     monkeypatch.setenv("HIGH_SCALE_AGG_V2_READ", "1")
     v2_res = hs_security.security_aggregates(
         svc,
@@ -252,7 +298,8 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
         sections={"proxy_dist"},
     ).model_dump()
     assert v2_res["proxy_dist"] == [{"type": "hosting", "count": 9}]
-    assert _V2_RE.search(client.calls[1][0]) and not _BARE_V1_RE.search(client.calls[1][0])
+    v2_sql = next(sql for sql, _ in client.calls if "/* hs_security:proxy_dist */" in sql)
+    assert _V2_RE.search(v2_sql) and not _BARE_V1_RE.search(v2_sql)
 
     # 7. When NGWAF workspace is configured, req_size_dist + ngwaf_combined keeps unenriched_vb check on request_facts
     # while fingerprint_coverage reads from request_aggregates.
@@ -706,3 +753,280 @@ def test_security_projection_helpers_split_partial_minutes_without_leading_minut
         assert "security_minute_dimensions" not in sql
         assert "request_aggregates" not in sql
         assert "FROM request_facts" in sql
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+@pytest.mark.parametrize("clean_hours", [4, 52])
+def test_security_agg_rollup_pinned_plan_inline_and_cte_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    enable_analyzer: int,
+    clean_hours: int,
+) -> None:
+    from datetime import timedelta
+
+    chdb_session = pytest.importorskip("chdb.session")
+    _clear_caches()
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
+
+    start = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    dirty_hour = start + timedelta(hours=clean_hours)
+    h_end = dirty_hour + timedelta(hours=1)
+    end = h_end + timedelta(minutes=15)
+    scope = hs_security._Scope(
+        service_id=_SERVICE_ID,
+        start=start,
+        end=end,
+        where=(
+            "service_id={service_id:String} AND event_timestamp >= {start:DateTime64(3)} "
+            "AND event_timestamp < {end:DateTime64(3)} AND 1=1"
+        ),
+        params={"service_id": _SERVICE_ID, "start": start, "end": end},
+        filtered=False,
+    )
+    wanted = ("fingerprint_coverage", "proxy_dist", "ipv6_adoption", "verified_bots_ts")
+
+    with chdb_session.Session(str(tmp_path / f"sec-plan-{clean_hours}-{enable_analyzer}")) as db:
+        db.query(f"""
+            SET session_timezone='UTC';
+            SET date_time_input_format='best_effort';
+            SET enable_analyzer={enable_analyzer};
+            {_load_agg_ddl()}
+            ALTER TABLE request_aggregates ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+            ALTER TABLE request_aggregates_1h_v2 ADD COLUMN IF NOT EXISTS w_request_count Float64 DEFAULT 0;
+            ALTER TABLE request_aggregates_1h_v2_marker ADD COLUMN IF NOT EXISTS source_w_requests Float64 DEFAULT 0;
+            CREATE TABLE high_scale_batch_publications
+                (service_id String, domain String, generation String, batch_id UUID,
+                 publication_state String, manifest_version UInt64)
+                ENGINE = ReplacingMergeTree(manifest_version)
+                ORDER BY (service_id, domain, generation, batch_id);
+            INSERT INTO high_scale_batch_publications VALUES
+                ('{_SERVICE_ID}', 'request_aggregate', '1', '{_BATCH_VISIBLE}', 'visible', 1);
+        """)
+        sealed_vals: list[str] = []
+        marker_vals: list[str] = []
+        for h in range(clean_hours):
+            ts = (start + timedelta(hours=h)).strftime("%Y-%m-%d %H:%M:%S")
+            gen = 1 if clean_hours <= 48 else (1 if h % 2 == 0 else 2)
+            sealed_vals.append(f"('{_SERVICE_ID}', '{ts}', 'cache', 'HIT', 10, {gen}, 0)")
+            sealed_vals.append(f"('{_SERVICE_ID}', '{ts}', 'tls_ciphers_sha', 'sha-a', 4, {gen}, 0)")
+            sealed_vals.append(f"('{_SERVICE_ID}', '{ts}', 'p_type', 'H', 3, {gen}, 0)")
+            sealed_vals.append(f"('{_SERVICE_ID}', '{ts}', 'is_ipv6', 'true', 2, {gen}, 0)")
+            sealed_vals.append(f"('{_SERVICE_ID}', '{ts}', 'is_ipv6', 'false', 8, {gen}, 0)")
+            sealed_vals.append(f"('{_SERVICE_ID}', '{ts}', 'waf_sig_ind', 'VERIFIED-BOT.search', 1, {gen}, 0)")
+            marker_vals.append(f"('{_SERVICE_ID}', '{ts}', {gen}, 'd{h}', 1, 10, 200, 0)")
+        dirty_ts = dirty_hour.strftime("%Y-%m-%d %H:%M:%S")
+        edge_ts = (h_end + timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        marker_vals.append(f"('{_SERVICE_ID}', '{dirty_ts}', 1, 'dirty', 1, 99, 200, 0)")
+        db.query(
+            f"INSERT INTO {hr.HOURLY_V2_TABLE} "
+            "(service_id, bucket_start, dimension, value, request_count, generation, w_request_count) VALUES "
+            + ", ".join(sealed_vals)
+        )
+        db.query(
+            f"INSERT INTO {hr.HOURLY_V2_MARKER_TABLE} "
+            "(service_id, bucket_start, generation, source_digest, source_rows, source_requests, built_at, source_w_requests) VALUES "
+            + ", ".join(marker_vals)
+        )
+        db.query(
+            f"INSERT INTO {hr.HOURLY_V2_DIRTY_TABLE} (service_id, bucket_start, dirty_at) VALUES "
+            f"('{_SERVICE_ID}', '{dirty_ts}', 300)"
+        )
+        db.query(
+            f"INSERT INTO {REQUEST_AGGREGATES_TABLE} "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state, w_request_count) VALUES "
+            f"('{_SERVICE_ID}', '{dirty_ts}', 'cache', 'MISS', 7, '{_BATCH_VISIBLE}', 'visible', 0), "
+            f"('{_SERVICE_ID}', '{dirty_ts}', 'tls_ciphers_sha', 'sha-d', 5, '{_BATCH_VISIBLE}', 'visible', 0), "
+            f"('{_SERVICE_ID}', '{edge_ts}', 'cache', 'HIT', 3, '{_BATCH_VISIBLE}', 'visible', 0), "
+            f"('{_SERVICE_ID}', '{edge_ts}', 'waf_sig_ind', 'VERIFIED-BOT.ai', 2, '{_BATCH_VISIBLE}', 'visible', 0)"
+        )
+
+        client = _ChdbClient(db)
+        svc = _service(client)
+        pinned = hs_security._query_sec_agg_rollup(svc, scope, wanted, bucket_seconds=3600, include_total_rows=True)
+        assert any("/* hs_security:security_agg_rollup_plan */" in s for s in client.sqls)
+        main_sql = next(s for s in client.sqls if "/* hs_security:security_agg_rollup */" in s)
+        assert "request_aggregates_1h_v2_marker" not in main_sql
+        assert "request_aggregates_1h_v2_dirty" not in main_sql
+        if clean_hours <= 48:
+            assert "WITH _clean_pairs AS" not in main_sql
+            assert "generation = toUInt64(1)" in main_sql
+        else:
+            assert "WITH _clean_pairs AS (SELECT toDateTime(tupleElement(p, 1)" in main_sql
+
+        client.sqls.clear()
+        monkeypatch.setattr(aq, "_resolve_hourly_rollup_plan", lambda *_a, **_kw: None)
+        unpinned = hs_security._query_sec_agg_rollup(svc, scope, wanted, bucket_seconds=3600, include_total_rows=True)
+        unpinned_sql = next(s for s in client.sqls if "/* hs_security:security_agg_rollup */" in s)
+        assert "request_aggregates_1h_v2_marker" in unpinned_sql
+        assert pinned == unpinned
+        assert pinned["_total_rows"] == clean_hours * 10 + 7 + 3
+
+
+def test_security_aggregates_defers_agg_rollup_when_stride_known_or_long_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
+    monkeypatch.setattr("backend.high_scale.aggregate_query.can_use_hourly_rollup", lambda *_a, **_kw: None)
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_1h = end - timedelta(hours=1)
+    start_30d = end - timedelta(days=30)
+    sections = {
+        "fingerprint_coverage",
+        "proxy_dist",
+        "tls_fingerprints",
+        "top_ips_header",
+        "req_size_dist",
+        "conn_reuse_dist",
+    }
+
+    def _make_client(total_rows: int) -> _RecordingRealClient:
+        def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* hs_network:window_rows */" in sql:
+                raise AssertionError("window_rows must not fire when _combined_agg_rollup handles totals")
+            if "/* hs_security:security_agg_rollup */" in sql:
+                return [
+                    {"dimension": "cache", "bucket_ts": 0, "key": "", "cnt": total_rows, "cnt2": 0},
+                    {"dimension": "tls_ciphers_sha", "bucket_ts": 0, "key": "", "cnt": total_rows // 2, "cnt2": 0},
+                    {"dimension": "p_type", "bucket_ts": 0, "key": "hosting", "cnt": 5, "cnt2": 0},
+                ]
+            if "/* hs_security:tls_and_ips */" in sql:
+                return [
+                    {"kind": "fp", "k": "fp-1", "v1": 2, "v2": 5},
+                    {"kind": "ip", "k": "203.0.113.10", "v1": 512, "v2": 0},
+                    {"kind": "ov", "k": "", "v1": 0, "v2": 0, "h_b_0": 5, "c_b_0": 4, "unenriched_vb": 0},
+                ]
+            return []
+
+        return _RecordingRealClient(_handler)
+
+    serial_sections: list[str] = []
+    parallel_sections: list[str] = []
+    in_parallel = threading.Event()
+    orig_run = hs_security.HighScaleSections.run
+    orig_run_parallel = hs_security.HighScaleSections.run_parallel
+
+    def _spy_run(self: Any, section: str, fn: Any, **kw: Any) -> Any:
+        if not in_parallel.is_set():
+            serial_sections.append(section)
+        return orig_run(self, section, fn, **kw)
+
+    def _spy_run_parallel(self: Any, tasks: Any, **kw: Any) -> Any:
+        parallel_sections.extend(k for k, _ in tasks)
+        in_parallel.set()
+        try:
+            return orig_run_parallel(self, tasks, **kw)
+        finally:
+            in_parallel.clear()
+
+    monkeypatch.setattr(hs_security.HighScaleSections, "run", _spy_run)
+    monkeypatch.setattr(hs_security.HighScaleSections, "run_parallel", _spy_run_parallel)
+
+    # 1. Warm _window_rows_cache on 1h defers _combined_agg_rollup into executor pool with exact stride.
+    for cached_total, exp_approx, exp_note in (
+        (1_000_000, False, None),
+        (21_000_000, True, "Security counts are sampled at 1/20 and scaled."),
+    ):
+        _clear_caches()
+        serial_sections.clear()
+        parallel_sections.clear()
+        c = _make_client(cached_total)
+        sid = f"svc-sec-warm-1h-{cached_total}"
+        key_info = hs_network._window_rows_cache_key(c, sid, start_1h, end)
+        assert key_info is not None
+        hs_network._window_rows_cache[key_info[0]] = float(cached_total)
+        res = hs_security.security_aggregates(
+            _service(c, sid),
+            SimpleNamespace(filters={}, bucket_seconds=3600),
+            start_1h.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        assert "_combined_agg_rollup" not in serial_sections
+        assert "_combined_agg_rollup" in parallel_sections
+        assert res["_approx"] is exp_approx
+        assert res.get("_approx_note") == exp_note
+
+    # 2. Cold 30d skips serial prefetch and window_rows, runs concurrently, and caches _total_rows.
+    _clear_caches()
+    hs_dashboard._header_metrics_cache._cache.clear()
+    serial_sections.clear()
+    parallel_sections.clear()
+    c_cold = _make_client(504_000_000)
+    res_cold = hs_security.security_aggregates(
+        _service(c_cold, "svc-sec-cold-30d"),
+        SimpleNamespace(filters={}, bucket_seconds=3600),
+        start_30d.isoformat(),
+        end.isoformat(),
+        sections=sections,
+    ).model_dump(by_alias=True)
+    assert "_combined_agg_rollup" not in serial_sections
+    assert "_combined_agg_rollup" in parallel_sections
+    assert res_cold["_approx"] is True
+    assert res_cold["_approx_note"] == "Security counts are sampled at 1/200 and scaled."
+    cold_key = hs_network._window_rows_cache_key(c_cold, "svc-sec-cold-30d", start_30d, end)
+    assert cold_key is not None
+    assert hs_network._window_rows_cache.get(cold_key[0]) == 504_000_000.0
+
+    # 3. Warm _header_metrics_cache on 30d skips serial prefetch, uses stride=500, and caches exact _total_rows.
+    _clear_caches()
+    serial_sections.clear()
+    parallel_sections.clear()
+    c_hdr = _make_client(504_000_000)
+    hs_dashboard._header_metrics_cache.set(
+        ("svc-sec-hdr-30d", hs_security.client_cache_token(c_hdr)),
+        {
+            "request": {
+                "total_rows": 504_000_000,
+                "earliest_log_at": start_30d.isoformat(),
+                "latest_log_at": end.isoformat(),
+            }
+        },
+    )
+    try:
+        res_hdr = hs_security.security_aggregates(
+            _service(c_hdr, "svc-sec-hdr-30d"),
+            SimpleNamespace(filters={}, bucket_seconds=3600),
+            start_30d.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        assert "_combined_agg_rollup" not in serial_sections
+        assert "_combined_agg_rollup" in parallel_sections
+        assert res_hdr["_approx_note"] == "Security counts are sampled at 1/500 and scaled."
+        hdr_key = hs_network._window_rows_cache_key(c_hdr, "svc-sec-hdr-30d", start_30d, end)
+        assert hdr_key is not None
+        assert hs_network._window_rows_cache.get(hdr_key[0]) == 504_000_000.0
+
+        # 4. Warm _header_metrics_cache on 1h (<= 86400s) with cold _window_rows_cache still prefetches serially for exactness.
+        _clear_caches()
+        serial_sections.clear()
+        parallel_sections.clear()
+        c_hdr_1h = _make_client(1_000_000)
+        hs_dashboard._header_metrics_cache.set(
+            ("svc-sec-hdr-1h", hs_security.client_cache_token(c_hdr_1h)),
+            {
+                "request": {
+                    "total_rows": 504_000_000,
+                    "earliest_log_at": (end - timedelta(hours=24)).isoformat(),
+                    "latest_log_at": end.isoformat(),
+                }
+            },
+        )
+        res_hdr_1h = hs_security.security_aggregates(
+            _service(c_hdr_1h, "svc-sec-hdr-1h"),
+            SimpleNamespace(filters={}, bucket_seconds=3600),
+            start_1h.isoformat(),
+            end.isoformat(),
+            sections=sections,
+        ).model_dump(by_alias=True)
+        assert "_combined_agg_rollup" in serial_sections
+        assert "_combined_agg_rollup" not in parallel_sections
+        assert res_hdr_1h["_approx"] is False
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
