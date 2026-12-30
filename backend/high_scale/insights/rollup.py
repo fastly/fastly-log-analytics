@@ -29,6 +29,7 @@ from .sql_queries import (
     _prewhere_for_table,
     _sample_weight_sql,
     build_pk_time_sample_clause,
+    split_visible_fact_clauses,
 )
 
 ROLLUP_BASE_TABLE = "request_insight_hourly_v2"
@@ -175,7 +176,7 @@ def rollup_needed_columns(*expressions: str) -> tuple[str, ...]:
     )
 
 
-def scoped_effective_rollup_from_sql(
+def _scoped_effective_rollup_branches(
     shape: str | None,
     start_param: str,
     end_param: str,
@@ -185,8 +186,9 @@ def scoped_effective_rollup_from_sql(
     ts_type: str = "DateTime64(3)",
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
-) -> str:
-    """Derived table matching ``request_insight_hourly_v2_effective`` with PK ``PREWHERE`` pushdown."""
+    include_batch_fence: bool = True,
+) -> tuple[str, str, str]:
+    """Return ``(settled_sql, unsettled_sql, batch_fence)`` with PK ``PREWHERE`` pushdown."""
     if shape is not None and shape not in ROLLUP_SHAPES:
         raise ValueError(f"Unsupported rollup shape: {shape!r}")
     out_cols = tuple(dict.fromkeys(columns)) if columns is not None else ROLLUP_EFFECTIVE_COLUMNS
@@ -216,7 +218,7 @@ def scoped_effective_rollup_from_sql(
             f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}"
         )
         if not unsettled_spans:
-            return f"({settled_sql}) AS eff"
+            return settled_sql, "", ""
         unsettled_range = f"{time_range} AND {pk_range_or_expr(list(unsettled_spans), column='bucket_start')}"
         marker_prewhere = f"service_id={{service_id:String}} AND {unsettled_range}{extra_prewhere}"
         table_prewhere = f"service_id={{service_id:String}}{shape_clause} AND {unsettled_range}{extra_prewhere}"
@@ -224,44 +226,77 @@ def scoped_effective_rollup_from_sql(
         settled_sql = ""
         marker_prewhere = f"service_id={{service_id:String}} AND {time_range}{extra_prewhere}"
         table_prewhere = f"service_id={{service_id:String}}{shape_clause} AND {time_range}{extra_prewhere}"
-    base_non_pk_scope = " AND ".join(
-        c for c in visible_fact_clauses("request", table=ROLLUP_BASE_TABLE) if c != "service_id={service_id:String}"
-    )
-    repair_non_pk_scope = " AND ".join(
-        c for c in visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE) if c != "service_id={service_id:String}"
-    )
-    repair_inner_cols = ", ".join(dict.fromkeys(("bucket_start", "batch_id", "repair_generation", *out_cols)))
-    repair_outer_cols = ", ".join(f"r.{c}" for c in out_cols)
-    settled_prefix = f"{settled_sql} UNION ALL " if settled_sql else ""
+    base_pk, batch_fence = split_visible_fact_clauses("request", table=ROLLUP_BASE_TABLE)
+    repair_pk, _ = split_visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE)
+    base_pub_scope = " AND ".join(c for c in base_pk.split(" AND ") if c and c != "service_id={service_id:String}")
+    repair_pub_scope = " AND ".join(c for c in repair_pk.split(" AND ") if c and c != "service_id={service_id:String}")
+    base_where_parts = ([base_pub_scope] if base_pub_scope else []) + [
+        "(b.bucket_start, b.batch_id) NOT IN (SELECT bucket_start, batch_id FROM latest_markers)"
+    ]
+    repair_where_sql = f" WHERE {repair_pub_scope}" if repair_pub_scope else ""
+    unsettled_out_cols = tuple(dict.fromkeys((*out_cols, "batch_id")))
+    unsettled_cols_sql = ", ".join(unsettled_out_cols)
+    repair_inner_cols = ", ".join(dict.fromkeys(("bucket_start", "batch_id", "repair_generation", *unsettled_out_cols)))
+    repair_outer_cols = ", ".join(f"r.{c}" for c in unsettled_out_cols)
     # Aggregate repair_marker without FINAL (PK + version only) while keeping FINAL on
     # repair so duplicate inserts at the same generation cannot double-count.
     # Omit service_id from latest_markers joins/NOT IN tuples (all branches PREWHERE service_id)
-    # so lookups hash fixed-width (bucket_start, batch_id) keys, and keep repair_generation
-    # strictly in the post-FINAL INNER JOIN.
-    return (
-        "(WITH latest_markers AS ("
+    # so lookups hash fixed-width (bucket_start, batch_id) keys, keep repair_generation strictly
+    # in the post-FINAL INNER JOIN, and hoist the publication fence once above base UNION ALL repair.
+    unsettled_union = (
+        "WITH latest_markers AS ("
         "SELECT bucket_start, batch_id, max(repair_generation) AS repair_generation "
         f"FROM {ROLLUP_REPAIR_MARKER_TABLE} PREWHERE {marker_prewhere} "
         "GROUP BY bucket_start, batch_id"
         ") "
-        f"{settled_prefix}"
-        f"SELECT {cols} FROM {ROLLUP_BASE_TABLE} AS b "
+        f"SELECT {unsettled_cols_sql} FROM {ROLLUP_BASE_TABLE} AS b "
         f"PREWHERE {table_prewhere} "
-        f"WHERE {base_non_pk_scope} "
-        "AND (b.bucket_start, b.batch_id) NOT IN ("
-        "SELECT bucket_start, batch_id FROM latest_markers"
-        ") "
+        f"WHERE {' AND '.join(base_where_parts)} "
         "UNION ALL "
         f"SELECT {repair_outer_cols} FROM ("
         f"SELECT {repair_inner_cols} FROM {ROLLUP_REPAIR_TABLE} FINAL "
         f"PREWHERE {table_prewhere} "
-        "AND (bucket_start, batch_id) IN (SELECT bucket_start, batch_id FROM latest_markers) "
-        f"WHERE {repair_non_pk_scope}"
+        "AND (bucket_start, batch_id) IN (SELECT bucket_start, batch_id FROM latest_markers)"
+        f"{repair_where_sql}"
         ") AS r INNER JOIN latest_markers AS m "
         "ON r.bucket_start = m.bucket_start "
         "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
-        ") AS eff"
     )
+    if include_batch_fence and batch_fence:
+        unsettled_sql = f"SELECT {cols} FROM ({unsettled_union}) WHERE {batch_fence}"
+    elif include_batch_fence:
+        unsettled_sql = f"SELECT {cols} FROM ({unsettled_union})"
+    else:
+        unsettled_sql = unsettled_union
+    return settled_sql, unsettled_sql, batch_fence
+
+
+def scoped_effective_rollup_from_sql(
+    shape: str | None,
+    start_param: str,
+    end_param: str,
+    *,
+    columns: Sequence[str] | None = None,
+    extra_prewhere: str = "",
+    ts_type: str = "DateTime64(3)",
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+) -> str:
+    """Derived table matching ``request_insight_hourly_v2_effective`` with PK ``PREWHERE`` pushdown."""
+    settled_sql, unsettled_sql, _ = _scoped_effective_rollup_branches(
+        shape,
+        start_param,
+        end_param,
+        columns=columns,
+        extra_prewhere=extra_prewhere,
+        ts_type=ts_type,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        include_batch_fence=True,
+    )
+    if settled_sql and unsettled_sql:
+        return f"({settled_sql} UNION ALL {unsettled_sql}) AS eff"
+    return f"({settled_sql or unsettled_sql}) AS eff"
 
 
 def _to_rollup(expr: str) -> str:
