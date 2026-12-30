@@ -122,7 +122,21 @@ CREATE TABLE IF NOT EXISTS request_facts_v2
     INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_mat_cf_trace_id _cf_trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4
+    INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 4,
+    PROJECTION proj_probes
+    (
+        SELECT
+            service_id,
+            event_timestamp,
+            batch_id,
+            client_ip,
+            url,
+            url_is_probe,
+            `_cf_sample_prob`,
+            `_cf_status`
+        WHERE url_is_probe = 1
+        ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)
+    )
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_facts_v2', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)
