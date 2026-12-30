@@ -41,6 +41,7 @@ export type SessionsRangeStreamer = (
   toMs: number,
   columns: readonly string[] | null,
   onChunk: (read: SessionsRead) => Promise<void>,
+  options?: { initialSplit?: boolean },
 ) => Promise<void>;
 
 export function sessionsNewestFirst(body: { sort_by?: unknown; sort_dir?: unknown }): boolean {

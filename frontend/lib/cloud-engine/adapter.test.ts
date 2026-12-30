@@ -20,6 +20,7 @@ import { networkScanColumns } from "./network";
 import { VALUE_SCAN_COLUMNS } from "./value";
 import { ASSETS_SCAN_COLUMNS } from "./assets";
 import { SESSIONS_SCAN_COLUMNS } from "./sessions";
+import { computeHourSourceDigest } from "./sessions-segments";
 import { setCloudModeRuntime } from "./mode";
 import { networkFromRollup } from "./network-rollup";
 import { originFromRollup } from "./origin-rollup";
@@ -1882,26 +1883,38 @@ describe("adapter.ts domain route dispatching", () => {
       expect(loads.length).toBeGreaterThanOrEqual(1);
     });
 
-    it("falls back to handleSessionsListChunked on inner DuckDB OOM without applying the outer 16 MiB cap", async () => {
+    it("routes inner DuckDB OOM on /api/sessions through the bounded 16 MiB -> 8 MiB retry ladder with initialSplit", async () => {
       const prevRole = useSessionRoleStore.getState().role;
       useSessionRoleStore.getState().setRole("admin");
-      const maxBytesSeen: Array<number | undefined> = [];
+      const seenAttempts: Array<{
+        from: string;
+        to: string;
+        maxBytes: number | undefined;
+        projMaxBytes: number | undefined;
+        isEnrich: boolean;
+      }> = [];
       let emittedRow = false;
       vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
         const release = vi.fn();
         loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
-        maxBytesSeen.push(options?.maxBytes);
-        const callIndex = loads.length - 1;
+        const isEnrich = options?.projection?.columns?.includes("ua") === true;
+        seenAttempts.push({
+          from: String(from),
+          to: String(to),
+          maxBytes: options?.maxBytes,
+          projMaxBytes: options?.projection?.maxBytes,
+          isEnrich,
+        });
         return {
           assertCurrent: () => {},
           release,
           getPresentColumns: async () => new Set(["timestamp", "ts_ms", ...SESSIONS_SCAN_COLUMNS]),
           getCustomColumnTypes: () => new Map(),
           executeSql: async (sql: string) => {
-            if (callIndex === 0) {
+            if (isEnrich && /page_keys/.test(sql)) return [{ i: 0, ua: "curl/8", unique_urls: 3 }];
+            if (options?.maxBytes !== 8 * 1024 * 1024) {
               throw new Error("Out of Memory Error: could not allocate block of size 262144");
             }
-            if (/page_keys/.test(sql)) return [{ i: 0, ua: "curl/8", unique_urls: 3 }];
             if (emittedRow) return [];
             emittedRow = true;
             return [{
@@ -1935,8 +1948,17 @@ describe("adapter.ts domain route dispatching", () => {
         expect(body.total_scope).toBe("full");
         expect(body.sessions).toHaveLength(1);
         expect(body.sessions[0]).toMatchObject({ ip: "192.0.2.10", ua: "curl/8", unique_urls: 2 });
-        expect(loads.length).toBeGreaterThanOrEqual(2);
-        expect(maxBytesSeen.every((cap) => cap === undefined)).toBe(true);
+        const afterInitial = seenAttempts.slice(1);
+        expect(afterInitial.length).toBeGreaterThanOrEqual(2);
+        expect(afterInitial.every((a) => a.maxBytes !== undefined && a.maxBytes <= 16 * 1024 * 1024)).toBe(true);
+        const retry16 = afterInitial.filter((a) => a.maxBytes === 16 * 1024 * 1024 && !a.isEnrich);
+        expect(retry16.length).toBeGreaterThanOrEqual(1);
+        expect(Date.parse(retry16[0].to) - Date.parse(retry16[0].from)).toBe(12 * 3_600_000);
+        const retry8 = afterInitial.filter((a) => a.maxBytes === 8 * 1024 * 1024 && !a.isEnrich);
+        expect(retry8.length).toBeGreaterThanOrEqual(1);
+        const enrich = afterInitial.filter((a) => a.isEnrich);
+        expect(enrich.length).toBeGreaterThanOrEqual(1);
+        expect(enrich.every((a) => a.maxBytes === 8 * 1024 * 1024 && a.projMaxBytes === 8 * 1024 * 1024)).toBe(true);
       } finally {
         useSessionRoleStore.getState().setRole(prevRole);
       }
@@ -1945,16 +1967,28 @@ describe("adapter.ts domain route dispatching", () => {
     it("retries /api/sessions through the outer DuckDB OOM loop while preserving sessionScans via copySessionScan", async () => {
       const prevRole = useSessionRoleStore.getState().role;
       useSessionRoleStore.getState().setRole("admin");
+      const seenMaxBytes: Array<number | undefined> = [];
       const outerChunkMaxBytes: Array<number | undefined> = [];
       const outerChunkSql: string[] = [];
-      const enrichCalls: Array<readonly string[] | undefined> = [];
+      const enrichCalls: Array<{
+        columns: readonly string[] | undefined;
+        maxBytes: number | undefined;
+        projMaxBytes: number | undefined;
+      }> = [];
       let emittedOuterRow = false;
       vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
         const release = vi.fn();
         loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
+        seenMaxBytes.push(options?.maxBytes);
         const isEnrich = options?.projection?.columns?.includes("ua") === true;
         const isOuterRetry = options?.maxBytes === 16 * 1024 * 1024;
-        if (isEnrich) enrichCalls.push(options?.projection?.columns);
+        if (isEnrich) {
+          enrichCalls.push({
+            columns: options?.projection?.columns,
+            maxBytes: options?.maxBytes,
+            projMaxBytes: options?.projection?.maxBytes,
+          });
+        }
         if (isOuterRetry) outerChunkMaxBytes.push(options?.maxBytes);
         return {
           assertCurrent: () => {},
@@ -2000,13 +2034,286 @@ describe("adapter.ts domain route dispatching", () => {
           sessions: Array<Record<string, unknown>>;
         };
         expect(body.total_scope).toBe("full");
+        expect(seenMaxBytes.slice(1).every((cap) => cap === 16 * 1024 * 1024)).toBe(true);
         expect(outerChunkMaxBytes.length).toBeGreaterThanOrEqual(1);
         expect(outerChunkMaxBytes.every((cap) => cap === 16 * 1024 * 1024)).toBe(true);
         expect(outerChunkSql.length).toBeGreaterThanOrEqual(1);
         expect(outerChunkSql[0]).not.toMatch(/"ua"|"url"/);
         expect(enrichCalls.length).toBeGreaterThanOrEqual(1);
-        expect(enrichCalls[0]).toEqual(expect.arrayContaining(["ua", "url"]));
+        expect(enrichCalls[0].columns).toEqual(expect.arrayContaining(["ua", "url"]));
+        expect(enrichCalls[0].maxBytes).toBe(16 * 1024 * 1024);
+        expect(enrichCalls[0].projMaxBytes).toBe(16 * 1024 * 1024);
         expect(body.sessions[0]).toMatchObject({ ip: "192.0.2.20", ua: "curl/8", unique_urls: 2 });
+      } finally {
+        useSessionRoleStore.getState().setRole(prevRole);
+      }
+    });
+
+    it("skips unsplit session_segments path when chunkPlan is set on OOM retry", async () => {
+      const prevRole = useSessionRoleStore.getState().role;
+      useSessionRoleStore.getState().setRole("admin");
+      const segHourStart = Date.parse("2026-11-05T00:00:00Z");
+      const segHourEnd = segHourStart + 3_600_000;
+      const segHourS = Math.floor(segHourStart / 1_000);
+      const reqFiles = [{
+        key: "processed/request/year=2026/month=11/day=05/hour=00/h0.parquet",
+        start: new Date(segHourStart).toISOString(),
+        end: new Date(segHourEnd).toISOString(),
+        size: 1024,
+        rows: 2,
+      }];
+      const fullDigest = await computeHourSourceDigest(reqFiles);
+      const segKey = `processed/request/session_segments/year=2026/month=11/day=05/hour=00/seg-${fullDigest.slice(0, 16)}-n1.parquet`;
+      const bytes = (value: string) => Uint8Array.from(new TextEncoder().encode(value));
+      const segBytes = parquetWriteBuffer({
+        kvMetadata: [
+          { key: "flp_session_segments", value: "1" },
+          { key: "flp_session_segments_hour", value: String(segHourS) },
+          { key: "flp_session_segments_source_digest", value: fullDigest },
+          { key: "flp_session_segments_has_ja4", value: "1" },
+          { key: "flp_session_segments_has_edge", value: "1" },
+          { key: "flp_session_segments_has_status", value: "1" },
+        ],
+        columnData: [
+          { name: "ip", type: "STRING", data: [bytes("192.0.2.30")] },
+          { name: "ja4", type: "STRING", data: [bytes("t13d")] },
+          { name: "first_ts", type: "INT64", data: [BigInt(segHourStart + 60_000)] },
+          { name: "last_ts", type: "INT64", data: [BigInt(segHourStart + 120_000)] },
+          { name: "req_count", type: "INT64", data: [BigInt(2)] },
+          { name: "streaming_reqs", type: "INT64", data: [BigInt(0)] },
+          { name: "edge_sid_max", type: "STRING", data: [null] },
+          { name: "edge_count", type: "INT64", data: [BigInt(2)] },
+          { name: "shield_count", type: "INT64", data: [BigInt(0)] },
+          { name: "asn_min", type: "INT64", data: [null] },
+          { name: "country_min", type: "STRING", data: [bytes("US")] },
+          { name: "obs_4xx", type: "INT64", data: [BigInt(0)] },
+          { name: "obs_5xx", type: "INT64", data: [BigInt(0)] },
+          { name: "status_known", type: "INT64", data: [BigInt(2)] },
+          { name: "total_bytes", type: "INT64", data: [BigInt(512)] },
+          { name: "ua_min", type: "STRING", data: [bytes("curl/8")] },
+        ],
+      });
+      let segmentManifestFetches = 0;
+      let retryStarted = false;
+      let segmentManifestFetchesOnRetry = 0;
+      vi.stubGlobal("fetch", vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/files?") && url.includes("dataset=session_segments")) {
+          segmentManifestFetches += 1;
+          if (retryStarted) segmentManifestFetchesOnRetry += 1;
+          return Response.json({
+            files: [{
+              key: segKey,
+              start: new Date(segHourStart).toISOString(),
+              end: new Date(segHourEnd).toISOString(),
+              size: segBytes.byteLength,
+              rows: 1,
+              hour: segHourS,
+              digest16: fullDigest.slice(0, 16),
+            }],
+            complete: true,
+          });
+        }
+        if (url.includes("/api/files?") && url.includes("dataset=request")) {
+          return Response.json({ files: reqFiles, complete: true });
+        }
+        if (url.includes("seg-")) {
+          return new Response(segBytes, {
+            status: 200,
+            headers: { "content-type": "application/octet-stream", etag: '"seg-1"' },
+          });
+        }
+        if (url.includes("/api/services")) {
+          return Response.json({ services: [{ service_id: "svc-1", rum: { enabled: true }, scoring: { enabled: false } }] });
+        }
+        return Response.json({ latest_log_at: "2026-11-06T00:00:00Z" });
+      }));
+      const seenRanges: Array<{ from: string; to: string; maxBytes: number | undefined; isEnrich: boolean }> = [];
+      let emittedRetryRow = false;
+      vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
+        const release = vi.fn();
+        const isEnrich = options?.projection?.columns?.includes("ua") === true;
+        if (options?.maxBytes === 16 * 1024 * 1024) retryStarted = true;
+        seenRanges.push({ from: String(from), to: String(to), maxBytes: options?.maxBytes, isEnrich });
+        loads.push({ from: String(from), to: String(to), columns: options?.projection?.columns, release });
+        return {
+          assertCurrent: () => {},
+          release,
+          getPresentColumns: async () => new Set(["timestamp", "ts_ms", ...SESSIONS_SCAN_COLUMNS]),
+          getCustomColumnTypes: () => new Map(),
+          executeSql: async (sql: string) => {
+            if (options?.maxBytes !== 16 * 1024 * 1024) {
+              throw new Error("Out of Memory Error: could not allocate block of size 262144");
+            }
+            if (isEnrich && /page_keys/.test(sql)) {
+              return [{ i: 0, ua: "curl/8", unique_urls: 2 }];
+            }
+            if (emittedRetryRow) return [];
+            emittedRetryRow = true;
+            return [{
+              ip: "192.0.2.30",
+              ja4: "t13d",
+              sid: 1,
+              start_t: segHourStart + 60_000,
+              end_t: segHourStart + 120_000,
+              req_count: 2,
+              streaming_reqs: 0,
+              edge_sid: null,
+              edge_count: 2,
+              shield_count: 0,
+              asn: null,
+              country: "US",
+              reqs_4xx: 0,
+              reqs_5xx: 0,
+              status_known: 2,
+              total_bytes: 512,
+            }];
+          },
+        } as unknown as DuckDBReadContext;
+      });
+      try {
+        const res = await list();
+        expect(res?.status).toBe(200);
+        const body = await res!.json() as { sessions: Array<Record<string, unknown>> };
+        expect(segmentManifestFetches).toBe(2);
+        expect(segmentManifestFetchesOnRetry).toBe(0);
+        const retryCalls = seenRanges.filter((r) => !r.isEnrich && r.maxBytes === 16 * 1024 * 1024);
+        expect(retryCalls.length).toBeGreaterThanOrEqual(1);
+        expect(Date.parse(retryCalls[0].to) - Date.parse(retryCalls[0].from)).toBe(12 * 3_600_000);
+        expect(body.sessions[0]).toMatchObject({ ip: "192.0.2.30", ua: "curl/8", unique_urls: 2 });
+      } finally {
+        useSessionRoleStore.getState().setRole(prevRole);
+      }
+    });
+
+    it("propagates lowered chunkPlan byte cap and OOM initialSplit into enrichSessionsPage", async () => {
+      const prevRole = useSessionRoleStore.getState().role;
+      useSessionRoleStore.getState().setRole("admin");
+      const runCase = async (mode: "oom-split" | "budget-short-span" | "oom-short-span") => {
+        const spanMs = mode === "oom-split" ? 180_000 : 30_000;
+        const enrichSeen: Array<{
+          fromMs: number;
+          toMs: number;
+          maxBytes: number | undefined;
+          projMaxBytes: number | undefined;
+          fileKeys: ReadonlySet<string> | undefined;
+        }> = [];
+        const emittedPass1Caps = new Set<number>();
+        let enrichPrimaryFailed = false;
+        vi.mocked(ensureCloudRange).mockImplementation(async (from, to, _signal, _kinds, options) => {
+          const release = vi.fn();
+          const isEnrich = options?.projection?.columns?.includes("ua") === true;
+          const fromMs = Date.parse(String(from));
+          const toMs = Date.parse(String(to));
+          if (isEnrich) {
+            enrichSeen.push({
+              fromMs,
+              toMs,
+              maxBytes: options?.maxBytes,
+              projMaxBytes: options?.projection?.maxBytes,
+              fileKeys: options?.fileKeys,
+            });
+            if (mode === "budget-short-span" && !options?.fileKeys) {
+              throw new CloudBudgetError(
+                "over 16 MiB",
+                { unit: "bytes", needed: 20 * 1024 * 1024, limit: 16 * 1024 * 1024 },
+                [
+                  { from: String(from), to: String(to), fileKeys: new Set(["f1.parquet"]) },
+                  { from: String(from), to: String(to), fileKeys: new Set(["f2.parquet"]) },
+                ],
+              );
+            }
+          }
+          return {
+            assertCurrent: () => {},
+            release,
+            getPresentColumns: async () => new Set(["timestamp", "ts_ms", ...SESSIONS_SCAN_COLUMNS]),
+            getCustomColumnTypes: () => new Map(),
+            executeSql: async (sql: string) => {
+              if (!isEnrich) {
+                if (options?.maxBytes !== 16 * 1024 * 1024 && options?.maxBytes !== 8 * 1024 * 1024) {
+                  throw new Error("Out of Memory Error: could not allocate block of size 262144");
+                }
+                if (emittedPass1Caps.has(options.maxBytes)) return [];
+                emittedPass1Caps.add(options.maxBytes);
+                return [{
+                  ip: "192.0.2.40",
+                  ja4: "t13d",
+                  sid: 1,
+                  start_t: end - spanMs - 1_000,
+                  end_t: end - 1_000,
+                  req_count: 2,
+                  streaming_reqs: 0,
+                  edge_sid: null,
+                  edge_count: 2,
+                  shield_count: 0,
+                  asn: null,
+                  country: "US",
+                  reqs_4xx: 0,
+                  reqs_5xx: 0,
+                  status_known: 2,
+                  total_bytes: 512,
+                }];
+              }
+              if (mode === "oom-split" && !enrichPrimaryFailed) {
+                enrichPrimaryFailed = true;
+                throw new Error("Out of Memory Error: could not allocate block of size 262144");
+              }
+              if (mode === "oom-short-span" && options?.maxBytes === 16 * 1024 * 1024) {
+                throw new Error("Out of Memory Error: could not allocate block of size 262144");
+              }
+              if (/AS ua/.test(sql) && !/unique_urls/.test(sql)) return [{ i: 0, ua: "curl/8" }];
+              if (/HASH\(r\."url"\)/.test(sql)) return [{ i: 0, h: 101 }, { i: 0, h: 202 }];
+              if (/AS rtt/.test(sql)) return [{ i: 0, rtt: 40_000, c: 1 }, { i: 0, rtt: 60_000, c: 1 }];
+              return [{ i: 0, ua: "curl/8", unique_urls: 2, median_rtt_ms: 50 }];
+            },
+          } as unknown as DuckDBReadContext;
+        });
+        const res = await list();
+        return { res, enrichSeen };
+      };
+      try {
+        // (a) OOM in enrichSessionsPage on >60s span splits under 16 MiB cap.
+        const splitCase = await runCase("oom-split");
+        expect(splitCase.res?.status).toBe(200);
+        expect((await splitCase.res!.json()).sessions[0]).toMatchObject({
+          ip: "192.0.2.40",
+          ua: "curl/8",
+          unique_urls: 2,
+          median_rtt_ms: 50,
+        });
+        expect(splitCase.enrichSeen.length).toBe(3);
+        expect(splitCase.enrichSeen.every((c) => c.maxBytes === 16 * 1024 * 1024 && c.projMaxBytes === 16 * 1024 * 1024)).toBe(true);
+        const fullSpan = splitCase.enrichSeen[0].toMs - splitCase.enrichSeen[0].fromMs;
+        expect(splitCase.enrichSeen[1].toMs - splitCase.enrichSeen[1].fromMs).toBeLessThan(fullSpan);
+        expect(splitCase.enrichSeen[2].toMs - splitCase.enrichSeen[2].fromMs).toBeLessThan(fullSpan);
+
+        // (b) CloudBudgetError in enrichSessionsPage on <=60s span uses packed fileKeys under 16 MiB without initialSplit abort.
+        const budgetCase = await runCase("budget-short-span");
+        expect(budgetCase.res?.status).toBe(200);
+        expect((await budgetCase.res!.json()).sessions[0]).toMatchObject({
+          ip: "192.0.2.40",
+          ua: "curl/8",
+          unique_urls: 2,
+          median_rtt_ms: 50,
+        });
+        expect(budgetCase.enrichSeen.every((c) => c.maxBytes === 16 * 1024 * 1024 && c.projMaxBytes === 16 * 1024 * 1024)).toBe(true);
+        expect(budgetCase.enrichSeen.filter((c) => c.fileKeys).map((c) => [...c.fileKeys!][0])).toEqual([
+          "f1.parquet",
+          "f2.parquet",
+        ]);
+
+        // (c) OOM in enrichSessionsPage on <=60s span rethrows OOM so adapter.ts drops 16 MiB -> 8 MiB.
+        const shortOomCase = await runCase("oom-short-span");
+        expect(shortOomCase.res?.status).toBe(200);
+        expect((await shortOomCase.res!.json()).sessions[0]).toMatchObject({
+          ip: "192.0.2.40",
+          ua: "curl/8",
+          unique_urls: 2,
+          median_rtt_ms: 50,
+        });
+        expect(shortOomCase.enrichSeen.some((c) => c.maxBytes === 16 * 1024 * 1024)).toBe(true);
+        expect(shortOomCase.enrichSeen.some((c) => c.maxBytes === 8 * 1024 * 1024 && c.projMaxBytes === 8 * 1024 * 1024)).toBe(true);
       } finally {
         useSessionRoleStore.getState().setRole(prevRole);
       }
