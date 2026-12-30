@@ -123,6 +123,8 @@ from .sql_queries import (
     crawler_disparity_site_total_sql,
     ddos_detection_events_buckets_sql,
     error_spikes_window_sql,
+    fused_fastly_error_and_rfd_sql,
+    fused_sbv_and_shield_edge_only_sql,
     low_and_slow_candidates_sql,
     low_and_slow_sql,
     new_probe_urls_prior_sql,
@@ -1650,6 +1652,7 @@ def _evaluate(
         cand_key: str | None = None
         cand_sql: str = ""
         cand_source: Literal["fact", "mixed"] = "fact"
+        fusion_spec: dict[str, Any] | None = None
 
     def _error_card(definition: InsightDefinition, msg: str) -> tuple[str, dict[str, Any]]:
         return (
@@ -1901,6 +1904,8 @@ def _evaluate(
         eff_row_stride = 1
         is_row_sample_exact = False
 
+        fusion_spec: dict[str, Any] | None = None
+
         if shape and (b_spans or w_spans):
             row_sampled_rollup_ids = {
                 "error_spikes",
@@ -1992,6 +1997,55 @@ def _evaluate(
                 )
                 shield_edge_only = int((probe_rows[0] if probe_rows else {}).get("has_shield") or 0) == 0
             sbv_defer_ips = definition.id == "stale_browser_version" and is_real_ch
+            if definition.id in ("fastly_error_spike", "residential_fingerprint_dispersion"):
+                fusion_spec = {
+                    "pair": ("fastly_error_spike", "residential_fingerprint_dispersion"),
+                    "key": ("fe_rfd", table, use_cf, filter_clause, not unsampled_real_ch, unsampled_real_ch),
+                    "kwargs": {
+                        "use_cf": use_cf,
+                        "filter_clause": filter_clause,
+                        "weight_counts": not unsampled_real_ch,
+                        "constant_sample_weight": unsampled_real_ch,
+                        "table": table,
+                    },
+                }
+            elif (definition.id == "stale_browser_version" and sbv_defer_ips) or (
+                definition.id == "shield_path_degradation" and shield_edge_only
+            ):
+                fusion_spec = {
+                    "pair": ("stale_browser_version", "shield_path_degradation"),
+                    "key": (
+                        "sbv_sp",
+                        table,
+                        use_cf,
+                        filter_clause,
+                        not unsampled_real_ch,
+                        unsampled_real_ch,
+                        baseline_hours,
+                        window_hours,
+                        baseline_start,
+                        window_start,
+                        now,
+                        eff_row_stride,
+                        is_row_sample_exact,
+                        baseline_sample_plan,
+                    ),
+                    "kwargs": {
+                        "use_cf": use_cf,
+                        "filter_clause": filter_clause,
+                        "baseline_hours": baseline_hours,
+                        "window_hours": window_hours,
+                        "baseline_start": baseline_start,
+                        "window_start": window_start,
+                        "window_end": now,
+                        "weight_counts": not unsampled_real_ch,
+                        "constant_sample_weight": unsampled_real_ch,
+                        "row_sample_stride": eff_row_stride,
+                        "row_sample_exact": is_row_sample_exact,
+                        "table": table,
+                        "baseline_sample_plan": baseline_sample_plan,
+                    },
+                }
             sql = _base_sql(
                 detection,
                 definition.id,
@@ -2735,6 +2789,7 @@ def _evaluate(
                 else None
             ),
             on_error=lambda exc: [_error_card(definition, _failure_message(exc))],
+            fusion_spec=fusion_spec,
         )
 
     def _prepare_batch(batch: DetectionBatch, members: list[tuple[InsightDefinition, Detection]]) -> _QueryUnit:
@@ -3430,7 +3485,32 @@ def _evaluate(
         if mux_units:
             combined_params = dict(params)
             branches: list[str] = []
+            fused_by_key: dict[tuple[Any, ...], list[_QueryUnit]] = {}
+            if group_name == "group_fact_baseline":
+                for unit in mux_units:
+                    if unit.fusion_spec is not None:
+                        fused_by_key.setdefault(unit.fusion_spec["key"], []).append(unit)
+            fused_members: dict[str, tuple[tuple[Any, ...], _QueryUnit]] = {}
+            for fkey, bucket in fused_by_key.items():
+                if len(bucket) == 2 and {u.key for u in bucket} == set(bucket[0].fusion_spec["pair"]):  # type: ignore[index]
+                    fused_members[bucket[0].key] = (fkey, bucket[0])
+                    fused_members[bucket[1].key] = (fkey, bucket[0])
+            emitted_fused: set[tuple[Any, ...]] = set()
             for idx, unit in enumerate(mux_units):
+                if unit.key in fused_members:
+                    fkey, lead = fused_members[unit.key]
+                    if fkey in emitted_fused:
+                        continue
+                    emitted_fused.add(fkey)
+                    spec = lead.fusion_spec
+                    assert spec is not None
+                    fused_sql = (
+                        fused_fastly_error_and_rfd_sql(params=combined_params, **spec["kwargs"])
+                        if fkey[0] == "fe_rfd"
+                        else fused_sbv_and_shield_edge_only_sql(params=combined_params, **spec["kwargs"])
+                    )
+                    branches.append(f"SELECT _q, _r FROM ({fused_sql})")
+                    continue
                 branch_sql = _INSIGHT_MARKER_RE.sub("", unit.sql, count=1).strip()
                 for pname in ("rollup_start", "rollup_end", "w_rollup_start", "w_rollup_end"):
                     if pname in unit.query_params:

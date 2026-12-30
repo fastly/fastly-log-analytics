@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from collections.abc import Mapping
@@ -191,8 +192,16 @@ def _query_facts(
         params["filter_country"] = str(country).strip()
         filter_clauses.append(" AND country = {filter_country:String}")
     if status is not None and str(status).strip():
-        params["filter_status"] = str(status).strip()
-        filter_clauses.append(" AND custom_fields['status'] = {filter_status:String}")
+        status_str = str(status).strip()
+        if table == REQUEST_FACTS_V2_TABLE:
+            if _CANONICAL_U16_RE.fullmatch(status_str) and (status_int := int(status_str)) <= 65535:
+                params["filter_status"] = status_int
+                filter_clauses.append(" AND `_cf_status` = {filter_status:UInt16}")
+            else:
+                filter_clauses.append(" AND 0 = 1")
+        else:
+            params["filter_status"] = status_str
+            filter_clauses.append(" AND custom_fields['status'] = {filter_status:String}")
     if pop is not None and str(pop).strip():
         params["filter_pop"] = str(pop).strip()
         filter_clauses.append(" AND custom_fields['pop'] = {filter_pop:String}")
@@ -618,6 +627,7 @@ from backend.high_scale.sessions import (  # noqa: E402, F401
 )
 
 _AGG_UNSET = object()
+_CANONICAL_U16_RE = re.compile(r"0|[1-9][0-9]{0,4}")
 
 
 def aggregates(
