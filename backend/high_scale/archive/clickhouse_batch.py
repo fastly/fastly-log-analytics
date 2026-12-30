@@ -32,6 +32,7 @@ from pydantic_core import to_json
 from backend.core import json_compat
 from backend.core.clickhouse import CLICKHOUSE_HIGH_SCALE_TABLES, get_clickhouse_client
 from backend.core.clickhouse import ClickHouseClient as HttpClickHouseClient
+from backend.core.clickhouse.client import validate_insert_target
 from backend.core.clickhouse.constants import (
     _SYSTEM_MATERIALIZED_CF_SPECS,
     PROMOTED_CF_COLUMNS,
@@ -2097,6 +2098,22 @@ class BaseClickHouseBatchAdapter:
             raise ValueError("pre-encoded RowBinary inserts are not supported by this adapter")
         return self._prepare_batch_insert(batch, batch_uuid)
 
+    def preflight_insert(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> None:
+        """Validate target tables, column allowlists, and dual-write readiness before writing pending manifests."""
+
+    @staticmethod
+    def _validate_prepared_insert(prepared: _PreparedTableInsert) -> None:
+        validate_insert_target(prepared.table, prepared.columns)
+        for sec_table in prepared.secondary_tables:
+            validate_insert_target(sec_table, prepared.columns)
+        if prepared.v2_columns is not None and prepared.table == "request_facts":
+            validate_insert_target(REQUEST_FACTS_V2_TABLE, prepared.v2_columns)
+
     def _cleanup_uncommitted_tables(self, prepared: _PreparedTableInsert) -> None:
         tables = (
             prepared.table,
@@ -2153,6 +2170,7 @@ class BaseClickHouseBatchAdapter:
             for owner, b, uid in zip(owners, batches, batch_uuids, strict=True):
                 pre = (pre_encoded_by_batch_id or {}).get(b.batch_id)
                 prep = owner._prepare_batch_insert_with_pre_encoded(b, uid, pre)
+                owner._validate_prepared_insert(prep)
                 prepared_entries.append((owner, prep))
 
             def _batch_meta(p: _PreparedTableInsert) -> tuple[str, int]:
@@ -3162,13 +3180,12 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
 
         return replace(batch, before_visible=_mark_insight_dirty_then_fence)
 
-    def _prepare_batch_insert(
+    def _resolve_insert_target(
         self,
         batch: HighScaleBatch,
-        batch_uuid: str,
         *,
         pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
-    ) -> _PreparedTableInsert:
+    ) -> tuple[str, list[str], tuple[str, ...] | None, bool, bool, bool]:
         table = _DOMAIN_TABLES.get(batch.domain)
         if table is None or table not in CLICKHOUSE_HIGH_SCALE_TABLES:
             raise ValueError(f"unsupported high-scale domain: {batch.domain}")
@@ -3191,14 +3208,8 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 cmcd_columns = [col for col in _DOMAIN_COLUMNS["cmcd"] if col != "sample_prob"]
                 if includes_cmcd_cols:
                     cmcd_columns.extend(CMCD_DERIVED_COLUMNS)
-                return _PreparedTableInsert(
-                    table=table,
-                    columns=cmcd_columns,
-                    mapped_rows=None,
-                    batch=batch,
-                    batch_uuid=batch_uuid,
-                    pre_encoded=pre_encoded,
-                )
+                validate_insert_target(table, cmcd_columns)
+                return table, cmcd_columns, None, False, direct_cmcd, False
             if batch.domain != "request" or not isinstance(pre_encoded, PreEncodedRequestFacts):
                 raise ValueError("pre-encoded RowBinary inserts only support request (PreEncodedRequestFacts) and cmcd")
             if (
@@ -3226,16 +3237,10 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                 ):
                     raise ValueError("pre-encoded request_facts_v2 payload is missing or invalid")
                 v2_cols = tuple(REQUEST_FACTS_V2_COLUMNS)
-            batch = self._wrap_request_before_visible(batch, pre_encoded=pre_encoded)
-            return _PreparedTableInsert(
-                table=table,
-                columns=columns,
-                mapped_rows=None,
-                batch=batch,
-                batch_uuid=batch_uuid,
-                pre_encoded=pre_encoded,
-                v2_columns=v2_cols,
-            )
+            validate_insert_target(table, columns)
+            if v2_cols is not None:
+                validate_insert_target(REQUEST_FACTS_V2_TABLE, v2_cols)
+            return table, columns, v2_cols, True, False, v2_cols is not None
         if not batch.rows:
             raise ValueError("high-scale batch must contain at least one row")
         direct_cf = batch.domain == "request" and self._direct_cf_columns_ready()
@@ -3255,6 +3260,51 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
         if v2_dual_write and not self._request_facts_v2_ready():
             raise RuntimeError(
                 "HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE is enabled but request_facts_v2 table is absent or incomplete"
+            )
+        v2_columns: tuple[str, ...] | None = tuple(REQUEST_FACTS_V2_COLUMNS) if v2_dual_write else None
+        validate_insert_target(table, columns)
+        if v2_columns is not None:
+            validate_insert_target(REQUEST_FACTS_V2_TABLE, v2_columns)
+        return table, columns, v2_columns, direct_cf, direct_cmcd, v2_dual_write
+
+    def preflight_insert(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> None:
+        self._resolve_insert_target(batch, pre_encoded=pre_encoded)
+
+    def _prepare_batch_insert(
+        self,
+        batch: HighScaleBatch,
+        batch_uuid: str,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> _PreparedTableInsert:
+        table, columns, v2_columns, direct_cf, direct_cmcd, v2_dual_write = self._resolve_insert_target(
+            batch, pre_encoded=pre_encoded
+        )
+        if pre_encoded is not None:
+            if batch.domain == "cmcd":
+                return _PreparedTableInsert(
+                    table=table,
+                    columns=columns,
+                    mapped_rows=None,
+                    batch=batch,
+                    batch_uuid=batch_uuid,
+                    pre_encoded=pre_encoded,
+                )
+            assert isinstance(pre_encoded, PreEncodedRequestFacts)
+            batch = self._wrap_request_before_visible(batch, pre_encoded=pre_encoded)
+            return _PreparedTableInsert(
+                table=table,
+                columns=columns,
+                mapped_rows=None,
+                batch=batch,
+                batch_uuid=batch_uuid,
+                pre_encoded=pre_encoded,
+                v2_columns=v2_columns,
             )
         if not v2_dual_write and direct_cf and callable(getattr(self._client, "insert_rowbinary", None)):
             from backend.high_scale._native import encode_request_facts_rb_zstd, native_available
@@ -3276,7 +3326,6 @@ class ClickHouseBatchAdapter(BaseClickHouseBatchAdapter):
                         ),
                     )
         mapped_rows = _rows_for_domain(batch, batch_uuid, direct_cf=direct_cf, direct_cmcd=direct_cmcd)
-        v2_columns: tuple[str, ...] | None = tuple(REQUEST_FACTS_V2_COLUMNS) if v2_dual_write else None
         v2_mapped_rows = _v1_request_rows_to_v2(columns, mapped_rows) if v2_dual_write else None
         batch = self._wrap_request_before_visible(batch)
         return _PreparedTableInsert(
@@ -3650,6 +3699,8 @@ class ClickHousePublication:
         batch_digest = pre_encoded.digest if pre_encoded is not None else batch.digest
         manifest = self._manifests.get(batch.batch_id)
         if manifest is None:
+            if isinstance(self._client, BaseClickHouseBatchAdapter):
+                self._client.preflight_insert(batch, pre_encoded=pre_encoded)
             manifest = BatchManifest(
                 batch.batch_id,
                 batch.service_id,
@@ -3806,6 +3857,9 @@ class ClickHousePublication:
                         results_by_batch_id[batch.batch_id] = pub_result
                     continue
             pending_entries.append((idx, batch, manifest, store_key, batch_digest, expected_rows))
+        for _, batch, _, _, _, _ in pending_entries:
+            client_obj = adapters_by_batch_id[batch.batch_id] if adapters_by_batch_id is not None else self._client
+            client_obj.preflight_insert(batch, pre_encoded=(pre_encoded_by_batch_id or {}).get(batch.batch_id))
         for store_key, manifests in new_pending_by_store.items():
             store_pubs[store_key]._put_manifests(manifests)
         if not pending_entries:

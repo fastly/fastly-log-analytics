@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 from backend.core.cache_state import _CH_WHITESPACE, _SUFFIX_RUN, _base_regex, ch_outcome_in
 from backend.core.catalog import get_hs_dimension_sources, get_hs_field_dimensions, get_virtual_csv_columns
+from backend.core.clickhouse.client import validate_insert_target
 from backend.core.clickhouse.constants import (
     ASSETS_DIMS_TABLE,
     ASSETS_HOTSPOTS_TABLE,
@@ -1254,6 +1255,70 @@ class AggregateBatchAdapter(BaseClickHouseBatchAdapter):
     ) -> InsertReceipt:
         """Insert a pre-encoded aggregate batch without computing ``batch.digest`` or re-encoding."""
         return self.insert(batch, pre_encoded=pre_encoded)
+
+    def preflight_insert(
+        self,
+        batch: HighScaleBatch,
+        *,
+        pre_encoded: PreEncodedRequestFacts | PreEncodedDerivedTable | None = None,
+    ) -> None:
+        if batch.domain not in _AGGREGATE_TABLES and batch.domain not in _ORIGIN_COLUMNS:
+            raise ValueError(f"unsupported aggregate domain: {batch.domain}")
+        if pre_encoded is not None:
+            _validate_pre_encoded_derived(pre_encoded, batch.domain)
+            if not callable(getattr(self._client, "insert_rowbinary", None)):
+                raise ValueError("ClickHouse client does not support insert_rowbinary for pre-encoded batches")
+            if batch.domain == "request_aggregate" and isinstance(pre_encoded, PreEncodedRequestFacts):
+                raise ValueError("request_aggregate requires PreEncodedDerivedTable with touched_hours")
+        elif not batch.rows:
+            raise ValueError("aggregate batch must contain at least one row")
+        secondary_tables: tuple[str, ...] = ()
+        if batch.domain in _ORIGIN_COLUMNS:
+            table, metric_columns = _ORIGIN_COLUMNS[batch.domain]
+            if batch.domain == "performance_dimensions":
+                v2_write = perf_dims_v2_dual_write_enabled()
+                v2_read = perf_dims_v2_read_enabled()
+                if not perf_dims_v1_write_enabled() and v2_write and v2_read:
+                    table = PERFORMANCE_DIMENSIONS_V2_TABLE
+                elif v2_write:
+                    secondary_tables = (PERFORMANCE_DIMENSIONS_V2_TABLE,)
+            time_col = "gap_bucket" if batch.domain == "session_gap_buckets" else "bucket_start"
+            weighted_cols = _WEIGHTED_ORIGIN_COLUMNS.get(batch.domain, ())
+            has_weighted = bool(weighted_cols) and (
+                bool(getattr(pre_encoded, "weighted", False))
+                if pre_encoded is not None
+                else any(col in row for row in batch.rows for col in weighted_cols)
+            )
+            effective_metric_columns = (*metric_columns, *weighted_cols) if has_weighted else metric_columns
+            columns = ["service_id", time_col, *effective_metric_columns, "batch_id", "publication_state"]
+        else:
+            table, metric_col = _AGGREGATE_TABLES[batch.domain]
+            if batch.domain == "request_aggregate":
+                v2_write = agg_v2_dual_write_enabled()
+                v2_read = agg_v2_read_enabled()
+                if not agg_v1_write_enabled() and v2_write and v2_read:
+                    table = REQUEST_AGGREGATES_V2_TABLE
+                elif v2_write:
+                    secondary_tables = (REQUEST_AGGREGATES_V2_TABLE,)
+            weighted_cols = _WEIGHTED_AGGREGATE_COLUMNS.get(batch.domain, ())
+            has_weighted = bool(weighted_cols) and (
+                bool(getattr(pre_encoded, "weighted", False))
+                if pre_encoded is not None
+                else any("w_count" in row for row in batch.rows)
+            )
+            columns = [
+                "service_id",
+                "bucket_start",
+                "dimension",
+                "value",
+                metric_col,
+                *(weighted_cols if has_weighted else ()),
+                "batch_id",
+                "publication_state",
+            ]
+        validate_insert_target(table, columns)
+        for sec_table in secondary_tables:
+            validate_insert_target(sec_table, columns)
 
     def _prepare_batch_insert_with_pre_encoded(
         self,

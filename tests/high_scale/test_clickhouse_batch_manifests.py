@@ -345,3 +345,80 @@ def test_publish_many_falls_back_for_single_row_control_plane_and_store() -> Non
     assert len(results_store) == 3
     assert legacy_store.get_calls == 3
     assert legacy_store.put_calls == 6
+
+
+def test_publish_many_preflight_rejects_unallowlisted_v2_column_before_any_pending_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
+    from backend.high_scale.archive import clickhouse_batch as cb
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter, PreEncodedRequestFacts
+    from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMN_TYPES, REQUEST_FACTS_V2_COLUMNS
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
+    monkeypatch.setattr(
+        cb,
+        "REQUEST_FACTS_V2_COLUMNS",
+        (*REQUEST_FACTS_V2_COLUMNS, "unallowlisted_probe_col"),
+    )
+
+    events: list[str] = []
+
+    class _RecordingClient:
+        def execute(self, sql: str, *_a: object, **_kw: object) -> list[dict]:
+            if "table = 'request_facts'" in sql:
+                return [{"name": col, "default_kind": ""} for col in PROMOTED_CF_COLUMNS]
+            if "table = 'request_facts_v2'" in sql:
+                return [{"name": col, "type": REQUEST_FACTS_V2_COLUMN_TYPES[col]} for col in REQUEST_FACTS_V2_COLUMNS]
+            events.append(f"exec:{sql[:40]}")
+            return []
+
+        def insert_rows(self, table: str, *_a: object, **_kw: object) -> int:
+            events.append(f"insert_rows:{table}")
+            return 1
+
+        def insert_rowbinary(self, table: str, *_a: object, **_kw: object) -> int:
+            events.append(f"insert_rb:{table}")
+            return 1
+
+        def delete_batch_rows(self, table: str, batch_id: str) -> None:
+            events.append(f"delete:{table}:{batch_id}")
+
+    ctrl = _FakePoolControlPlane()
+    adapter = ClickHouseBatchAdapter(_RecordingClient())  # type: ignore[arg-type]
+    pub = ClickHousePublication(PostgresBatchManifestStore(ctrl), adapter)
+    now = datetime.now(UTC)
+    req = HighScaleBatch("b-req", "svc-1", "request", "1", ())
+    sib = HighScaleBatch(
+        "b-cmcd",
+        "svc-1",
+        "cmcd",
+        "1",
+        ({"request_event_id": "evt-1", "timestamp": now.isoformat(), "fields": {}},),
+    )
+    pre = PreEncodedRequestFacts(
+        rb_zstd_chunks=((b"v1", 1),),
+        digest="sha256:req",
+        row_count=1,
+        min_ts=now,
+        max_ts=now,
+        rb_zstd_chunks_v2=((b"v2", 1),),
+    )
+
+    with pytest.raises(ValueError, match="ClickHouse columns must be unique internal identifiers"):
+        pub.publish_many(
+            [req, sib],
+            max_workers=1,
+            pre_encoded_by_batch_id={"b-req": pre},
+            required_batch_ids=frozenset({"b-req"}),
+        )
+
+    assert ctrl.rows == {}
+    assert events == []
+
+    # Direct insert_many with an unallowlisted v2 column also fails before writing CH pending receipts.
+    with pytest.raises(ValueError, match="ClickHouse columns must be unique internal identifiers"):
+        adapter.insert_many([req, sib], max_workers=1, pre_encoded_by_batch_id={"b-req": pre})
+    assert events == []
