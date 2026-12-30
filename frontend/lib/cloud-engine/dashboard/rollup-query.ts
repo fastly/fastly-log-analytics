@@ -2289,6 +2289,8 @@ export type RollupResidual = {
   columns: readonly string[];
   /** Largest summed listed size of residual raw files worth reading; more answers null. */
   maxBytes: number;
+  /** Skip wide whole-first escalation so footer pruning and column ranges run first. */
+  preferRanges?: boolean;
   keys: ReadonlySet<string>;
   /** Adds decoded raw files' rows with a timestamp in [fromMs, toMs), one file at a time. */
   accumulate(fromMs: number, toMs: number): {
@@ -3904,8 +3906,9 @@ async function readResidual(
   residualWindows?: ReadonlyMap<string, readonly TimeInterval[]>,
   telemetry?: RollupTelemetryCollector,
 ): Promise<Rollup> {
+  const readerOptions = residual.preferRanges ? { preferRanges: true } : undefined;
   const wholeProject = !residualWindows && source.fetchRange
-    ? projectedReader(source, residual.columns, signal, { fromMs, toMs })
+    ? projectedReader(source, residual.columns, signal, { fromMs, toMs }, "request", readerOptions)
     : null;
   const wholeInto = residualWindows ? null : residual.accumulate(fromMs, toMs);
   const accumulators = residualWindows
@@ -3929,7 +3932,7 @@ async function readResidual(
             fromMs: intervals[0].startMs,
             toMs: intervals[intervals.length - 1].endMs,
             intervals,
-          });
+          }, "request", readerOptions);
           const projected = await project(file);
           if (projected.empty) continue;
           bytes = (await projected.read()).bytes;

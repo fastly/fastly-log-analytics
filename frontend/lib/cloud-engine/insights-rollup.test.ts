@@ -7695,6 +7695,128 @@ describe("round 9 exact-weighted v4 insights sampling", () => {
         new AbortController().signal,
       );
       expect(baseRes).toBeNull();
+      const insightsDiagLogs = warnSpy.mock.calls
+        .map((args) => args.join(" "))
+        .filter((msg) => msg.includes("fla: insights diagnostics"));
+      expect(insightsDiagLogs.length).toBeGreaterThanOrEqual(1);
+      expect(insightsDiagLogs.some((msg) =>
+        msg.includes("deferred_reasons=")
+        && msg.includes("sampling_unknown")
+        && msg.includes("excludedSummaryKeys=")
+        && msg.includes("recoveredIntervals=")
+        && msg.includes("windowSamplingUnknown=true")
+        && msg.includes("baselineSamplingUnknown=true")
+      )).toBe(true);
+      const baselineDiagLogs = warnSpy.mock.calls
+        .map((args) => args.join(" "))
+        .filter((msg) => msg.includes("fla: insights baseline diagnostics"));
+      expect(baselineDiagLogs.some((msg) =>
+        msg.includes("excludedSummaryKeys=") && msg.includes("recoveredIntervals=") && msg.includes("trustedSampling=false")
+      )).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it("caps diagnostic excludedSummaryKeys/recoveredIntervals lists and stays silent on clean trusted positive-status summaries", async () => {
+    const startMs = H0;
+    const hourCount = 11;
+    const endMs = startMs + hourCount * HOUR;
+    const unverifiedV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "0.25" },
+    ];
+    const cleanV4 = [
+      { key: "flp_summary", value: "4" },
+      { key: "flp_summary_min_sample_prob", value: "1" },
+    ];
+    const summaryFiles: Array<{
+      key: string; start: string; end: string; size: number; rows: number; etag: string; kind: "hour"; sources: number;
+    }> = [];
+    const rawFiles: Array<{
+      key: string; start: string; end: string; size: number; rows: number; etag: string;
+    }> = [];
+    const bufs: Record<string, ArrayBuffer> = {};
+    for (let i = 0; i < hourCount; i++) {
+      const s = startMs + i * HOUR;
+      const e = s + HOUR;
+      const sumKey = `processed/summary_bundle/request/year=2026/month=12/day=21/hour_bundle=${String(10 + i).padStart(2, "0")}-c1-n10-hcap${i}.parquet`;
+      const rawKey = `processed/request/year=2026/month=12/day=21/hour=${String(10 + i).padStart(2, "0")}/window=cap-${i}.parquet`;
+      // Keep one clean hour in baseline (i=9) and one in window (i=10) so certification replaces the 9 uncertified hours.
+      const sumBuf = makeSamplingSummary(s, i >= 9 ? cleanV4 : unverifiedV4, { unsampled: i >= 9 });
+      const rawBuf = parquetWriteBuffer({
+        columnData: [
+          { name: "timestamp", type: "TIMESTAMP", data: [new Date(s + 60_000)] },
+          { name: "status", type: "INT64", data: [BigInt(200)] },
+          { name: "cache", type: "STRING", data: ["HIT"] },
+          { name: "resp_bytes", type: "INT64", data: [BigInt(100)] },
+          { name: "ddos_detected", type: "BOOLEAN", data: [false] },
+          { name: "_fla_source_fields_v1", type: "STRING", data: [sourceMarker(["timestamp", "status", "cache", "resp_bytes", "ddos_detected"])] },
+        ],
+      });
+      summaryFiles.push({ key: sumKey, start: new Date(s).toISOString(), end: new Date(e).toISOString(), size: sumBuf.byteLength, rows: 10, etag: `"cap-s-${i}"`, kind: "hour", sources: 1 });
+      rawFiles.push({ key: rawKey, start: new Date(s).toISOString(), end: new Date(e).toISOString(), size: rawBuf.byteLength, rows: 1, etag: `"cap-r-${i}"` });
+      bufs[sumKey] = sumBuf;
+      bufs[rawKey] = rawBuf;
+    }
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const makeSrc = (poolSummaries: typeof summaryFiles, poolRaw: typeof rawFiles) => ({
+        cacheScope: `r34-cap-${Math.random().toString(36).slice(2)}`,
+        async fetchJson(url: string) {
+          const parsed = new URL(url, "http://localhost");
+          const fromMs = Date.parse(parsed.searchParams.get("from") ?? "");
+          const toMs = Date.parse(parsed.searchParams.get("to") ?? "");
+          const pool = parsed.searchParams.get("view") === "summary" ? poolSummaries : poolRaw;
+          return {
+            files: pool.filter((f) => Date.parse(f.start) < toMs && Date.parse(f.end) > fromMs),
+            complete: true,
+            next_cursor: null,
+          };
+        },
+        async fetchFile(key: string) {
+          return { bytes: bufs[key].slice(0), cached: false };
+        },
+      });
+      await insightsFromRollup(
+        withSettings({
+          service_id: "example",
+          window_size_hrs: 1,
+          baseline_hours: 10,
+          clamp_end: new Date(endMs).toISOString(),
+          earliest_log_at: new Date(startMs).toISOString(),
+        }),
+        [],
+        makeSrc(summaryFiles, rawFiles),
+        new AbortController().signal,
+      );
+      const cappedLogs = warnSpy.mock.calls
+        .map((args) => args.join(" "))
+        .filter((msg) => msg.includes("fla: insights diagnostics"));
+      expect(cappedLogs.some((msg) => msg.includes("excludedSummaryKeys=[") && msg.includes(",...](total=9)"))).toBe(true);
+
+      // Clean positive-status unsampled summaries without recovery emit no diagnostic warning.
+      warnSpy.mockClear();
+      const cleanSummaries = summaryFiles.slice(0, 2).map((f, i) => {
+        const s = startMs + i * HOUR;
+        const buf = makeSamplingSummary(s, cleanV4, { unsampled: true });
+        const key = `${f.key}.clean`;
+        bufs[key] = buf;
+        return { ...f, key, size: buf.byteLength, etag: `"clean-${i}"` };
+      });
+      await insightsFromRollup(
+        withSettings({
+          service_id: "example",
+          window_size_hrs: 1,
+          baseline_hours: 1,
+          clamp_end: new Date(startMs + 2 * HOUR).toISOString(),
+          earliest_log_at: new Date(startMs).toISOString(),
+        }),
+        [],
+        makeSrc(cleanSummaries, []),
+        new AbortController().signal,
+      );
+      expect(warnSpy.mock.calls.map((args) => args.join(" ")).filter((msg) => msg.includes("fla: insights diagnostics"))).toEqual([]);
     } finally {
       warnSpy.mockRestore();
     }

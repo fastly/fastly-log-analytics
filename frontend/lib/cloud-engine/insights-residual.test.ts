@@ -6,7 +6,15 @@ import { decodeRollup, mergeRollups, type Rollup, type RollupAgg } from "./dashb
 import { DuckDBAnalyticalEngine } from "./dashboard/duckdb";
 import { fixtureSourceMarker } from "./dashboard/parquet-fixture";
 import { loadSummaryFixtures } from "./dashboard/summary-fixtures";
-import { INSIGHTS_RESIDUAL, INSIGHTS_RESIDUAL_FIELDS, UNSAMPLED_INSIGHT_COVERAGE, rustF64 } from "./insights-residual";
+import {
+  INSIGHTS_EDGE_ONLY_RESIDUAL,
+  INSIGHTS_RESIDUAL,
+  INSIGHTS_RESIDUAL_FIELDS,
+  UNSAMPLED_INSIGHT_COVERAGE,
+  rustF64,
+} from "./insights-residual";
+import { projectedReader } from "./dashboard/projected-read";
+import { wholeReadLimits } from "./dashboard/parquet-projection";
 import { INSIGHTS_SUMMARY_SPEC, insightsDeferredDetectors } from "./insights-rollup";
 import { _coalesced_dim_aggregates, handleInsights } from "./insights";
 import { GENERATED_CLOUD_WIRE_SLOTS } from "../generated/catalogMeta.generated";
@@ -881,5 +889,93 @@ describe("INSIGHTS_RESIDUAL", () => {
     expect(ipWin.has("198.51.100.1")).toBe(false);
     expect(ipWin.has("198.51.100.2")).toBe(false);
     expect(ipWin.has("198.51.100.3")).toBe(true);
+  });
+
+  it("prefers range reads on wide request_compact files with exact parity, and omits shield columns for edge-only", async () => {
+    expect(INSIGHTS_RESIDUAL.preferRanges).toBe(true);
+    expect(INSIGHTS_EDGE_ONLY_RESIDUAL.preferRanges).toBe(true);
+    for (const col of ["rid", "prid", "edge", "ttfb"]) {
+      expect(INSIGHTS_RESIDUAL.columns).toContain(col);
+      expect(INSIGHTS_EDGE_ONLY_RESIDUAL.columns).not.toContain(col);
+    }
+    expect(INSIGHTS_EDGE_ONLY_RESIDUAL.keys.has("shield_routes/route")).toBe(false);
+
+    const t0 = Date.parse("2026-12-29T19:00:00Z");
+    const rgRows = 250;
+    const rowGroups = 6;
+    const totalRows = rgRows * rowGroups;
+    let seed = 42;
+    const noise = (len: number) => Array.from({ length: len }, () => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return String.fromCharCode(33 + (seed % 90));
+    }).join("");
+    const file = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: rgRows,
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: totalRows }, (_, i) => new Date(t0 + i * 2000)) },
+        { name: "sample_prob", type: "DOUBLE", data: Array(totalRows).fill(1.0) },
+        { name: "status", type: "INT64", data: Array.from({ length: totalRows }, (_, i) => BigInt(i % 10 === 0 ? 404 : 200)) },
+        { name: "cache", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => (i % 2 === 0 ? "HIT" : "MISS")) },
+        { name: "url", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => `/item/${i % 11}`) },
+        { name: "pop", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => (i % 2 === 0 ? "EWR" : "IAD")) },
+        { name: "edge", type: "BOOLEAN", data: Array.from({ length: totalRows }, (_, i) => i % 2 === 0) },
+        { name: "rid", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => (i % 2 === 0 ? `r${i}` : null)) },
+        { name: "prid", type: "STRING", data: Array.from({ length: totalRows }, (_, i) => (i % 2 === 1 ? `r${i - 1}` : null)) },
+        { name: "ottfb", type: "INT64", data: Array.from({ length: totalRows }, (_, i) => BigInt(i % 2 === 0 ? 5000 : 2000)) },
+        { name: "resp_header_extra_payload", type: "STRING", data: Array.from({ length: totalRows }, () => noise(500)) },
+      ],
+    });
+    expect(file.byteLength).toBeGreaterThan(wholeReadLimits.anyUpToBytes);
+    const endMs = t0 + totalRows * 2000;
+    const windowFrom = t0;
+    const windowTo = t0 + Math.floor(0.6 * (endMs - t0));
+    const entry = {
+      key: "processed/request/year=2026/month=12/day=29/hour=19/compact=ins-ranged.parquet",
+      start: new Date(t0).toISOString(),
+      end: new Date(endMs).toISOString(),
+      size: file.byteLength,
+      rows: totalRows,
+      etag: '"etag-ins-ranged"',
+    };
+    let wholeCalls = 0;
+    let rangeCalls = 0;
+    let downloaded = 0;
+    const source = {
+      cacheScope: `ins-ranged-${Math.random()}`,
+      fetchRange: async (_f: unknown, start: number, end: number) => {
+        rangeCalls++;
+        downloaded += end - start;
+        return file.slice(start, end);
+      },
+      fetchFile: async () => {
+        wholeCalls++;
+        return { bytes: file.slice(0), cached: false };
+      },
+    };
+    const projected = await (await projectedReader(
+      source,
+      INSIGHTS_RESIDUAL.columns,
+      undefined,
+      { fromMs: windowFrom, toMs: windowTo },
+      "request",
+      { preferRanges: INSIGHTS_RESIDUAL.preferRanges },
+    )(entry)).read();
+    expect(wholeCalls).toBe(0);
+    expect(rangeCalls).toBeGreaterThan(0);
+    expect(downloaded).toBeLessThan(file.byteLength);
+
+    const direct = await residualOf([file], windowFrom, windowTo);
+    const viaRange = await residualOf([projected.bytes], windowFrom, windowTo);
+    expect(insightsView(viaRange)).toEqual(insightsView(direct));
+    expect(viaRange.groups?.get("shield_routes")?.get("route")?.get(JSON.stringify(["EWR", "IAD"]))?.requests)
+      .toBe(direct.groups?.get("shield_routes")?.get("route")?.get(JSON.stringify(["EWR", "IAD"]))?.requests);
+
+    const edgeAcc = INSIGHTS_EDGE_ONLY_RESIDUAL.accumulate(windowFrom, windowTo);
+    await edgeAcc.add(file);
+    const edgeOnly = edgeAcc.finish();
+    expect(edgeOnly.present?.has("shield_routes/route")).toBe(false);
+    expect(edgeOnly.groups?.has("shield_routes")).toBe(false);
+    expect(insightsView(edgeOnly)).toEqual(insightsView(direct));
   });
 });

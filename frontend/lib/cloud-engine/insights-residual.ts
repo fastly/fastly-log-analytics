@@ -222,12 +222,22 @@ function validSampleProb(value: unknown): value is number {
   return Number.isFinite(weight) && weight <= Number.MAX_SAFE_INTEGER;
 }
 
-export const INSIGHTS_RESIDUAL: RollupResidual = {
-  id: "insights-residual-v15",
-  columns: COLUMNS,
-  maxBytes: 256 * 1024 * 1024,
-  keys: KEYS,
-  accumulate(fromMs, toMs) {
+const SHIELD_COLUMNS = new Set(["rid", "prid", "edge", "ttfb"]);
+const EDGE_ONLY_COLUMNS = COLUMNS.filter((name) => !SHIELD_COLUMNS.has(name));
+const EDGE_ONLY_KEYS = new Set([...KEYS].filter((key) => key !== "shield_routes/route"));
+const EDGE_ONLY_PRESENT = PRESENT.filter((key) => key !== "shield_routes/route");
+
+function createInsightsResidual(edgeOnly: boolean): RollupResidual {
+  const columns = edgeOnly ? EDGE_ONLY_COLUMNS : COLUMNS;
+  const keys = edgeOnly ? EDGE_ONLY_KEYS : KEYS;
+  const presentKeys = edgeOnly ? EDGE_ONLY_PRESENT : PRESENT;
+  return {
+    id: edgeOnly ? "insights-residual-v15-edge-only" : "insights-residual-v15",
+    columns,
+    maxBytes: 256 * 1024 * 1024,
+    preferRanges: true,
+    keys,
+    accumulate(fromMs, toMs) {
     let sourceFields: Set<string> | undefined;
     let unsampled = true;
     let weightsExact = true;
@@ -322,10 +332,10 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           return kind === "i" || kind === "f";
         }));
         if (kinds.get("timestamp") !== "ts") return;
-        const { rows, columns } = await readColumns(file, COLUMNS.filter((name) => kinds.get(name)));
+        const { rows, columns: readCols } = await readColumns(file, columns.filter((name) => kinds.get(name)));
         const empty: ArrayLike<unknown> = { length: rows };
         const column = (name: string, kind: ParquetKind) =>
-          kinds.get(name) === kind ? (columns.get(name) ?? empty) : empty;
+          kinds.get(name) === kind ? (readCols.get(name) ?? empty) : empty;
         const str = (name: string) => column(name, "s") as ArrayLike<string | null | undefined>;
         const int = (name: string) => column(name, "i");
         const ts = column("timestamp", "ts");
@@ -333,25 +343,25 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const status = int("status");
         const elapsedCol = int("elapsed");
         const ostCol = int("ost");
-        const tcpRttCol = columns.get("tcp_rtt") ?? empty;
-        const ottfbCol = columns.get("ottfb") ?? empty;
-        const oconnectMsCol = columns.get("oconnect_ms") ?? empty;
-        const ttfbCol = columns.get("ttfb") ?? empty;
-        const connReqsCol = columns.get("conn_requests") ?? empty;
-        const deliveryRateCol = columns.get("delivery_rate") ?? empty;
-        const tcpiDeliveryRateCol = columns.get("tcpi_delivery_rate") ?? empty;
-        const plossCol = columns.get("ploss") ?? empty;
-        const rttvarCol = columns.get("rtt_var") ?? empty;
-        const retransCol = columns.get("retrans") ?? empty;
-        const metroCol = columns.get("metro") ?? empty;
+        const tcpRttCol = readCols.get("tcp_rtt") ?? empty;
+        const ottfbCol = readCols.get("ottfb") ?? empty;
+        const oconnectMsCol = readCols.get("oconnect_ms") ?? empty;
+        const ttfbCol = readCols.get("ttfb") ?? empty;
+        const connReqsCol = readCols.get("conn_requests") ?? empty;
+        const deliveryRateCol = readCols.get("delivery_rate") ?? empty;
+        const tcpiDeliveryRateCol = readCols.get("tcpi_delivery_rate") ?? empty;
+        const plossCol = readCols.get("ploss") ?? empty;
+        const rttvarCol = readCols.get("rtt_var") ?? empty;
+        const retransCol = readCols.get("retrans") ?? empty;
+        const metroCol = readCols.get("metro") ?? empty;
         const respBytesCol = int("resp_bytes");
         const encCol = str("content_encoding");
         const respEncCol = str("resp_header_content_encoding");
         // Rust's Str::new ignores all-null columns, but an empty string is a logged identity response.
         const hasEncodingCol = ["content_encoding", "resp_header_content_encoding"].some((name) =>
-          kinds.get(name) === "s" && Array.prototype.some.call(columns.get(name) ?? [], (value) => value != null));
+          kinds.get(name) === "s" && Array.prototype.some.call(readCols.get(name) ?? [], (value) => value != null));
         if (!hasEncodingCol) covered.delete("resp_header_content_encoding");
-        const reqHeaderBytesCol = columns.get("req_header_bytes") ?? empty;
+        const reqHeaderBytesCol = readCols.get("req_header_bytes") ?? empty;
         const hasReqHeaderBytesCol = kinds.has("req_header_bytes");
         const hasSourceMarkerCol = kinds.get("_fla_source_fields_v1") === "s";
         const validSampleProbType = !kinds.has("sample_prob") || kinds.get("sample_prob") === "f";
@@ -370,20 +380,20 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
         const samplingMarkers = new Map<string | null | undefined, boolean | null>();
         const validConnectionColumns = kinds.get("c_type") === "s" && kinds.get("c_speed") === "s";
         const urlKind = kinds.get("url") ?? null;
-        const url = columns.get("url") ?? empty;
+        const url = readCols.get("url") ?? empty;
         const asnKind = kinds.get("asn") ?? null;
-        const asn = columns.get("asn") ?? empty;
+        const asn = readCols.get("asn") ?? empty;
         const physicalFields = INSIGHTS_RESIDUAL_FIELDS.filter((f) => f !== "waf_sig_ind");
         const fieldCols = physicalFields.map((field) => ({
           name: field,
           counts: fields.get(field)!,
           kind: kinds.get(field) ?? null,
-          values: columns.get(field) ?? empty,
+          values: readCols.get(field) ?? empty,
         }));
         const sketchCols = (["tls_ciphers_sha", "ja4", "ja3"] as const).map((field) => ({
           sketches: fieldIpSketches.get(field)!,
           kind: kinds.get(field) ?? null,
-          values: columns.get(field) ?? empty,
+          values: readCols.get(field) ?? empty,
         }));
         const refStemSketches = fieldIpSketches.get(REF_STEM)!;
         const addDistinct = Hll.cachedAdder();
@@ -781,7 +791,7 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
           })),
           fieldIpSketches,
           truncated: new Set(),
-          uncutGroups: new Set([...PRESENT, ...INSIGHTS_RESIDUAL_FIELDS.map((field) => `all_fields/${field}`)]),
+          uncutGroups: new Set([...presentKeys, ...INSIGHTS_RESIDUAL_FIELDS.map((field) => `all_fields/${field}`)]),
           groups: new Map([
             ["crawler_ua", new Map([["ua", crawlerUa]])],
             ["ins_url", new Map([["url", insUrl], ["pcr", insUrlPcr]])],
@@ -809,10 +819,10 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
             ])],
             ["ins_asn", new Map([["asn", insAsn], ["c_type_mix", insAsnCTypeMix], ["health", insAsnHealth]])],
             ["urls", new Map([["url", urls]])],
-            ["shield_routes", new Map([["route", shieldRoutes]])],
+            ...(edgeOnly ? [] : [["shield_routes", new Map([["route", shieldRoutes]])] as const]),
           ]),
           present: new Set([
-            ...PRESENT,
+            ...presentKeys,
             STALE_BROWSER_EXACT_COVERAGE,
             ...[...sourceFields ?? []].map((field) => `ins_source/${field}`),
             ...(unsampled ? [UNSAMPLED_INSIGHT_COVERAGE] : []),
@@ -825,4 +835,8 @@ export const INSIGHTS_RESIDUAL: RollupResidual = {
       },
     };
   },
-};
+  };
+}
+
+export const INSIGHTS_RESIDUAL: RollupResidual = createInsightsResidual(false);
+export const INSIGHTS_EDGE_ONLY_RESIDUAL: RollupResidual = createInsightsResidual(true);

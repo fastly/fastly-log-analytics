@@ -1424,7 +1424,7 @@ export function projectedReader(
     }
     if (fetchFile && (
       (readsWholeFirst(file, Date.now(), columns, options?.preferRanges) && !(file.size > wholeReadLimits.anyUpToBytes && isPartialCompactWindow(file, window)))
-      || prefersWholeForWideProjection(file, effectiveColumnCount, window)
+      || (!options?.preferRanges && prefersWholeForWideProjection(file, effectiveColumnCount, window))
       || Boolean(hasWhole)
     )) {
       return {
