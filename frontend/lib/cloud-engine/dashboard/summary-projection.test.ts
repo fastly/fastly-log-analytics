@@ -8,7 +8,7 @@ import { readColumns } from "./parquet";
 import { loadSummaryFixtures } from "./summary-fixtures";
 import { LAYOUT_B, withSummaryLayout } from "./summary-layout-fixture";
 import {
-  defineSummarySpec, hasSummaryProjection, readSummaryColumns, readSummaryProjection,
+  defineSummarySpec, hasSummaryProjection, MAX_SUMMARY_RANGE_CACHE_BYTES, readSummaryColumns, readSummaryProjection,
   resetSummaryProjectionRangeCache, summaryLayout, summaryProjectionLimits,
   type SummaryProjectionSource, type SummarySpec,
 } from "./summary-projection";
@@ -1051,11 +1051,14 @@ describe("summary byte-range LRU cache", () => {
     expect(dataRanges(untagged.net, layoutBytes).length).toBeGreaterThan(0);
   });
 
-  it("enforces the 16 MiB LRU cap and clears on store meta epoch bump", async () => {
+  it("enforces the bounded >16 MiB LRU cap and clears on store meta epoch bump", async () => {
     Object.assign(summaryProjectionLimits, { wholeBelowBytes: 0, wholeAboveShare: 0 });
+    expect(MAX_SUMMARY_RANGE_CACHE_BYTES).toBeGreaterThan(16 * 1024 * 1024);
+    expect(MAX_SUMMARY_RANGE_CACHE_BYTES).toBe(64 * 1024 * 1024);
     const size = 4 * 1024 * 1024;
     const tailLen = FOOTER_PROBE_BYTES;
     const tailStart = size - tailLen;
+    const slotCount = Math.floor(MAX_SUMMARY_RANGE_CACHE_BYTES / tailStart);
     const footerSliceLen = metaOf(layoutBytes).metadata_length + 8;
     const tailBuf = new Uint8Array(tailLen);
     tailBuf.set(new Uint8Array(layoutBytes, layoutBytes.byteLength - footerSliceLen, footerSliceLen), tailLen - footerSliceLen);
@@ -1073,15 +1076,15 @@ describe("summary byte-range LRU cache", () => {
       writeDerivedFile: async () => {},
     };
     const fileFor = (rev: string): ManifestFile => ({ ...manifestFile(layoutBytes), size, etag: `"${rev}"` });
-    for (const rev of ["r1", "r2", "r3", "r4"]) {
-      await readSummaryProjection(src, fileFor(rev), HEAD);
+    for (let i = 1; i <= slotCount; i++) {
+      await readSummaryProjection(src, fileFor(`r${i}`), HEAD);
     }
     ranges.length = 0;
     const r1Touch = await readSummaryProjection(src, fileFor("r1"), HEAD);
     expect(r1Touch.downloadedBytes).toBe(0);
     expect(ranges).toEqual([]);
 
-    await readSummaryProjection(src, fileFor("r5"), HEAD);
+    await readSummaryProjection(src, fileFor(`r${slotCount + 1}`), HEAD);
     ranges.length = 0;
     const r1Kept = await readSummaryProjection(src, fileFor("r1"), HEAD);
     expect(r1Kept.downloadedBytes).toBe(0);
@@ -2134,6 +2137,183 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
         ["bundle", ["dims"]],
         ["requests", [BigInt(42)]],
         ["wanted_col", ["w".repeat(40 * 1024)]],
+      ]),
+    });
+  });
+
+  it("persists strong-ETag summary byte ranges across reloads and isolates by etag, size, key, and scope", async () => {
+    const groups = ["overview", "dims", "series5", "tail_pad"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{ key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", "country", "overall", ""] },
+        { name: "value", type: "STRING", data: ["", "US", "", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(10), BigInt(20), BigInt(30), BigInt(40)] },
+        { name: "payload", type: "STRING", data: ["a".repeat(64 * 1024), "b".repeat(64 * 1024), "c".repeat(64 * 1024), "z".repeat(800 * 1024)] },
+      ],
+    });
+    const derived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const makePersistentSource = (scope: string) => {
+      const ranges: [number, number][] = [];
+      const src: SummaryProjectionSource = {
+        cacheScope: scope,
+        async fetchFile() { return { bytes: bundle.slice(0), cached: false }; },
+        async hasFile() { return false; },
+        async fetchRange(_f, start, end) {
+          ranges.push([start, end]);
+          return bundle.slice(start, end);
+        },
+        async readDerivedFile(k, identity) {
+          const hit = derived.get(`${k}|${identity}`);
+          return hit ? { byteLength: hit.bytes.byteLength, meta: hit.meta, bytes: async () => hit.bytes.slice(0) } : null;
+        },
+        async writeDerivedFile(k, identity, data, meta) {
+          derived.set(`${k}|${identity}`, { bytes: data.slice(0), meta });
+        },
+      };
+      return { src, ranges };
+    };
+    const wideSpec = defineSummarySpec({ groups: ["overview", "dims", "series5"], columns: ["requests", "payload"] });
+    const subSpec = defineSummarySpec({ groups: ["dims"], columns: ["requests", "payload"] });
+    const fileV1: ManifestFile = { ...manifestFile(bundle), size: bundle.byteLength, etag: '"persist-v1"' };
+
+    const s1 = makePersistentSource("persist-scope-a");
+    await readSummaryProjection(s1.src, fileV1, wideSpec);
+    await new Promise((r) => setTimeout(r, 0));
+    expect([...derived.values()].some((v) => v.meta === "range")).toBe(true);
+
+    // Wipe in-memory LRU to simulate full browser reload; subSpec must hit persisted covering range with 0 data fetches.
+    resetSummaryProjectionRangeCache();
+    resetSharedFooterCache();
+    const s2 = makePersistentSource("persist-scope-a");
+    const hit = await readSummaryProjection(s2.src, fileV1, subSpec);
+    expect(hit).toMatchObject({ whole: false, cached: true, downloadedBytes: 0 });
+    expect(dataRanges({ ranges: s2.ranges }, bundle)).toEqual([]);
+    expect(await readSummaryColumns(hit.parts, ["bundle", "requests"], true, subSpec)).toEqual({
+      rows: 1,
+      columns: new Map<string, unknown[]>([["bundle", ["dims"]], ["requests", [BigInt(20)]]]),
+    });
+
+    // ETag change, scope change, and key change must miss persisted ranges.
+    resetSummaryProjectionRangeCache();
+    resetSharedFooterCache();
+    const sEtag = makePersistentSource("persist-scope-a");
+    const missEtag = await readSummaryProjection(sEtag.src, { ...fileV1, etag: '"persist-v2"' }, subSpec);
+    expect(missEtag.downloadedBytes).toBeGreaterThan(0);
+    expect(dataRanges({ ranges: sEtag.ranges }, bundle).length).toBeGreaterThan(0);
+
+    resetSummaryProjectionRangeCache();
+    resetSharedFooterCache();
+    const sKey = makePersistentSource("persist-scope-a");
+    const missKey = await readSummaryProjection(sKey.src, { ...fileV1, key: `${KEY}.other` }, subSpec);
+    expect(missKey.downloadedBytes).toBeGreaterThan(0);
+    expect(dataRanges({ ranges: sKey.ranges }, bundle).length).toBeGreaterThan(0);
+
+    resetSummaryProjectionRangeCache();
+    resetSharedFooterCache();
+    const sScope = makePersistentSource("persist-scope-b");
+    const missScope = await readSummaryProjection(sScope.src, fileV1, subSpec);
+    expect(missScope.downloadedBytes).toBeGreaterThan(0);
+    expect(dataRanges({ ranges: sScope.ranges }, bundle).length).toBeGreaterThan(0);
+
+    // Whole-file fallback must not persist [0, tailStart) as a parquet-range-v1 entry.
+    resetSummaryProjectionRangeCache();
+    resetSharedFooterCache();
+    const wholeDerived = new Map<string, { bytes: ArrayBuffer; meta: string }>();
+    const wholeSpec = defineSummarySpec({ groups, columns: ["requests", "payload"] });
+    const wholeSrc: SummaryProjectionSource = {
+      cacheScope: "persist-whole-no-range",
+      async fetchFile() { return { bytes: bundle.slice(0), cached: false }; },
+      async hasFile() { return false; },
+      async fetchRange(_f, start, end) { return bundle.slice(start, end); },
+      async readDerivedFile(k, id) {
+        const h = wholeDerived.get(`${k}|${id}`);
+        return h ? { byteLength: h.bytes.byteLength, meta: h.meta, bytes: async () => h.bytes.slice(0) } : null;
+      },
+      async writeDerivedFile(k, id, data, meta) {
+        wholeDerived.set(`${k}|${id}`, { bytes: data.slice(0), meta });
+      },
+    };
+    const wholeRead = await readSummaryProjection(wholeSrc, { ...fileV1, etag: '"persist-whole"' }, wholeSpec);
+    expect(wholeRead.whole).toBe(true);
+    await new Promise((r) => setTimeout(r, 0));
+    expect([...wholeDerived.values()].some((v) => v.meta === "range")).toBe(false);
+  });
+
+  it("reads whole directly in 1 RTT when planSummaryIndexRead exceeds wholeAboveShare without a speculative footer probe", async () => {
+    const insFields = ["!sampling:unsampled_v2"];
+    const bundle = buildBundle(JSON.stringify({ v: 1, f: insFields }));
+    const idx = makeIndex(bundle, insFields);
+    const wholeSpec = defineSummarySpec({
+      groups: ["overview", "middle_gap"],
+      columns: ["requests", "payload"],
+    });
+    const source = fakeSource(bundle);
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r50-index-whole"',
+      summary_index: idx,
+    };
+    const read = await readSummaryProjection(source, file, wholeSpec);
+    expect(read.whole).toBe(true);
+    expect(source.net.whole).toEqual([]);
+    expect(source.net.ranges).toEqual([[0, bundle.byteLength]]);
+    expect(read.downloadedBytes).toBe(bundle.byteLength);
+    expect(await source.hasFile(KEY)).toBe(false);
+    expect(new Uint8Array(read.parts[0])).toEqual(new Uint8Array(bundle));
+  });
+
+  it("coalesces tiny trailing spans adjacent to a large range in planSummaryIndexRead without bridging large relative gaps", async () => {
+    const groups = ["dims", "tail_pad"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{ key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", ""] },
+        { name: "value", type: "STRING", data: ["", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(7), BigInt(1)] },
+        { name: "big_col", type: "STRING", data: ["b".repeat(2600 * 1024), ""] },
+        { name: "gap_a", type: "STRING", data: ["x".repeat(64 * 1024), ""] },
+        { name: "trail_a", type: "STRING", data: ["a".repeat(48 * 1024), ""] },
+        { name: "gap_b", type: "STRING", data: ["y".repeat(64 * 1024), ""] },
+        { name: "trail_b", type: "STRING", data: ["c".repeat(20 * 1024), ""] },
+        { name: "pad_tail", type: "STRING", data: ["", "z".repeat(4000 * 1024)] },
+      ],
+    });
+    const idx = makeColumnIndex(bundle, 4096);
+    const tailStart = bundle.byteLength - idx.footer_len - 8;
+    const netSpec = defineSummarySpec({
+      groups: ["dims"],
+      columns: ["requests", "big_col", "trail_a", "trail_b"],
+    });
+    const source = fakeSource(bundle);
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r50-coalesce-trailing"',
+      summary_index: idx,
+    };
+    const read = await readSummaryProjection(source, file, netSpec);
+    expect(read.whole).toBe(false);
+    expect(dataRanges(source.net, bundle)).toHaveLength(1);
+    expect(source.net.ranges.filter(([, e]) => e === bundle.byteLength)).toEqual([[tailStart, bundle.byteLength]]);
+    expect(await readSummaryColumns(read.parts, ["bundle", "requests", "trail_a", "trail_b"], true, netSpec)).toEqual({
+      rows: 1,
+      columns: new Map<string, unknown[]>([
+        ["bundle", ["dims"]],
+        ["requests", [BigInt(7)]],
+        ["trail_a", ["a".repeat(48 * 1024)]],
+        ["trail_b", ["c".repeat(20 * 1024)]],
       ]),
     });
   });

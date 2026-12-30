@@ -13,7 +13,10 @@ import {
   SMALL_FOOTER_PROBE_BYTES, SOFT_MERGE_MAX_FILE_RATIO, type CoalesceOptions, type ParquetFooter,
 } from "./parquet-projection";
 import type { DerivedFile } from "./sources";
-import { evictCachedFooters, readSharedParquetFooter, wholeFileIdentity } from "./projected-read";
+import {
+  evictCachedFooters, isPersistableRange, readPersistentRange, readSharedParquetFooter,
+  wholeFileIdentity, writePersistentRange,
+} from "./projected-read";
 
 /** Columns every summary row is keyed by; a spec reads them whatever else it names. */
 const BASE_COLUMNS = ["bundle", "bucket", "field", "value", "truncated"] as const;
@@ -112,8 +115,10 @@ const SUMMARY_LARGE_SOFT_MERGE_MAX_GAP = 512 * 1024;
 const SUMMARY_LARGE_SOFT_MERGE_GAP_RATIO = 0.10;
 const SUMMARY_LARGE_MAX_EXTRA_FILE_RATIO = 0.15;
 const MAX_PERSISTENT_INS_SOURCE_BYTES = 16 * 1024;
-const MAX_SUMMARY_RANGE_CACHE_BYTES = 16 * 1024 * 1024;
+export const MAX_SUMMARY_RANGE_CACHE_BYTES = 64 * 1024 * 1024;
 const MAX_SUMMARY_RANGE_ENTRY_BYTES = 4 * 1024 * 1024;
+const MAX_PERSISTED_SUMMARY_RANGES = 16;
+const MAX_PERSISTED_SUMMARY_WARM_READS = 4;
 const MIN_CACHED_RANGE_SAVINGS_BYTES = 32 * 1024;
 
 type CachedRange = {
@@ -129,6 +134,7 @@ type InFlightSummaryRange = SharedWork<ArrayBuffer> & {
   start: number;
   end: number;
   activeCanCache: Set<() => boolean>;
+  activeCanPersist: Set<() => boolean>;
 };
 
 const summaryRangeLru = new Map<string, CachedRange>();
@@ -287,6 +293,11 @@ export const INS_SOURCE_META_KEY = "flp_ins_source";
 
 const SUMMARY_INDEX_MERGE_GAP = RANGE_REQUEST_COST_BYTES;
 const SUMMARY_INDEX_MAX_RANGES = 8;
+const SUMMARY_INDEX_SOFT_MERGE_RATIO = 0.10;
+
+type SummaryIndexPlan =
+  | { kind: "ranges"; ranges: { start: number; end: number }[]; tailStart: number; footerLen: number }
+  | { kind: "whole"; tailStart: number; footerLen: number };
 
 type ValidSummaryIndex = {
   footerLen: number;
@@ -403,7 +414,7 @@ function planSummaryIndexRead(
   idx: ValidSummaryIndex,
   spec: SummarySpec,
   fileSize: number,
-): { ranges: { start: number; end: number }[]; tailStart: number; footerLen: number } | null {
+): SummaryIndexPlan | null {
   if (spec.requiredGroups?.size) {
     for (const group of spec.requiredGroups) {
       if (group === "ins_source" && idx.hasInsSource) continue;
@@ -473,10 +484,31 @@ function planSummaryIndexRead(
     ranges.splice(minIndex + 1, 1);
     totalBytes += minGap;
   }
-  if (Number.isFinite(maxShare) && totalBytes + idx.footerLen + 12 > maxShare * fileSize) {
-    return null;
+  while (ranges.length > 1) {
+    let bestIndex = -1;
+    let bestGap = Infinity;
+    for (let i = 0; i < ranges.length - 1; i++) {
+      const gap = ranges[i + 1].start - ranges[i].end;
+      const pairBytes = (ranges[i].end - ranges[i].start) + (ranges[i + 1].end - ranges[i + 1].start);
+      if (
+        gap <= SUMMARY_SOFT_MERGE_MAX_GAP &&
+        gap <= Math.floor(pairBytes * SUMMARY_INDEX_SOFT_MERGE_RATIO) &&
+        (!Number.isFinite(maxShare) || totalBytes + gap + idx.footerLen + 12 <= maxShare * fileSize) &&
+        gap < bestGap
+      ) {
+        bestGap = gap;
+        bestIndex = i;
+      }
+    }
+    if (bestIndex < 0) break;
+    ranges[bestIndex].end = ranges[bestIndex + 1].end;
+    ranges.splice(bestIndex + 1, 1);
+    totalBytes += bestGap;
   }
-  return { ranges, tailStart: idx.dataEnd, footerLen: idx.footerLen };
+  if (Number.isFinite(maxShare) && totalBytes + idx.footerLen + 12 > maxShare * fileSize) {
+    return { kind: "whole", tailStart: idx.dataEnd, footerLen: idx.footerLen };
+  }
+  return { kind: "ranges", ranges, tailStart: idx.dataEnd, footerLen: idx.footerLen };
 }
 
 /**
@@ -543,6 +575,8 @@ const partsIdentity = (source: SummaryProjectionSource, file: ManifestFile, spec
   JSON.stringify([source.cacheScope ?? "default", ...summaryFileIdentity(file), "summary-proj-v2", spec.id]);
 const wholeIdentity = (source: SummaryProjectionSource, file: ManifestFile) =>
   JSON.stringify([source.cacheScope ?? "default", ...summaryFileIdentity(file), "summary-whole-v2"]);
+const summaryRangeIndexIdentity = (source: SummaryProjectionSource, file: ManifestFile) =>
+  JSON.stringify([source.cacheScope ?? "default", ...summaryFileIdentity(file), "summary-range-dir-v1"]);
 const insSourceRangeIdentity = (
   source: SummaryProjectionSource,
   file: ManifestFile,
@@ -550,6 +584,35 @@ const insSourceRangeIdentity = (
   end: number,
 ) =>
   JSON.stringify([source.cacheScope ?? "default", ...summaryFileIdentity(file), "summary-ins-source-v1", start, end]);
+
+function parsePersistedRangeDir(meta: string | undefined, fileSize: number): [number, number][] {
+  if (!meta) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(meta);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(parsed)) return [];
+  const out: [number, number][] = [];
+  for (const item of parsed) {
+    if (
+      Array.isArray(item) &&
+      item.length === 2 &&
+      typeof item[0] === "number" &&
+      typeof item[1] === "number" &&
+      Number.isSafeInteger(item[0]) &&
+      Number.isSafeInteger(item[1]) &&
+      item[0] >= 0 &&
+      item[1] <= fileSize &&
+      isPersistableRange(item[0], item[1])
+    ) {
+      out.push([item[0], item[1]]);
+      if (out.length >= MAX_PERSISTED_SUMMARY_RANGES) break;
+    }
+  }
+  return out;
+}
 
 function isolatedInsSourceSpan(footer: ParquetFooter): { start: number; end: number } | null {
   const { metadata, footerLength, size } = footer;
@@ -783,15 +846,17 @@ export async function readSummaryProjection(
   assertProjectionActive();
   const partsId = partsIdentity(source, file, spec);
   const footerId = parquetFooterIdentity(source.cacheScope, file);
+  const rangeDirId = file.etag ? summaryRangeIndexIdentity(source, file) : "";
   const validSummaryIndex = parseSummaryIndex(file.summary_index, file.size);
   const indexedPlan = validSummaryIndex ? planSummaryIndexRead(validSummaryIndex, spec, file.size) : null;
-  const [hasWhole, stored, derivedWhole, cachedFooter] = await Promise.all([
+  const [hasWhole, stored, derivedWhole, cachedFooter, rangeDirEntry] = await Promise.all([
     source.hasFile ? source.hasFile(file.key, {
       identity: wholeFileIdentity(source.cacheScope, file), expectedEtag: file.etag,
     }) : Promise.resolve(false),
     readDerivedFile(file.key, partsId),
     readDerivedFile(file.key, wholeDerivedId),
     indexedPlan ? readDerivedFile(file.key, footerId) : Promise.resolve(null),
+    file.etag ? readDerivedFile(file.key, rangeDirId).catch(() => null) : Promise.resolve(null),
   ]);
   assertProjectionActive();
   if (hasWhole) return whole();
@@ -811,7 +876,68 @@ export async function readSummaryProjection(
   let allowInsSourceRead = false;
   let persistInsSource = false;
   let insSourcePersisted = false;
-  const read = async (start: number, end: number): Promise<ArrayBuffer> => {
+  let persistedRanges = file.etag ? parsePersistedRangeDir(rangeDirEntry?.meta, file.size) : [];
+  const persistedLoads = new Map<string, Promise<ArrayBuffer | null>>();
+  const recordPersistedRange = (rangeStart: number, rangeEnd: number, bytes: ArrayBuffer) => {
+    if (
+      !file.etag ||
+      !isPersistableRange(rangeStart, rangeEnd) ||
+      bytes.byteLength !== rangeEnd - rangeStart ||
+      entryStoreEpoch !== currentStoreMetaEpoch()
+    ) {
+      return;
+    }
+    void writePersistentRange(source.cacheScope, writeDerivedFile, file, rangeStart, rangeEnd, bytes)?.catch?.(() => {});
+    const next = persistedRanges.filter(([s, e]) => !(s >= rangeStart && e <= rangeEnd));
+    next.push([rangeStart, rangeEnd]);
+    persistedRanges = next.length > MAX_PERSISTED_SUMMARY_RANGES
+      ? next.slice(next.length - MAX_PERSISTED_SUMMARY_RANGES)
+      : next;
+    void writeDerivedFile(file.key, rangeDirId, new ArrayBuffer(0), JSON.stringify(persistedRanges)).catch(() => {});
+  };
+  const loadPersistedRange = (pStart: number, pEnd: number, cacheEpoch: number): Promise<ArrayBuffer | null> => {
+    const key = `${pStart}\0${pEnd}`;
+    const existing = persistedLoads.get(key);
+    if (existing) return existing;
+    const load = readPersistentRange(source.cacheScope, readDerivedFile, file, pStart, pEnd, signal)
+      .then((bytes) => {
+        if (!bytes) {
+          persistedRanges = persistedRanges.filter(([s, e]) => !(s === pStart && e === pEnd));
+          return null;
+        }
+        rememberRange(footerId, pStart, pEnd, bytes, entryStoreEpoch, cacheEpoch, signal);
+        return bytes;
+      })
+      .catch((error: unknown) => {
+        if (signal?.aborted) throw error;
+        return null;
+      });
+    persistedLoads.set(key, load);
+    return load;
+  };
+  const warmPersistedRanges = async (start: number, end: number, cacheEpoch: number): Promise<void> => {
+    if (!file.etag || persistedRanges.length === 0) return;
+    let bestCover: [number, number] | null = null;
+    for (const span of persistedRanges) {
+      if (span[0] <= start && end <= span[1]) {
+        if (!bestCover || (span[1] - span[0]) < (bestCover[1] - bestCover[0])) {
+          bestCover = span;
+        }
+      }
+    }
+    if (bestCover) {
+      await loadPersistedRange(bestCover[0], bestCover[1], cacheEpoch);
+      return;
+    }
+    const candidates = persistedRanges
+      .map((span) => ({ span, overlap: Math.min(span[1], end) - Math.max(span[0], start) }))
+      .filter((item) => item.overlap >= MIN_CACHED_RANGE_SAVINGS_BYTES)
+      .sort((a, b) => b.overlap - a.overlap)
+      .slice(0, MAX_PERSISTED_SUMMARY_WARM_READS);
+    if (candidates.length === 0) return;
+    await Promise.all(candidates.map(({ span }) => loadPersistedRange(span[0], span[1], cacheEpoch)));
+  };
+  const read = async (start: number, end: number, persistResult = true): Promise<ArrayBuffer> => {
     assertProjectionActive();
     const maybePersistInsSource = (rangeStart: number, rangeEnd: number, bytes: ArrayBuffer) => {
       if (
@@ -830,7 +956,12 @@ export async function readSummaryProjection(
         void writeDerivedFile(file.key, insId, insSlice, "ins-source-v1").catch(() => {});
       }
     };
-    const fetchUncached = async (rangeStart: number, rangeEnd: number, cacheResult: boolean): Promise<ArrayBuffer> => {
+    const fetchUncached = async (
+      rangeStart: number,
+      rangeEnd: number,
+      cacheResult: boolean,
+      persist: boolean,
+    ): Promise<ArrayBuffer> => {
       assertProjectionActive();
       if (!file.etag) {
         const bytes = await fetchLanes.run("summary", async () => {
@@ -846,13 +977,19 @@ export async function readSummaryProjection(
       const startCacheEpoch = summaryRangeCacheEpoch;
       const canCacheWaiter = () =>
         cacheResult && !signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch() && startCacheEpoch === summaryRangeCacheEpoch;
+      const canPersistWaiter = () =>
+        persist && !signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch() && startCacheEpoch === summaryRangeCacheEpoch;
       const covering = findCoveringInFlightSummaryRange(footerId, rangeStart, rangeEnd);
       if (covering) {
         covering.activeCanCache.add(canCacheWaiter);
+        covering.activeCanPersist.add(canPersistWaiter);
         const sharedBytes = await joinSharedWork(covering, signal, {
           abortedSignal: "leave",
           settleWithoutSignal: !signal,
-          onLeave: () => covering.activeCanCache.delete(canCacheWaiter),
+          onLeave: () => {
+            covering.activeCanCache.delete(canCacheWaiter);
+            covering.activeCanPersist.delete(canPersistWaiter);
+          },
         });
         assertProjectionActive();
         const bytes = sharedBytes.slice(rangeStart - covering.start, rangeEnd - covering.start);
@@ -861,6 +998,7 @@ export async function readSummaryProjection(
       }
       const controller = new AbortController();
       const activeCanCache = new Set<() => boolean>([canCacheWaiter]);
+      const activeCanPersist = new Set<() => boolean>([canPersistWaiter]);
       const created: InFlightSummaryRange = {
         fileId: footerId,
         start: rangeStart,
@@ -869,6 +1007,7 @@ export async function readSummaryProjection(
         waiters: 0,
         settled: false,
         activeCanCache,
+        activeCanPersist,
         promise: undefined as unknown as Promise<ArrayBuffer>,
       };
       created.promise = fetchLanes.run("summary", async () => {
@@ -890,6 +1029,9 @@ export async function readSummaryProjection(
         if ([...activeCanCache].some((fn) => fn())) {
           rememberRange(footerId, rangeStart, rangeEnd, bytes, entryStoreEpoch, startCacheEpoch, controller.signal);
         }
+        if ([...activeCanPersist].some((fn) => fn())) {
+          recordPersistedRange(rangeStart, rangeEnd, bytes);
+        }
         return bytes;
       }, controller.signal).finally(() => {
         created.settled = true;
@@ -908,7 +1050,10 @@ export async function readSummaryProjection(
       const sharedBytes = await joinSharedWork(created, signal, {
         abortedSignal: "leave",
         settleWithoutSignal: !signal,
-        onLeave: () => created.activeCanCache.delete(canCacheWaiter),
+        onLeave: () => {
+          created.activeCanCache.delete(canCacheWaiter);
+          created.activeCanPersist.delete(canPersistWaiter);
+        },
       });
       assertProjectionActive();
       downloadedBytes += sharedBytes.byteLength;
@@ -916,10 +1061,10 @@ export async function readSummaryProjection(
       return sharedBytes.slice(0);
     };
     // Untracked revisions without a strong ETag bypass the shared byte-range cache.
-    if (!file.etag) return fetchUncached(start, end, false);
+    if (!file.etag) return fetchUncached(start, end, false, false);
     syncRangeCacheEpoch();
     const length = end - start;
-    const { parts, savedBytes } = planCachedRange(footerId, start, end);
+    let { parts, savedBytes } = planCachedRange(footerId, start, end);
     if (parts.length === 1 && parts[0].entry) {
       touchCachedRange(parts[0].entry);
       return parts[0].entry.bytes.slice(start - parts[0].entry.start, end - parts[0].entry.start);
@@ -937,12 +1082,21 @@ export async function readSummaryProjection(
         }
       }
     }
+    if (persistedRanges.length > 0) {
+      await warmPersistedRanges(start, end, summaryRangeCacheEpoch);
+      assertProjectionActive();
+      ({ parts, savedBytes } = planCachedRange(footerId, start, end));
+      if (parts.length === 1 && parts[0].entry) {
+        touchCachedRange(parts[0].entry);
+        return parts[0].entry.bytes.slice(start - parts[0].entry.start, end - parts[0].entry.start);
+      }
+    }
     if (parts.length === 1 && !parts[0].entry) {
-      return fetchUncached(start, end, true);
+      return fetchUncached(start, end, true, persistResult);
     }
     const missCount = parts.reduce((count, part) => count + (part.entry ? 0 : 1), 0);
     if (missCount > 1 && savedBytes < MIN_CACHED_RANGE_SAVINGS_BYTES) {
-      return fetchUncached(start, end, true);
+      return fetchUncached(start, end, true, persistResult);
     }
     const stitchCacheable = length <= MAX_SUMMARY_RANGE_ENTRY_BYTES && parts.every(
       (part) => !part.entry || (part.entry.start >= start && part.entry.end <= end),
@@ -955,7 +1109,7 @@ export async function readSummaryProjection(
     const resolved = await Promise.all(parts.map(async (part, index) => {
       const snap = snapshots[index];
       if (snap) return snap;
-      const buf = await fetchUncached(part.start, part.end, !stitchCacheable);
+      const buf = await fetchUncached(part.start, part.end, !stitchCacheable, persistResult && !stitchCacheable);
       const expected = part.end - part.start;
       if (buf.byteLength !== expected) {
         if (!signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
@@ -972,11 +1126,13 @@ export async function readSummaryProjection(
     }
     if (stitchCacheable) {
       rememberRange(footerId, start, end, out.buffer, entryStoreEpoch, summaryRangeCacheEpoch, signal);
+      if (persistResult && !signal?.aborted) recordPersistedRange(start, end, out.buffer);
     }
     return out.buffer;
   };
   let footer: ParquetFooter | null = null;
   let preloadedRanges: { start: number; end: number; bytes: ArrayBuffer }[] | null = null;
+  let wholeFromIndex: ArrayBuffer | null = null;
   const cachedFooterStart = cachedFooter ? Number(cachedFooter.meta) : NaN;
   const hasUsableCachedFooter =
     cachedFooter !== null &&
@@ -984,7 +1140,40 @@ export async function readSummaryProjection(
     cachedFooterStart >= 0 &&
     cachedFooterStart < file.size &&
     cachedFooter.byteLength === file.size - cachedFooterStart;
-  if (indexedPlan && !hasUsableCachedFooter) {
+  if (indexedPlan?.kind === "whole" && !hasUsableCachedFooter) {
+    const fullBuf = await fetchLanes.run("summary", async () => {
+      assertProjectionActive();
+      return fetchRange(file, 0, file.size, signal, "high");
+    });
+    assertProjectionActive();
+    downloadedBytes += fullBuf.byteLength;
+    if (fullBuf.byteLength === file.size && file.size >= indexedPlan.footerLen + 12) {
+      const footerBuf = fullBuf.slice(indexedPlan.tailStart);
+      const view = new DataView(footerBuf);
+      if (
+        footerBuf.byteLength === indexedPlan.footerLen + 8 &&
+        view.getUint32(footerBuf.byteLength - 4, true) === 0x31524150 &&
+        view.getUint32(footerBuf.byteLength - 8, true) === indexedPlan.footerLen
+      ) {
+        try {
+          const metadata = parquetMetadata(footerBuf, { geoparquet: false });
+          footer = {
+            metadata,
+            footerLength: indexedPlan.footerLen,
+            size: file.size,
+            tail: { start: indexedPlan.tailStart, bytes: footerBuf },
+          };
+          wholeFromIndex = fullBuf;
+          if (!signal?.aborted && entryStoreEpoch === currentStoreMetaEpoch()) {
+            void writeDerivedFile(file.key, footerId, footerBuf, String(indexedPlan.tailStart)).catch(() => {});
+          }
+        } catch {
+          footer = null;
+          wholeFromIndex = null;
+        }
+      }
+    }
+  } else if (indexedPlan?.kind === "ranges" && !hasUsableCachedFooter) {
     const [rangeBufs, footerBuf] = await Promise.all([
       Promise.all(indexedPlan.ranges.map((range) => read(range.start, range.end))),
       fetchLanes.run("summary", async () => {
@@ -1075,19 +1264,23 @@ export async function readSummaryProjection(
   }
   const plan = planSummary(footer, spec);
   if (plan.kind === "whole") {
-    const knownTail = footer.tail;
-    if (!knownTail) return whole();
     let full: ArrayBuffer;
-    if (knownTail.start === 0) {
-      full = knownTail.bytes;
+    if (wholeFromIndex) {
+      full = wholeFromIndex;
     } else {
-      const fullHead = preloadedRanges?.find((pr) => pr.start === 0 && pr.end === knownTail.start);
-      const head = fullHead ? fullHead.bytes : await read(0, knownTail.start);
-      assertProjectionActive();
-      const combined = new Uint8Array(head.byteLength + knownTail.bytes.byteLength);
-      combined.set(new Uint8Array(head), 0);
-      combined.set(new Uint8Array(knownTail.bytes), head.byteLength);
-      full = combined.buffer;
+      const knownTail = footer.tail;
+      if (!knownTail) return whole();
+      if (knownTail.start === 0) {
+        full = knownTail.bytes;
+      } else {
+        const fullHead = preloadedRanges?.find((pr) => pr.start === 0 && pr.end === knownTail.start);
+        const head = fullHead ? fullHead.bytes : await read(0, knownTail.start, false);
+        assertProjectionActive();
+        const combined = new Uint8Array(head.byteLength + knownTail.bytes.byteLength);
+        combined.set(new Uint8Array(head), 0);
+        combined.set(new Uint8Array(knownTail.bytes), head.byteLength);
+        full = combined.buffer;
+      }
     }
     void writeDerivedFile(file.key, wholeDerivedId, full, "whole").catch(() => {});
     return { parts: [full], whole: true, cached: downloadedBytes === 0, downloadedBytes };
@@ -1110,16 +1303,22 @@ export async function readSummaryProjection(
         ),
       ),
     );
-  const parts = canUsePreloaded
-    ? plan.plans.map((projection) =>
-        assembleProjectedParquet(
-          { ...projection, ranges: preloadedRanges!.map(({ start, end }) => ({ start, end })) },
-          preloadedRanges!.map((pr) => pr.bytes),
-        ),
-      )
-    : (await fetchCoalescedProjectedRanges(plan.plans, read, plan.coalesceOptions)).map(
-        (rangeBytes, index) => assembleProjectedParquet(plan.plans[index], rangeBytes),
-      );
+  const parts = wholeFromIndex
+    ? (await fetchCoalescedProjectedRanges(
+        plan.plans,
+        async (s, e) => wholeFromIndex!.slice(s, e),
+        plan.coalesceOptions,
+      )).map((rangeBytes, index) => assembleProjectedParquet(plan.plans[index], rangeBytes))
+    : canUsePreloaded
+      ? plan.plans.map((projection) =>
+          assembleProjectedParquet(
+            { ...projection, ranges: preloadedRanges!.map(({ start, end }) => ({ start, end })) },
+            preloadedRanges!.map((pr) => pr.bytes),
+          ),
+        )
+      : (await fetchCoalescedProjectedRanges(plan.plans, read, plan.coalesceOptions)).map(
+          (rangeBytes, index) => assembleProjectedParquet(plan.plans[index], rangeBytes),
+        );
   if (
     canUsePreloaded &&
     preloadedRanges &&
