@@ -167,12 +167,13 @@ def _seal_session_settled_rollup(client: object, service_id: str) -> None:
             max_buckets=48,
             apply=True,
         )
-        if sess_report.compacted or sess_report.aborted:
+        if sess_report.compacted or sess_report.joins_repaired or sess_report.aborted:
             logger.info(
-                "[hourly_rollup_seal] %s: sessions settled=%d compacted=%d incomplete=%d aborted=%d",
+                "[hourly_rollup_seal] %s: sessions settled=%d compacted=%d joins_repaired=%d incomplete=%d aborted=%d",
                 service_id,
                 len(sess_report.settled),
                 len(sess_report.compacted),
+                len(sess_report.joins_repaired),
                 len(sess_report.incomplete),
                 len(sess_report.aborted),
             )

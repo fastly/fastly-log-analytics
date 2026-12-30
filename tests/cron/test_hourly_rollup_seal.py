@@ -112,7 +112,8 @@ def test_hourly_rollup_seal_logs_repair_cleanup_failure_without_breaking_other_s
     monkeypatch.setattr(
         "backend.high_scale.session_settled_rollup.backfill_settled_sessions",
         lambda _c, sid, **_kw: (
-            sess_calls.append(sid) or SimpleNamespace(settled=(), compacted=(), incomplete=(), aborted=())
+            sess_calls.append(sid)
+            or SimpleNamespace(settled=(), compacted=(), joins_repaired=(), incomplete=(), aborted=())
         ),
     )
 
@@ -145,7 +146,7 @@ def test_hourly_rollup_seal_compacts_settled_sessions_when_enabled(monkeypatch: 
         "backend.high_scale.session_settled_rollup.backfill_settled_sessions",
         lambda _c, sid, **kw: (
             sess_calls.append({"service_id": sid, **kw})
-            or SimpleNamespace(settled=(), compacted=(1,), incomplete=(), aborted=())
+            or SimpleNamespace(settled=(), compacted=(1,), joins_repaired=(), incomplete=(), aborted=())
         ),
     )
 

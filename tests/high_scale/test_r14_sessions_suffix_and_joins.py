@@ -1895,3 +1895,268 @@ def test_r32_suffix_page_fetches_ja4_dict_once_across_expansion(monkeypatch: pyt
     assert res_none is not None and len(keyed_prefetched) >= 2
     assert ja4_calls == [(base, end_dt)]
     assert keyed_prefetched == [(None, True)] * len(keyed_prefetched)
+
+
+def test_r34_compact_clean_and_isolated_publish_repair_prev_gen_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 29, 23, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 29, 17, 30, tzinfo=UTC)
+    b1 = datetime(2026, 12, 29, 18, 0, tzinfo=UTC)
+    b2 = datetime(2026, 12, 29, 18, 30, tzinfo=UTC)
+    with _isolated_chdb() as (db, _):
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r34-b0",
+            [{"ts": b0 + timedelta(minutes=25), "client_ip": "198.51.100.1", "ja4": "c01"}],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r34-b1",
+            [
+                {"ts": b1 + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "c01"},
+                {"ts": b1 + timedelta(minutes=25), "client_ip": "198.51.100.2", "ja4": "c12"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r34-b2",
+            [{"ts": b2 + timedelta(minutes=5), "client_ip": "198.51.100.2", "ja4": "c12"}],
+        )
+        svc, client = _make_service(db)
+
+        # Settle b2 first so it initially gets prev_gen = 0.
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b2, now=now).status
+            == "compacted"
+        )
+        m2 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b2)
+        assert m2 is not None
+
+        # Compact b0 so it exists as a clean predecessor for b1 later.
+        assert (
+            session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b0, now=now).status
+            == "compacted"
+        )
+        m0 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b0)
+        assert m0 is not None
+
+        # Fail the prev_b write when compacting b1; next_b (b2) must still be attempted and repaired.
+        orig_write = session_settled_rollup._write_bucket_join_row
+
+        def _fail_b1_write(c: Any, sid: str, cur_b: datetime, *args: Any) -> None:
+            if cur_b == b1:
+                raise ClickHouseError("TRANSIENT", query_id="q", status_code=503, ch_code=999)
+            orig_write(c, sid, cur_b, *args)
+
+        with (
+            patch.object(session_settled_rollup, "_write_bucket_join_row", side_effect=_fail_b1_write),
+            pytest.raises(ClickHouseError, match="TRANSIENT"),
+        ):
+            session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b1, now=now)
+
+        m1 = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, b1)
+        assert m1 is not None
+        joins_mid = session_settled_rollup.read_settled_session_bucket_joins(
+            client, _SERVICE_ID, b0, b2 + timedelta(minutes=30)
+        )
+        assert joins_mid is not None
+        assert (int(b2.timestamp()), m2.generation, m1.generation) in joins_mid
+        assert (int(b1.timestamp()), m1.generation, m0.generation) not in joins_mid
+
+        # Simulate b1 stuck with prev_gen=0 and b2 stuck with prev_gen=0.
+        db.query(f"TRUNCATE TABLE {_JOINS_TABLE}")
+        orig_write(client, _SERVICE_ID, b0, m0.generation, 0, 1, 0, 100)
+        orig_write(client, _SERVICE_ID, b1, m1.generation, 0, 2, 0, 100)
+        orig_write(client, _SERVICE_ID, b2, m2.generation, 0, 1, 0, 100)
+
+        # Calling compact on clean b1 repairs both b1 (from b0) and next_b b2 (from b1).
+        assert session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, b1, now=now).status == "clean"
+        joins_after = session_settled_rollup.read_settled_session_bucket_joins(
+            client, _SERVICE_ID, b0, b2 + timedelta(minutes=30)
+        )
+        assert joins_after is not None
+        assert joins_after[(int(b1.timestamp()), m1.generation, m0.generation)].prev_continued_sessions == 1
+        assert joins_after[(int(b2.timestamp()), m2.generation, m1.generation)].prev_continued_sessions == 1
+        assert session_settled_rollup.ensure_settled_session_bucket_join(client, _SERVICE_ID, b1, m1, now=now) is False
+        assert session_settled_rollup.ensure_settled_session_bucket_join(client, _SERVICE_ID, b2, m2, now=now) is False
+
+        # Querying /sessions over [b0, b2+30m) must hit joins with zero boundary_totals reads.
+        monkeypatch.setattr(sessions, "_enrich_paginated_sessions", lambda *_a, **_k: None)
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        _clear_caches()
+        client.calls.clear()
+        res = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50),
+            b0.isoformat(),
+            (b2 + timedelta(minutes=30)).isoformat(),
+        )
+        assert res["total"] == 2
+        assert not any("/* sessions:boundary_totals */" in q for q in client.calls)
+
+
+def test_r34_backfill_repairs_joins_bounded_and_under_verify_clean_and_max_buckets() -> None:
+    now = datetime(2026, 12, 29, 23, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 29, 16, 30, tzinfo=UTC)
+    b1 = datetime(2026, 12, 29, 17, 0, tzinfo=UTC)
+    b2 = datetime(2026, 12, 29, 17, 30, tzinfo=UTC)
+    b3 = datetime(2026, 12, 29, 18, 0, tzinfo=UTC)
+    with _isolated_chdb() as (db, _):
+        for idx, bkt in enumerate((b0, b1, b2, b3)):
+            rows = [{"ts": bkt + timedelta(minutes=5), "client_ip": f"198.51.100.{idx}", "ja4": f"j{idx}"}]
+            if idx < 3:
+                rows.append({"ts": bkt + timedelta(minutes=25), "client_ip": f"203.0.113.{idx}", "ja4": f"c{idx}"})
+            if idx > 0:
+                rows.append(
+                    {"ts": bkt + timedelta(minutes=5), "client_ip": f"203.0.113.{idx - 1}", "ja4": f"c{idx - 1}"}
+                )
+            _seed_batch(db, _SERVICE_ID, f"r34-bf-{idx}", rows)
+        _, client = _make_service(db)
+        markers = {}
+        for bkt in (b0, b1, b2, b3):
+            res = session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, bkt, now=now)
+            assert res.status == "compacted"
+            m = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, bkt)
+            assert m is not None
+            markers[bkt] = m
+
+        # Reset joins so every settled bucket only has prev_gen = 0.
+        db.query(f"TRUNCATE TABLE {_JOINS_TABLE}")
+        for bkt, row_count in ((b0, 2), (b1, 3), (b2, 3), (b3, 2)):
+            session_settled_rollup._write_bucket_join_row(
+                client, _SERVICE_ID, bkt, markers[bkt].generation, 0, row_count, 0, 100
+            )
+
+        # prev_marker is None and existing row is present -> no spurious rewrite.
+        assert (
+            session_settled_rollup.ensure_settled_session_bucket_join(client, _SERVICE_ID, b0, markers[b0], now=now)
+            is False
+        )
+
+        # verify_clean=True with max_join_repairs=2 repairs only the 2 newest missing edges (b3, b2).
+        r1 = session_settled_rollup.backfill_settled_sessions(
+            client, _SERVICE_ID, days=1, apply=True, verify_clean=True, max_join_repairs=2, now=now
+        )
+        assert r1.joins_repaired == [b3, b2]
+        assert not r1.aborted
+
+        # max_buckets=0 (no compactions allowed) still repairs the remaining missing edge (b1).
+        r2 = session_settled_rollup.backfill_settled_sessions(
+            client, _SERVICE_ID, days=1, apply=True, max_buckets=0, max_join_repairs=2, now=now
+        )
+        assert r2.joins_repaired == [b1]
+        assert not r2.aborted
+
+        # Third sweep is completely idle (no inserts, no prev_continued_sessions join queries).
+        client.calls.clear()
+        r3 = session_settled_rollup.backfill_settled_sessions(
+            client, _SERVICE_ID, days=1, apply=True, max_join_repairs=2, now=now
+        )
+        assert r3.joins_repaired == []
+        assert not any("INNER JOIN" in q for q in client.calls)
+
+        # Re-compact b1 cleanly with a new generation while skipping next_b join publish -> b2 has stale prev_gen.
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "r34-bf-b1-late",
+            [{"ts": b1 + timedelta(minutes=26), "client_ip": "198.51.100.99", "ja4": "late"}],
+        )
+        session_settled_rollup.mark_session_buckets_dirty(client, _SERVICE_ID, [b1], now=now + timedelta(seconds=5))
+        orig_ensure = session_settled_rollup.ensure_settled_session_bucket_join
+
+        def _skip_b2_once(c: Any, sid: str, cur_b: datetime, *args: Any, **kw: Any) -> bool:
+            if cur_b == b2:
+                return False
+            return orig_ensure(c, sid, cur_b, *args, **kw)
+
+        with patch.object(session_settled_rollup, "ensure_settled_session_bucket_join", side_effect=_skip_b2_once):
+            recomp = session_settled_rollup.compact_settled_session_bucket(
+                client, _SERVICE_ID, b1, now=now + timedelta(seconds=10)
+            )
+        assert recomp.status == "compacted" and recomp.generation is not None
+        assert recomp.generation > markers[b1].generation
+
+        r4 = session_settled_rollup.backfill_settled_sessions(
+            client, _SERVICE_ID, days=1, apply=True, max_buckets=0, max_join_repairs=2, now=now + timedelta(seconds=15)
+        )
+        assert r4.joins_repaired == [b2]
+        joins_final = session_settled_rollup.read_settled_session_bucket_joins(
+            client, _SERVICE_ID, b0, b3 + timedelta(minutes=30)
+        )
+        assert joins_final is not None
+        assert (int(b2.timestamp()), markers[b2].generation, recomp.generation) in joins_final
+
+
+def test_r34_ensure_join_missing_table_on_write_and_backfill_join_failure_isolated() -> None:
+    now = datetime(2026, 12, 29, 23, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 29, 17, 0, tzinfo=UTC)
+    b1 = datetime(2026, 12, 29, 17, 30, tzinfo=UTC)
+    b2 = datetime(2026, 12, 29, 18, 0, tzinfo=UTC)
+    with _isolated_chdb() as (db, _):
+        for idx, bkt in enumerate((b0, b1, b2)):
+            _seed_batch(
+                db,
+                _SERVICE_ID,
+                f"r34-iso-{idx}",
+                [{"ts": bkt + timedelta(minutes=5), "client_ip": f"198.51.100.{idx}", "ja4": "x"}],
+            )
+        _, client = _make_service(db)
+        markers = {}
+        for bkt in (b0, b1, b2):
+            assert (
+                session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, bkt, now=now).status
+                == "compacted"
+            )
+            m = session_settled_rollup.get_settled_session_marker(client, _SERVICE_ID, bkt)
+            assert m is not None
+            markers[bkt] = m
+
+        db.query(f"TRUNCATE TABLE {_JOINS_TABLE}")
+        for bkt in (b0, b1, b2):
+            session_settled_rollup._write_bucket_join_row(
+                client, _SERVICE_ID, bkt, markers[bkt].generation, 0, 1, 0, 100
+            )
+
+        def _missing_on_write(*_a: Any, **_kw: Any) -> None:
+            raise ClickHouseError("UNKNOWN_TABLE", query_id="q", status_code=404, ch_code=60)
+
+        with patch.object(session_settled_rollup, "_write_bucket_join_row", side_effect=_missing_on_write):
+            assert (
+                session_settled_rollup.ensure_settled_session_bucket_join(client, _SERVICE_ID, b2, markers[b2], now=now)
+                is False
+            )
+
+        # A transient failure on b2 records b2 in aborted and still repairs b1.
+        orig_write = session_settled_rollup._write_bucket_join_row
+
+        def _fail_b2(c: Any, sid: str, cur_b: datetime, *args: Any) -> None:
+            if cur_b == b2:
+                raise RuntimeError("timeout joining b2")
+            orig_write(c, sid, cur_b, *args)
+
+        with patch.object(session_settled_rollup, "_write_bucket_join_row", side_effect=_fail_b2):
+            rep = session_settled_rollup.backfill_settled_sessions(
+                client, _SERVICE_ID, days=1, apply=True, max_buckets=0, max_join_repairs=2, now=now
+            )
+        assert rep.aborted == [b2]
+        assert rep.joins_repaired == [b1]
+
+        # Attempt budget stops after max_join_repairs even when attempts fail.
+        with patch.object(session_settled_rollup, "_write_bucket_join_row", side_effect=_fail_b2):
+            capped = session_settled_rollup.backfill_settled_sessions(
+                client, _SERVICE_ID, days=1, apply=True, max_buckets=0, max_join_repairs=1, now=now
+            )
+        assert capped.aborted == [b2]
+        assert capped.joins_repaired == []
+
+        with pytest.raises(ValueError, match="max_join_repairs"):
+            session_settled_rollup.backfill_settled_sessions(
+                client, _SERVICE_ID, days=1, apply=True, max_join_repairs=-1, now=now
+            )

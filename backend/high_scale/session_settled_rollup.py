@@ -73,6 +73,7 @@ MAX_REBUILD_AGE_DAYS = 29
 MAX_BACKFILL_DAYS = 30
 DEFAULT_SETTLE_GRACE_SECONDS = 300
 DEFAULT_SKIP_RECENT_BUCKETS = 4
+DEFAULT_MAX_JOIN_REPAIRS = 8
 # Keep superseded generations briefly so a slower reader with a pinned marker cannot lose its slice.
 _STALE_GEN_GRACE_MS = 600_000
 _UINT64_MASK = (1 << 64) - 1
@@ -223,6 +224,7 @@ class SettledSessionBackfillReport:
     applied: bool
     settled: list[datetime] = field(default_factory=list)
     compacted: list[datetime] = field(default_factory=list)
+    joins_repaired: list[datetime] = field(default_factory=list)
     stale: list[datetime] = field(default_factory=list)
     dirty: list[datetime] = field(default_factory=list)
     open_or_unpublished: list[datetime] = field(default_factory=list)
@@ -685,27 +687,6 @@ def _write_bucket_join_row(
     )
 
 
-def _lookup_existing_bucket_rows(
-    client: _SettledSessionClient,
-    service_id: str,
-    bucket_start: datetime,
-    generation: int,
-) -> int | None:
-    rows = (
-        client.execute(
-            "SELECT argMax(bucket_rows, built_at) AS bucket_rows "
-            f"FROM {SESSION_SETTLED_JOINS_TABLE} "
-            "WHERE service_id={service_id:String} "
-            "AND gap_bucket=toDateTime({b_start:DateTime64(3, 'UTC')}) "
-            "AND cur_gen={generation:UInt64} "
-            "HAVING count() > 0",
-            {"service_id": service_id, "b_start": _bucket_utc(bucket_start), "generation": generation},
-        )
-        or []
-    )
-    return int(rows[0].get("bucket_rows") or 0) if rows else None
-
-
 def _publish_bucket_joins_after_compact(
     client: _SettledSessionClient,
     service_id: str,
@@ -716,6 +697,7 @@ def _publish_bucket_joins_after_compact(
     *,
     built_at: int,
 ) -> None:
+    first_error: Exception | None = None
     try:
         prev_b = bucket_start - timedelta(seconds=_GAP_BUCKET_SECONDS)
         prev_marker = _get_clean_settled_marker(client, service_id, prev_b)
@@ -732,30 +714,6 @@ def _publish_bucket_joins_after_compact(
             )
         else:
             _write_bucket_join_row(client, service_id, bucket_start, generation, 0, bucket_rows, 0, built_at)
-
-        next_b = bucket_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
-        next_marker = _get_clean_settled_marker(client, service_id, next_b)
-        if next_marker is not None:
-            if next_marker.source_rows == 0:
-                next_rows = 0
-                next_cont = 0
-            else:
-                existing_rows = _lookup_existing_bucket_rows(client, service_id, next_b, next_marker.generation)
-                next_rows = (
-                    existing_rows
-                    if existing_rows is not None
-                    else _count_settled_bucket_rows(client, service_id, next_b, next_marker.generation)
-                )
-                next_cont = (
-                    0
-                    if source_rows == 0
-                    else _compute_prev_continued_sessions(
-                        client, service_id, bucket_start, generation, next_b, next_marker.generation
-                    )
-                )
-            _write_bucket_join_row(
-                client, service_id, next_b, next_marker.generation, generation, next_rows, next_cont, built_at
-            )
     except Exception as exc:
         if _is_missing_table_error(exc):
             logger.warning(
@@ -764,7 +722,28 @@ def _publish_bucket_joins_after_compact(
                 exc,
             )
             return
-        raise
+        first_error = exc
+
+    try:
+        next_b = bucket_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+        next_marker = _get_clean_settled_marker(client, service_id, next_b)
+        if next_marker is not None:
+            built_dt = datetime.fromtimestamp(built_at // 1000, tz=UTC) + timedelta(milliseconds=built_at % 1000)
+            ensure_settled_session_bucket_join(client, service_id, next_b, next_marker, now=built_dt)
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            logger.warning(
+                "settled session join table unavailable for %s during rolling deploy: %s",
+                service_id,
+                exc,
+            )
+            if first_error is not None:
+                raise first_error from None
+            return
+        if first_error is None:
+            first_error = exc
+    if first_error is not None:
+        raise first_error
 
 
 def ensure_settled_session_bucket_join(
@@ -797,6 +776,8 @@ def ensure_settled_session_bucket_join(
     existing_prev_gens = {int(r.get("prev_gen") or 0) for r in existing_rows}
     prev_b = b_start - timedelta(seconds=_GAP_BUCKET_SECONDS)
     prev_marker = _get_clean_settled_marker(client, service_id, prev_b)
+    if prev_marker is None and existing_rows:
+        return False
     target_prev_gen = prev_marker.generation if prev_marker is not None else 0
     if target_prev_gen in existing_prev_gens:
         return False
@@ -817,10 +798,91 @@ def ensure_settled_session_bucket_join(
                 client, service_id, prev_b, prev_marker.generation, b_start, marker.generation
             )
         )
-    _write_bucket_join_row(
-        client, service_id, b_start, marker.generation, target_prev_gen, bucket_rows, prev_cont, built_at
-    )
+    try:
+        _write_bucket_join_row(
+            client, service_id, b_start, marker.generation, target_prev_gen, bucket_rows, prev_cont, built_at
+        )
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            logger.warning(
+                "settled session join table unavailable for %s during rolling deploy: %s",
+                service_id,
+                exc,
+            )
+            return False
+        raise
     return True
+
+
+def backfill_missing_settled_session_joins(
+    client: _SettledSessionClient,
+    service_id: str,
+    *,
+    days: int = MAX_BACKFILL_DAYS,
+    skip_recent_buckets: int = DEFAULT_SKIP_RECENT_BUCKETS,
+    max_repairs: int | None = DEFAULT_MAX_JOIN_REPAIRS,
+    now: datetime | None = None,
+    skip_buckets: frozenset[datetime] = frozenset(),
+) -> tuple[list[datetime], list[datetime]]:
+    """Backfill missing or stale ``session_gap_bucket_joins_v1`` edges for clean settled buckets, newest first."""
+    if max_repairs is not None and max_repairs < 0:
+        raise ValueError("max_repairs must be >= 0")
+    if max_repairs == 0:
+        return [], []
+    current = _now_utc(now)
+    bucket_now = _bucket_utc(current)
+    clamped_days = max(1, min(int(days), MAX_BACKFILL_DAYS))
+    total_buckets = max(0, clamped_days * 48 - skip_recent_buckets)
+    if total_buckets <= 0:
+        return [], []
+    newest_bucket = bucket_now - timedelta(seconds=skip_recent_buckets * _GAP_BUCKET_SECONDS)
+    oldest_bucket = newest_bucket - timedelta(seconds=(total_buckets - 1) * _GAP_BUCKET_SECONDS)
+    end = newest_bucket + timedelta(seconds=_GAP_BUCKET_SECONDS)
+    settled_map = read_settled_session_buckets(
+        client,
+        service_id,
+        oldest_bucket - timedelta(seconds=_GAP_BUCKET_SECONDS),
+        end,
+    )
+    if not settled_map:
+        return [], []
+    joins_map = read_settled_session_bucket_joins(client, service_id, oldest_bucket, end)
+    if joins_map is None:
+        return [], []
+    rows_known = {(b, g) for (b, g, _pg) in joins_map}
+    skip_epochs = {int(_bucket_utc(b).timestamp()) for b in skip_buckets}
+    start_s = int(oldest_bucket.timestamp())
+    end_s = int(end.timestamp())
+    repaired: list[datetime] = []
+    aborted: list[datetime] = []
+    attempts = 0
+    for b in sorted(settled_map, reverse=True):
+        if not (start_s <= b < end_s):
+            continue
+        if max_repairs is not None and attempts >= max_repairs:
+            break
+        prev_b = b - _GAP_BUCKET_SECONDS
+        if b in skip_epochs or prev_b in skip_epochs:
+            continue
+        marker = settled_map[b]
+        prev_marker = settled_map.get(prev_b)
+        needs_repair = (
+            (b, marker.generation, prev_marker.generation) not in joins_map
+            if prev_marker is not None
+            else (b, marker.generation) not in rows_known
+        )
+        if not needs_repair:
+            continue
+        bucket_dt = datetime.fromtimestamp(b, tz=UTC)
+        try:
+            if ensure_settled_session_bucket_join(client, service_id, bucket_dt, marker, now=current):
+                attempts += 1
+                repaired.append(bucket_dt)
+        except Exception as exc:
+            attempts += 1
+            logger.warning("settled session join repair %s failed for %s: %s", bucket_dt.isoformat(), service_id, exc)
+            aborted.append(bucket_dt)
+    return repaired, aborted
 
 
 def read_settled_session_bucket_joins(
@@ -904,6 +966,7 @@ def compact_settled_session_bucket(
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
     force: bool = False,
     retired_batch_uuids: frozenset[str] | None = None,
+    ensure_joins: bool = True,
 ) -> CompactSessionBucketResult:
     """Compact one closed settled 30-minute bucket into ``session_gap_buckets_settled_v1``."""
     _validate_service_id(service_id)
@@ -930,6 +993,22 @@ def compact_settled_session_bucket(
         and marker.source_digest == before.digest
         and initial_dirty_at < marker.built_at
     ):
+        if ensure_joins:
+            first_error: Exception | None = None
+            try:
+                ensure_settled_session_bucket_join(client, service_id, b_start, marker, now=current)
+            except Exception as exc:
+                first_error = exc
+            try:
+                next_b = b_start + timedelta(seconds=_GAP_BUCKET_SECONDS)
+                next_marker = _get_clean_settled_marker(client, service_id, next_b)
+                if next_marker is not None:
+                    ensure_settled_session_bucket_join(client, service_id, next_b, next_marker, now=current)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+            if first_error is not None:
+                raise first_error
         return CompactSessionBucketResult(
             b_start,
             "clean",
@@ -1239,6 +1318,7 @@ def backfill_settled_sessions(
     skip_recent_buckets: int = DEFAULT_SKIP_RECENT_BUCKETS,
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
     max_buckets: int | None = None,
+    max_join_repairs: int | None = DEFAULT_MAX_JOIN_REPAIRS,
     apply: bool = False,
     now: datetime | None = None,
     verify_clean: bool = False,
@@ -1249,6 +1329,8 @@ def backfill_settled_sessions(
         raise ValueError(f"days must be between 1 and {MAX_BACKFILL_DAYS}")
     if skip_recent_buckets < 1:
         raise ValueError("skip_recent_buckets must leave the current bucket untouched")
+    if max_join_repairs is not None and max_join_repairs < 0:
+        raise ValueError("max_join_repairs must be >= 0")
     current = _now_utc(now)
     from backend.high_scale.hourly_rollup import _load_retired_batch_uuids
 
@@ -1287,7 +1369,6 @@ def backfill_settled_sessions(
             if apply and not verify_clean:
                 marker = get_settled_session_marker(client, service_id, bucket)
                 if marker is not None and get_session_bucket_dirty_at(client, service_id, bucket) < marker.built_at:
-                    ensure_settled_session_bucket_join(client, service_id, bucket, marker, now=current)
                     report.settled.append(bucket)
                     continue
             if has_unpublished_batch_in_bucket(client, service_id, bucket, retired_batch_uuids=retired_batch_uuids):
@@ -1305,6 +1386,7 @@ def backfill_settled_sessions(
                     skip_recent_buckets=skip_recent_buckets,
                     settle_grace_seconds=settle_grace_seconds,
                     retired_batch_uuids=retired_batch_uuids,
+                    ensure_joins=False,
                 )
                 if res.status == "clean":
                     report.settled.append(bucket)
@@ -1330,6 +1412,18 @@ def backfill_settled_sessions(
         except Exception as exc:
             logger.warning("settled session bucket %s failed for %s: %s", bucket.isoformat(), service_id, exc)
             report.aborted.append(bucket)
+    if apply and max_join_repairs != 0:
+        repaired, join_aborted = backfill_missing_settled_session_joins(
+            client,
+            service_id,
+            days=days,
+            skip_recent_buckets=skip_recent_buckets,
+            max_repairs=max_join_repairs,
+            now=current,
+            skip_buckets=frozenset(report.aborted),
+        )
+        report.joins_repaired.extend(repaired)
+        report.aborted.extend(join_aborted)
     return report
 
 
@@ -1368,6 +1462,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     sys.stdout.write(
         f"session_gap_buckets_settled_v1 ({mode}) service={report.service_id} "
         f"settled={len(report.settled)} compacted={len(report.compacted)} "
+        f"joins_repaired={len(report.joins_repaired)} "
         f"stale={len(report.stale)} dirty={len(report.dirty)} "
         f"open_or_unpublished={len(report.open_or_unpublished)} "
         f"incomplete={len(report.incomplete)} "
