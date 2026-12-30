@@ -31,7 +31,6 @@ use std::{
 
 pub const VERSION: &str = "1";
 pub const GAP_MS: i64 = 1_800_000;
-const MINUTE_MS: i64 = 60_000;
 pub const HOUR_S: i64 = 3_600;
 const HOUR_MS: i64 = HOUR_S * 1_000;
 pub const MAX_BUILT_HOURS: usize = 200;
@@ -254,6 +253,12 @@ impl SegmentAcc {
         }
     }
 
+    fn string_bytes(&self) -> usize {
+        self.edge_sid_max.as_ref().map_or(0, String::len)
+            + self.country_min.as_ref().map_or(0, String::len)
+            + self.ua_min.as_ref().map_or(0, String::len)
+    }
+
     fn merge(&mut self, other: Self) {
         self.first_ts = self.first_ts.min(other.first_ts);
         self.last_ts = self.last_ts.max(other.last_ts);
@@ -466,7 +471,8 @@ pub struct BuiltSegments {
 }
 
 struct Aggregator {
-    clients: BTreeMap<(String, Option<String>), BTreeMap<i64, SegmentAcc>>,
+    // Disjoint segments per client sorted by `first_ts` with strict gap `> GAP_MS`.
+    clients: BTreeMap<(String, Option<String>), Vec<SegmentAcc>>,
     est_bytes: usize,
     max_acc_bytes: usize,
     has_ja4: bool,
@@ -552,13 +558,40 @@ impl Aggregator {
                     64 + key.0.len() + key.1.as_ref().map_or(0, String::len),
                 )?;
             }
-            let minute = ts.div_euclid(MINUTE_MS);
-            let minutes = self.clients.entry(key).or_default();
-            let is_new_minute = !minutes.contains_key(&minute);
-            if is_new_minute {
-                charge_bytes(&mut self.est_bytes, self.max_acc_bytes, 192)?;
+            let segments = self.clients.entry(key).or_default();
+            let mut first_match: Option<usize> = None;
+            let mut last_match = 0usize;
+            let mut insert_at = segments.len();
+            for (idx, seg) in segments.iter().enumerate() {
+                if ts < seg.first_ts && insert_at == segments.len() {
+                    insert_at = idx;
+                }
+                if ts >= seg.first_ts.saturating_sub(GAP_MS)
+                    && ts <= seg.last_ts.saturating_add(GAP_MS)
+                {
+                    if first_match.is_none() {
+                        first_match = Some(idx);
+                    }
+                    last_match = idx;
+                }
             }
-            let acc = minutes.entry(minute).or_insert_with(|| SegmentAcc::new(ts));
+            let acc = if let Some(first) = first_match {
+                for idx in (first + 1..=last_match).rev() {
+                    let absorbed = segments.remove(idx);
+                    let old_bytes = segments[first].string_bytes() + absorbed.string_bytes();
+                    segments[first].merge(absorbed);
+                    let new_bytes = segments[first].string_bytes();
+                    self.est_bytes = self
+                        .est_bytes
+                        .saturating_sub(192 + old_bytes)
+                        .saturating_add(new_bytes);
+                }
+                &mut segments[first]
+            } else {
+                charge_bytes(&mut self.est_bytes, self.max_acc_bytes, 192)?;
+                segments.insert(insert_at, SegmentAcc::new(ts));
+                &mut segments[insert_at]
+            };
             acc.first_ts = acc.first_ts.min(ts);
             acc.last_ts = acc.last_ts.max(ts);
             acc.req_count += 1;
@@ -642,22 +675,9 @@ impl Aggregator {
 
     fn finish(self) -> (Vec<SegmentRow>, bool, bool, bool) {
         let mut out = Vec::new();
-        for ((ip, ja4), minutes) in self.clients {
-            let mut current: Option<SegmentAcc> = None;
-            for (_, minute_acc) in minutes {
-                match current.as_mut() {
-                    Some(prev) if minute_acc.first_ts - prev.last_ts <= GAP_MS => {
-                        prev.merge(minute_acc);
-                    }
-                    Some(_) => {
-                        let prev = current.replace(minute_acc).unwrap();
-                        out.push(into_row(ip.clone(), ja4.clone(), prev));
-                    }
-                    None => current = Some(minute_acc),
-                }
-            }
-            if let Some(prev) = current {
-                out.push(into_row(ip, ja4, prev));
+        for ((ip, ja4), segments) in self.clients {
+            for seg in segments {
+                out.push(into_row(ip.clone(), ja4.clone(), seg));
             }
         }
         out.sort_by(|a, b| {
@@ -886,24 +906,83 @@ pub fn build_from_parquet_files(
     })
 }
 
-pub enum HourBuildResult {
-    Built { digest16: String },
-    AlreadyBuilt { digest16: String },
-    Skipped { digest16: String },
-    Deferred,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Files,
+    Memory,
+    Output,
 }
 
-fn within_build_limits<R: Runtime>(store: &Store<'_, R>, vcpu_stop_ms: u64) -> bool {
-    store.within_wall()
-        && store.vcpu_ms() < vcpu_stop_ms
-        && store
-            .runtime
-            .heap_mib()
-            .is_none_or(|heap| heap < BUILD_HEAP_STOP_MIB)
-        && store
+impl SkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Memory => "memory",
+            Self::Output => "output",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferReason {
+    Calls,
+    Vcpu,
+    Heap,
+    Wall,
+    Io,
+}
+
+impl DeferReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Calls => "calls",
+            Self::Vcpu => "vcpu",
+            Self::Heap => "heap",
+            Self::Wall => "wall",
+            Self::Io => "io",
+        }
+    }
+
+    pub fn is_resource_limit(self) -> bool {
+        !matches!(self, Self::Io)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HourBuildResult {
+    Built {
+        digest16: String,
+    },
+    AlreadyBuilt {
+        digest16: String,
+    },
+    Skipped {
+        digest16: String,
+        reason: SkipReason,
+    },
+    Deferred {
+        reason: DeferReason,
+    },
+}
+
+fn build_limit_stop<R: Runtime>(store: &Store<'_, R>, vcpu_stop_ms: u64) -> Option<DeferReason> {
+    if !store.within_wall() {
+        Some(DeferReason::Wall)
+    } else if store.vcpu_ms() >= vcpu_stop_ms {
+        Some(DeferReason::Vcpu)
+    } else if store
+        .runtime
+        .heap_mib()
+        .is_some_and(|heap| heap >= BUILD_HEAP_STOP_MIB)
+        || store
             .runtime
             .linear_memory_high_water_bytes()
-            .is_none_or(|bytes| bytes < BUILD_LINEAR_MEMORY_STOP_BYTES)
+            .is_some_and(|bytes| bytes >= BUILD_LINEAR_MEMORY_STOP_BYTES)
+    {
+        Some(DeferReason::Heap)
+    } else {
+        None
+    }
 }
 
 /// Non-blocking closed-hour segment builder invoked after compaction commits.
@@ -923,21 +1002,30 @@ pub fn maybe_build_hour<R: Runtime>(
             .iter()
             .any(|o| o.size == 0 || o.size > CDN_READ_LIMIT as u64)
     {
-        return HourBuildResult::Skipped { digest16: d16 };
+        return HourBuildResult::Skipped {
+            digest16: d16,
+            reason: SkipReason::Files,
+        };
     }
     let needed_calls = objects.len() as u32 + 4 + reserve_calls;
     if store.runtime.admin_remaining_calls() < needed_calls {
-        return HourBuildResult::Deferred;
+        return HourBuildResult::Deferred {
+            reason: DeferReason::Calls,
+        };
     }
     let vcpu_stop_ms = super::compaction::VCPU_STOP_MS.saturating_sub(BUILD_VCPU_RESERVE_MS);
-    if !within_build_limits(store, vcpu_stop_ms) {
-        return HourBuildResult::Deferred;
+    if let Some(reason) = build_limit_stop(store, vcpu_stop_ms) {
+        return HourBuildResult::Deferred { reason };
     }
     let scope = super::scope(store.service);
     let folder = hour_prefix(&scope, hour_s);
     let existing = match store.list(&folder, None, None, 100, None) {
         Ok(page) => page.objects,
-        Err(_) => return HourBuildResult::Deferred,
+        Err(_) => {
+            return HourBuildResult::Deferred {
+                reason: DeferReason::Io,
+            };
+        }
     };
     if existing
         .iter()
@@ -951,37 +1039,56 @@ pub fn maybe_build_hour<R: Runtime>(
     let mut sorted = objects.to_vec();
     sorted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     for obj in &sorted {
-        if store.runtime.admin_remaining_calls() < reserve_calls + 3
-            || !within_build_limits(store, vcpu_stop_ms)
-        {
-            return HourBuildResult::Deferred;
+        if store.runtime.admin_remaining_calls() < reserve_calls + 3 {
+            return HourBuildResult::Deferred {
+                reason: DeferReason::Calls,
+            };
+        }
+        if let Some(reason) = build_limit_stop(store, vcpu_stop_ms) {
+            return HourBuildResult::Deferred { reason };
         }
         let body = match store.get(cdn_key, &obj.key, CDN_READ_LIMIT) {
             Ok(Some(bytes)) => bytes,
-            _ => return HourBuildResult::Deferred,
+            _ => {
+                return HourBuildResult::Deferred {
+                    reason: DeferReason::Io,
+                };
+            }
         };
         if let Err(reason) =
             ingest_parquet_bytes(&mut agg, Bytes::from(body), hour_start_ms, hour_end_ms)
         {
             return if reason == "memory_budget" {
-                HourBuildResult::Skipped { digest16: d16 }
+                HourBuildResult::Skipped {
+                    digest16: d16,
+                    reason: SkipReason::Memory,
+                }
             } else {
-                HourBuildResult::Deferred
+                HourBuildResult::Deferred {
+                    reason: DeferReason::Io,
+                }
             };
         }
     }
-    if !within_build_limits(store, vcpu_stop_ms) {
-        return HourBuildResult::Deferred;
+    if let Some(reason) = build_limit_stop(store, vcpu_stop_ms) {
+        return HourBuildResult::Deferred { reason };
     }
     let (rows, has_ja4, has_edge, has_status) = agg.finish();
     let encoded = match encode_segments(hour_s, &full_digest, &rows, has_ja4, has_edge, has_status)
     {
         Ok(bytes) if bytes.len() <= MAX_OUTPUT_BYTES => bytes,
-        _ => return HourBuildResult::Skipped { digest16: d16 },
+        _ => {
+            return HourBuildResult::Skipped {
+                digest16: d16,
+                reason: SkipReason::Output,
+            };
+        }
     };
     let out_key = segment_key(&scope, hour_s, &d16, rows.len() as u64);
     if store.put_verified(&out_key, encoded).is_err() {
-        return HourBuildResult::Deferred;
+        return HourBuildResult::Deferred {
+            reason: DeferReason::Io,
+        };
     }
     for old in existing {
         if old.key != out_key
@@ -1571,5 +1678,455 @@ mod tests {
         let mut long_custom = String::from("08:");
         long_custom.push_str(&"a".repeat(SOURCE_MARKER_MAX_CUSTOM_LEN + 1));
         assert!(!marker_has_status(&long_custom, slot));
+    }
+
+    #[test]
+    fn interval_merge_bridges_out_of_order_and_bounds_active_client_memory() {
+        let hour = 1_767_225_600;
+        let covered = status_marker(true);
+        let mut rows: Vec<TestRow<'_>> = vec![
+            // Out-of-order: t=0, t=40m (gap > 30m), then t=20m bridges both into one segment.
+            (
+                0,
+                "192.0.2.10",
+                Some("j1"),
+                None,
+                Some("e1"),
+                Some(true),
+                Some(64510),
+                Some("US"),
+                Some(404),
+                Some(100),
+                Some("Z"),
+                Some(covered.clone()),
+            ),
+            (
+                2_400_000,
+                "192.0.2.10",
+                Some("j1"),
+                None,
+                Some("e9"),
+                Some(false),
+                Some(64500),
+                Some("CA"),
+                Some(503),
+                Some(120),
+                Some("A"),
+                Some(covered.clone()),
+            ),
+            (
+                1_200_000,
+                "192.0.2.10",
+                Some("j1"),
+                Some("s1"),
+                Some("e5"),
+                Some(true),
+                Some(64520),
+                Some("DE"),
+                Some(200),
+                Some(80),
+                Some("M"),
+                Some(covered),
+            ),
+        ];
+        // Second client hits every single minute (60 rows); minute buckets would charge >11 KiB.
+        for minute in 0..60i64 {
+            rows.push((
+                minute * 60_000,
+                "192.0.2.20",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(10),
+                None,
+                None,
+            ));
+        }
+        let src = make_source_parquet(hour, rows);
+        let built = build_from_parquet_files(hour, "abcd", &[src], 1_024).unwrap();
+        assert_eq!(built.rows, 2);
+        let batches: Vec<RecordBatch> =
+            ParquetRecordBatchReaderBuilder::try_new(Bytes::from(built.bytes))
+                .unwrap()
+                .build()
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+        let b = &batches[0];
+        let ip = b
+            .column_by_name("ip")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let first_ts = b
+            .column_by_name("first_ts")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let last_ts = b
+            .column_by_name("last_ts")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let reqs = b
+            .column_by_name("req_count")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let streaming = b
+            .column_by_name("streaming_reqs")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let es = b
+            .column_by_name("edge_sid_max")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let country = b
+            .column_by_name("country_min")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let ua = b
+            .column_by_name("ua_min")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let asn = b
+            .column_by_name("asn_min")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let o4 = b
+            .column_by_name("obs_4xx")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let o5 = b
+            .column_by_name("obs_5xx")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let sk = b
+            .column_by_name("status_known")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let tb = b
+            .column_by_name("total_bytes")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+
+        let base_ms = hour * 1_000;
+        assert_eq!(ip.value(0), "192.0.2.10");
+        assert_eq!(
+            (
+                first_ts.value(0),
+                last_ts.value(0),
+                reqs.value(0),
+                streaming.value(0)
+            ),
+            (base_ms, base_ms + 2_400_000, 3, 1)
+        );
+        assert_eq!(
+            (es.value(0), country.value(0), ua.value(0), asn.value(0)),
+            ("e9", "CA", "A", 64500)
+        );
+        assert_eq!(
+            (o4.value(0), o5.value(0), sk.value(0), tb.value(0)),
+            (1, 1, 3, 300)
+        );
+        assert_eq!(ip.value(1), "192.0.2.20");
+        assert_eq!(
+            (
+                first_ts.value(1),
+                last_ts.value(1),
+                reqs.value(1),
+                tb.value(1)
+            ),
+            (base_ms, base_ms + 59 * 60_000, 60, 600)
+        );
+    }
+
+    #[test]
+    fn maybe_build_hour_reports_exact_skip_and_defer_reasons() {
+        use std::cell::{Cell, RefCell};
+        struct SegTestRt {
+            remaining_calls: Cell<u32>,
+            vcpu_ms: Cell<u64>,
+            heap_mib: Cell<Option<u32>>,
+            fail_list: Cell<bool>,
+            fos: RefCell<BTreeMap<String, Vec<u8>>>,
+        }
+        impl crate::setup::SetupStores for SegTestRt {
+            fn config_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn secret_present(&self, _: &str) -> Result<bool, String> {
+                Ok(true)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                Ok(true)
+            }
+        }
+        impl Runtime for SegTestRt {
+            fn config(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(None)
+            }
+            fn secret(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some("tok".into()))
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                Ok([0; 32])
+            }
+            fn now(&self) -> u64 {
+                1_767_232_800
+            }
+            fn checks(&self, _: bool) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn versions(&self) -> Result<serde_json::Value, String> {
+                Ok(serde_json::json!({}))
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                None
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                None
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining_calls.get()
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.vcpu_ms.get()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                self.heap_mib.get()
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                if request.method == "GET" && request.query.contains("list-type=2") {
+                    if self.fail_list.get() {
+                        return Err("list_boom".into());
+                    }
+                    let prefix = request
+                        .query
+                        .split('&')
+                        .find_map(|p| p.strip_prefix("prefix="))
+                        .unwrap_or_default()
+                        .replace("%2F", "/")
+                        .replace("%3D", "=");
+                    let mut xml = String::from("<ListBucketResult>");
+                    for (k, v) in self.fos.borrow().iter() {
+                        if k.starts_with(&prefix) {
+                            xml.push_str(&format!(
+                                "<Contents><Key>{k}</Key><Size>{}</Size><LastModified>2026-01-01T00:00:00Z</LastModified></Contents>",
+                                v.len()
+                            ));
+                        }
+                    }
+                    xml.push_str("<IsTruncated>false</IsTruncated></ListBucketResult>");
+                    return Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body: xml.into_bytes(),
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                Err("unexpected_fos".into())
+            }
+            fn admin_fos_etag(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<(crate::admin::FosResponse, Option<String>), String> {
+                if request.method == "PUT" {
+                    let key = request.key.trim_start_matches('/').to_owned();
+                    let etag = {
+                        use md5::{Digest, Md5};
+                        hex::encode(Md5::digest(&request.body))
+                    };
+                    self.fos.borrow_mut().insert(key, request.body);
+                    return Ok((
+                        crate::admin::FosResponse {
+                            status: 200,
+                            body: Vec::new(),
+                            cdn_cache: None,
+                            retry_after: None,
+                        },
+                        Some(etag),
+                    ));
+                }
+                Err("unexpected_fos_etag".into())
+            }
+            fn admin_cdn_get(
+                &self,
+                _: &str,
+                key: &str,
+                _: &str,
+                _: usize,
+                _: std::time::Duration,
+            ) -> Result<crate::admin::FosResponse, String> {
+                let key = key.trim_start_matches('/');
+                if let Some(body) = self.fos.borrow().get(key).cloned() {
+                    return Ok(crate::admin::FosResponse {
+                        status: 200,
+                        body,
+                        cdn_cache: None,
+                        retry_after: None,
+                    });
+                }
+                Ok(crate::admin::FosResponse {
+                    status: 404,
+                    body: Vec::new(),
+                    cdn_cache: None,
+                    retry_after: None,
+                })
+            }
+        }
+
+        let hour = 1_767_225_600;
+        let svc: crate::admin::Service = serde_json::from_value(serde_json::json!({
+            "service_id": "svc123", "name": "test", "status": "active", "created_at": 0, "updated_at": 0,
+            "config_version": 1, "logging_enabled": true, "logging_endpoint_name": "e",
+            "log_period": 60, "sample_rate": 1, "edge_only": false, "custom_condition": "",
+            "fos_bucket": "fos-abcdefghijklmnopqrst12-logs", "fos_prefix": "", "fos_region": "us-east-1",
+            "fos_endpoint": "x", "log_fields": [], "field_limits": {}, "fastly_token_ref": "tok",
+            "fos_access_key_ref": "ak", "fos_secret_key_ref": "sk", "owner": "o",
+            "bucket_adopted": false, "bucket_checked": false, "last_activated_version": null,
+            "last_reconcile": null, "pending_job_id": null,
+            "compaction": {"mode": "size_target", "size_target_mb": 64},
+            "rum": {"enabled": true}
+        }))
+        .unwrap();
+        let rt = SegTestRt {
+            remaining_calls: Cell::new(50),
+            vcpu_ms: Cell::new(0),
+            heap_mib: Cell::new(None),
+            fail_list: Cell::new(false),
+            fos: RefCell::new(BTreeMap::new()),
+        };
+        let src = make_source_parquet(
+            hour,
+            vec![(
+                0,
+                "192.0.2.1",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(10),
+                None,
+                None,
+            )],
+        );
+        let key = format!(
+            "{}window={hour}-{}-a-n1.parquet",
+            hour_dir(hour).replace("year=", "processed/request/year="),
+            hour + 60
+        );
+        rt.fos.borrow_mut().insert(key.clone(), src.to_vec());
+        let obj = Object {
+            key,
+            size: src.len() as u64,
+            last_modified: None,
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let d16 = digest16(&source_digest(std::slice::from_ref(&obj))).to_owned();
+
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, &[], 2),
+            HourBuildResult::Skipped {
+                digest16: digest16(&source_digest(&[])).to_owned(),
+                reason: SkipReason::Files,
+            }
+        );
+        let too_many: Vec<Object> = (0..MAX_SOURCE_FILES_PER_HOUR + 1)
+            .map(|i| Object {
+                key: format!("f{i}"),
+                size: 10,
+                last_modified: None,
+            })
+            .collect();
+        assert!(matches!(
+            maybe_build_hour(&store, "ck", hour, &too_many, 2),
+            HourBuildResult::Skipped {
+                reason: SkipReason::Files,
+                ..
+            }
+        ));
+        rt.remaining_calls.set(5);
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            HourBuildResult::Deferred {
+                reason: DeferReason::Calls
+            }
+        );
+        rt.remaining_calls.set(50);
+        rt.vcpu_ms
+            .set(super::super::compaction::VCPU_STOP_MS - BUILD_VCPU_RESERVE_MS);
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            HourBuildResult::Deferred {
+                reason: DeferReason::Vcpu
+            }
+        );
+        rt.vcpu_ms.set(0);
+        rt.heap_mib.set(Some(BUILD_HEAP_STOP_MIB));
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            HourBuildResult::Deferred {
+                reason: DeferReason::Heap
+            }
+        );
+        rt.heap_mib.set(None);
+        rt.fail_list.set(true);
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            HourBuildResult::Deferred {
+                reason: DeferReason::Io
+            }
+        );
+        rt.fail_list.set(false);
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            HourBuildResult::Built {
+                digest16: d16.clone()
+            }
+        );
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            HourBuildResult::AlreadyBuilt { digest16: d16 }
+        );
     }
 }
