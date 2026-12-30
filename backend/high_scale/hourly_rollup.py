@@ -645,6 +645,111 @@ def build_hour(
     )
 
 
+def _candidate_probe_settings() -> dict[str, str]:
+    settings = _rollup_query_settings()
+    settings["max_threads"] = "1"
+    settings["max_block_size"] = "8192"
+    return settings
+
+
+_CANDIDATE_PROBE_CHUNK_SIZE = 48
+
+
+def _probe_time_ranges(
+    client: _RollupClient,
+    table: str,
+    service_id: str,
+    ranges: Sequence[tuple[int, int]],
+    *,
+    settings: Mapping[str, str],
+    dimension: str | None = None,
+) -> set[int]:
+    if not ranges:
+        return set()
+    dim_clause = "AND dimension={dimension:String} " if dimension is not None else ""
+    params: dict[str, Any] = {"service_id": service_id}
+    if dimension is not None:
+        params["dimension"] = dimension
+    found: set[int] = set()
+    for offset in range(0, len(ranges), _CANDIDATE_PROBE_CHUNK_SIZE):
+        chunk = ranges[offset : offset + _CANDIDATE_PROBE_CHUNK_SIZE]
+        branches = [
+            f"SELECT * FROM (SELECT toUInt32({r_start}) AS hour_epoch FROM {table} "
+            f"WHERE service_id={{service_id:String}} {dim_clause}"
+            f"AND bucket_start >= toDateTime({r_start}, 'UTC') "
+            f"AND bucket_start < toDateTime({r_end}, 'UTC') "
+            "LIMIT 1)"
+            for r_start, r_end in chunk
+        ]
+        sql = " UNION ALL ".join(branches)
+        rows = _execute_with_optional_settings(client, sql, params, settings) or []
+        for row in rows:
+            raw = row.get("hour_epoch")
+            if raw is not None:
+                found.add(int(str(raw)))
+    return found
+
+
+def _discover_candidate_hours_by_day_and_hour(
+    client: _RollupClient,
+    table: str,
+    service_id: str,
+    start: datetime,
+    end: datetime,
+    *,
+    dimensions: Sequence[str] | None = None,
+) -> list[datetime]:
+    """Discover distinct UTC hours in ``[start, end)`` via day-then-hour ``LIMIT 1`` probes."""
+    start_s = int(_hour_utc(start).timestamp())
+    end_s = int(_hour_utc(end).timestamp())
+    if end_s <= start_s:
+        return []
+    settings = _candidate_probe_settings()
+    day_hours: dict[int, list[int]] = {}
+    cur_s = start_s
+    while cur_s < end_s:
+        next_day_s = (cur_s // 86400 + 1) * 86400
+        day_end_s = min(next_day_s, end_s)
+        day_hours[cur_s] = list(range(cur_s, day_end_s, 3600))
+        cur_s = day_end_s
+
+    found_hours: set[int] = set()
+    dim_passes: Sequence[str | None] = dimensions if dimensions is not None else (None,)
+    for dim in dim_passes:
+        incomplete_days = [
+            (d_start, hours[-1] + 3600)
+            for d_start, hours in sorted(day_hours.items(), reverse=True)
+            if any(h not in found_hours for h in hours)
+        ]
+        if not incomplete_days:
+            break
+        active_day_starts = _probe_time_ranges(
+            client,
+            table,
+            service_id,
+            incomplete_days,
+            settings=settings,
+            dimension=dim,
+        )
+        hour_ranges: list[tuple[int, int]] = []
+        for d_start in sorted(active_day_starts, reverse=True):
+            for h in reversed(day_hours[d_start]):
+                if h not in found_hours:
+                    hour_ranges.append((h, h + 3600))
+        if hour_ranges:
+            found_hours.update(
+                _probe_time_ranges(
+                    client,
+                    table,
+                    service_id,
+                    hour_ranges,
+                    settings=settings,
+                    dimension=dim,
+                )
+            )
+    return [datetime.fromtimestamp(h, tz=UTC) for h in sorted(found_hours, reverse=True)]
+
+
 def list_candidate_hours(
     client: _RollupClient,
     service_id: str,

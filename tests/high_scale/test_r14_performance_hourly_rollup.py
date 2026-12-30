@@ -247,8 +247,16 @@ def test_backfill_perf_hours_verify_clean_fast_path_vs_full_check_and_max_hours(
     digest = phr.PerfHourDigest(4, 0, 20, 30.0, 28.0, 18, 2, 7, 30.0).digest
 
     def handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "SELECT DISTINCT toStartOfHour" in sql:
-            return [{"hour": h1}, {"hour": h2}]
+        if "AS hour_epoch" in sql:
+            if "toDateTime(" in sql and "bucket_start < toDateTime(" in sql:
+                hits = []
+                for h in (h1, h2):
+                    h_s = int(h.timestamp())
+                    day_s = (h_s // 86400) * 86400
+                    if f"toUInt32({h_s}) AS hour_epoch" in sql or f"toUInt32({day_s}) AS hour_epoch" in sql:
+                        hits.append({"hour_epoch": h_s if f"toUInt32({h_s}) AS hour_epoch" in sql else day_s})
+                return hits
+            return []
         if phr.PERF_HOURLY_V1_MARKER_TABLE in sql:
             return [
                 {
@@ -270,7 +278,7 @@ def test_backfill_perf_hours_verify_clean_fast_path_vs_full_check_and_max_hours(
     fast_report = phr.backfill_perf_hours(fast_client, _SVC, apply=True, now=now, verify_clean=False)
     assert fast_report.sealed == [h1, h2]
     assert not any("groupBitXor" in sql for sql, _ in fast_client.executed)
-    assert not any("LIMIT 1" in sql for sql, _ in fast_client.executed)
+    assert not any("AS found" in sql for sql, _ in fast_client.executed)
 
     full_client = _FakeClient(handler)
     full_report = phr.backfill_perf_hours(full_client, _SVC, apply=True, now=now, verify_clean=True, max_hours=1)

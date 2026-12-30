@@ -33,6 +33,7 @@ from backend.high_scale.hourly_rollup import (
     DEFAULT_SETTLE_GRACE_SECONDS,
     MAX_BACKFILL_DAYS,
     _compute_domain_publication_digest,
+    _discover_candidate_hours_by_day_and_hour,
     _execute_with_optional_settings,
     _has_active_unpublished_batch,
     _hour_settled,
@@ -572,25 +573,13 @@ def list_candidate_origin_hours(
     clamped_days = max(1, min(int(days), MAX_BACKFILL_DAYS))
     start = _hour_utc(current - timedelta(days=clamped_days))
     end = _hour_utc(current) + timedelta(hours=1)
-    rows = (
-        _execute_with_optional_settings(
-            client,
-            f"SELECT DISTINCT toStartOfHour(bucket_start) AS hour FROM {ORIGIN_MINUTE_TABLE} "
-            "WHERE service_id={service_id:String} "
-            "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
-            "ORDER BY hour DESC",
-            {"service_id": service_id, "start": start, "end": end},
-            _rollup_query_settings(),
-        )
-        or []
+    return _discover_candidate_hours_by_day_and_hour(
+        client,
+        ORIGIN_MINUTE_TABLE,
+        service_id,
+        start,
+        end,
     )
-    hours: list[datetime] = []
-    for row in rows:
-        raw = row.get("hour")
-        if raw is None:
-            continue
-        hours.append(_parse_utc_hour(raw))
-    return hours
 
 
 def backfill_origin_hours(

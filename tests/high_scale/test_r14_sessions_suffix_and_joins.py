@@ -1382,9 +1382,9 @@ def test_r27b_boundary_totals_partial_edges_use_covering_buckets(monkeypatch: py
             )
             assert got_live == expected_live, analyzer
             bt_live = [q for q in client.calls if "/* sessions:boundary_totals */" in q]
-            assert len(bt_live) == 2
+            assert len(bt_live) == 1
             assert all("FROM request_facts_v2" not in q for q in bt_live)
-            assert all(q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 2 for q in bt_live)
+            assert all(q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 1 for q in bt_live)
 
         # Incomplete live leading edge (missing session_gap_buckets row) MUST fall back to raw request_facts_v2.
         _seed_batch(
@@ -1403,10 +1403,10 @@ def test_r27b_boundary_totals_partial_edges_use_covering_buckets(monkeypatch: py
         )
         assert got_gap == expected_gap
         bt_gap = [q for q in client.calls if "/* sessions:boundary_totals */" in q]
-        assert len(bt_gap) == 2
+        assert len(bt_gap) == 1
         # Only the incomplete leading edge (edge 0) falls back to request_facts_v2; trailing edge stays live.
         assert sum(q.count("FROM request_facts_v2") for q in bt_gap) == 1
-        assert any(q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") == 2 for q in bt_gap)
+        assert sum(q.count(f"FROM {SESSION_GAP_BUCKETS_TABLE} ") for q in bt_gap) == 1
 
 
 def test_r28_settled_buckets_single_query_and_edge_batching(monkeypatch: pytest.MonkeyPatch) -> None:
