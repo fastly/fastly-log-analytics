@@ -617,6 +617,10 @@ pub struct State {
     /// Request compaction: closed hours with a matching or deterministically skipped `session_segments` digest16.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub session_seg_built: BTreeMap<i64, String>,
+    /// Request compaction: closed hours awaiting `session_segments` build or retry, decoupled from
+    /// `clean_days` / `clean_hours` so budget or transient I/O defers never wipe clean-scan caches.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub session_seg_pending: BTreeSet<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1371,11 +1375,15 @@ fn execute_compact_run<R: Runtime>(
                         run.state
                             .session_seg_built
                             .retain(|h, _| day_start(*h) != day);
+                        run.state
+                            .session_seg_pending
+                            .retain(|h| day_start(*h) != day);
                     }
                 } else if let Some(hour) = file_hour(&queued.compact) {
                     run.state.catalog_completed_hours.remove(&hour);
                     run.state.clean_hours.remove(&hour);
                     run.state.session_seg_built.remove(&hour);
+                    run.state.session_seg_pending.remove(&hour);
                     let day = day_start(hour);
                     run.state.catalog_day_keys.remove(&day);
                     run.state.clean_days.remove(&day);
@@ -1412,12 +1420,26 @@ fn execute_compact_run<R: Runtime>(
         }
         run.changed = true;
     }
-    if !rum
+    let can_build_session_segs = !rum
         && run.state.job.is_none()
         && run.report.errors.is_empty()
-        && !run.session_seg_candidates.is_empty()
-    {
-        build_session_segments(run);
+        && run.report.stopped.is_none()
+        && run.within_limits()
+        && run.remaining() > run.tail + 8;
+    if can_build_session_segs {
+        if !run.state.session_seg_pending.is_empty() {
+            hydrate_pending_session_segments(run, watermark.as_ref(), watermark_head);
+        }
+        if !run.session_seg_candidates.is_empty() {
+            if run.report.stopped.is_none() && run.within_limits() && run.remaining() > run.tail + 8
+            {
+                build_session_segments(run);
+            } else {
+                defer_session_seg_candidates(run);
+            }
+        }
+    } else if !rum && !run.session_seg_candidates.is_empty() {
+        defer_session_seg_candidates(run);
     }
     run.state.lease_until = 0;
     run.state.lease_id = None;
@@ -1449,6 +1471,7 @@ fn execute_compact_run<R: Runtime>(
     };
     if !rum
         && !run.bump
+        && !run.report.more_pending
         && run.state.job.is_none()
         && run.state.catalog_to.is_none()
         && run.state.catalog_objects.is_empty()
@@ -1596,6 +1619,165 @@ fn execute_compact_run<R: Runtime>(
 
 const MAX_CONSECUTIVE_SEG_IO_DEFERS: u32 = 2;
 
+fn enqueue_pending_seg_hour<R: Runtime>(run: &mut Run<'_, '_, R>, hour_s: i64) {
+    if run.state.session_seg_pending.insert(hour_s) {
+        while run.state.session_seg_pending.len() > super::session_segments::MAX_BUILT_HOURS {
+            run.state.session_seg_pending.pop_first();
+        }
+        run.changed = true;
+    }
+}
+
+fn defer_session_seg_candidates<R: Runtime>(run: &mut Run<'_, '_, R>) {
+    let candidates = std::mem::take(&mut run.session_seg_candidates);
+    if candidates.is_empty() {
+        return;
+    }
+    for (hour_s, _) in candidates {
+        enqueue_pending_seg_hour(run, hour_s);
+    }
+    if run.report.errors.is_empty() {
+        run.report.more_pending = true;
+    }
+}
+
+fn enqueue_or_clear_pending_hour<R: Runtime>(
+    run: &mut Run<'_, '_, R>,
+    hour: i64,
+    day_objects: &[Object],
+) {
+    let hour_objs = super::session_segments::hour_objects(day_objects, hour);
+    if hour_objs.is_empty() {
+        if run.state.session_seg_pending.remove(&hour) {
+            run.changed = true;
+        }
+        return;
+    }
+    let full_digest = super::session_segments::source_digest(&hour_objs);
+    let d16 = super::session_segments::digest16(&full_digest);
+    let skip_tag = format!("skip:{d16}");
+    if matches!(
+        run.state.session_seg_built.get(&hour).map(String::as_str),
+        Some(existing) if existing == d16 || existing == skip_tag
+    ) {
+        if run.state.session_seg_pending.remove(&hour) {
+            run.changed = true;
+        }
+        return;
+    }
+    run.session_seg_candidates.push((hour, hour_objs));
+}
+
+fn hydrate_pending_session_segments<R: Runtime>(
+    run: &mut Run<'_, '_, R>,
+    watermark: Option<&crate::admin::Record>,
+    watermark_head: Option<&super::catalog::Head>,
+) {
+    let Some(head) = watermark_head else {
+        return;
+    };
+    let before_len = run.state.session_seg_pending.len();
+    run.state
+        .session_seg_pending
+        .retain(|hour| head.days.contains_key(&day_start(*hour)));
+    if run.state.session_seg_pending.len() != before_len {
+        run.changed = true;
+    }
+    let existing: BTreeSet<i64> = run.session_seg_candidates.iter().map(|(h, _)| *h).collect();
+    let mut by_day: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for &hour in &run.state.session_seg_pending {
+        if !existing.contains(&hour) {
+            by_day.entry(day_start(hour)).or_default().push(hour);
+        }
+    }
+    let watermark_arg = watermark.map(Some);
+    let reserve = run.tail + 8;
+    for (day, hours) in by_day.into_iter().rev() {
+        if run.remaining() <= reserve || !run.within_limits() {
+            break;
+        }
+        let fetched = if hours.len() > 1 {
+            match super::catalog::discovery::page_reserving_with_watermark(
+                run.store,
+                day,
+                day + 86_400,
+                false,
+                false,
+                None,
+                reserve,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                watermark_arg,
+            ) {
+                Ok(page) if page.next.is_none() => Some(page),
+                Ok(_) => None,
+                Err(_) => {
+                    if let Some(&newest) = hours.last() {
+                        record_seg_defer(run, newest, super::session_segments::DeferReason::Io);
+                    }
+                    break;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(page) = fetched {
+            let day_objects: Vec<Object> = page
+                .files
+                .into_iter()
+                .map(|file| Object {
+                    key: file["key"].as_str().unwrap_or_default().to_owned(),
+                    size: file["size"].as_u64().unwrap_or(0),
+                    last_modified: file["committed_at"].as_str().map(str::to_owned),
+                })
+                .collect();
+            for hour in hours {
+                enqueue_or_clear_pending_hour(run, hour, &day_objects);
+            }
+        } else {
+            for hour in hours.into_iter().rev() {
+                if run.remaining() <= reserve || !run.within_limits() {
+                    break;
+                }
+                let page = match super::catalog::discovery::page_reserving_with_watermark(
+                    run.store,
+                    hour,
+                    hour + 3600,
+                    false,
+                    false,
+                    None,
+                    reserve,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    watermark_arg,
+                ) {
+                    Ok(page) => page,
+                    Err(_) => {
+                        record_seg_defer(run, hour, super::session_segments::DeferReason::Io);
+                        return;
+                    }
+                };
+                if page.next.is_some() {
+                    if page.files.len() < super::api::FILES_PAGE {
+                        return;
+                    }
+                    continue;
+                }
+                let hour_day_objects: Vec<Object> = page
+                    .files
+                    .into_iter()
+                    .map(|file| Object {
+                        key: file["key"].as_str().unwrap_or_default().to_owned(),
+                        size: file["size"].as_u64().unwrap_or(0),
+                        last_modified: file["committed_at"].as_str().map(str::to_owned),
+                    })
+                    .collect();
+                enqueue_or_clear_pending_hour(run, hour, &hour_day_objects);
+            }
+        }
+    }
+}
+
 fn record_seg_defer<R: Runtime>(
     run: &mut Run<'_, '_, R>,
     hour_s: i64,
@@ -1606,13 +1788,7 @@ fn record_seg_defer<R: Runtime>(
         .session_seg_defer_reasons
         .entry(reason.as_str().to_owned())
         .or_insert(0) += 1;
-    let day = day_start(hour_s);
-    if run.state.clean_hours.remove(&hour_s).is_some() {
-        run.changed = true;
-    }
-    if run.state.clean_days.remove(&day).is_some() {
-        run.changed = true;
-    }
+    enqueue_pending_seg_hour(run, hour_s);
 }
 
 fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
@@ -1623,13 +1799,19 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
     candidates.sort_unstable_by_key(|(h, _)| std::cmp::Reverse(*h));
     let mut settled_progress = false;
     let mut deferred_any = false;
+    let mut retryable_budget_defer = false;
     let mut consecutive_io_defers = 0u32;
     let mut stop_reason: Option<super::session_segments::DeferReason> = None;
+    let fresh_pass_calls = (super::worker::WORKER_CALLS as u32).saturating_sub(4);
 
     for (hour_s, hour_objs) in candidates {
+        let fits_fresh_pass = hour_objs.len() as u32 + 4 + run.tail + 2 <= fresh_pass_calls;
         if let Some(reason) = stop_reason {
             record_seg_defer(run, hour_s, reason);
             deferred_any = true;
+            retryable_budget_defer |= reason != super::session_segments::DeferReason::Calls
+                && reason.is_resource_limit()
+                || (reason == super::session_segments::DeferReason::Calls && fits_fresh_pass);
             continue;
         }
         if run.remaining() <= run.tail + 8 {
@@ -1637,6 +1819,7 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
             stop_reason = Some(reason);
             record_seg_defer(run, hour_s, reason);
             deferred_any = true;
+            retryable_budget_defer |= fits_fresh_pass;
             continue;
         }
         if let Some(limit) = run.exceeded() {
@@ -1648,6 +1831,7 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
             stop_reason = Some(reason);
             record_seg_defer(run, hour_s, reason);
             deferred_any = true;
+            retryable_budget_defer = true;
             continue;
         }
         match super::session_segments::maybe_build_hour(
@@ -1659,6 +1843,7 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
         ) {
             super::session_segments::HourBuildResult::Built { digest16 } => {
                 run.state.session_seg_built.insert(hour_s, digest16);
+                run.state.session_seg_pending.remove(&hour_s);
                 run.report.session_seg_built += 1;
                 run.changed = true;
                 settled_progress = true;
@@ -1666,6 +1851,7 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
             }
             super::session_segments::HourBuildResult::AlreadyBuilt { digest16 } => {
                 run.state.session_seg_built.insert(hour_s, digest16);
+                run.state.session_seg_pending.remove(&hour_s);
                 run.report.session_seg_already_built += 1;
                 run.changed = true;
                 settled_progress = true;
@@ -1675,6 +1861,7 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
                 run.state
                     .session_seg_built
                     .insert(hour_s, format!("skip:{digest16}"));
+                run.state.session_seg_pending.remove(&hour_s);
                 run.report.session_seg_skipped += 1;
                 *run.report
                     .session_seg_skip_reasons
@@ -1690,8 +1877,10 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
                 if reason == super::session_segments::DeferReason::Calls {
                     // One large hour exceeding remaining calls shouldn't block smaller hours.
                     consecutive_io_defers = 0;
+                    retryable_budget_defer |= fits_fresh_pass;
                 } else if reason.is_resource_limit() {
                     stop_reason = Some(reason);
+                    retryable_budget_defer = true;
                 } else {
                     consecutive_io_defers += 1;
                     if consecutive_io_defers >= MAX_CONSECUTIVE_SEG_IO_DEFERS {
@@ -1704,7 +1893,9 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
             run.state.session_seg_built.pop_first();
         }
     }
-    if deferred_any && settled_progress {
+    if (deferred_any && (settled_progress || retryable_budget_defer))
+        || (settled_progress && !run.state.session_seg_pending.is_empty())
+    {
         run.report.more_pending = true;
     }
 }
@@ -8056,9 +8247,13 @@ mod tests {
         assert!(!run.state.session_seg_built.contains_key(&h1));
         assert!(!run.state.session_seg_built.contains_key(&h0));
         assert!(run.state.clean_hours.contains_key(&h2));
-        assert!(!run.state.clean_hours.contains_key(&h1));
-        assert!(!run.state.clean_hours.contains_key(&h0));
-        assert!(!run.state.clean_days.contains_key(&day));
+        assert!(run.state.clean_hours.contains_key(&h1));
+        assert!(run.state.clean_hours.contains_key(&h0));
+        assert!(run.state.clean_days.contains_key(&day));
+        assert_eq!(
+            run.state.session_seg_pending,
+            [h0, h1].into_iter().collect()
+        );
 
         // Case C: one hour skipped (files) and one large hour deferred (calls) don't block a small hour.
         let rt = SegCompactRt::new(now);
@@ -8133,7 +8328,328 @@ mod tests {
         assert!(run.state.session_seg_built.contains_key(&h3));
         assert!(run.state.session_seg_built.contains_key(&h0));
         assert!(!run.state.session_seg_built.contains_key(&h1));
-        assert!(!run.state.clean_days.contains_key(&day));
+        assert!(run.state.clean_days.contains_key(&day));
+        assert_eq!(run.state.session_seg_pending, [h1].into_iter().collect());
+    }
+
+    #[test]
+    fn execute_compact_run_skips_session_segments_when_stopped_and_retries_without_wiping_clean_days(
+    ) {
+        let day = 1_767_225_600i64; // 2026-01-01T00:00:00Z
+        let h0 = day;
+        let stale_day = day - 86_400;
+        let now = (day + 86_400 + 3600) as u64;
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let pq = test_session_parquet(h0, "192.0.2.1");
+        let w0 = super::super::processed_key(&root, h0, h0 + 60, "abcdef012345s0", 1);
+
+        // Seed a real v2 catalog watermark + day index containing h0.
+        let rt = SegCompactRt::new(now);
+        rt.base.fos.borrow_mut().insert(w0.clone(), pq.clone());
+        let seed_store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm_value = super::super::catalog::prepare_reserving(
+            &seed_store,
+            &Value::Object(Default::default()),
+            "ingest",
+            "",
+            &[super::super::worker::Output {
+                key: w0.clone(),
+                rows: 1,
+                bytes: pq.len() as u64,
+                ..Default::default()
+            }],
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        wm_value["catalog"]["compaction_due"] = Value::Bool(true);
+        let wm_head = super::super::catalog::head(&wm_value).unwrap();
+        let day_key = wm_head.days[&day].clone();
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value.clone()));
+        let wm_record = crate::admin::Record {
+            generation: "1".into(),
+            value: wm_value.clone(),
+        };
+        let hour_obj = Object {
+            key: w0.clone(),
+            size: pq.len() as u64,
+            last_modified: None,
+        };
+
+        // Case 1: stopped = Some("call_budget") skips build_session_segments, preserves clean_days,
+        // records candidate in session_seg_pending, and leaves catalog.compaction_due true.
+        let puts_before = rt.puts.get();
+        let mut run = Run {
+            store: &seed_store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root: root.clone(),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now,
+            state: State {
+                state_epoch: STATE_EPOCH,
+                clean_target: Some(MAX_COMPACT_BYTES),
+                clean_days: [(day, day_key.clone())].into_iter().collect(),
+                clean_hours: [(h0, 1u64)].into_iter().collect(),
+                ..State::default()
+            },
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report {
+                more_pending: true,
+                stopped: Some("call_budget".into()),
+                ..Report::default()
+            },
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: Some(wm_head.generation),
+            watermark_days: [day].into_iter().collect(),
+            request_recheck_at: None,
+            session_seg_candidates: vec![(h0, vec![hour_obj.clone()])],
+            lease_held: false,
+            lease_secs: 70,
+        };
+        let report1 = execute_compact_run(
+            &mut run,
+            Some(wm_record.clone()),
+            Some(&wm_head),
+            Some(wm_head.generation),
+            Some(true),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report1.session_seg_built, 0);
+        assert_eq!(report1.session_seg_deferred, 0);
+        assert!(report1.more_pending);
+        assert_eq!(rt.puts.get(), puts_before);
+        let saved1: State =
+            serde_json::from_value(rt.base.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert_eq!(saved1.clean_days.get(&day), Some(&day_key));
+        assert_eq!(saved1.clean_hours.get(&h0), Some(&1));
+        assert_eq!(saved1.session_seg_pending, [h0].into_iter().collect());
+        assert_eq!(
+            rt.base.kv.borrow()[WATERMARK_KEY].1["catalog"]["compaction_due"],
+            Value::Bool(true)
+        );
+
+        // Case 2: remaining() <= tail + 8 after scan() skips build_session_segments and preserves clean_days.
+        struct DropCallsAfterRt {
+            inner: SegCompactRt,
+            checks: std::cell::Cell<u32>,
+        }
+        impl crate::setup::SetupStores for DropCallsAfterRt {
+            fn config_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.config_present(k)
+            }
+            fn secret_present(&self, k: &str) -> Result<bool, String> {
+                self.inner.secret_present(k)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for DropCallsAfterRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, n: &str) -> Result<Option<String>, String> {
+                self.inner.secret(n)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, live: bool) -> Result<Value, String> {
+                self.inner.checks(live)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_fresh(
+                &self,
+                key: &str,
+                token: &str,
+            ) -> Result<Option<crate::admin::Record>, String> {
+                self.inner.admin_get_fresh(key, token)
+            }
+            fn admin_cas(
+                &self,
+                key: &str,
+                generation: Option<&str>,
+                value: &Value,
+            ) -> Result<bool, String> {
+                self.inner.admin_cas(key, generation, value)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                let n = self.checks.get() + 1;
+                self.checks.set(n);
+                if n >= 3 {
+                    8
+                } else {
+                    32
+                }
+            }
+            fn vcpu_ms(&self) -> u64 {
+                self.inner.vcpu_ms()
+            }
+            fn admin_fos(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_etag(
+                &self,
+                request: crate::admin::FosRequest<'_>,
+            ) -> Result<(crate::admin::FosResponse, Option<String>), String> {
+                self.inner.admin_fos_etag(request)
+            }
+            fn admin_cdn_get(
+                &self,
+                service_id: &str,
+                key: &str,
+                cdn_key: &str,
+                max_bytes: usize,
+                timeout: std::time::Duration,
+            ) -> Result<crate::admin::FosResponse, String> {
+                self.inner
+                    .admin_cdn_get(service_id, key, cdn_key, max_bytes, timeout)
+            }
+        }
+        let rt_low = DropCallsAfterRt {
+            inner: SegCompactRt::new(now),
+            checks: std::cell::Cell::new(0),
+        };
+        rt_low.inner.base.fos.borrow_mut().insert(w0.clone(), pq);
+        rt_low
+            .inner
+            .base
+            .kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value));
+        let low_store = Store {
+            runtime: &rt_low,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run_low = Run {
+            store: &low_store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root,
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 0,
+            now,
+            state: State {
+                state_epoch: STATE_EPOCH,
+                clean_target: Some(MAX_COMPACT_BYTES),
+                clean_days: [(day, day_key.clone())].into_iter().collect(),
+                ..State::default()
+            },
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: Some(wm_head.generation),
+            watermark_days: [day].into_iter().collect(),
+            request_recheck_at: None,
+            session_seg_candidates: vec![(h0, vec![hour_obj])],
+            lease_held: false,
+            lease_secs: 70,
+        };
+        let report_low = execute_compact_run(
+            &mut run_low,
+            Some(wm_record),
+            Some(&wm_head),
+            Some(wm_head.generation),
+            Some(true),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report_low.session_seg_built, 0);
+        assert_eq!(report_low.session_seg_deferred, 0);
+        assert!(report_low.more_pending);
+        assert_eq!(rt_low.inner.puts.get(), 0);
+        assert!(run_low.state.clean_days.contains_key(&day));
+        assert_eq!(
+            run_low.state.session_seg_pending,
+            [h0].into_iter().collect()
+        );
+
+        // Case 3: follow-up pass with fresh budget and clean_days intact hydrates session_seg_pending,
+        // prunes deleted days, builds h0, clears session_seg_pending, and keeps clean_days.
+        let mut retry_state = saved1;
+        retry_state.session_seg_pending.insert(stale_day);
+        rt.base.kv.borrow_mut().insert(
+            STATE_KEY.into(),
+            (2, serde_json::to_value(&retry_state).unwrap()),
+        );
+        let report3 = compact_pass(
+            &seed_store,
+            "ck",
+            MAX_COMPACT_BYTES,
+            0,
+            None,
+            Dataset::Request,
+        )
+        .unwrap();
+        assert!(report3.errors.is_empty(), "{:?}", report3.errors);
+        assert_eq!(report3.session_seg_built, 1);
+        assert!(!report3.more_pending);
+        let saved3: State =
+            serde_json::from_value(rt.base.kv.borrow()[STATE_KEY].1.clone()).unwrap();
+        assert!(saved3.session_seg_pending.is_empty());
+        assert!(saved3.session_seg_built.contains_key(&h0));
+        assert_eq!(saved3.clean_days.get(&day), Some(&day_key));
     }
 
     #[test]
