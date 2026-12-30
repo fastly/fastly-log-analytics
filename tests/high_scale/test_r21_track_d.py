@@ -68,10 +68,8 @@ def test_fingerprint_spread_candidates_single_scan_parity(
         row_sample_stride=stride,
     )
     assert "UNION ALL" not in sql
-    if stride > 1:
-        assert "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p" in sql
-    else:
-        assert "GROUP BY GROUPING SETS ((_fp), (_cipher))" in sql
+    assert "ARRAY JOIN" not in sql
+    assert "GROUP BY GROUPING SETS ((_fp), (_cipher))" in sql
     assert "LIMIT 2001 BY kind" in sql
 
     with chdb_session.Session(path=str(tmp_path / f"fp_{int(use_v2)}_{stride}_{analyzer}")) as db:

@@ -1453,7 +1453,9 @@ def _build_window_url(
     w_stride = max(1, row_sample_stride)
     weighted = w_stride > 1
     proj: list[tuple[str, str]] = [("url", COLUMNS["url"])]
+    prewhere_parts: list[str] = []
     if "tail_latency" in active:
+        prewhere_parts.append("isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''")
         proj.append(
             (
                 "elapsed",
@@ -1463,6 +1465,9 @@ def _build_window_url(
             )
         )
     if "cache_ttl_mismatch" in active:
+        prewhere_parts.append(
+            "isNotNull(`_cf_ttl`) AND `_cf_ttl` > 0" if is_v2 else "custom_fields['ttl'] NOT IN ('', '0')"
+        )
         if is_v2:
             proj.extend(
                 [
@@ -1486,6 +1491,8 @@ def _build_window_url(
                 ]
             )
     if "image_optimization_opportunities" in active:
+        prewhere_parts.append("`_cf_status` = 200" if is_v2 else f"{COLUMNS['status']} = 200")
+        ua_col = "`_cf_ua`" if is_v2 else COLUMNS["ua"]
         proj.extend(
             [
                 ("_is_img", f"({img_cond})"),
@@ -1495,10 +1502,18 @@ def _build_window_url(
                     if is_v2
                     else f"if(_is_img AND custom_fields['resp_bytes'] != '', {COLUMNS['resp_bytes']}, NULL)",
                 ),
-                ("ua", f"if(_is_img, {COLUMNS['ua']}, '')"),
+                (
+                    "is_mob",
+                    f"if(_is_img, multiSearchAnyCaseInsensitive({ua_col}, ['mobi', 'android', 'iphone']), toUInt8(0))",
+                ),
             ]
         )
     if "origin_retries" in active:
+        prewhere_parts.append(
+            "isNotNull(`_cf_oretries`) AND `_cf_oretries` != 0"
+            if is_v2
+            else "custom_fields['oretries'] NOT IN ('', '0')"
+        )
         proj.append(
             (
                 "oretries",
@@ -1512,6 +1527,7 @@ def _build_window_url(
         "window_url",
         proj,
         window_only=True,
+        prewhere_clause=" OR ".join(prewhere_parts),
         filter_clause=filter_clause,
         weighted=weighted,
         window_sample_stride=w_stride,
@@ -1569,7 +1585,7 @@ def _build_window_url(
                     "sumIf(n, _is_img) AS img_cnt",
                     "sumIf(resp_bytes * n, _is_img) AS img_bytes",
                     "round(sumIf(resp_bytes * n, _is_img) / nullIf(sumIf(n, _is_img), 0) / 1024, 1) AS img_avg_kb",
-                    "(sumIf(n, _is_img AND multiSearchAnyCaseInsensitive(ua, ['mobi', 'android', 'iphone'])) * 1.0 / nullIf(sumIf(n, _is_img), 0)) AS img_mob",
+                    "(sumIf(n, _is_img AND is_mob) * 1.0 / nullIf(sumIf(n, _is_img), 0)) AS img_mob",
                 ]
             )
         else:
@@ -1578,7 +1594,7 @@ def _build_window_url(
                     "countIf(_is_img) AS img_cnt",
                     "sumIf(resp_bytes, _is_img) AS img_bytes",
                     "round(avgIf(resp_bytes, _is_img) / 1024, 1) AS img_avg_kb",
-                    "(countIf(_is_img AND multiSearchAnyCaseInsensitive(ua, ['mobi', 'android', 'iphone'])) * 1.0 / nullIf(countIf(_is_img), 0)) AS img_mob",
+                    "(countIf(_is_img AND is_mob) * 1.0 / nullIf(countIf(_is_img), 0)) AS img_mob",
                 ]
             )
         having.append("(img_bytes > 1024 * 512)")
@@ -3233,25 +3249,42 @@ def _ip_abuse_materialized_prefilter(
     return " OR ".join(parts)
 
 
+def _merge_time_windows(windows: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    ordered = sorted((int(lo), int(hi)) for lo, hi in windows if int(hi) > int(lo))
+    merged: list[tuple[int, int]] = []
+    for lo, hi in ordered:
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
 def _ip_abuse_candidate_exprs(
-    active: set[str], *, w_stride: int = 1, exact_referer_capture: bool = False, is_v2: bool = False
+    active: set[str],
+    *,
+    w_stride: int = 1,
+    exact_referer_capture: bool = False,
+    is_v2: bool = False,
+    row_mask: str = "",
 ) -> list[tuple[str, str, str]]:
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     sh_min = max(2, math.ceil(20 / w_stride)) if w_stride > 1 else 20
     st_404 = "`_cf_status` = 404" if is_v2 else "custom_fields['status'] = '404'"
     st_denied = "`_cf_status` IN (401, 403)" if is_v2 else "custom_fields['status'] IN ('401', '403')"
+    rm = f"{row_mask} AND " if row_mask else ""
     out: list[tuple[str, str, str]] = []
     if "content_discovery" in active:
-        cond = f"countIf(url != '' AND {st_404}){w_scale} >= 20"
+        cond = f"countIf({rm}url != '' AND {st_404}){w_scale} >= 20"
         if w_stride == 1:
-            cond = f"({cond} AND uniqCombinedIf(url, url != '' AND {st_404}) >= 15)"
+            cond = f"({cond} AND uniqCombinedIf(url, {rm}url != '' AND {st_404}) >= 15)"
         out.append(("content_discovery", "c_cd", cond))
     if "credential_enumeration" in active:
         out.append(
             (
                 "credential_enumeration",
                 "c_ce",
-                f"countIf({_AUTH_URL_PRED} AND {st_denied}){w_scale} >= 20",
+                f"countIf({rm}{st_denied} AND {_AUTH_URL_PRED}){w_scale} >= 20",
             )
         )
     if "session_harvesting" in active:
@@ -3260,7 +3293,7 @@ def _ip_abuse_candidate_exprs(
             (
                 "session_harvesting",
                 "c_sh",
-                f"uniqCombinedIf({edge_sid_col}, {edge_sid_col} != '') >= {sh_min}",
+                f"uniqCombinedIf({edge_sid_col}, {rm}{edge_sid_col} != '') >= {sh_min}",
             )
         )
     if "orphaned_deep_crawl" in active:
@@ -3270,9 +3303,9 @@ def _ip_abuse_candidate_exprs(
             if exact_referer_capture
             else f"{_DEEP_URL_PATH} AND {ref_col} IN ('', '-')"
         )
-        cond = f"countIf({deep_pred}){w_scale} >= 50"
+        cond = f"countIf({rm}{deep_pred}){w_scale} >= 50"
         if w_stride == 1 and not exact_referer_capture:
-            cond = f"({cond} AND uniqCombinedIf(url, {deep_pred}) >= 10)"
+            cond = f"({cond} AND uniqCombinedIf(url, {rm}{deep_pred}) >= 10)"
         out.append(("orphaned_deep_crawl", "c_od", cond))
     return out
 
@@ -3366,62 +3399,136 @@ def _build_ip_outlier_and_abuse_candidates_fused(
     window_start: datetime | None = None,
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
+    window_sample_plan: BaselineSamplePlan | None = None,
 ) -> str:
-    """Single v2 window scan serving ``batch_ip_outlier_candidates`` and ``batch_ip_abuse_candidates`` when unstratified."""
+    """Single v2 window scan serving ``batch_ip_outlier_candidates`` and ``batch_ip_abuse_candidates``."""
     table = request_facts_read_table()
     if table != REQUEST_FACTS_V2_TABLE:
         raise ValueError("fused ip_outlier/ip_abuse candidate scan requires request_facts_v2")
     w_stride = _window_sample_stride(window_hours)
-    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    ia_w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)
     has_rs = "request_size_anomaly" in io_active
     has_ca = "connection_abuse" in io_active
+
+    io_plan_windows = _merge_time_windows(window_sample_plan[0]) if window_sample_plan is not None else []
+    use_branch_masks = False
+    io_mask_expr = ""
+    ia_mask_expr = ""
+    win_sample = ""
+    if io_plan_windows:
+        io_w_scale = ""
+        io_mask_expr = _pk_range_or_expr(io_plan_windows)
+        if w_stride > 1 and window_start is not None and window_end is not None:
+            ia_windows = _merge_time_windows(
+                _pk_range_windows(to_utc_epoch_s(window_start), to_utc_epoch_s(window_end), w_stride)
+            )
+            if ia_windows == io_plan_windows:
+                win_sample = f" AND {io_mask_expr}"
+            else:
+                union_windows = _merge_time_windows([*io_plan_windows, *ia_windows])
+                win_sample = f" AND {_pk_range_or_expr(union_windows)}"
+                ia_mask_expr = _pk_range_or_expr(ia_windows)
+                use_branch_masks = True
+        elif w_stride > 1:
+            ia_mask_expr = f"intDiv(toUnixTimestamp(event_timestamp), 300) % {w_stride} = 0"
+            win_sample = f" AND ({io_mask_expr} OR {ia_mask_expr})"
+            use_branch_masks = True
+        else:
+            win_sample = ""
+            ia_mask_expr = ""
+            use_branch_masks = True
+    else:
+        io_w_scale = ia_w_scale
+        win_sample = build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+
+    io_rm = "_in_io AND " if use_branch_masks else ""
+    ia_row_mask = "_in_ia" if (use_branch_masks and ia_mask_expr) else ""
     io_non_empty_parts: list[str] = []
-    agg_cols = ["assumeNotNull(client_ip) AS _ip_raw"]
+    inner_cols: list[str] = ["assumeNotNull(client_ip) AS _ip_raw"]
+    needed_cols: list[str] = []
+    if use_branch_masks:
+        inner_cols.append(f"({io_mask_expr}) AS _in_io")
+        if ia_mask_expr:
+            inner_cols.append(f"({ia_mask_expr}) AS _in_ia")
+    agg_cols = ["_ip_raw" if use_branch_masks else "assumeNotNull(client_ip) AS _ip_raw"]
     io_having_parts: list[str] = []
     io_row_fields: list[str] = [f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS k"]
     if has_rs:
         io_non_empty_parts.append("isNotNull(`_cf_req_header_bytes`)")
+        needed_cols.append("`_cf_req_header_bytes`")
         agg_cols.extend(
             [
-                "maxIf(`_cf_req_header_bytes`, `_cf_req_header_bytes` > 0) AS max_bytes",
-                "avgIf(`_cf_req_header_bytes`, `_cf_req_header_bytes` > 0) AS avg_bytes",
-                f"countIf(`_cf_req_header_bytes` > 0){w_scale} AS rs_w_total",
+                f"maxIf(`_cf_req_header_bytes`, {io_rm}`_cf_req_header_bytes` > 0) AS max_bytes",
+                f"avgIf(`_cf_req_header_bytes`, {io_rm}`_cf_req_header_bytes` > 0) AS avg_bytes",
+                f"countIf({io_rm}`_cf_req_header_bytes` > 0){io_w_scale} AS rs_w_total",
             ]
         )
         io_having_parts.append("rs_w_total >= 3")
         io_row_fields.extend(["max_bytes AS max_bytes", "avg_bytes AS avg_bytes", "rs_w_total AS rs_w_total"])
     if has_ca:
         io_non_empty_parts.append("isNotNull(`_cf_conn_requests`)")
+        needed_cols.append("`_cf_conn_requests`")
         agg_cols.extend(
             [
-                "maxIf(`_cf_conn_requests`, `_cf_conn_requests` > 0) AS max_reqs",
-                "avgIf(`_cf_conn_requests`, `_cf_conn_requests` > 0) AS avg_reqs",
-                f"countIf(`_cf_conn_requests` > 0){w_scale} AS ca_w_total",
+                f"maxIf(`_cf_conn_requests`, {io_rm}`_cf_conn_requests` > 0) AS max_reqs",
+                f"avgIf(`_cf_conn_requests`, {io_rm}`_cf_conn_requests` > 0) AS avg_reqs",
+                f"countIf({io_rm}`_cf_conn_requests` > 0){io_w_scale} AS ca_w_total",
             ]
         )
         io_having_parts.append("(ca_w_total >= 5 AND max_reqs >= 50)")
         io_row_fields.extend(["max_reqs AS max_reqs", "avg_reqs AS avg_reqs", "ca_w_total AS ca_w_total"])
     ia_lowcard_pre = _ip_abuse_lowcard_prewhere(ia_active, is_v2=True)
-    cand_exprs = _ip_abuse_candidate_exprs(ia_active, w_stride=w_stride, exact_referer_capture=False, is_v2=True)
+    if ia_active & {"content_discovery", "credential_enumeration", "orphaned_deep_crawl"}:
+        needed_cols.append("url")
+    if ia_active & {"content_discovery", "credential_enumeration"}:
+        needed_cols.append("`_cf_status`")
+    if "session_harvesting" in ia_active:
+        needed_cols.append("`_cf_edge_sid`")
+    if "orphaned_deep_crawl" in ia_active:
+        needed_cols.append("`_cf_referer`")
+    cand_exprs = _ip_abuse_candidate_exprs(
+        ia_active,
+        w_stride=w_stride,
+        exact_referer_capture=False,
+        is_v2=True,
+        row_mask=ia_row_mask,
+    )
     ia_aliases = [alias for _, alias, _ in cand_exprs]
     ia_row_fields = [f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS k", *(f"{a} AS {a}" for a in ia_aliases)]
     agg_cols.extend(f"({expr}) AS {alias}" for _, alias, expr in cand_exprs)
     io_having = " OR ".join(io_having_parts)
     ia_having = " OR ".join(ia_aliases)
     agg_cols.extend([f"({io_having}) AS _is_io", f"({ia_having}) AS _is_ia"])
-    pre_or_parts = [*io_non_empty_parts, *([ia_lowcard_pre] if ia_lowcard_pre else [])]
-    pre_or = pre_or_parts[0] if len(pre_or_parts) == 1 else f"({' OR '.join(pre_or_parts)})"
+    io_non_empty = io_non_empty_parts[0] if len(io_non_empty_parts) == 1 else f"({' OR '.join(io_non_empty_parts)})"
+    if use_branch_masks:
+        io_branch_pre = f"({io_mask_expr} AND {io_non_empty})"
+        ia_branch_pre = (
+            f"({ia_mask_expr} AND ({ia_lowcard_pre}))"
+            if (ia_mask_expr and ia_lowcard_pre)
+            else (ia_mask_expr or (f"({ia_lowcard_pre})" if ia_lowcard_pre else ""))
+        )
+        pre_or = f"({io_branch_pre} OR {ia_branch_pre})" if ia_branch_pre else io_branch_pre
+    else:
+        pre_or_parts = [*io_non_empty_parts, *([ia_lowcard_pre] if ia_lowcard_pre else [])]
+        pre_or = pre_or_parts[0] if len(pre_or_parts) == 1 else f"({' OR '.join(pre_or_parts)})"
     ip_hash_pre = f" AND cityHash64(assumeNotNull(client_ip)) % {stride} = 0" if stride > 1 else ""
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
-    win_sample = build_pk_time_sample_clause(
-        w_stride=w_stride,
-        window_only=True,
-        window_start=window_start,
-        window_end=window_end,
-    )
     where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
     where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    base_from = (
+        f"FROM {table} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
+        f"AND {pre_or} AND isNotNull(client_ip){ip_hash_pre}"
+        f"{where_sql}"
+    )
+    scan_from = f"FROM (SELECT {', '.join([*inner_cols, *needed_cols])} {base_from})" if use_branch_masks else base_from
     return (
         "SELECT if(_tag = 1, 'batch_ip_outlier_candidates', 'batch_ip_abuse_candidates') AS _q, "
         f"if(_tag = 1, formatRow('JSONEachRow', {', '.join(io_row_fields)}), "
@@ -3430,11 +3537,7 @@ def _build_ip_outlier_and_abuse_candidates_fused(
         "SELECT *, _tag, row_number() OVER (PARTITION BY _tag) AS _rn "
         "FROM ("
         f"SELECT {', '.join(agg_cols)} "
-        f"FROM {table} PREWHERE {pk_scope} "
-        "AND event_timestamp >= {window_start:DateTime64(3)} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} "
-        f"AND isNotNull(client_ip){ip_hash_pre} AND {pre_or}"
-        f"{where_sql} "
+        f"{scan_from} "
         "GROUP BY _ip_raw "
         "HAVING _is_io OR _is_ia"
         ") "
@@ -3466,20 +3569,62 @@ def _parse_ip_abuse_candidates(
     return parsed
 
 
+def _build_ip_abuse_active_probe(
+    missing_status: set[str],
+    ip_cands: list[str],
+    *,
+    filter_clause: str,
+) -> tuple[str, dict[str, Any]] | None:
+    """Exact status-only probe over candidate IPs to confirm absent detectors on sampled windows."""
+    probe_dets = missing_status & {"content_discovery", "credential_enumeration"}
+    if not probe_dets or not ip_cands:
+        return None
+    table = request_facts_read_table()
+    if table != REQUEST_FACTS_V2_TABLE:
+        return None
+    statuses: list[str] = []
+    inner_aggs: list[str] = []
+    outer_aggs: list[str] = []
+    if "content_discovery" in probe_dets:
+        statuses.append("404")
+        inner_aggs.append("(countIf(`_cf_status` = 404) >= 20) AS c_cd")
+        outer_aggs.append("max(c_cd) AS c_cd")
+    if "credential_enumeration" in probe_dets:
+        statuses.extend(("401", "403"))
+        inner_aggs.append("(countIf(`_cf_status` IN (401, 403)) >= 20) AS c_ce")
+        outer_aggs.append("max(c_ce) AS c_ce")
+    status_pre = f"`_cf_status` = {statuses[0]}" if len(statuses) == 1 else f"`_cf_status` IN ({', '.join(statuses)})"
+    params: dict[str, Any] = {}
+    ip_pre = _ip_candidate_in_clause(ip_cands, "probe_ip", params, is_v2=True)
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+    where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+    sql = (
+        f"/* insight:batch_ip_abuse_active_probe */ SELECT {', '.join(outer_aggs)} "
+        f"FROM (SELECT {', '.join(inner_aggs)} FROM {table} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)} "
+        f"AND {status_pre} AND isNotNull(client_ip) AND ({ip_pre}){where_sql} "
+        "GROUP BY client_ip)"
+    )
+    return sql, params
+
+
 def _ip_abuse_projections(eff_active: set[str], *, table: str | None = None) -> list[tuple[str, str]]:
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
-    proj: list[tuple[str, str]] = [("ip", _column_expr("ip", target))]
+    proj: list[tuple[str, str]] = [
+        ("_ip_raw", "assumeNotNull(client_ip)") if is_v2 else ("ip", _column_expr("ip", target))
+    ]
     if eff_active & {"content_discovery", "credential_enumeration", "orphaned_deep_crawl"}:
         proj.append(("url", COLUMNS["url"]))
     if eff_active & {"content_discovery", "credential_enumeration"}:
-        proj.append(("status", "ifNull(toString(`_cf_status`), '')" if is_v2 else "custom_fields['status']"))
+        proj.append(("status", "`_cf_status`" if is_v2 else "custom_fields['status']"))
     if "credential_enumeration" in eff_active:
         proj.append(("is_auth", _AUTH_URL_PRED))
     if "session_harvesting" in eff_active:
-        proj.append(("edge_sid", COLUMNS["edge_sid"]))
+        proj.append(("edge_sid", "`_cf_edge_sid`" if is_v2 else COLUMNS["edge_sid"]))
     if "orphaned_deep_crawl" in eff_active:
-        proj.append(("referer", COLUMNS["referer"]))
+        proj.append(("referer", "`_cf_referer`" if is_v2 else COLUMNS["referer"]))
         proj.append(("capture_v1", "capture_v1"))
     return proj
 
@@ -3499,56 +3644,67 @@ def _build_ip_abuse(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     baseline_sample_plan: BaselineSamplePlan | None = None,
+    verified_active: set[str] | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     ip_expr = _column_expr("ip", table)
     ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+    ip_key = "_ip_raw" if is_v2 else "ip"
+    st_404 = "status = 404" if is_v2 else "status = '404'"
+    st_denied = "status IN (401, 403)" if is_v2 else "status IN ('401', '403')"
     stride = max(1, row_sample_stride)
-    ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ""
+    ip_hash_expr = "assumeNotNull(client_ip)" if is_v2 else ip_expr
+    ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_hash_expr}) % {stride} = 0" if stride > 1 else ""
     ip_cands = candidates.get("ip") if candidates is not None else None
     prewhere_clause = (
         _ip_candidate_in_clause(ip_cands, "cand_ip", candidate_params, is_v2=is_v2)
         if isinstance(ip_cands, list) and ip_cands
         else ""
     )
+    if is_v2 and prewhere_clause:
+        prewhere_clause = f"isNotNull(client_ip) AND ({prewhere_clause})"
     use_window_split = bool(prewhere_clause and window_start is not None)
     cand_active = candidates.get("active") if (use_window_split and candidates is not None) else None
-    eff_active = (
-        (active & set(cand_active)) or active
-        if (_window_sample_stride(window_hours) == 1 and isinstance(cand_active, list))
-        else active
-    )
+    if use_window_split and verified_active is not None:
+        eff_active = (active & verified_active) or active
+    elif _window_sample_stride(window_hours) == 1 and isinstance(cand_active, list):
+        eff_active = (active & set(cand_active)) or active
+    else:
+        eff_active = active
 
     proj = _ip_abuse_projections(eff_active, table=table)
     b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
-    sel = ["ip"]
+    sel = [ip_key]
+    out_aliases: list[str] = []
     pre_having = _ip_abuse_pre_having(eff_active, is_v2=is_v2)
     having: list[str] = []
 
     if "content_discovery" in eff_active:
         sel.extend(
             [
-                "countIf(is_w AND url != '' AND status = '404') AS cd_w_404",
+                f"countIf(is_w AND url != '' AND {st_404}) AS cd_w_404",
                 "countIf(is_w AND url != '') AS cd_w_total",
-                "uniqCombinedIf(url, is_w AND url != '' AND status = '404') AS cd_w_distinct",
+                f"uniqCombinedIf(url, is_w AND url != '' AND {st_404}) AS cd_w_distinct",
                 "toUInt64(0) AS cd_b_404"
                 if use_window_split
-                else f"countIf(is_b AND url != '' AND status = '404'){b_scale} AS cd_b_404",
+                else f"countIf(is_b AND url != '' AND {st_404}){b_scale} AS cd_b_404",
             ]
         )
+        out_aliases.extend(["cd_w_404", "cd_w_total", "cd_w_distinct", "cd_b_404"])
         having.append("(cd_w_404 >= 20 AND cd_w_404 * 1.0 / nullIf(cd_w_total, 0) >= 0.7 AND cd_w_distinct >= 15)")
     if "credential_enumeration" in eff_active:
         sel.extend(
             [
-                "countIf(is_w AND is_auth AND status IN ('401', '403')) AS ce_w_denied",
+                f"countIf(is_w AND is_auth AND {st_denied}) AS ce_w_denied",
                 "countIf(is_w AND is_auth) AS ce_w_attempts",
                 "uniqCombinedIf(url, is_w AND is_auth) AS ce_w_paths",
                 "toUInt64(0) AS ce_b_denied"
                 if use_window_split
-                else f"countIf(is_b AND is_auth AND status IN ('401', '403')){b_scale} AS ce_b_denied",
+                else f"countIf(is_b AND is_auth AND {st_denied}){b_scale} AS ce_b_denied",
             ]
         )
+        out_aliases.extend(["ce_w_denied", "ce_w_attempts", "ce_w_paths", "ce_b_denied"])
         if use_window_split:
             having.append("(ce_w_denied >= 20 AND ce_w_denied * 1.0 / nullIf(ce_w_attempts, 0) >= 0.5)")
         else:
@@ -3566,6 +3722,7 @@ def _build_ip_abuse(
                 else "uniqCombinedIf(edge_sid, is_b AND edge_sid != '') AS sh_b_sessions",
             ]
         )
+        out_aliases.extend(["sh_w_sessions", "sh_w_reqs", "sh_b_sessions"])
         having.append(
             "(sh_w_sessions >= 20)"
             if use_window_split
@@ -3586,19 +3743,40 @@ def _build_ip_abuse(
                 else f"countIf(is_b AND {_DEEP_URL_LEGACY}){b_scale} AS od_b_legacy_rows",
             ]
         )
+        out_aliases.extend(
+            [
+                "od_w_reqs",
+                "od_w_distinct",
+                "od_w_legacy_rows",
+                "od_w_possible_distinct",
+                "od_b_reqs",
+                "od_b_legacy_rows",
+            ]
+        )
         having.append("((od_w_reqs + od_w_legacy_rows) >= 50 AND od_w_possible_distinct >= 10)")
+
+    def _wrap_ip_abuse_sql(cte_sql: str) -> str:
+        inner = f"SELECT {', '.join(sel)} FROM base GROUP BY {ip_key} HAVING {' OR '.join(having)}"
+        if not is_v2:
+            return f"{cte_sql} {inner}"
+        outer_cols = ", ".join([f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS ip", *out_aliases])
+        return f"{cte_sql} SELECT {outer_cols} FROM ({inner})"
 
     if use_window_split:
         win_prewhere = prewhere_clause
         if eff_active <= {"session_harvesting", "orphaned_deep_crawl"}:
             lowcard_win_pre = _ip_abuse_lowcard_prewhere(eff_active, is_v2=is_v2)
             if lowcard_win_pre:
-                win_prewhere = f"({prewhere_clause}) AND ({lowcard_win_pre})"
-        win_row_filter = ip_not_empty
+                win_prewhere = (
+                    f"({lowcard_win_pre}) AND ({prewhere_clause})"
+                    if is_v2
+                    else f"({prewhere_clause}) AND ({lowcard_win_pre})"
+                )
+        win_row_filter = "" if is_v2 else ip_not_empty
         if "content_discovery" not in eff_active:
             win_pred = _ip_abuse_materialized_prefilter(eff_active, allow_non_denied_auth=True, is_v2=is_v2)
             if win_pred:
-                win_row_filter = f"{ip_not_empty} AND ({win_pred})"
+                win_row_filter = win_pred if is_v2 else f"{ip_not_empty} AND ({win_pred})"
         cte, source = _base_cte(
             "ip_abuse",
             proj,
@@ -3610,20 +3788,24 @@ def _build_ip_abuse(
             window_end=window_end,
             table=table,
         )
-        return f"{cte} SELECT {', '.join(sel)} FROM base GROUP BY ip HAVING {' OR '.join(having)}", source
+        return _wrap_ip_abuse_sql(cte), source
 
     if prewhere_clause:
         # Filter only baseline rows with materialized predicates; window rows need full request totals.
         prefilter = _ip_abuse_materialized_prefilter(eff_active, is_v2=is_v2)
         row_filter = (
-            f"{ip_not_empty} AND (event_timestamp >= {{window_start:DateTime64(3)}} OR ({prefilter}))"
+            f"{'' if is_v2 else f'{ip_not_empty} AND '}(event_timestamp >= {{window_start:DateTime64(3)}} OR ({prefilter}))"
             if prefilter and window_start is not None
-            else ip_not_empty
+            else ("" if is_v2 else ip_not_empty)
         )
     else:
         lowcard_pre = _ip_abuse_lowcard_prewhere(eff_active, is_v2=is_v2)
         if ip_hash_pre:
-            lowcard_pre = f"{ip_hash_pre} AND ({lowcard_pre})" if lowcard_pre else ip_hash_pre
+            lowcard_pre = (
+                f"{lowcard_pre} AND ({ip_hash_pre})"
+                if (is_v2 and lowcard_pre)
+                else (f"{ip_hash_pre} AND ({lowcard_pre})" if lowcard_pre else ip_hash_pre)
+            )
         prefilter = _ip_abuse_materialized_prefilter(eff_active, is_v2=is_v2)
         fallback_filter = f"{ip_not_empty} AND ({prefilter})" if prefilter else ip_not_empty
         ip_abuse_win_from = _window_from(
@@ -3631,7 +3813,7 @@ def _build_ip_abuse(
         )
         win_ips = f"SELECT client_ip {ip_abuse_win_from} GROUP BY client_ip HAVING {' OR '.join(pre_having)}"
         row_filter = f"{ip_not_empty} AND client_ip IN ({win_ips})"
-        prewhere_clause = ip_hash_pre
+        prewhere_clause = ip_hash_pre or (ip_not_empty if is_v2 else "")
     cte, source = _base_cte(
         "ip_abuse",
         proj,
@@ -3645,8 +3827,7 @@ def _build_ip_abuse(
         table=table,
         baseline_sample_plan=baseline_sample_plan,
     )
-    sql = f"{cte} SELECT {', '.join(sel)} FROM base GROUP BY ip HAVING {' OR '.join(having)}"
-    return sql, source
+    return _wrap_ip_abuse_sql(cte), source
 
 
 def _build_ip_abuse_baseline(
@@ -3690,6 +3871,9 @@ def _build_ip_abuse_baseline(
 
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_key = "_ip_raw" if is_v2 else "ip"
+    st_404 = "status = 404" if is_v2 else "status = '404'"
+    st_denied = "status IN (401, 403)" if is_v2 else "status IN ('401', '403')"
     b_stride, b_scale, sample_clause = _baseline_pk_sample_clause(
         baseline_hours, baseline_start, window_start, baseline_sample_plan=baseline_sample_plan
     )
@@ -3703,27 +3887,43 @@ def _build_ip_abuse_baseline(
     raw_proj = ", ".join(f"{expr} AS {alias}" for alias, expr in proj)
     where_parts = ([f"({filter_clause})"] if filter_clause else []) + ([f"({prefilter})"] if prefilter else [])
     where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
-    pre_extra = f" AND ({ip_pre})"
-    if lowcard_pre:
-        pre_extra += f" AND ({lowcard_pre})"
+    if is_v2:
+        pre_extra = f" AND ({lowcard_pre})" if lowcard_pre else ""
+        pre_extra += f" AND isNotNull(client_ip) AND ({ip_pre})"
+    else:
+        pre_extra = f" AND ({ip_pre})"
+        if lowcard_pre:
+            pre_extra += f" AND ({lowcard_pre})"
     raw_sql = (
         f"SELECT {raw_proj} FROM {table} PREWHERE {fact_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{sample_clause}{pre_extra}{where_sql}"
     )
 
-    sel = ["ip"]
+    sel = [ip_key]
+    out_aliases: list[str] = []
     if "content_discovery" in base_active:
-        sel.append(f"countIf(url != '' AND status = '404'){b_scale} AS cd_b_404")
+        sel.append(f"countIf(url != '' AND {st_404}){b_scale} AS cd_b_404")
+        out_aliases.append("cd_b_404")
     if "credential_enumeration" in base_active:
-        sel.append(f"countIf(is_auth AND status IN ('401', '403')){b_scale} AS ce_b_denied")
+        sel.append(f"countIf(is_auth AND {st_denied}){b_scale} AS ce_b_denied")
+        out_aliases.append("ce_b_denied")
     if "session_harvesting" in base_active:
         sel.append("uniqCombinedIf(edge_sid, edge_sid != '') AS sh_b_sessions")
+        out_aliases.append("sh_b_sessions")
     if "orphaned_deep_crawl" in base_active:
         sel.append(f"countIf({_DEEP_URL_PROVEN}){b_scale} AS od_b_reqs")
         sel.append(f"countIf({_DEEP_URL_LEGACY}){b_scale} AS od_b_legacy_rows")
+        out_aliases.extend(["od_b_reqs", "od_b_legacy_rows"])
+    inner = f"SELECT {', '.join(sel)} FROM base GROUP BY {ip_key}"
+    if is_v2:
+        outer_cols = ", ".join([f"{_v2_nonnull_ip_format_sql('_ip_raw')} AS ip", *out_aliases])
+        return (
+            f"/* insight:batch_ip_abuse_baseline */ WITH base AS ({raw_sql}) SELECT {outer_cols} FROM ({inner})",
+            base_params,
+        )
     return (
-        f"/* insight:batch_ip_abuse_baseline */ WITH base AS ({raw_sql}) SELECT {', '.join(sel)} FROM base GROUP BY ip",
+        f"/* insight:batch_ip_abuse_baseline */ WITH base AS ({raw_sql}) {inner}",
         base_params,
     )
 
@@ -6105,7 +6305,7 @@ def _build_fingerprint_spread_candidates(
     has_fp = bool(active & {"botnet_grouping", "residential_fingerprint_dispersion"})
     has_res = has_fp and "residential_fingerprint_dispersion" in active
     has_cipher = "cipher_spread" in active
-    w_stride = _window_sample_stride(window_hours) if window_hours >= 168.0 else 1
+    w_stride = _window_sample_stride(window_hours)
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)
     p_type_col = COLUMNS["p_type"]
@@ -6162,49 +6362,23 @@ def _build_fingerprint_spread_candidates(
     if stride > 1:
         fp_match = f"({fp_col} != '' AND cityHash64({fp_col}) % {stride} = 0)"
         cipher_match = f"({cipher_col} != '' AND cityHash64({cipher_col}) % {stride} = 0)"
-        win_from = _window_from(
-            filter_clause=filter_clause,
-            row_filter=ip_not_empty,
-            prewhere_clause=f"({fp_match} OR {cipher_match})",
-            sample_stride=w_stride,
-            window_start=window_start,
-            window_end=window_end,
-            table=table,
-        )
-        res_inner = (
-            f", if({fp_match}, {p_type_col}, '') AS _p_type, if({fp_match}, {asn_expr}, NULL) AS _asn"
-            if has_res
-            else ""
-        )
+        pre_clause = f"({fp_match} OR {cipher_match})"
         inner_sel = (
             f"if({fp_match}, {fp_col}, '') AS _fp, if({cipher_match}, {cipher_col}, '') AS _cipher, {ip_expr} AS _ip"
-            f"{res_inner}"
         )
-        res_outer = (
-            ", uniqCombinedIf(_ip, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_ips"
-            ", uniqCombinedIf(_asn, p.1 = 'fp' AND _p_type != 'hosting') AS res_w_asns"
-            f", countIf(p.1 = 'fp' AND _p_type != 'hosting'){w_scale} AS res_w_reqs"
-            if has_res
-            else ""
-        )
-        return (
-            "/* insight:batch_fingerprint_spread_candidates */ "
-            f"SELECT p.1 AS kind, p.2 AS k, uniqCombined(_ip) AS w_ips, count(){w_scale} AS w_reqs{res_outer} "
-            f"FROM (SELECT {inner_sel} {win_from}) "
-            "ARRAY JOIN arrayFilter(x -> x.2 != '', [('fp', _fp), ('cipher', _cipher)]) AS p "
-            f"GROUP BY kind, k HAVING w_ips >= 5 LIMIT {_FP_SPREAD_CANDIDATE_LIMIT + 1} BY kind"
-        )
+    else:
+        pre_clause = f"{fp_col} != '' OR {cipher_col} != ''"
+        inner_sel = f"{fp_col} AS _fp, {cipher_col} AS _cipher, {ip_expr} AS _ip"
+    res_inner = f", {p_type_col} AS _p_type, {asn_expr} AS _asn" if has_res else ""
     win_from = _window_from(
         filter_clause=filter_clause,
         row_filter=ip_not_empty,
-        prewhere_clause=f"{fp_col} != '' OR {cipher_col} != ''",
+        prewhere_clause=pre_clause,
         sample_stride=w_stride,
         window_start=window_start,
         window_end=window_end,
         table=table,
     )
-    res_inner = f", {p_type_col} AS _p_type, {asn_expr} AS _asn" if has_res else ""
-    inner_sel = f"{fp_col} AS _fp, {cipher_col} AS _cipher, {ip_expr} AS _ip{res_inner}"
     res_aggs_gs = (
         ", uniqCombinedIf(_ip, _fp != '' AND _p_type != 'hosting') AS res_w_ips"
         ", uniqCombinedIf(_asn, _fp != '' AND _p_type != 'hosting') AS res_w_asns"
@@ -6228,7 +6402,7 @@ def _build_fingerprint_spread_candidates(
         "FROM (SELECT grouping(_fp) AS g_fp, _fp, _cipher, "
         f"uniqCombinedIf(_ip, _fp != '') AS fp_w_ips, countIf(_fp != ''){w_scale} AS fp_w_reqs, "
         f"uniqCombinedIf(_ip, _cipher != '') AS c_w_ips, countIf(_cipher != ''){w_scale} AS c_w_reqs{res_aggs_gs} "
-        f"FROM (SELECT {inner_sel} {win_from}) "
+        f"FROM (SELECT {inner_sel}{res_inner} {win_from}) "
         "GROUP BY GROUPING SETS ((_fp), (_cipher)) "
         "HAVING (grouping(_fp) = 0 AND _fp != '' AND fp_w_ips >= 5) "
         "OR (grouping(_fp) = 1 AND _cipher != '' AND c_w_ips >= 5)) "
@@ -6543,7 +6717,7 @@ def _build_fingerprint_spread(
         if has_cipher and candidates.get("cipher") == []:
             has_cipher = False
     b_stride, _, _ = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
-    w_stride = _window_sample_stride(window_hours) if window_hours >= 168.0 else 1
+    w_stride = _window_sample_stride(window_hours)
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)
     table = request_facts_read_table()
