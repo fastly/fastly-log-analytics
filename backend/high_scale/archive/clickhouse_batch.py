@@ -177,6 +177,36 @@ _PUBLICATION_TTL_PRESENT_RE = re.compile(
     rf"TTL\s+toDateTime\(updated_at\)\s*\+\s*(?:toIntervalDay\({_PUBLICATION_TTL_DAYS}\)|INTERVAL\s+{_PUBLICATION_TTL_DAYS}\s+DAY)",
     re.IGNORECASE,
 )
+_PUBLICATION_STATE_ENUM_SQL = "Enum8('pending' = 1, 'visible' = 2, 'retired' = 3)"
+_PUBLICATION_STATE_RETIRED_RE = re.compile(r"'retired'\s*=\s*3\b")
+
+
+def _ensure_publication_state_enum(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        rows = (
+            client.execute(
+                "SELECT type FROM system.columns "
+                "WHERE database = currentDatabase() "
+                "AND table = 'high_scale_batch_publications' "
+                "AND name = 'publication_state'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect high_scale_batch_publications.publication_state type: %s", exc)
+        return
+    if not rows or not isinstance(rows[0], Mapping):
+        return
+    col_type = str(rows[0].get("type") or "")
+    if _PUBLICATION_STATE_RETIRED_RE.search(col_type):
+        return
+    try:
+        client.execute(
+            f"ALTER TABLE high_scale_batch_publications MODIFY COLUMN publication_state {_PUBLICATION_STATE_ENUM_SQL}"
+        )
+        log.info("Added 'retired' state to high_scale_batch_publications.publication_state")
+    except Exception as exc:
+        log.warning("Failed to extend high_scale_batch_publications.publication_state enum: %s", exc)
 
 
 def _ensure_publication_table_ttl(client: HttpClickHouseClient, log: logging.Logger) -> None:
@@ -949,6 +979,7 @@ def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
     _ensure_publication_table_ttl(client, active_log)
+    _ensure_publication_state_enum(client, active_log)
     _ensure_publication_batch_id_index(client, active_log)
     _ensure_performance_summary_ttl_columns(client, active_log)
     _ensure_network_dimension_columns(client, active_log)
@@ -1696,6 +1727,7 @@ class BaseClickHouseBatchAdapter:
                     return version, existing_rows, ttl_expired
             self._client.delete_batch_rows(table, batch_uuid)
             raise PartialInsert(existing_rows)
+        inserted_v1 = False
         if existing_rows == 0:
             if existing is not None:
                 version += 1
@@ -2021,6 +2053,7 @@ class BaseClickHouseBatchAdapter:
                     except Exception:
                         logger.debug("cleanup after chunked insert failure failed", exc_info=True)
                 raise
+            inserted_v1 = inserted_any
             if can_verify_by_summary and verified_written_rows == expected:
                 existing_rows = expected
             else:
@@ -2091,21 +2124,29 @@ class BaseClickHouseBatchAdapter:
                 ts_vals = [r[ti] for r in v2_mapped_rows if isinstance(r[ti], datetime)]
                 if ts_vals:
                     v2_bounds = (min(ts_vals), max(ts_vals))
-            version, last_publication_at = self._sync_request_facts_v2(
-                columns=list(v2_columns),
-                batch=batch,
-                batch_uuid=batch_uuid,
-                expected=expected,
-                existing=existing,
-                version=version,
-                last_publication_at=last_publication_at,
-                batch_digest=batch_digest,
-                pre_encoded_chunks=(
-                    pre_encoded.rb_zstd_chunks_v2 if isinstance(pre_encoded, PreEncodedRequestFacts) else None
-                ),
-                mapped_rows=v2_mapped_rows,
-                ts_bounds=v2_bounds,
-            )
+            try:
+                version, last_publication_at = self._sync_request_facts_v2(
+                    columns=list(v2_columns),
+                    batch=batch,
+                    batch_uuid=batch_uuid,
+                    expected=expected,
+                    existing=existing,
+                    version=version,
+                    last_publication_at=last_publication_at,
+                    batch_digest=batch_digest,
+                    pre_encoded_chunks=(
+                        pre_encoded.rb_zstd_chunks_v2 if isinstance(pre_encoded, PreEncodedRequestFacts) else None
+                    ),
+                    mapped_rows=v2_mapped_rows,
+                    ts_bounds=v2_bounds,
+                )
+            except Exception:
+                if inserted_v1:
+                    try:
+                        self._client.delete_batch_rows(table, batch_uuid)
+                    except Exception:
+                        logger.debug("cleanup after request_facts_v2 sync failure failed", exc_info=True)
+                raise
         return version, expected, 0
 
     def _sync_request_facts_v2(

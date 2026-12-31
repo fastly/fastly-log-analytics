@@ -8,7 +8,7 @@ CREATE TABLE IF NOT EXISTS high_scale_batch_publications
     expected_rows UInt64,
     visible_rows UInt64,
     quorum_acked UInt8,
-    publication_state Enum8('pending' = 1, 'visible' = 2),
+    publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3),
     manifest_version UInt64,
     updated_at DateTime64(3, 'UTC'),
     INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1

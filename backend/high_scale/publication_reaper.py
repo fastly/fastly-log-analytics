@@ -49,6 +49,7 @@ from backend.core.clickhouse.constants import (
     effective_request_facts_v1_write_enabled,
     perf_dims_v2_dual_write_enabled,
     request_facts_v2_dual_write_enabled,
+    request_facts_v2_read_enabled,
 )
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import is_real_clickhouse_client, visible_publication_fence_sql
@@ -71,6 +72,8 @@ PublicationRef = tuple[str, str, str]
 PublicationReceipts = Callable[[str, AbstractSet[PublicationRef]], Mapping[PublicationRef, Mapping[str, Any]]]
 
 _MAX_DUPLICATE_ORPHAN_ROWS = 100_000
+_MAX_RETIRED_RECEIPTS_PER_SWEEP = 100
+_MIN_RETIRE_PENDING_AGE_S = 60.0
 _NIL_EVENT_ID = "00000000-0000-0000-0000-000000000000"
 
 _TERMINAL_SOURCE_STATUSES = frozenset({"acknowledged", "source_deleted"})
@@ -362,6 +365,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
         batches_by_domain: Mapping[str, AbstractSet[str]],
         *,
         max_chunks: int | None = None,
+        checked_out: set[str] | None = None,
     ) -> frozenset[str]:
         if max_chunks is not None and max_chunks <= 0:
             raise ValueError("max_chunks must be positive")
@@ -433,6 +437,8 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                     remaining.difference_update(present)
                 if not chunk_ok:
                     break
+                if checked_out is not None:
+                    checked_out.update(chunk)
                 empty_uuids.update(remaining)
                 if queried:
                     chunks_used += 1
@@ -445,6 +451,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
         return frozenset(empty_uuids)
 
     batches_with_no_rows._supports_max_chunks = True  # type: ignore[attr-defined]
+    batches_with_no_rows._supports_checked_out = True  # type: ignore[attr-defined]
     has_no_rows.batch = batches_with_no_rows  # type: ignore[attr-defined]
     return has_no_rows
 
@@ -554,7 +561,10 @@ def clickhouse_batch_is_duplicate_orphan(
                 return False
             saw_any_rows = True
 
-            visible_fence = visible_publication_fence_sql("request", table=table)
+            target_table = (
+                REQUEST_FACTS_V2_TABLE if _is_frozen_v1_table(table) and request_facts_v2_read_enabled() else table
+            )
+            visible_fence = visible_publication_fence_sql("request", table=target_table)
             min_ts = _parse_utc_timestamp(stats[0].get("min_ts"))
             max_ts = _parse_utc_timestamp(stats[0].get("max_ts"))
             # Literal bounds let MergeTree prune partitions and granules; scalar subqueries disable pruning.
@@ -568,7 +578,7 @@ def clickhouse_batch_is_duplicate_orphan(
                     ") "
                     "SELECT count() AS orphan_rows, "
                     "countIf(event_id NOT IN ("
-                    f"SELECT event_id FROM `{table}` "
+                    f"SELECT event_id FROM `{target_table}` "
                     "WHERE service_id={service_id:String} "
                     "AND batch_id != {batch_id:UUID} "
                     "AND event_timestamp >= {win_min_ts:DateTime64(3, 'UTC')} "
@@ -597,7 +607,7 @@ def clickhouse_batch_is_duplicate_orphan(
                     ") "
                     "SELECT count() AS orphan_rows, "
                     "countIf(event_id NOT IN ("
-                    f"SELECT event_id FROM `{table}` "
+                    f"SELECT event_id FROM `{target_table}` "
                     "WHERE service_id={service_id:String} "
                     "AND batch_id != {batch_id:UUID} "
                     "AND event_timestamp >= (SELECT min_ts FROM bounds) "
@@ -764,6 +774,159 @@ def clickhouse_derived_batch_promoter(client: Any) -> DerivedBatchPromoter:
     return DerivedBatchPromoter(client)
 
 
+_RETIRE_RECEIPT_COLUMNS = (
+    f"{_RECEIPT_COLUMNS}, "
+    "argMax(batch_digest, manifest_version) AS latest_batch_digest, "
+    "max(manifest_version) AS latest_manifest_version "
+)
+
+
+class BatchReceiptRetirer:
+    """Append ``retired`` receipts for never-visible zero-row batches already retired in Postgres."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def list_pending_receipts(
+        self,
+        service_id: str,
+        *,
+        min_age_seconds: float,
+        limit: int = _MAX_RETIRED_RECEIPTS_PER_SWEEP,
+        after: tuple[str, str, str] | None = None,
+    ) -> tuple[list[dict[str, Any]], tuple[str, str, str] | None]:
+        if not service_id:
+            return [], None
+        min_age_s = max(int(_MIN_RETIRE_PENDING_AGE_S), int(min_age_seconds))
+        page_limit = max(1, int(limit))
+        params: dict[str, Any] = {"service_id": service_id}
+        after_clause = ""
+        if after is not None:
+            after_clause = (
+                "AND (domain, generation, batch_id) > "
+                "({after_domain:String}, {after_generation:String}, {after_batch_id:String}) "
+            )
+            params.update(
+                {
+                    "after_domain": after[0],
+                    "after_generation": after[1],
+                    "after_batch_id": after[2],
+                }
+            )
+        rows = self._client.execute(
+            f"SELECT domain, generation, batch_id, {_RETIRE_RECEIPT_COLUMNS}, "
+            "min(updated_at) AS earliest_updated_at "
+            f"FROM {_PUBLICATION_TABLE} "
+            "WHERE service_id={service_id:String} "
+            f"{after_clause}"
+            "GROUP BY domain, generation, batch_id "
+            "HAVING argMax(publication_state, manifest_version) = 'pending' "
+            "AND countIf(publication_state = 'visible') = 0 "
+            "AND argMax(visible_rows, manifest_version) = 0 "
+            "AND argMax(quorum_acked, manifest_version) = 0 "
+            f"AND max(updated_at) < now() - INTERVAL {min_age_s} SECOND "
+            "ORDER BY domain, generation, batch_id "
+            f"LIMIT {page_limit}",
+            params,
+        )
+        if not isinstance(rows, list) or not rows:
+            return [], None
+        valid: list[dict[str, Any]] = []
+        last_key: tuple[str, str, str] | None = None
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            domain = str(row.get("domain") or "")
+            generation = str(row.get("generation") or "")
+            raw_bid = str(row.get("batch_id") or "")
+            if not domain or not generation or not raw_bid:
+                continue
+            last_key = (domain, generation, raw_bid)
+            try:
+                uid = str(uuid.UUID(raw_bid))
+            except ValueError:
+                continue
+            valid.append({**row, "domain": domain, "generation": generation, "batch_id": uid})
+        next_cursor = last_key if len(rows) >= page_limit and last_key is not None else None
+        return valid, next_cursor
+
+    def retire_receipts(
+        self,
+        service_id: str,
+        refs: Sequence[PublicationRef],
+        *,
+        known_receipts: Mapping[PublicationRef, Mapping[str, Any]] | None = None,
+    ) -> dict[str, int]:
+        if not service_id or not refs:
+            return {}
+        ordered = sorted({(domain, generation, str(uuid.UUID(uid))) for domain, generation, uid in refs})
+        found: dict[PublicationRef, Mapping[str, Any]] = {
+            ref: known_receipts[ref] for ref in ordered if known_receipts is not None and ref in known_receipts
+        }
+        missing = [ref for ref in ordered if ref not in found]
+        for start in range(0, len(missing), _VISIBLE_RECEIPTS_CHUNK_SIZE):
+            chunk = missing[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
+            names = {value: f"v_{i}" for i, value in enumerate(sorted({v for d, g, _ in chunk for v in (d, g)}))}
+            keys = ", ".join(f"({{{names[d]}:String}}, {{{names[g]}:String}}, '{uid}')" for d, g, uid in chunk)
+            rows = self._client.execute(
+                f"SELECT domain, generation, batch_id, {_RETIRE_RECEIPT_COLUMNS} "
+                f"FROM {_PUBLICATION_TABLE} "
+                f"WHERE service_id={{service_id:String}} AND (domain, generation, batch_id) IN ({keys}) "
+                "GROUP BY domain, generation, batch_id",
+                {"service_id": service_id, **{name: value for value, name in names.items()}},
+            )
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                found[(str(row["domain"]), str(row["generation"]), str(row["batch_id"]))] = row
+
+        now = datetime.now(UTC)
+        to_insert: list[tuple[Any, ...]] = []
+        counts: Counter[str] = Counter()
+        for domain, generation, uid in ordered:
+            receipt = found.get((domain, generation, uid))
+            if receipt is None or not _receipt_never_visible(receipt):
+                continue
+            latest_version = receipt.get("latest_manifest_version")
+            latest_digest = receipt.get("latest_batch_digest")
+            latest_expected = receipt.get("latest_expected_rows")
+            if (
+                not _is_int(latest_version)
+                or latest_version < 1
+                or not _is_int(latest_expected)
+                or latest_expected < 0
+                or not isinstance(latest_digest, str)
+                or not latest_digest
+            ):
+                continue
+            to_insert.append(
+                (
+                    uid,
+                    service_id,
+                    domain,
+                    generation,
+                    latest_digest,
+                    latest_expected,
+                    0,
+                    0,
+                    "retired",
+                    latest_version + 1,
+                    now,
+                )
+            )
+            counts[domain] += 1
+        if not to_insert:
+            return {}
+        self._client.insert_rows(_PUBLICATION_TABLE, list(_PUBLICATION_COLUMNS), to_insert)
+        return dict(sorted(counts.items()))
+
+
+def clickhouse_batch_receipt_retirer(client: Any) -> BatchReceiptRetirer:
+    return BatchReceiptRetirer(client)
+
+
 @dataclass(frozen=True)
 class ReapResult:
     superseded: tuple[str, ...]
@@ -782,6 +945,8 @@ class ReapResult:
     promoted: tuple[str, ...] = ()
     promoted_applied: int = 0
     promoted_by_domain: dict[str, int] = field(default_factory=dict)
+    retired_receipts: int = 0
+    retired_receipts_by_domain: dict[str, int] = field(default_factory=dict)
 
 
 class PublicationReaper:
@@ -794,6 +959,7 @@ class PublicationReaper:
         duplicate_orphan_checker: DuplicateOrphanChecker | None = None,
         publication_receipts: PublicationReceipts | None = None,
         batch_promoter: DerivedBatchPromoter | None = None,
+        receipt_retirer: BatchReceiptRetirer | None = None,
         grace_seconds: float = 3600.0,
         max_age_seconds: float | None = None,
         interval_seconds: float = 600.0,
@@ -806,6 +972,7 @@ class PublicationReaper:
         self._duplicate_orphan_checker = duplicate_orphan_checker
         self._publication_receipts = publication_receipts
         self._batch_promoter = batch_promoter
+        self._receipt_retirer = receipt_retirer
         self.grace_seconds = grace_seconds
         self.max_age_seconds = max_age_seconds
         self._interval_seconds = interval_seconds
@@ -815,6 +982,7 @@ class PublicationReaper:
         self._next_interval: dict[str, float] = {}
         self._cursor: dict[str, tuple[datetime, str] | None] = {}
         self._pending_cursor: dict[str, tuple[datetime, str] | None] = {}
+        self._retire_cursor: dict[str, tuple[str, str, str] | None] = {}
 
     def maybe_reap(self, service_id: str) -> ReapResult | None:
         now = self._clock()
@@ -856,10 +1024,12 @@ class PublicationReaper:
         abandoned_by_domain: Counter[str] = Counter(first.abandoned_by_domain)
         reconciled_by_domain: Counter[str] = Counter(first.reconciled_by_domain)
         promoted_by_domain: Counter[str] = Counter(first.promoted_by_domain)
+        retired_receipts_by_domain: Counter[str] = Counter(first.retired_receipts_by_domain)
         applied = first.applied
         abandoned_applied = first.abandoned_applied
         reconciled_applied = first.reconciled_applied
         promoted_applied = first.promoted_applied
+        retired_receipts = first.retired_receipts
         scanned = first.scanned
         pages = 1
         while pages < page_limit and (
@@ -892,10 +1062,12 @@ class PublicationReaper:
             abandoned_by_domain.update(page.abandoned_by_domain)
             reconciled_by_domain.update(page.reconciled_by_domain)
             promoted_by_domain.update(page.promoted_by_domain)
+            retired_receipts_by_domain.update(page.retired_receipts_by_domain)
             applied += page.applied
             abandoned_applied += page.abandoned_applied
             reconciled_applied += page.reconciled_applied
             promoted_applied += page.promoted_applied
+            retired_receipts += page.retired_receipts
             scanned += page.scanned
             self._log_pass(service_id, page)
 
@@ -916,6 +1088,8 @@ class PublicationReaper:
             promoted=tuple(sorted(set(promoted))),
             promoted_applied=promoted_applied,
             promoted_by_domain=dict(sorted(promoted_by_domain.items())),
+            retired_receipts=retired_receipts,
+            retired_receipts_by_domain=dict(sorted(retired_receipts_by_domain.items())),
         )
         self._update_next_interval(service_id, combined)
         return combined
@@ -928,6 +1102,7 @@ class PublicationReaper:
             or result.reconciled_applied > 0
             or result.promoted_applied > 0
             or result.abandoned_applied > 0
+            or result.retired_receipts > 0
         )
         self._next_interval[service_id] = (
             min(_CATCHUP_INTERVAL_SECONDS, self._interval_seconds) if has_more_work else self._interval_seconds
@@ -940,6 +1115,7 @@ class PublicationReaper:
             or result.reconciled_applied
             or result.promoted_applied
             or result.abandoned_applied
+            or result.retired_receipts
             or result.kept
         ):
             logger.info(
@@ -954,6 +1130,8 @@ class PublicationReaper:
                     "promoted_by_domain": result.promoted_by_domain,
                     "abandoned": result.abandoned_applied,
                     "abandoned_by_domain": result.abandoned_by_domain,
+                    "retired_receipts": result.retired_receipts,
+                    "retired_receipts_by_domain": result.retired_receipts_by_domain,
                     "kept": result.kept,
                 },
             )
@@ -1070,29 +1248,15 @@ class PublicationReaper:
                 republished.add(batch_id)
         return frozenset(republished)
 
-    def _has_zero_clickhouse_rows(self, service_id: str, domain: str, generation: str, batch_id: str) -> bool:
-        if self._zero_rows_checker is None:
-            return False
-        batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
-        try:
-            return bool(self._zero_rows_checker(service_id, domain, batch_uuid))
-        except Exception:
-            logger.warning(
-                "high-scale publication reaper zero-row check failed",
-                extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
-                exc_info=True,
-            )
-            return False
-
     def _zero_rows_for_batches(
         self,
         service_id: str,
         candidates: Sequence[tuple[str, str, str]],
         *,
         max_chunks: int | None = _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
-    ) -> set[str]:
+    ) -> tuple[set[str], set[str]]:
         if self._zero_rows_checker is None or not candidates:
-            return set()
+            return set(), set()
         batch_fn = getattr(self._zero_rows_checker, "batch", None)
         if callable(batch_fn):
             uuid_to_batches: dict[tuple[str, str], list[str]] = {}
@@ -1102,25 +1266,164 @@ class PublicationReaper:
                 uuid_to_batches.setdefault((domain, batch_uuid), []).append(batch_id)
                 by_domain.setdefault(domain, set()).add(batch_uuid)
             empty_by_domain: dict[str, AbstractSet[str]] = {}
+            checked_by_domain: dict[str, AbstractSet[str]] = {}
             supports_budget = bool(getattr(batch_fn, "_supports_max_chunks", False))
+            supports_checked = bool(getattr(batch_fn, "_supports_checked_out", False))
             for dom, dom_uuids in by_domain.items():
+                dom_checked: set[str] = set()
+                kwargs: dict[str, Any] = {}
+                if max_chunks is not None and supports_budget:
+                    kwargs["max_chunks"] = max_chunks
+                if supports_checked:
+                    kwargs["checked_out"] = dom_checked
                 try:
-                    if max_chunks is not None and supports_budget:
-                        empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids}, max_chunks=max_chunks)
-                    else:
-                        empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids})
+                    empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids}, **kwargs)
+                    checked_by_domain[dom] = dom_checked if supports_checked else dom_uuids
                 except Exception:
                     logger.warning(
                         "high-scale publication reaper batched zero-row check failed",
                         extra={"service_id": service_id, "domains": [dom], "batches": len(dom_uuids)},
                         exc_info=True,
                     )
-            return {b for (dom, uid), bs in uuid_to_batches.items() if uid in empty_by_domain.get(dom, ()) for b in bs}
-        return {
-            batch_id
-            for batch_id, domain, generation in candidates
-            if self._has_zero_clickhouse_rows(service_id, domain, generation, batch_id)
-        }
+            empty = {b for (dom, uid), bs in uuid_to_batches.items() if uid in empty_by_domain.get(dom, ()) for b in bs}
+            checked = {
+                b for (dom, uid), bs in uuid_to_batches.items() if uid in checked_by_domain.get(dom, ()) for b in bs
+            }
+            return empty, checked
+        empty_batches: set[str] = set()
+        checked_batches: set[str] = set()
+        for batch_id, domain, generation in candidates:
+            batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
+            try:
+                is_empty = bool(self._zero_rows_checker(service_id, domain, batch_uuid))
+            except Exception:
+                logger.warning(
+                    "high-scale publication reaper zero-row check failed",
+                    extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                    exc_info=True,
+                )
+                continue
+            checked_batches.add(batch_id)
+            if is_empty:
+                empty_batches.add(batch_id)
+        return empty_batches, checked_batches
+
+    def _zero_rows_for_uuids(
+        self,
+        service_id: str,
+        by_domain: Mapping[str, AbstractSet[str]],
+        *,
+        max_chunks: int | None = _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
+    ) -> set[tuple[str, str]]:
+        if self._zero_rows_checker is None or not by_domain:
+            return set()
+        batch_fn = getattr(self._zero_rows_checker, "batch", None)
+        empty_pairs: set[tuple[str, str]] = set()
+        if callable(batch_fn):
+            supports_budget = bool(getattr(batch_fn, "_supports_max_chunks", False))
+            for dom, dom_uuids in by_domain.items():
+                if not dom_uuids:
+                    continue
+                try:
+                    if max_chunks is not None and supports_budget:
+                        dom_empty = batch_fn(service_id, {dom: dom_uuids}, max_chunks=max_chunks)
+                    else:
+                        dom_empty = batch_fn(service_id, {dom: dom_uuids})
+                except Exception:
+                    logger.warning(
+                        "high-scale publication reaper retired-receipt zero-row check failed",
+                        extra={"service_id": service_id, "domain": dom, "batches": len(dom_uuids)},
+                        exc_info=True,
+                    )
+                    continue
+                empty_pairs.update((dom, uid) for uid in dom_empty)
+            return empty_pairs
+        for dom, dom_uuids in by_domain.items():
+            for uid in dom_uuids:
+                try:
+                    if self._zero_rows_checker(service_id, dom, uid):
+                        empty_pairs.add((dom, uid))
+                except Exception:
+                    logger.warning(
+                        "high-scale publication reaper retired-receipt zero-row check failed",
+                        extra={"service_id": service_id, "domain": dom, "batch_uuid": uid},
+                        exc_info=True,
+                    )
+        return empty_pairs
+
+    def _retire_ch_receipts(
+        self,
+        service_id: str,
+        *,
+        newly_retired_zero_row: Sequence[tuple[str, str, str]],
+        grace_seconds: float,
+    ) -> dict[str, int]:
+        if self._receipt_retirer is None or self._zero_rows_checker is None:
+            return {}
+        counts: Counter[str] = Counter()
+        budget = _MAX_RETIRED_RECEIPTS_PER_SWEEP
+        excluded_refs: set[PublicationRef] = set()
+        try:
+            if newly_retired_zero_row:
+                candidate_ids = [bid for bid, _dom, _gen in newly_retired_zero_row]
+                pg_states = self._control.publication_manifest_states(service_id, candidate_ids)
+                fresh_refs = [
+                    (dom, gen, publication_batch_uuid(service_id, dom, gen, bid))
+                    for bid, dom, gen in newly_retired_zero_row
+                    if pg_states.get(bid, {}).get("status") in {"superseded", "abandoned"}
+                ][:budget]
+                if fresh_refs:
+                    excluded_refs.update(fresh_refs)
+                    budget -= len(fresh_refs)
+                    counts.update(self._receipt_retirer.retire_receipts(service_id, fresh_refs))
+
+            retired_lookup = getattr(self._control, "retired_publication_batch_uuids", None)
+            if budget > 0 and callable(retired_lookup):
+                pending_rows, next_cursor = self._receipt_retirer.list_pending_receipts(
+                    service_id,
+                    min_age_seconds=grace_seconds,
+                    limit=budget,
+                    after=self._retire_cursor.get(service_id),
+                )
+                self._retire_cursor[service_id] = next_cursor
+                by_domain_rows: dict[str, list[dict[str, Any]]] = {}
+                for row in pending_rows:
+                    ref = (row["domain"], row["generation"], row["batch_id"])
+                    if ref not in excluded_refs:
+                        by_domain_rows.setdefault(row["domain"], []).append(row)
+                matched_by_domain: dict[str, set[str]] = {}
+                known_receipts: dict[PublicationRef, Mapping[str, Any]] = {}
+                for dom, dom_rows in by_domain_rows.items():
+                    timestamps = [
+                        ts
+                        for row in dom_rows
+                        if (ts := _parse_utc_timestamp(row.get("earliest_updated_at"))) is not None
+                    ]
+                    since = (
+                        min(timestamps) - timedelta(hours=1) if timestamps else datetime.now(UTC) - timedelta(days=120)
+                    )
+                    pg_retired = retired_lookup(service_id, dom, since=since)
+                    for row in dom_rows:
+                        uid = row["batch_id"]
+                        if uid in pg_retired:
+                            matched_by_domain.setdefault(dom, set()).add(uid)
+                            known_receipts[(dom, row["generation"], uid)] = row
+                if matched_by_domain:
+                    empty_pairs = self._zero_rows_for_uuids(service_id, matched_by_domain)
+                    confirmed_refs = [ref for ref in known_receipts if (ref[0], ref[2]) in empty_pairs][:budget]
+                    if confirmed_refs:
+                        counts.update(
+                            self._receipt_retirer.retire_receipts(
+                                service_id, confirmed_refs, known_receipts=known_receipts
+                            )
+                        )
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper retired-receipt sweep failed",
+                extra={"service_id": service_id},
+                exc_info=True,
+            )
+        return dict(sorted(counts.items()))
 
     def reap(
         self,
@@ -1138,7 +1441,21 @@ class PublicationReaper:
     ) -> ReapResult:
         domains = self._control.pending_publication_domains(service_id)
         if not domains:
-            return ReapResult((), {}, 0, 0, None, pending_cursor=None)
+            retired_by_dom = (
+                self._retire_ch_receipts(service_id, newly_retired_zero_row=(), grace_seconds=grace_seconds)
+                if apply and self._receipt_retirer is not None and self._zero_rows_checker is not None
+                else {}
+            )
+            return ReapResult(
+                (),
+                {},
+                0,
+                0,
+                None,
+                pending_cursor=None,
+                retired_receipts=sum(retired_by_dom.values()),
+                retired_receipts_by_domain=retired_by_dom,
+            )
 
         orphans = (
             self._control.committed_archive_manifests(
@@ -1391,8 +1708,9 @@ class PublicationReaper:
 
         promoted_list: list[str] = []
         promote_rows_by_batch: dict[str, int] = {}
+        zero_row_batches: set[str] = set()
         if zero_row_checks:
-            zero_row_batches = self._zero_rows_for_batches(
+            zero_row_batches, checked_batches = self._zero_rows_for_batches(
                 service_id,
                 [(batch_id, info["domain"], info["generation"]) for batch_id, info, _disp in zero_row_checks],
                 max_chunks=None if abandon_after_seconds is not None else _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
@@ -1402,12 +1720,15 @@ class PublicationReaper:
                 {
                     batch_id: info
                     for batch_id, info, disposition in zero_row_checks
-                    if disposition == "supersede" and batch_id not in zero_row_batches
+                    if disposition == "supersede" and batch_id in checked_batches and batch_id not in zero_row_batches
                 },
             )
             promotion_checks: list[tuple[str, dict[str, Any]]] = []
             for batch_id, info, disposition in zero_row_checks:
-                if batch_id not in zero_row_batches:
+                if batch_id not in checked_batches:
+                    kept["clickhouse_rows_unverified"] += 1
+                    unprovable.append(batch_id)
+                elif batch_id not in zero_row_batches:
                     if batch_id in republished_siblings or self._is_duplicate_orphan(
                         service_id, info["domain"], info["generation"], batch_id
                     ):
@@ -1481,6 +1802,18 @@ class PublicationReaper:
         abandoned_applied = (
             self._control.mark_publications_abandoned(service_id, abandoned) if apply and abandoned else 0
         )
+        retired_receipts_by_domain = (
+            self._retire_ch_receipts(
+                service_id,
+                newly_retired_zero_row=[
+                    (b, pending[b]["domain"], pending[b]["generation"])
+                    for b in sorted({*superseded, *abandoned} & zero_row_batches)
+                ],
+                grace_seconds=grace_seconds,
+            )
+            if apply and self._receipt_retirer is not None and self._zero_rows_checker is not None
+            else {}
+        )
         return ReapResult(
             superseded,
             dict(kept),
@@ -1498,6 +1831,8 @@ class PublicationReaper:
             promoted=promoted,
             promoted_applied=promoted_applied,
             promoted_by_domain=dict(sorted(Counter(pending[b]["domain"] for b in promoted).items())),
+            retired_receipts=sum(retired_receipts_by_domain.values()),
+            retired_receipts_by_domain=retired_receipts_by_domain,
         )
 
     def _promote_verified_derived_batches(
@@ -1699,6 +2034,7 @@ def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper 
         duplicate_orphan_checker=clickhouse_batch_is_duplicate_orphan(clickhouse),
         publication_receipts=clickhouse_publication_receipts(clickhouse),
         batch_promoter=clickhouse_derived_batch_promoter(clickhouse),
+        receipt_retirer=clickhouse_batch_receipt_retirer(clickhouse),
         grace_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_GRACE_SECONDS", "300")),
         max_age_seconds=float(raw_max_age) if raw_max_age else None,
         interval_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", "60")),
@@ -1749,6 +2085,7 @@ def _main(argv: Sequence[str] | None) -> int:
             ),
             publication_receipts=(clickhouse_publication_receipts(zero_client) if zero_client is not None else None),
             batch_promoter=(clickhouse_derived_batch_promoter(zero_client) if zero_client is not None else None),
+            receipt_retirer=(clickhouse_batch_receipt_retirer(zero_client) if zero_client is not None else None),
         )
         by_domain: Counter[str] = Counter()
         promoted_by_domain: Counter[str] = Counter()

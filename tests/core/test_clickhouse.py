@@ -2381,7 +2381,7 @@ def test_filter_empty_stale_batches_direct_probe_threshold_and_subquery_failure(
             ("request_aggregates", "request_aggregates_v2"), boundary_calls, strict=True
         ):
             assert (
-                f"FROM `{tbl}` PREWHERE service_id = {{service_id:String}} AND dimension = 'status' "
+                f"FROM `{tbl}` PREWHERE service_id = {{service_id:String}} AND dimension IN {ch.ROLLUP_HOUR_DIMENSIONS} "
                 "AND batch_id IN {batch_ids:Array(UUID)}"
             ) in agg_sql
             assert "stale_bid" not in agg_sql
@@ -2458,7 +2458,7 @@ def test_request_aggregates_v2_uses_dimension_prewhere_and_dirty_marks(settings,
 
     assert len(probe_sqls) == 2
     assert all(
-        "PREWHERE service_id = {service_id:String} AND dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
+        f"PREWHERE service_id = {{service_id:String}} AND dimension IN {ch.ROLLUP_HOUR_DIMENSIONS} AND batch_id IN {{batch_ids:Array(UUID)}}"
         in sql
         for sql in probe_sqls
     )
@@ -2636,7 +2636,7 @@ def test_stale_batch_probe_includes_agg_v2_when_flag_enabled(
     for table, sql in zip(expected_tables, probe_sqls, strict=True):
         assert f"FROM `{table}` " in sql
         assert (
-            "PREWHERE service_id = {service_id:String} AND dimension = 'status' AND batch_id IN {batch_ids:Array(UUID)}"
+            f"PREWHERE service_id = {{service_id:String}} AND dimension IN {ch.ROLLUP_HOUR_DIMENSIONS} AND batch_id IN {{batch_ids:Array(UUID)}}"
             in sql
         )
 
@@ -2774,7 +2774,7 @@ def test_domain_tables_and_derived_cleanup_include_request_facts_v2_when_flag_en
 
         monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
         assert ch.request_facts_v2_dual_write_enabled() is True
-        assert ch._domain_tables("request") == ("request_facts", "request_facts_v2")
+        assert ch._domain_tables("request") == ("request_facts_v2", "request_facts")
         assert ch._batch_derived_tables("request_facts")[-1] == "request_facts_v2"
 
         client.delete_derived_batch_rows("request_facts", bid, service_id="svc-1")
@@ -3433,7 +3433,7 @@ def test_pending_snapshot_query_runs_outside_the_fence_lock_and_is_single_flight
             results = [f.result(timeout=5) for f in futures]
         assert len(queries) == 2 and lock_held == [False, False]
         assert "LIMIT 251" in queries[0]
-        assert "HAVING argMax(publication_state, manifest_version) != 'visible'" in queries[1]
+        assert "HAVING argMax(publication_state, manifest_version) = 'pending'" in queries[1]
         assert all(r is results[0] for r in results)
         assert dict(results[0].by_domain) == {"request": ("ab-1",)}
         assert results[0].taken_at.tzinfo is not None
@@ -3889,7 +3889,7 @@ def test_request_facts_v2_read_flag_and_domain_tables(settings, monkeypatch) -> 
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
     assert ch_const.request_facts_v2_read_enabled() is True
     assert ch_const.request_facts_read_table() == ch_const.REQUEST_FACTS_V2_TABLE
-    assert ch._domain_tables("request") == ("request_facts", "request_facts_v2")
+    assert ch._domain_tables("request") == ("request_facts_v2", "request_facts")
     assert "request_facts_v2" not in ch._batch_derived_tables("request_facts")
 
     assert ch._REQUEST_FACTS_WORD_RE.search("SELECT 1 FROM request_facts")
@@ -4532,3 +4532,135 @@ def test_stale_batch_caches_hold_more_than_32768_entries_without_eviction(settin
         assert ("svc_alpha", "dom_0", "bid-0") in c._non_empty_stale_batches
     finally:
         c.close()
+
+
+@pytest.mark.no_postgres
+def test_domain_tables_includes_indexed_derived_domains_only_and_caches_frozen_v1(settings, monkeypatch) -> None:
+    assert ch._DOMAIN_TABLES["origin_summary"] == ("origin_minute_summary",)
+    assert ch._DOMAIN_TABLES["origin_dimensions"] == ("origin_minute_dimensions",)
+    assert ch._DOMAIN_TABLES["performance_summary"] == ("performance_minute_summary",)
+    assert ch._DOMAIN_TABLES["performance_scatter"] == ("performance_scatter_samples",)
+    for unindexed in ("cmcd_aggregate", "rum_vitals_aggregate", "rum_errors_aggregate"):
+        assert unindexed not in ch._DOMAIN_TABLES
+
+    b_empty, b_present = str(UUID(int=901)), str(UUID(int=902))
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V1_WRITE", "false")
+    assert ch._domain_tables("request") == ("request_facts_v2", "request_facts")
+
+    calls: list[tuple[str, str]] = []
+
+    def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+        sql = data["query"]
+        tbl = sql.split("`")[1]
+        calls.append((tbl, data["param_batch_ids"]))
+        if tbl == "request_facts" and b_present in data["param_batch_ids"]:
+            return [{"batch_id": b_present}]
+        return []
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(lambda _r: response([])))
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        # First probe hits v2 first, then frozen v1; caches only b_empty in frozen-empty cache.
+        assert c._filter_empty_stale_batches("svc_alpha", "request", {b_empty: 1, b_present: 1}) == {b_empty}
+        assert [tbl for tbl, _ in calls] == ["request_facts_v2", "request_facts"]
+
+        # New manifest version for b_empty skips frozen v1 completely; new version for b_present still probes v1.
+        calls.clear()
+        assert c._filter_empty_stale_batches("svc_alpha", "request", {b_empty: 2}) == {b_empty}
+        assert [tbl for tbl, _ in calls] == ["request_facts_v2"]
+
+        calls.clear()
+        c._non_empty_stale_batches.clear()
+        assert c._filter_empty_stale_batches("svc_alpha", "request", {b_present: 2}) == set()
+        assert [tbl for tbl, _ in calls] == ["request_facts_v2", "request_facts"]
+
+        # Re-enabling v1 writes bypasses the frozen-empty cache.
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V1_WRITE", "true")
+        calls.clear()
+        assert c._filter_empty_stale_batches("svc_alpha", "request", {b_empty: 3}) == {b_empty}
+        assert [tbl for tbl, _ in calls] == ["request_facts_v2", "request_facts"]
+
+        # Invalidating b_empty clears frozen cache entry as well.
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V1_WRITE", "false")
+        assert ("svc_alpha", "request_facts", b_empty) in c._frozen_v1_empty_batches
+        c._invalidate_empty_stale_batches("request_facts", {b_empty})
+        assert ("svc_alpha", "request_facts", b_empty) not in c._frozen_v1_empty_batches
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_query_non_visible_batches_excludes_retired_while_visible_fence_excludes_retired(settings, monkeypatch) -> None:
+    from pathlib import Path
+
+    from chdb.session import Session
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    b_pending = str(UUID(int=1))
+    b_retired = str(UUID(int=2))
+    b_visible = str(UUID(int=3))
+    extra_pending = [str(UUID(int=100 + i)) for i in range(255)]
+    ddl = prepare_schema_sql(
+        Path("backend/high_scale/sql/publication_schema.sql").read_text(encoding="utf-8"), replicated=False
+    )
+    db_name = f"test_retired_{uuid4().hex[:12]}"
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    with Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        try:
+            db.query(f"USE {db_name}")
+            for statement in filter(str.strip, ddl.split(";")):
+                db.query(statement)
+            rows_sql = [
+                f"('{b_pending}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3))",
+                f"('{b_retired}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3))",
+                f"('{b_retired}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'retired', 2, now64(3))",
+                f"('{b_visible}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3))",
+                f"('{b_visible}', 'svc_a', 'request', '1', 'd', 1, 1, 1, 'visible', 2, now64(3))",
+            ]
+            db.query(
+                "INSERT INTO high_scale_batch_publications "
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                "quorum_acked, publication_state, manifest_version, updated_at) VALUES " + ", ".join(rows_sql)
+            )
+
+            def _chdb_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+                sql = data["query"].replace("{service_id:String}", f"'{data['param_service_id']}'")
+                if "param_batch_ids" in data:
+                    sql = sql.replace("{batch_ids:Array(String)}", data["param_batch_ids"])
+                return json.loads(str(db.query(sql, "JSON")))["data"]
+
+            monkeypatch.setattr(c, "_request", _chdb_request)
+            # <= 250 GROUP BY path excludes retired and visible, keeps pending.
+            res_small = c.query_non_visible_batches("svc_a")
+            assert {r["batch_id"] for r in res_small} == {b_pending}
+
+            # Visible fence strictly excludes retired and pending, keeps visible.
+            vis_sql = (
+                "SELECT batch_id FROM high_scale_batch_publications "
+                "WHERE service_id = 'svc_a' GROUP BY domain, generation, batch_id "
+                "HAVING argMax(publication_state, manifest_version) = 'visible'"
+            )
+            assert {r["batch_id"] for r in json.loads(str(db.query(vis_sql, "JSON")))["data"]} == {b_visible}
+
+            # > 250 FINAL path also excludes retired.
+            more_sql = [
+                f"('{bid}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3))" for bid in extra_pending
+            ]
+            db.query(
+                "INSERT INTO high_scale_batch_publications "
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                "quorum_acked, publication_state, manifest_version, updated_at) VALUES " + ", ".join(more_sql)
+            )
+            res_large = c.query_non_visible_batches("svc_a")
+            ids_large = {r["batch_id"] for r in res_large}
+            assert b_retired not in ids_large
+            assert b_visible not in ids_large
+            assert ids_large == {b_pending, *extra_pending}
+        finally:
+            c.close()
+            db.query("USE default")
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
