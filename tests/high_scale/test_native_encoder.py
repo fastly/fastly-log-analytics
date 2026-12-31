@@ -1901,3 +1901,49 @@ def test_url_is_probe_v11_rust_python_and_chdb_parity() -> None:
                 assert int(row["url_is_probe"]) == int(row["ch_probe"]), f"mismatch for {row['url']!r}"
         finally:
             db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def test_finalize_request_object_forwards_all_batch_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    import inspect
+
+    batch_kw = {
+        name: (param.annotation, param.default)
+        for name, param in inspect.signature(finalize_request_batch).parameters.items()
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    obj_kw = {
+        name: (param.annotation, param.default)
+        for name, param in inspect.signature(finalize_request_object).parameters.items()
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    assert obj_kw == batch_kw
+
+    seen: dict[str, object] = {}
+    sentinel = object()
+
+    def _fake_finalize_batch(prepared: object, indices: tuple[int, ...], batch_uuid: str, **kwargs: object) -> object:
+        seen["prepared"] = prepared
+        seen["indices"] = indices
+        seen["batch_uuid"] = batch_uuid
+        seen["kwargs"] = kwargs
+        return sentinel
+
+    monkeypatch.setattr(_native, "finalize_request_batch", _fake_finalize_batch)
+    fake_batch = object()
+    fake_obj = MagicMock(_batch=fake_batch)
+    out = finalize_request_object(
+        fake_obj,
+        "00000000-0000-4000-8000-0000000000bb",
+        emit_v2=True,
+        emit_projections=True,
+        derived_batch_uuids={"cmcd": "00000000-0000-4000-8000-0000000000cc"},
+        emit_cmcd_cols=True,
+        omit_v1=True,
+    )
+    assert out is sentinel
+    assert seen["prepared"] is fake_batch
+    assert seen["indices"] == (0,)
+    assert seen["batch_uuid"] == "00000000-0000-4000-8000-0000000000bb"
+    assert isinstance(seen["kwargs"], dict)
+    assert seen["kwargs"]["emit_cmcd_cols"] is True
+    assert seen["kwargs"]["omit_v1"] is True

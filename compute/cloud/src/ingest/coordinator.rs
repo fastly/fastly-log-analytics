@@ -372,6 +372,7 @@ fn pack(
     };
     let mut shards: Vec<Vec<(String, u64)>> = Vec::new();
     let mut current: Vec<(String, u64)> = Vec::new();
+    let mut groups = Vec::new();
     let mut start = 0;
     while start < objects.len() {
         let window = primary_window(&objects[start].0, raw_prefix, window_s);
@@ -384,11 +385,21 @@ fn pack(
         } else {
             start + 1
         };
-        let group = &objects[start..end];
+        groups.push((window, &objects[start..end]));
         start = end;
-        // A whole window joins a shard that is below its balanced share and can hold it, or opens
-        // a fresh shard; only a window larger than one shard is dealt object by object.
-        if current.len() < per && fits(&current, group, cap) {
+    }
+    for (idx, &(window, group)) in groups.iter().enumerate() {
+        // A whole window joins a shard that is below its balanced share and can hold it (unless
+        // enough width remains to keep each primary window isolated when splitting across shards),
+        // or opens a fresh shard; only a window larger than one shard is dealt object by object.
+        let remaining_groups = groups.len() - idx;
+        let isolate_window =
+            wanted > 1 && window.is_some() && shards.len() + 1 + remaining_groups <= width;
+        if !isolate_window
+            && !current.is_empty()
+            && current.len() < per
+            && fits(&current, group, per)
+        {
             current.extend_from_slice(group);
             continue;
         }
@@ -401,6 +412,9 @@ fn pack(
             }
             current.extend_from_slice(group);
             continue;
+        }
+        if !current.is_empty() && shards.len() + 1 < width {
+            shards.push(std::mem::take(&mut current));
         }
         for object in group {
             if !current.is_empty() && !fits(&current, std::slice::from_ref(object), per) {
@@ -3804,6 +3818,99 @@ mod tests {
         );
         assert_eq!(cmcd_single.len(), 2);
         assert!(cmcd_single.iter().all(|s| s.len() <= 24));
+    }
+
+    #[test]
+    fn pack_flushes_previous_window_before_splitting_oversized_window() {
+        let objects = objects(&[(0, 8), (1, 30)]);
+        let shards = pack(
+            &objects,
+            8,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
+        assert_eq!(shards.iter().map(Vec::len).sum::<usize>(), 38);
+        assert_eq!(windows(&shards[0]).len(), 1);
+        assert_eq!(shards[0].len(), 8);
+        let w0 = *windows(&shards[0]).iter().next().unwrap();
+        for shard in &shards[1..] {
+            let ws = windows(shard);
+            assert_eq!(ws.len(), 1);
+            assert!(
+                !ws.contains(&w0),
+                "W0 mixed into oversized W1 shard: {shards:?}"
+            );
+        }
+
+        let tight = pack(
+            &objects,
+            2,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
+        assert_eq!(tight.len(), 2);
+        assert_eq!(windows(&tight[0]), BTreeSet::from([w0]));
+        assert!(!windows(&tight[1]).contains(&w0));
+    }
+
+    #[test]
+    fn pack_uses_per_for_coalescing_and_isolates_windows_when_width_allows() {
+        let four = objects(&[(0, 10), (1, 10), (2, 10), (3, 10)]);
+        let isolated = pack(
+            &four,
+            8,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
+        assert_eq!(
+            isolated.iter().map(Vec::len).collect::<Vec<_>>(),
+            [10, 10, 10, 10]
+        );
+        assert!(isolated.iter().all(|s| windows(s).len() == 1));
+
+        let tight_width = pack(
+            &four,
+            3,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
+        assert_eq!(tight_width.len(), 3);
+        let mut seen = BTreeSet::new();
+        for shard in &tight_width {
+            for window in windows(shard) {
+                assert!(seen.insert(window), "window {window} split across shards");
+            }
+        }
+
+        let three = objects(&[(0, 10), (1, 10), (2, 10)]);
+        let balanced = pack(
+            &three,
+            2,
+            0,
+            PREFIX,
+            60,
+            60,
+            true,
+            worker::DEFAULT_PUTS_PER_WINDOW,
+        );
+        assert_eq!(balanced.iter().map(Vec::len).collect::<Vec<_>>(), [10, 10]);
+        assert!(balanced.iter().all(|s| windows(s).len() == 1));
     }
 
     #[test]

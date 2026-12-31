@@ -1315,8 +1315,9 @@ export async function cmcdFromRollup(
     } catch (error) {
       if (signal?.aborted || !(error instanceof MissingCloudFileError)) throw error;
       const missing = files.find((file) => file.key === error.key);
-      if (missing?.kind !== "hour" && missing?.kind !== "day") throw error;
-      noteCmcdRejection(telemetry, "missing_parts", cmcdBundleKind(missing));
+      const missingKind = missing ? cmcdBundleKind(missing) : null;
+      if (!missingKind || missingKind === "summary") throw error;
+      noteCmcdRejection(telemetry, "missing_parts", missingKind);
       if (telemetry) telemetry.replanCount += 1;
       // An open hour's snapshot is replaced as the hour grows: a fresh summary view names its
       // successor. A bundle storage lost stays listed, and its hours' windows answer exactly.

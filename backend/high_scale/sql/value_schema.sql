@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS value_minute_summary
     w_verified_bots Float64 DEFAULT 0,
     w_ua_cnt Float64 DEFAULT 0,
     w_elapsed_hist SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedSummingMergeTree('/clickhouse/tables/{shard}/value_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

@@ -249,7 +249,7 @@ def test_origin_projection_schema_is_bounded_and_mergeable() -> None:
             "    w_origin_bytes Float64 DEFAULT 0,\n"
             "    w_latency_count Float64 DEFAULT 0,\n"
             "    latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),\n"
-            "    INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1",
+            "    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4",
         ),
     }
     for table, (sk_v_col, tail) in expected_tail.items():
@@ -3009,7 +3009,7 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
         if engine_full and "idx_batch_id" not in idx_names:
             assert idx_alters == [
                 "ALTER TABLE high_scale_batch_publications "
-                "ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1"
+                "ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1"
             ]
             assert idx_mat == [
                 "ALTER TABLE high_scale_batch_publications MATERIALIZE INDEX idx_batch_id SETTINGS mutations_sync = 0"
@@ -3616,4 +3616,30 @@ def test_derived_tables_have_batch_id_index_in_ddl_and_startup_list() -> None:
     for filename, table in expected:
         assert table in _BATCH_ID_INDEX_TABLES
         body = _create_body((SQL_ROOT / filename).read_text(), table)
-        assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1" in body
+        granularity = 1 if table == "request_aggregates" else 4
+        assert f"INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY {granularity}" in body
+
+    import logging
+
+    from backend.high_scale.archive.clickhouse_batch import _ensure_publication_batch_id_index
+
+    executed: list[str] = []
+
+    class _FakeClient:
+        def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
+            executed.append(sql)
+            if "FROM system.tables" in sql:
+                return [{"name": "ok"}]
+            return []
+
+    _ensure_publication_batch_id_index(_FakeClient(), logging.getLogger("test_idx"))  # type: ignore[arg-type]
+    add_by_table = {
+        s.split()[2]: s
+        for s in executed
+        if s.startswith("ALTER TABLE ") and "ADD INDEX IF NOT EXISTS idx_batch_id" in s
+    }
+    for table in ("high_scale_batch_publications", "request_aggregates"):
+        assert add_by_table[table].endswith("TYPE bloom_filter(0.01) GRANULARITY 1"), table
+    for table in _BATCH_ID_INDEX_TABLES:
+        if table not in {"high_scale_batch_publications", "request_aggregates"}:
+            assert add_by_table[table].endswith("TYPE bloom_filter(0.01) GRANULARITY 4"), table

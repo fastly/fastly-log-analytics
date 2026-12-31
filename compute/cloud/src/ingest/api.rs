@@ -189,9 +189,20 @@ fn verify_rum_publication(
     before: Option<super::RumPublication>,
 ) -> Result<(), Failure> {
     // A failed plan may have been replaced during LIST, leaving neither endpoint's
-    // active token sufficient to filter the captured page.
-    if before.is_some() && before != rum_publication(store, super::rum::STREAM)? {
-        return Err((503, "RUM publication changed; retry"));
+    // active token sufficient to filter the captured page. Watermark-only ticks
+    // (empty sweeps, passed-key advances, raw-scan pagination) bump
+    // watermark_generation without changing committed RUM outputs.
+    if let Some(before) = before {
+        let after = rum_publication(store, super::rum::STREAM)?;
+        let same = after.as_ref().is_some_and(|after| {
+            before.plan_generation == after.plan_generation
+                && before.plan_id == after.plan_id
+                && before.committed == after.committed
+                && before.manifest_gen == after.manifest_gen
+        });
+        if !same {
+            return Err((503, "RUM publication changed; retry"));
+        }
     }
     Ok(())
 }
@@ -6163,6 +6174,127 @@ mod tests {
             assert!(keys_c.contains(&wins[16].key.as_str()), "{dataset} case C");
             assert_eq!(out_c.len(), 21, "{dataset} case C: {keys_c:?}");
             assert_exact_minute_coverage(&out_c, None, &format!("{dataset}:C"));
+        }
+    }
+
+    #[test]
+    fn verify_rum_publication_allows_pure_watermark_generation_bump() {
+        let svc = test_service();
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let pl_rum = super::super::plan_key(super::super::rum::STREAM);
+
+        let rt = MockRt::new(1_800_000_000);
+        rt.kv
+            .borrow_mut()
+            .insert(pl_rum, (1, json!({"plan_id": "plan-1"})));
+        rt.kv.borrow_mut().insert(
+            wm_rum.clone(),
+            (
+                2,
+                json!({
+                    "run_id": "rum-1",
+                    "manifest_gen": 3,
+                    "key": "raw/rum/year=2027/month=01/day=15/hour=10/minute=05/a.gz",
+                    "raw_scan": "raw/rum/year=2027/month=01/day=15/hour=10/minute=04/a.gz",
+                    "sweep": {"after": "raw/rum/year=2027/month=01/day=15/hour=09/minute=00/"},
+                }),
+            ),
+        );
+        let store = open(&rt, &svc, Instant::now()).unwrap();
+        let before = super::super::RumPublication {
+            plan_generation: Some("1".into()),
+            watermark_generation: Some("1".into()),
+            plan_id: Some("plan-1".into()),
+            committed: Some("rum-1".into()),
+            manifest_gen: 3,
+        };
+        assert_eq!(verify_rum_publication(&store, Some(before)), Ok(()));
+
+        // Transitioning from absent watermark to a cursor-only record with no commit or
+        // manifest_gen change is also accepted.
+        let empty = MockRt::new(1_800_000_000);
+        empty.kv.borrow_mut().insert(
+            wm_rum,
+            (1, json!({"key": "raw/rum/year=2027/month=01/day=15/"})),
+        );
+        let empty_store = open(&empty, &svc, Instant::now()).unwrap();
+        let absent = super::super::RumPublication {
+            plan_generation: None,
+            watermark_generation: None,
+            plan_id: None,
+            committed: None,
+            manifest_gen: 0,
+        };
+        assert_eq!(verify_rum_publication(&empty_store, Some(absent)), Ok(()));
+    }
+
+    #[test]
+    fn verify_rum_publication_rejects_changes_to_publication_fields() {
+        let svc = test_service();
+        let wm_rum = super::super::watermark_key(super::super::rum::STREAM);
+        let pl_rum = super::super::plan_key(super::super::rum::STREAM);
+        let base = |plan: Option<(u64, Value)>, wm: Option<(u64, Value)>| {
+            let rt = MockRt::new(1_800_000_000);
+            if let Some(p) = plan {
+                rt.kv.borrow_mut().insert(pl_rum.clone(), p);
+            }
+            if let Some(w) = wm {
+                rt.kv.borrow_mut().insert(wm_rum.clone(), w);
+            }
+            let store = open(&rt, &svc, Instant::now()).unwrap();
+            let before = super::super::RumPublication {
+                plan_generation: Some("1".into()),
+                watermark_generation: Some("1".into()),
+                plan_id: Some("plan-1".into()),
+                committed: Some("rum-1".into()),
+                manifest_gen: 3,
+            };
+            verify_rum_publication(&store, Some(before))
+        };
+
+        let cases = [
+            (
+                "plan_generation",
+                Some((2, json!({"plan_id": "plan-1"}))),
+                Some((1, json!({"run_id": "rum-1", "manifest_gen": 3}))),
+            ),
+            (
+                "plan_id",
+                Some((1, json!({"plan_id": "plan-2"}))),
+                Some((1, json!({"run_id": "rum-1", "manifest_gen": 3}))),
+            ),
+            (
+                "plan_removed",
+                None,
+                Some((1, json!({"run_id": "rum-1", "manifest_gen": 3}))),
+            ),
+            (
+                "committed",
+                Some((1, json!({"plan_id": "plan-1"}))),
+                Some((1, json!({"run_id": "rum-2", "manifest_gen": 3}))),
+            ),
+            (
+                "committed_cleared",
+                Some((1, json!({"plan_id": "plan-1"}))),
+                Some((1, json!({"manifest_gen": 3}))),
+            ),
+            (
+                "manifest_gen",
+                Some((1, json!({"plan_id": "plan-1"}))),
+                Some((1, json!({"run_id": "rum-1", "manifest_gen": 4}))),
+            ),
+            (
+                "watermark_removed",
+                Some((1, json!({"plan_id": "plan-1"}))),
+                None,
+            ),
+        ];
+        for (name, plan, wm) in cases {
+            assert_eq!(
+                base(plan, wm),
+                Err((503, "RUM publication changed; retry")),
+                "case {name} must fail closed with 503"
+            );
         }
     }
 }

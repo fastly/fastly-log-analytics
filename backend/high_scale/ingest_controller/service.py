@@ -1806,7 +1806,9 @@ def _assets_edge_split(start_dt: datetime, end_dt: datetime) -> tuple[datetime, 
     return full_start, full_end, edge_params
 
 
-def _assets_parse_minute_buckets(raw_buckets: Any, full_start: datetime, full_end: datetime) -> list[datetime] | None:
+def _assets_parse_aligned_buckets(
+    raw_buckets: Any, full_start: datetime, full_end: datetime, step: timedelta
+) -> list[datetime] | None:
     if not isinstance(raw_buckets, list):
         return None
     win_start = ensure_utc(full_start)
@@ -1816,55 +1818,171 @@ def _assets_parse_minute_buckets(raw_buckets: Any, full_start: datetime, full_en
         if not isinstance(raw, str):
             return None
         dt = parse_iso_utc(raw)
-        if dt is None or dt.second != 0 or dt.microsecond != 0 or not (win_start <= dt < win_end):
+        if dt is None or dt.second != 0 or dt.microsecond != 0:
+            return None
+        if step == timedelta(minutes=1):
+            if not (win_start <= dt < win_end):
+                return None
+        elif step == timedelta(hours=1):
+            if dt.minute != 0 or not (dt < win_end and dt + step > win_start):
+                return None
+        elif dt.hour != 0 or dt.minute != 0 or not (dt < win_end and dt + step > win_start):
             return None
         parsed.append(dt)
     return parsed
 
 
+def _assets_parse_minute_buckets(raw_buckets: Any, full_start: datetime, full_end: datetime) -> list[datetime] | None:
+    return _assets_parse_aligned_buckets(raw_buckets, full_start, full_end, timedelta(minutes=1))
+
+
+def _assets_coalesce_spans(spans: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged: list[tuple[datetime, datetime]] = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        if lo <= merged[-1][1]:
+            if hi > merged[-1][1]:
+                merged[-1] = (merged[-1][0], hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _assets_source_spans(
+    cov: Mapping[str, Any],
+    *,
+    count_key: str,
+    minute_key: str,
+    hour_key: str,
+    day_key: str,
+    full_start: datetime,
+    full_end: datetime,
+    allow_missing_count: bool = False,
+) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]], list[tuple[datetime, datetime]]] | None:
+    win_start = ensure_utc(full_start)
+    win_end = ensure_utc(full_end)
+    raw_count = cov.get(count_key)
+    raw_min = cov.get(minute_key)
+    raw_hr = cov.get(hour_key)
+    raw_day = cov.get(day_key)
+    if raw_count is None:
+        if raw_min is None and raw_hr is None and raw_day is None:
+            return ([], [], [])
+        if not allow_missing_count or not isinstance(raw_min, list):
+            return None
+        count = len(raw_min)
+    else:
+        count = int(raw_count or 0)
+        if count < 0:
+            return None
+        if count == 0:
+            if raw_min is None:
+                return ([], [], [])
+            if not isinstance(raw_min, list) or raw_min:
+                return None
+            return ([], [], [])
+
+    minute_spans: list[tuple[datetime, datetime]] = []
+    hour_spans: list[tuple[datetime, datetime]] = []
+    day_spans: list[tuple[datetime, datetime]] = []
+    if count <= _ASSETS_MAX_UNCOVERED_MINUTES:
+        if not isinstance(raw_min, list) or len(raw_min) != count:
+            return None
+        parsed_min = _assets_parse_aligned_buckets(raw_min, win_start, win_end, timedelta(minutes=1))
+        if parsed_min is None:
+            return None
+        uniq_min = set(parsed_min)
+        if len(uniq_min) != count:
+            return None
+        one_min = timedelta(minutes=1)
+        minute_spans = [(dt, dt + one_min) for dt in uniq_min]
+    if raw_hr is not None:
+        if isinstance(raw_hr, list) and len(raw_hr) <= _ASSETS_MAX_UNCOVERED_MINUTES:
+            parsed_hr = _assets_parse_aligned_buckets(raw_hr, win_start, win_end, timedelta(hours=1))
+            if parsed_hr is None:
+                return None
+            one_hr = timedelta(hours=1)
+            hour_spans = [(max(dt, win_start), min(dt + one_hr, win_end)) for dt in set(parsed_hr)]
+    if raw_day is not None:
+        if isinstance(raw_day, list) and len(raw_day) <= _ASSETS_MAX_UNCOVERED_MINUTES:
+            parsed_day = _assets_parse_aligned_buckets(raw_day, win_start, win_end, timedelta(days=1))
+            if parsed_day is None:
+                return None
+            one_day = timedelta(days=1)
+            day_spans = [(max(dt, win_start), min(dt + one_day, win_end)) for dt in set(parsed_day)]
+    if not minute_spans and not hour_spans and not day_spans:
+        return None
+    return minute_spans, hour_spans, day_spans
+
+
 def _assets_uncovered_ranges(
     cov: Mapping[str, Any], full_start: datetime, full_end: datetime
 ) -> list[tuple[datetime, datetime]] | None:
-    uncovered_minutes = int(cov.get("uncovered_minutes") or 0)
-    if uncovered_minutes < 0 or uncovered_minutes > _ASSETS_MAX_UNCOVERED_MINUTES:
+    if any(int(cov.get(k) or 0) != 0 for k in ("dim_legacy", "hs_legacy")):
         return None
-    if uncovered_minutes == 0:
-        unique_uncovered: set[datetime] = set()
-    else:
-        raw_buckets = cov.get("uncovered_buckets")
-        if not isinstance(raw_buckets, list) or len(raw_buckets) != uncovered_minutes:
-            return None
-        parsed = _assets_parse_minute_buckets(raw_buckets, full_start, full_end)
-        if parsed is None:
-            return None
-        unique_uncovered = set(parsed)
-        if len(unique_uncovered) != uncovered_minutes:
-            return None
+    if int(cov.get("pending_hotspots") or 0) != 0 and cov.get("pending_hotspot_buckets") is None:
+        return None
 
-    pending_count = int(cov.get("pending_hotspots") or 0)
-    raw_pending = cov.get("pending_hotspot_buckets")
-    if pending_count != 0 and raw_pending is None:
+    dim_src = _assets_source_spans(
+        cov,
+        count_key="uncovered_minutes",
+        minute_key="uncovered_buckets",
+        hour_key="uncovered_hour_buckets",
+        day_key="uncovered_day_buckets",
+        full_start=full_start,
+        full_end=full_end,
+    )
+    if dim_src is None:
         return None
-    pending_unique: set[datetime] = set()
-    if raw_pending is not None:
-        if not isinstance(raw_pending, list) or len(raw_pending) > _ASSETS_MAX_UNCOVERED_MINUTES:
-            return None
-        parsed_pending = _assets_parse_minute_buckets(raw_pending, full_start, full_end)
-        if parsed_pending is None:
-            return None
-        pending_unique = set(parsed_pending)
+    hs_src = _assets_source_spans(
+        cov,
+        count_key="hs_dirty_minutes",
+        minute_key="hs_dirty_buckets",
+        hour_key="hs_dirty_hour_buckets",
+        day_key="hs_dirty_day_buckets",
+        full_start=full_start,
+        full_end=full_end,
+    )
+    if hs_src is None:
+        return None
+    pending_src = _assets_source_spans(
+        cov,
+        count_key="pending_hotspots",
+        minute_key="pending_hotspot_buckets",
+        hour_key="pending_hotspot_hour_buckets",
+        day_key="pending_hotspot_day_buckets",
+        full_start=full_start,
+        full_end=full_end,
+        allow_missing_count=True,
+    )
+    if pending_src is None:
+        return None
 
-    merged = sorted(unique_uncovered | pending_unique)
-    if len(merged) > _ASSETS_MAX_UNCOVERED_MINUTES:
-        return None
-    ranges: list[tuple[datetime, datetime]] = []
-    one_min = timedelta(minutes=1)
-    for dt in merged:
-        if ranges and ranges[-1][1] == dt:
-            ranges[-1] = (ranges[-1][0], dt + one_min)
-        else:
-            ranges.append((dt, dt + one_min))
-    return ranges
+    sources = (dim_src, hs_src, pending_src)
+    for level in (0, 1, 2):
+        level_spans: list[tuple[datetime, datetime]] = []
+        complete = True
+        for src in sources:
+            has_any = bool(src[0] or src[1] or src[2])
+            if not has_any:
+                continue
+            chosen = src[level]
+            if not chosen:
+                # Preserve exact coverage by widening an empty coarser list only from a finer populated level.
+                finer = next((src[i] for i in range(level - 1, -1, -1) if src[i]), [])
+                if not finer:
+                    complete = False
+                    break
+                chosen = finer
+            level_spans.extend(chosen)
+        if not complete:
+            continue
+        merged = _assets_coalesce_spans(level_spans)
+        if len(merged) <= _ASSETS_MAX_UNCOVERED_MINUTES:
+            return merged
+    return None
 
 
 def _assets_rollup_rows(
@@ -1878,21 +1996,22 @@ def _assets_rollup_rows(
         f"service_id={{service_id:String}} AND {visible_publication_fence_sql('assets_dims')} "
         "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}"
     )
+    hs_visible_fence = visible_publication_fence_sql("assets_hotspots")
     hs_where = (
-        f"service_id={{service_id:String}} AND {visible_publication_fence_sql('assets_hotspots')} "
+        f"service_id={{service_id:String}} AND {hs_visible_fence} "
         "AND kind IN ('large', 'low_ttl') "
         "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}"
     )
-    hs_pending_where = (
+    hs_base_where = (
         "service_id={service_id:String} AND kind IN ('large', 'low_ttl') "
-        "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)} "
-        "AND batch_id IN ("
+        "AND bucket_start >= {full_start:DateTime64(3)} AND bucket_start < {full_end:DateTime64(3)}"
+    )
+    hs_pending_subquery = (
         "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
         "PREWHERE updated_at >= now() - INTERVAL 300 SECOND "
         "WHERE service_id={service_id:String} AND domain='assets_hotspots' "
         "GROUP BY generation, batch_id "
         "HAVING argMax(publication_state, manifest_version) != 'visible'"
-        ")"
     )
     agg_table = request_aggregates_read_table()
     agg_where = (
@@ -1906,28 +2025,42 @@ def _assets_rollup_rows(
         "sem_ver": ASSETS_ROLLUP_SEMANTIC_VERSION,
         **edge_params,
     }
+    cap_plus_one = _ASSETS_MAX_UNCOVERED_MINUTES + 1
+    dim_dirty_cond = "(has_agg = 1 AND has_dim = 0) OR d_legacy > 0"
     cov_sql = f"""
         /* assets:rollup_coverage */
         SELECT
-            dim_rows,
-            dim_legacy,
-            (SELECT countIf(semantic_version < {{sem_ver:UInt8}}) FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_where}) AS hs_legacy,
-            (SELECT arraySort(groupUniqArray({_ASSETS_MAX_UNCOVERED_MINUTES + 1})(
-                formatDateTime(bucket_start, '%Y-%m-%dT%H:%i:%SZ', 'UTC')
-            )) FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_pending_where}) AS pending_hotspot_buckets,
-            uncovered_minutes,
-            uncovered_buckets
+            dim_agg.dim_rows AS dim_rows,
+            dim_agg.uncovered_minutes AS uncovered_minutes,
+            dim_agg.uncovered_buckets AS uncovered_buckets,
+            dim_agg.uncovered_hour_buckets AS uncovered_hour_buckets,
+            dim_agg.uncovered_day_buckets AS uncovered_day_buckets,
+            hs_agg.hs_dirty_minutes AS hs_dirty_minutes,
+            hs_agg.hs_dirty_buckets AS hs_dirty_buckets,
+            hs_agg.hs_dirty_hour_buckets AS hs_dirty_hour_buckets,
+            hs_agg.hs_dirty_day_buckets AS hs_dirty_day_buckets
         FROM (
             SELECT
                 sum(d_rows) AS dim_rows,
-                sum(d_legacy) AS dim_legacy,
-                countIf(has_agg = 1 AND has_dim = 0) AS uncovered_minutes,
+                countIf({dim_dirty_cond}) AS uncovered_minutes,
                 arraySort(
-                    groupArrayIf({_ASSETS_MAX_UNCOVERED_MINUTES})(
+                    groupArrayIf({cap_plus_one})(
                         formatDateTime(bucket_start, '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
-                        has_agg = 1 AND has_dim = 0
+                        {dim_dirty_cond}
                     )
-                ) AS uncovered_buckets
+                ) AS uncovered_buckets,
+                arraySort(
+                    groupUniqArrayIf({cap_plus_one})(
+                        formatDateTime(toStartOfHour(bucket_start), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
+                        {dim_dirty_cond}
+                    )
+                ) AS uncovered_hour_buckets,
+                arraySort(
+                    groupUniqArrayIf({cap_plus_one})(
+                        formatDateTime(toStartOfDay(bucket_start, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC'),
+                        {dim_dirty_cond}
+                    )
+                ) AS uncovered_day_buckets
             FROM (
                 SELECT
                     bucket_start,
@@ -1952,19 +2085,44 @@ def _assets_rollup_rows(
                 )
                 GROUP BY bucket_start
             )
-        )
+        ) AS dim_agg
+        CROSS JOIN (
+            SELECT
+                uniqExact(bucket_start) AS hs_dirty_minutes,
+                arraySort(groupUniqArray({cap_plus_one})(
+                    formatDateTime(bucket_start, '%Y-%m-%dT%H:%i:%SZ', 'UTC')
+                )) AS hs_dirty_buckets,
+                arraySort(groupUniqArray({cap_plus_one})(
+                    formatDateTime(toStartOfHour(bucket_start), '%Y-%m-%dT%H:%i:%SZ', 'UTC')
+                )) AS hs_dirty_hour_buckets,
+                arraySort(groupUniqArray({cap_plus_one})(
+                    formatDateTime(toStartOfDay(bucket_start, 'UTC'), '%Y-%m-%dT%H:%i:%SZ', 'UTC')
+                )) AS hs_dirty_day_buckets
+            FROM {ASSETS_HOTSPOTS_TABLE}
+            WHERE {hs_base_where}
+              AND (
+                  (semantic_version < {{sem_ver:UInt8}} AND {hs_visible_fence})
+                  OR batch_id IN ({hs_pending_subquery})
+              )
+        ) AS hs_agg
     """
     cov_rows = service.client.execute(cov_sql, params)
     if not cov_rows:
         return None
     cov = cov_rows[0]
-    if any(int(cov.get(k) or 0) != 0 for k in ("dim_legacy", "hs_legacy")):
-        return None
     uncovered_ranges = _assets_uncovered_ranges(cov, full_start, full_end)
     if uncovered_ranges is None:
         return None
     if int(cov.get("dim_rows") or 0) == 0:
         return None if (edge_params or uncovered_ranges) else ([], [])
+    raw_seconds = sum((hi - lo).total_seconds() for lo, hi in uncovered_ranges)
+    if "edge_start" in edge_params:
+        raw_seconds += (full_start - ensure_utc(edge_params["edge_start"])).total_seconds()
+    if "edge_end" in edge_params:
+        raw_seconds += (ensure_utc(edge_params["edge_end"]) - full_end).total_seconds()
+    total_seconds = (ensure_utc(end_dt) - ensure_utc(start_dt)).total_seconds()
+    if total_seconds <= 0 or raw_seconds * 2 > total_seconds:
+        return None
 
     if uncovered_ranges:
         gap_bucket_preds = [

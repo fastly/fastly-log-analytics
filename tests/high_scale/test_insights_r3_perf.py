@@ -80,9 +80,12 @@ def test_sparse_lowcard_detectors_put_selective_pred_first_in_prewhere() -> None
     assert "positionCaseInsensitive(" not in vary_pre
     assert "resp_vary'] != '' AND" not in vary_pre
     assert "batch_id" not in vary_pre
-    assert "event_timestamp" not in vary_pre
-    assert "service_id={service_id:String}" in vary_where
-    assert "event_timestamp >= {window_start:DateTime64(3)}" in vary_where
+    assert "service_id={service_id:String}" in vary_pre
+    assert "event_timestamp >= {window_start:DateTime64(3)}" in vary_pre
+    assert vary_pre.index("service_id={service_id:String}") < vary_pre.index("multiSearchAnyCaseInsensitive(")
+    assert vary_pre.index("event_timestamp >= {window_start:DateTime64(3)}") < vary_pre.index(
+        "multiSearchAnyCaseInsensitive("
+    )
     assert "custom_fields['resp_vary'] = '*'" in vary_where
 
 

@@ -1887,7 +1887,7 @@ pub(crate) fn write_sorted(
     write_sorted_with_metadata(batches, metadata).map(|(bytes, _)| bytes)
 }
 
-fn write_sorted_with_metadata(
+pub(crate) fn write_sorted_with_metadata(
     batches: &[&RecordBatch],
     metadata: Vec<KeyValue>,
 ) -> Result<(Vec<u8>, ParquetMetaData), String> {

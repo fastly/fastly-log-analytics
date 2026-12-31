@@ -26,7 +26,7 @@ from backend.high_scale._common import (
     visible_fact_clauses,
 )
 from backend.high_scale.capture import capture_mask
-from backend.repositories.insights.shaping import AUTH_PATHS
+from backend.repositories.insights.shaping import AUTH_PATHS, BOT_UA_TOKENS
 
 from .rollup import (
     _rollup_hour_sample_clause_and_weight,
@@ -91,6 +91,11 @@ _IP_OUTLIER_CANDIDATE_LIMIT = 20000
 _IP_ABUSE_CANDIDATE_LIMIT = 2000
 _FP_SPREAD_CANDIDATE_LIMIT = 2000
 _CANDIDATE_JSON_MAX_WIRE_BYTES = 65536
+_BOT_UA_TOKENS_LOWER = tuple(dict.fromkeys(t.lower() for t in BOT_UA_TOKENS))
+_MINIMAL_BOT_UA_TOKENS: tuple[str, ...] = tuple(
+    t for t in _BOT_UA_TOKENS_LOWER if not any(o != t and o in t for o in _BOT_UA_TOKENS_LOWER)
+)
+_BOT_UA_NEEDLES_SQL = "[" + ", ".join(clickhouse_string_literal(t) for t in _MINIMAL_BOT_UA_TOKENS) + "]"
 _baseline_sample_stride = baseline_sample_stride
 _window_sample_stride = window_sample_stride
 
@@ -7302,7 +7307,7 @@ def _build_beaconing(
     pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
     probe_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
     probe_where = f" WHERE {' AND '.join(probe_where_parts)}" if probe_where_parts else ""
-    bot_filter = "NOT (ua != '' AND match(ua, {bot_ua_regex:String}))"
+    bot_filter = f"NOT (ua != '' AND multiSearchAnyCaseInsensitive(ua, {_BOT_UA_NEEDLES_SQL}))"
     gaps_expr = (
         "if(n_events >= 13, arraySlice(arrayDifference(arraySort(groupUniqArray(sec))), 2), "
         "CAST([], 'Array(Int64)')) AS gaps_arr"
@@ -7329,10 +7334,11 @@ def _build_beaconing(
                 prewhere_clause = (
                     f"event_timestamp >= toDateTime({to_utc_epoch_s(window_end) - sub_s}, 'UTC') AND {hash_prewhere}"
                 )
-        row_filter = bot_filter
         # Phase 1 probe skips ua decompression and drops <13-row / <12s entities before groupUniqArray/uniqCombined.
-        cand_probe = (
-            "SELECT p.1, p.2 FROM ("
+        cand_sql = (
+            "cand_p AS ("
+            "SELECT toUInt8(grouping(_s_ip)) AS _g, if(grouping(_s_ip) = 0, _s_ip, _s_fp) AS _e "
+            "FROM ("
             f"SELECT {sec_expr} AS _sec, "
             f"if({ip_keep}, {ip_expr}, '') AS _s_ip, "
             f"if({fp_keep}, {fp_expr}, '') AS _s_fp "
@@ -7340,37 +7346,40 @@ def _build_beaconing(
             f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {prewhere_clause}"
             f"{probe_where}) "
-            "ARRAY JOIN arrayFilter(x -> x.2 != '', "
-            "[(toUInt8(0), _s_ip), (toUInt8(1), _s_fp)]) AS p "
-            "GROUP BY p.1, p.2 HAVING count() >= 13 AND (max(_sec) - min(_sec)) >= 12"
+            "GROUP BY GROUPING SETS ((_s_ip), (_s_fp)) "
+            "HAVING _e != '' AND count() >= 13 AND (max(_sec) - min(_sec)) >= 12), "
         )
         meta_sql = (
             "meta AS ("
-            "SELECT k.1 AS g_ip, k.2 AS entity, "
-            "uniqCombined(if(k.1 = 0, ua, ip)) AS diversity, "
+            "SELECT grouping(m_ip) AS g_ip, if(grouping(m_ip) = 0, m_ip, m_fp) AS entity, "
+            "if(grouping(m_ip) = 0, uniqCombined(ua), uniqCombined(ip)) AS diversity, "
             "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
             f"{gaps_expr} "
+            "FROM ("
+            "SELECT sec, ip, ua, "
+            "if(s_ip != '' AND (toUInt8(0), s_ip) IN (SELECT _g, _e FROM cand_p), s_ip, '') AS m_ip, "
+            "if(s_fp != '' AND (toUInt8(1), s_fp) IN (SELECT _g, _e FROM cand_p), s_fp, '') AS m_fp "
             "FROM base "
-            "ARRAY JOIN arrayFilter(x -> x.2 != '', [(toUInt8(0), s_ip), (toUInt8(1), s_fp)]) AS k "
-            f"WHERE (k.1, k.2) IN ({cand_probe}) "
-            "GROUP BY g_ip, entity "
-            "HAVING n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
+            "WHERE ((s_ip != '' AND (toUInt8(0), s_ip) IN (SELECT _g, _e FROM cand_p)) "
+            "OR (s_fp != '' AND (toUInt8(1), s_fp) IN (SELECT _g, _e FROM cand_p))) "
+            f"AND {bot_filter}) "
+            "GROUP BY GROUPING SETS ((m_ip), (m_fp)) "
+            "HAVING entity != '' AND n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
             "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
         )
     else:
         prewhere_clause = ""
-        row_filter = bot_filter
-        ip_probe = (
-            f"SELECT {ip_expr} FROM {table} "
+        cand_sql = (
+            "cand_p AS ("
+            "SELECT toUInt8(grouping(_ip)) AS _g, if(grouping(_ip) = 0, _ip, _fp) AS _e "
+            "FROM ("
+            f"SELECT {sec_expr} AS _sec, {ip_expr} AS _ip, {fp_expr} AS _fp "
+            f"FROM {table} "
             f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {ip_expr} != ''{probe_where} "
-            f"GROUP BY {ip_expr} HAVING count() >= 13 AND (max({sec_expr}) - min({sec_expr})) >= 12"
-        )
-        fp_probe = (
-            f"SELECT {fp_expr} FROM {table} "
-            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {fp_expr} != ''{probe_where} "
-            f"GROUP BY {fp_expr} HAVING count() >= 13 AND (max({sec_expr}) - min({sec_expr})) >= 12"
+            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND ({ip_expr} != '' OR {fp_expr} != '')"
+            f"{probe_where}) "
+            "GROUP BY GROUPING SETS ((_ip), (_fp)) "
+            "HAVING _e != '' AND count() >= 13 AND (max(_sec) - min(_sec)) >= 12), "
         )
         meta_sql = (
             "meta AS ("
@@ -7378,7 +7387,10 @@ def _build_beaconing(
             "if(grouping(ip) = 0, uniqCombined(ua), uniqCombined(ip)) AS diversity, "
             "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
             f"{gaps_expr} "
-            f"FROM base WHERE (ip != '' AND ip IN ({ip_probe})) OR ({fp} != '' AND {fp} IN ({fp_probe})) "
+            "FROM base "
+            "WHERE ((ip != '' AND (toUInt8(0), ip) IN (SELECT _g, _e FROM cand_p)) "
+            f"OR ({fp} != '' AND (toUInt8(1), {fp}) IN (SELECT _g, _e FROM cand_p))) "
+            f"AND {bot_filter} "
             f"GROUP BY GROUPING SETS ((ip), ({fp})) "
             "HAVING entity != '' AND n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
             "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
@@ -7387,13 +7399,13 @@ def _build_beaconing(
         "beaconing",
         proj,
         window_only=True,
-        row_filter=row_filter,
+        row_filter="",
         prewhere_clause=prewhere_clause,
         filter_clause=filter_clause,
         table=table,
     )
     sql = (
-        f"{cte}, {meta_sql}"
+        f"{cte}, {cand_sql}{meta_sql}"
         "agg AS (SELECT g_ip, entity, diversity, n_events, span_s, "
         "length(gaps_arr) AS n_gaps, arrayAvg(gaps_arr) AS mean_gap, "
         "arrayReduce('varSamp', gaps_arr) AS var_gap, arrayReduce('stddevSamp', gaps_arr) AS sd_gap, "

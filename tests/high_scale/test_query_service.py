@@ -4245,9 +4245,9 @@ def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit(
         assert f"({expected_vary} = '*' OR multiSearchAnyCaseInsensitive({expected_vary}" in vary_after_pre
         assert "event_timestamp < {window_end:DateTime64(3)}" in vary_after_pre
         assert (
-            vary_after_pre.index(expected_vary)
-            < vary_after_pre.index("service_id")
+            vary_after_pre.index("service_id")
             < vary_after_pre.index("event_timestamp")
+            < vary_after_pre.index(expected_vary)
         )
         assert DETECTIONS["vary_fragmentation"].row_filter == ""
 

@@ -86,7 +86,7 @@ CREATE TABLE IF NOT EXISTS network_hourly_dimensions_v1
     dimension LowCardinality(String),
     value String CODEC(ZSTD(1)),
     c_speed LowCardinality(String),
-    generation UInt64 CODEC(ZSTD(1)),
+    generation UInt64,
     requests Float64,
     errors Float64,
     tcp_rtt_count Float64,

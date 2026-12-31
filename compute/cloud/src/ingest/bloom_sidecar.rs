@@ -106,38 +106,104 @@ impl O2bfEncoder {
     }
 }
 
-fn collect_batch_hashes(
+fn dedup_column(hashes: &mut Vec<u64>) {
+    if !is_unbounded_rg(hashes) {
+        hashes.sort_unstable();
+        hashes.dedup();
+    }
+}
+
+fn collect_batch_hashes_capped(
     batch: &arrow_array::RecordBatch,
     column_indices: &[(usize, &String)],
     rg_hash: &mut std::collections::BTreeMap<String, Vec<u64>>,
-) {
+    rg_budget: usize,
+) -> bool {
     use arrow_array::{Array, StringArray};
 
+    let mut rg_used: usize = rg_hash.values().map(Vec::len).sum();
     for (batch_col_idx, name) in column_indices {
-        let hashes = rg_hash.entry((*name).clone()).or_default();
-        if is_unbounded_rg(hashes) {
+        if rg_hash.get(*name).is_some_and(|h| is_unbounded_rg(h)) {
             continue;
         }
-        if let Some(strings) = batch
+        let Some(strings) = batch
             .column(*batch_col_idx)
             .as_any()
             .downcast_ref::<StringArray>()
-        {
-            for i in 0..strings.len() {
-                if !strings.is_null(i) {
-                    hashes.push(compute_common::crypto::fnv1a64(strings.value(i).bytes()));
+        else {
+            continue;
+        };
+        let col_before = rg_hash.get(*name).map_or(0, Vec::len);
+        let mut other_used = rg_used.saturating_sub(col_before);
+        let mut others_deduped = false;
+        if other_used > rg_budget {
+            for (k, v) in rg_hash.iter_mut() {
+                if k != *name {
+                    dedup_column(v);
+                }
+            }
+            others_deduped = true;
+            other_used = rg_hash
+                .iter()
+                .filter(|(k, _)| *k != *name)
+                .map(|(_, v)| v.len())
+                .sum();
+            if other_used > rg_budget {
+                return false;
+            }
+        }
+        let mut col_budget = rg_budget.saturating_sub(other_used);
+        let mut hashes = rg_hash.remove(*name).unwrap_or_default();
+        let mut row_idx = 0;
+        while row_idx < strings.len() {
+            if !strings.is_null(row_idx) {
+                hashes.push(compute_common::crypto::fnv1a64(
+                    strings.value(row_idx).bytes(),
+                ));
+                let limit = MAX_HASHES_PER_RG.min(col_budget);
+                if hashes.len() > limit {
+                    hashes.sort_unstable();
+                    hashes.dedup();
                     if hashes.len() > MAX_HASHES_PER_RG {
-                        hashes.sort_unstable();
-                        hashes.dedup();
-                        if hashes.len() > MAX_HASHES_PER_RG {
-                            *hashes = UNBOUNDED_RG_SENTINEL.to_vec();
-                            break;
+                        hashes = UNBOUNDED_RG_SENTINEL.to_vec();
+                        break;
+                    }
+                    if hashes.len() > col_budget {
+                        if !others_deduped {
+                            for v in rg_hash.values_mut() {
+                                dedup_column(v);
+                            }
+                            others_deduped = true;
+                            other_used = rg_hash.values().map(Vec::len).sum();
+                            if other_used > rg_budget {
+                                rg_hash.insert((*name).clone(), hashes);
+                                return false;
+                            }
+                            col_budget = rg_budget.saturating_sub(other_used);
+                        }
+                        if hashes.len() > col_budget {
+                            rg_hash.insert((*name).clone(), hashes);
+                            return false;
                         }
                     }
                 }
             }
+            row_idx += 1;
+        }
+        let col_after = hashes.len();
+        rg_hash.insert((*name).clone(), hashes);
+        rg_used = other_used.saturating_add(col_after);
+        if rg_used > rg_budget {
+            for v in rg_hash.values_mut() {
+                dedup_column(v);
+            }
+            rg_used = rg_hash.values().map(Vec::len).sum();
+            if rg_used > rg_budget {
+                return false;
+            }
         }
     }
+    true
 }
 
 fn is_bloom_indexed_column(name: &str) -> bool {
@@ -149,6 +215,13 @@ fn is_bloom_indexed_column(name: &str) -> bool {
 
 pub fn extract_bf_hashes_from_batches(
     batches: &[arrow_array::RecordBatch],
+) -> std::collections::BTreeMap<String, Vec<u64>> {
+    extract_bf_hashes_from_batches_capped(batches, usize::MAX)
+}
+
+pub fn extract_bf_hashes_from_batches_capped(
+    batches: &[arrow_array::RecordBatch],
+    max_total_hashes: usize,
 ) -> std::collections::BTreeMap<String, Vec<u64>> {
     let mut rg_hash = std::collections::BTreeMap::<String, Vec<u64>>::new();
     let Some(first) = batches.first() else {
@@ -164,32 +237,67 @@ pub fn extract_bf_hashes_from_batches(
     if cols.is_empty() {
         return rg_hash;
     }
+    if max_total_hashes == 0 {
+        return unbounded_rg_map();
+    }
     let col_refs: Vec<(usize, &String)> = cols.iter().map(|(i, n)| (*i, n)).collect();
     let mut rows_seen = 0usize;
     for batch in batches {
         rows_seen = rows_seen.saturating_add(batch.num_rows());
-        if rows_seen > MAX_BF_ROWS_PER_FILE {
+        if rows_seen > MAX_BF_ROWS_PER_FILE
+            || !collect_batch_hashes_capped(batch, &col_refs, &mut rg_hash, max_total_hashes)
+        {
             return unbounded_rg_map();
         }
-        collect_batch_hashes(batch, &col_refs, &mut rg_hash);
     }
     for hashes in rg_hash.values_mut() {
-        if !is_unbounded_rg(hashes) {
-            hashes.sort_unstable();
-            hashes.dedup();
-        }
+        dedup_column(hashes);
     }
     rg_hash
 }
 
 pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<String, Vec<u64>>> {
-    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
-    use parquet::arrow::ProjectionMask;
+    use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 
     let metadata = match ArrowReaderMetadata::load(&bytes, Default::default()) {
         Ok(m) => m,
         Err(_) => return Vec::new(),
     };
+    extract_bf_hashes_with_arrow_metadata(bytes, metadata, usize::MAX)
+}
+
+pub fn extract_bf_hashes_with_metadata_capped(
+    bytes: bytes::Bytes,
+    metadata: &parquet::file::metadata::ParquetMetaData,
+    max_total_hashes: usize,
+) -> Vec<std::collections::BTreeMap<String, Vec<u64>>> {
+    use parquet::arrow::arrow_reader::ArrowReaderMetadata;
+
+    let num_row_groups = metadata.num_row_groups();
+    if num_row_groups == 0 || num_row_groups > MAX_O2BF_ROW_GROUPS {
+        return Vec::new();
+    }
+    if max_total_hashes == 0 {
+        return vec![unbounded_rg_map(); num_row_groups];
+    }
+    let arrow_meta = match ArrowReaderMetadata::try_new(
+        std::sync::Arc::new(metadata.clone()),
+        Default::default(),
+    ) {
+        Ok(m) => m,
+        Err(_) => return Vec::new(),
+    };
+    extract_bf_hashes_with_arrow_metadata(bytes, arrow_meta, max_total_hashes)
+}
+
+fn extract_bf_hashes_with_arrow_metadata(
+    bytes: bytes::Bytes,
+    metadata: parquet::arrow::arrow_reader::ArrowReaderMetadata,
+    max_total_hashes: usize,
+) -> Vec<std::collections::BTreeMap<String, Vec<u64>>> {
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::ProjectionMask;
+
     let schema = metadata.schema();
     let pq_schema = metadata.parquet_schema();
 
@@ -210,11 +318,16 @@ pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<
     if num_row_groups == 0 || num_row_groups > MAX_O2BF_ROW_GROUPS {
         return Vec::new();
     }
+    if max_total_hashes == 0 {
+        return vec![unbounded_rg_map(); num_row_groups];
+    }
     let col_refs: Vec<(usize, &String)> = names.iter().enumerate().collect();
     let mut rg_hashes = vec![std::collections::BTreeMap::<String, Vec<u64>>::new(); num_row_groups];
     let mut rows_seen = 0usize;
+    let mut committed_hashes = 0usize;
 
     for (rg_idx, rg_hash) in rg_hashes.iter_mut().enumerate() {
+        let rg_budget = max_total_hashes.saturating_sub(committed_hashes);
         let reader = match ParquetRecordBatchReaderBuilder::new_with_metadata(
             bytes.clone(),
             metadata.clone(),
@@ -226,6 +339,11 @@ pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<
             Ok(r) => r,
             Err(_) => {
                 *rg_hash = unbounded_rg_map();
+                committed_hashes =
+                    committed_hashes.saturating_add(rg_hash.values().map(Vec::len).sum::<usize>());
+                if committed_hashes > max_total_hashes {
+                    return vec![unbounded_rg_map(); num_row_groups];
+                }
                 continue;
             }
         };
@@ -240,19 +358,21 @@ pub fn extract_bf_hashes(bytes: bytes::Bytes) -> Vec<std::collections::BTreeMap<
                 }
             };
             rows_seen = rows_seen.saturating_add(batch.num_rows());
-            if rows_seen > MAX_BF_ROWS_PER_FILE {
+            if rows_seen > MAX_BF_ROWS_PER_FILE
+                || !collect_batch_hashes_capped(&batch, &col_refs, rg_hash, rg_budget)
+            {
                 return vec![unbounded_rg_map(); num_row_groups];
             }
-            collect_batch_hashes(&batch, &col_refs, rg_hash);
         }
-        if rg_err {
-            continue;
-        }
-        for hashes in rg_hash.values_mut() {
-            if !is_unbounded_rg(hashes) {
-                hashes.sort_unstable();
-                hashes.dedup();
+        if !rg_err {
+            for hashes in rg_hash.values_mut() {
+                dedup_column(hashes);
             }
+        }
+        committed_hashes =
+            committed_hashes.saturating_add(rg_hash.values().map(Vec::len).sum::<usize>());
+        if committed_hashes > max_total_hashes {
+            return vec![unbounded_rg_map(); num_row_groups];
         }
     }
     rg_hashes
@@ -311,5 +431,71 @@ mod tests {
         assert_eq!(data.len(), 64);
         assert!(data.iter().all(|b| (b & 0b10) != 0));
         assert!(data.iter().filter(|b| (*b & 0b01) != 0).count() <= 2);
+    }
+
+    #[test]
+    fn capped_extract_returns_unbounded_on_budget_overflow_and_dedups_before_abort() {
+        let rg0 = RecordBatch::try_from_iter([
+            (
+                "ip",
+                Arc::new(StringArray::from(vec!["1.1.1.1", "1.1.1.1", "1.1.1.1"])) as ArrayRef,
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(vec!["/a", "/a", "/a"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let rg1 = RecordBatch::try_from_iter([
+            (
+                "ip",
+                Arc::new(StringArray::from(vec!["2.2.2.2", "3.3.3.3", "4.4.4.4"])) as ArrayRef,
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(vec!["/b", "/c", "/d"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut buf = Vec::new();
+        let mut pw = ArrowWriter::try_new(&mut buf, rg0.schema(), None).unwrap();
+        pw.write(&rg0).unwrap();
+        pw.flush().unwrap();
+        pw.write(&rg1).unwrap();
+        let meta = pw.finish().unwrap();
+        drop(pw);
+        let pq = bytes::Bytes::from(buf);
+
+        assert_eq!(
+            extract_bf_hashes_with_metadata_capped(pq.clone(), &meta, 0),
+            vec![unbounded_rg_map(); 2]
+        );
+        assert_eq!(
+            extract_bf_hashes_with_metadata_capped(pq.clone(), &meta, 7),
+            vec![unbounded_rg_map(); 2]
+        );
+        assert_eq!(
+            extract_bf_hashes_with_metadata_capped(pq.clone(), &meta, 8),
+            extract_bf_hashes(pq)
+        );
+        // Duplicates in `ip` must not trigger a false overflow when `url` is checked.
+        let dup_batch = RecordBatch::try_from_iter([
+            (
+                "ip",
+                Arc::new(StringArray::from(vec!["1.1.1.1"; 100])) as ArrayRef,
+            ),
+            (
+                "url",
+                Arc::new(StringArray::from(vec!["/a"; 100])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let exact = extract_bf_hashes_from_batches_capped(std::slice::from_ref(&dup_batch), 2);
+        assert_eq!(exact["ip"].len(), 1);
+        assert_eq!(exact["url"].len(), 1);
+        assert_eq!(
+            extract_bf_hashes_from_batches_capped(&[dup_batch], 1),
+            unbounded_rg_map()
+        );
     }
 }

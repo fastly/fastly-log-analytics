@@ -31,11 +31,11 @@ CREATE TABLE IF NOT EXISTS rum_vitals_facts
     resource_url String,
     asn LowCardinality(String),
     sample_rate Float64 DEFAULT 1,
-    INDEX idx_rum_req_id req_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_rum_client_id client_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_rum_edge_sid edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_rum_trace_id trace_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_rum_req_id req_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_rum_client_id client_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_rum_edge_sid edge_sid TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_rum_trace_id trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/rum_vitals_facts', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)
@@ -77,11 +77,11 @@ CREATE TABLE IF NOT EXISTS rum_error_facts
     resource_url String,
     asn LowCardinality(String),
     sample_rate Float64 DEFAULT 1,
-    INDEX idx_rum_req_id req_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_rum_client_id client_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_rum_edge_sid edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_rum_trace_id trace_id TYPE bloom_filter(0.01) GRANULARITY 1,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_rum_req_id req_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_rum_client_id client_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_rum_edge_sid edge_sid TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_rum_trace_id trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/rum_error_facts', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)

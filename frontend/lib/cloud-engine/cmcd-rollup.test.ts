@@ -2000,4 +2000,69 @@ describe("cmcdFromRollup status pivot", () => {
     expect(res).toBeNull();
     expect(telemetry[0]?.rejectedKinds).toEqual({ hour: 1 });
   });
+
+  it.each([
+    [
+      "processed/summary_bundle/cmcd_summary/year=2027/month=01/day=15/sub_bundle=08-00-c3-n9-h0123456789abcdef.parquet",
+      "hour",
+    ],
+    [
+      "processed/summary_bundle/cmcd_summary/year=2027/month=01/day=15/open_bundle=08-00-c3-n9-h0123456789abcdef.parquet",
+      "open",
+    ],
+    [
+      "processed/summary_bundle/cmcd_summary/year=2027/month=01/day=15/hour_bundle=08-c3-n9-h0123456789abcdef.parquet",
+      "hour",
+    ],
+    [
+      "processed/summary_bundle/cmcd_summary/year=2027/month=01/day=15/day_bundle=15-c3-n9-h0123456789abcdef.parquet",
+      "day",
+    ],
+  ] as const)("relists and falls back when a missing %s lacks kind", async (bundleKey, expectedKind) => {
+    const winKey = "processed/request/cmcd_summary/window=recovered-no-kind.parquet";
+    const buf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 6 },
+      simpleBucketRow(T0, 6),
+    ]);
+    const telemetry: RollupTelemetry[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    let summaryCalls = 0;
+    let windowCalls = 0;
+    const source: CmcdRollupSource = {
+      cacheScope: `r63-missing-no-kind-${bundleKey}`,
+      async fetchJson(url: string) {
+        if (new URL(url, "http://x").searchParams.get("view") === "summary") {
+          summaryCalls += 1;
+          return {
+            files: [makeFile(bundleKey, T0, T0 + HOUR, { kind: undefined })],
+            next_cursor: null,
+            complete: true,
+          };
+        }
+        windowCalls += 1;
+        return {
+          files: [makeFile(winKey, T0, T0 + MIN_5, { kind: "window" })],
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile(key: string) {
+        if (key === bundleKey) throw new MissingCloudFileError(key);
+        return fileResponse(buf);
+      },
+      onRollupTelemetry: (sample) => telemetry.push(sample),
+    };
+
+    try {
+      const res = await cmcdFromRollup(rangeParams(T0, T0 + HOUR), source);
+      expect(res?.summary.total_requests).toBe(6);
+      expect(summaryCalls).toBe(2);
+      expect(windowCalls).toBe(1);
+      expect(telemetry[0]?.replanCount).toBe(1);
+      expect(telemetry[0]?.rejectedKinds).toEqual({ [expectedKind]: 1 });
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

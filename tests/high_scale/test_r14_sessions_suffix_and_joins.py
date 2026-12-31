@@ -2160,3 +2160,249 @@ def test_r34_ensure_join_missing_table_on_write_and_backfill_join_failure_isolat
             session_settled_rollup.backfill_settled_sessions(
                 client, _SERVICE_ID, days=1, apply=True, max_join_repairs=-1, now=now
             )
+
+
+def test_r63_suffix_extend_batches_slots_and_chunks_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    slots_dt = [b0 + timedelta(minutes=30 * i) for i in range(7)]
+    with _isolated_chdb() as (db, _):
+        # Settled b0 (unrelated), settled b1..b2, live b3..b4, raw b5, settled b6 (cut_idx=6).
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "ext_s0",
+            [{"ts": slots_dt[0] + timedelta(minutes=5), "client_ip": "198.51.100.9", "ja4": "j9"}],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "ext_s1",
+            [
+                {"ts": slots_dt[1] + timedelta(minutes=20), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": slots_dt[1] + timedelta(minutes=25), "client_ip": "198.51.100.1", "ja4": "j1"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "ext_s2",
+            [{"ts": slots_dt[2] + timedelta(minutes=15), "client_ip": "198.51.100.1", "ja4": "j1"}],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "ext_l3",
+            [{"ts": slots_dt[3] + timedelta(minutes=15), "client_ip": "198.51.100.1", "ja4": "j1"}],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "ext_l4",
+            [
+                {"ts": slots_dt[4] + timedelta(minutes=15), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": slots_dt[4] + timedelta(minutes=20), "client_ip": "198.51.100.2", "ja4": "j2"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "ext_r5",
+            [
+                {"ts": slots_dt[5] + timedelta(minutes=10), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": slots_dt[5] + timedelta(minutes=15), "client_ip": "198.51.100.2", "ja4": "j2"},
+            ],
+        )
+        _seed_batch(
+            db,
+            _SERVICE_ID,
+            "ext_s6",
+            [
+                {"ts": slots_dt[6] + timedelta(minutes=5), "client_ip": "198.51.100.1", "ja4": "j1"},
+                {"ts": slots_dt[6] + timedelta(minutes=10), "client_ip": "198.51.100.3", "ja4": "j3"},
+            ],
+        )
+        svc, client = _make_service(db)
+        m0 = session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, slots_dt[0], now=now)
+        m1 = session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, slots_dt[1], now=now)
+        m2 = session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, slots_dt[2], now=now)
+        m6 = session_settled_rollup.compact_settled_session_bucket(client, _SERVICE_ID, slots_dt[6], now=now)
+        assert (
+            m0.generation is not None
+            and m1.generation is not None
+            and m2.generation is not None
+            and m6.generation is not None
+        )
+
+        slots = (
+            sessions._SessionSlot(slots_dt[0], slots_dt[1], "settled", m0.generation),
+            sessions._SessionSlot(slots_dt[1], slots_dt[2], "settled", m1.generation),
+            sessions._SessionSlot(slots_dt[2], slots_dt[3], "settled", m2.generation),
+            sessions._SessionSlot(slots_dt[3], slots_dt[4], "live", 0),
+            sessions._SessionSlot(slots_dt[4], slots_dt[5], "live", 0),
+            sessions._SessionSlot(slots_dt[5], slots_dt[6], "raw", 0),
+            sessions._SessionSlot(slots_dt[6], slots_dt[6] + timedelta(minutes=30), "settled", m6.generation),
+        )
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "0")
+
+        # 1. Suspect that ends cleanly inside tail (no extension) fires 1 query and 0 reqs queries.
+        no_ext_rows = [
+            {
+                "ip": "198.51.100.3",
+                "ja4": "j3",
+                "session_start": slots_dt[6] + timedelta(minutes=10),
+                "session_end": slots_dt[6] + timedelta(minutes=10),
+                "req_count": 1,
+            }
+        ]
+        client.calls.clear()
+        assert sessions._extend_session_end_suspects(
+            svc,
+            no_ext_rows,
+            slots,
+            6,
+            [0],
+            table="request_facts",
+            req_ts_sql="event_timestamp",
+            is_real_ch=True,
+        )
+        assert len([q for q in client.calls if "/* sessions:suffix_extend */" in q]) == 1
+        assert len([q for q in client.calls if "/* sessions:suffix_extend_reqs */" in q]) == 0
+        assert no_ext_rows[0]["req_count"] == 1
+
+        # 2. Mixed suspects extending across raw + live + settled: 1 lookback + 1 tail reqs query.
+        def _make_rows() -> list[dict[str, Any]]:
+            return [
+                {
+                    "ip": "198.51.100.1",
+                    "ja4": "j1",
+                    "session_start": slots_dt[6] + timedelta(minutes=5),
+                    "session_end": slots_dt[6] + timedelta(minutes=5),
+                    "req_count": 1,
+                },
+                {
+                    "ip": "198.51.100.3",
+                    "ja4": "j3",
+                    "session_start": slots_dt[6] + timedelta(minutes=10),
+                    "session_end": slots_dt[6] + timedelta(minutes=10),
+                    "req_count": 1,
+                },
+            ]
+
+        rows_batched = _make_rows()
+        client.calls.clear()
+        assert sessions._extend_session_end_suspects(
+            svc,
+            rows_batched,
+            slots,
+            6,
+            [0, 1],
+            table="request_facts",
+            req_ts_sql="event_timestamp",
+            is_real_ch=True,
+        )
+        ext_calls = [q for q in client.calls if "/* sessions:suffix_extend */" in q]
+        exr_calls = [q for q in client.calls if "/* sessions:suffix_extend_reqs */" in q]
+        assert len(ext_calls) == 1
+        assert len(exr_calls) == 1
+        assert "(gap_bucket, generation) IN (" in ext_calls[0]
+        assert "gap_bucket IN (" in ext_calls[0]
+        assert ext_calls[0].count("FROM session_gap_buckets WHERE") == 1
+        assert ext_calls[0].count("FROM session_gap_buckets_settled_v1 WHERE") == 1
+        assert "(gap_bucket, generation) IN (" not in exr_calls[0]
+        assert str(int(slots_dt[6].timestamp())) in exr_calls[0]
+        assert str(int(slots_dt[1].timestamp())) not in exr_calls[0]
+        assert rows_batched[0]["session_start"] == slots_dt[1] + timedelta(minutes=20)
+        assert rows_batched[0]["req_count"] == 7
+        assert rows_batched[1]["req_count"] == 1
+
+        # 3. Chunking keys (_SUFFIX_EXTEND_KEY_CHUNK_SIZE=1) preserves exact parity.
+        rows_chunked = _make_rows()
+        with patch.object(sessions, "_SUFFIX_EXTEND_KEY_CHUNK_SIZE", 1):
+            client.calls.clear()
+            assert sessions._extend_session_end_suspects(
+                svc,
+                rows_chunked,
+                slots,
+                6,
+                [0, 1],
+                table="request_facts",
+                req_ts_sql="event_timestamp",
+                is_real_ch=True,
+            )
+            assert len([q for q in client.calls if "/* sessions:suffix_extend */" in q]) == 2
+        assert rows_chunked == rows_batched
+
+
+def test_r63_packed_flags_and_rollup_ja4_pushdown() -> None:
+    b0 = datetime(2026, 12, 26, 20, 0, tzinfo=UTC)
+    packed_no_ja4 = sessions._build_packed_sessions_page_sql(
+        "service_id={service_id:String}",
+        ja4_values=["", "abc"],
+        base_s=int(b0.timestamp()),
+        end_s=int((b0 + timedelta(hours=1)).timestamp()) + 1,
+        sort_by="session_start",
+        sort_dir="desc",
+        allow_ipv6=False,
+        table="request_facts_v2",
+        assume_bounds_enforced=True,
+        flag_ja4=False,
+        include_total_window=False,
+        offset_is_zero=True,
+    )
+    assert packed_no_ja4 is not None
+    assert "max(toUInt8(jid !=" not in packed_no_ja4[0]
+    assert "toUInt8(0) AS any_ja4" in packed_no_ja4[0]
+    assert "needs_fallback_row AS needs_fallback" in packed_no_ja4[0]
+
+    packed_ja4 = sessions._build_packed_sessions_page_sql(
+        "service_id={service_id:String}",
+        ja4_values=["", "abc"],
+        base_s=int(b0.timestamp()),
+        end_s=int((b0 + timedelta(hours=1)).timestamp()) + 1,
+        sort_by="session_start",
+        sort_dir="desc",
+        allow_ipv6=False,
+        table="request_facts_v2",
+        assume_bounds_enforced=True,
+        flag_ja4=True,
+        offset_is_zero=False,
+    )
+    assert packed_ja4 is not None
+    assert "max(toUInt8(jid != 0)) OVER () AS any_ja4" in packed_ja4[0]
+    assert "count() OVER () AS total_sessions" in packed_ja4[0]
+
+    sources = sessions._SessionPageSources(
+        table="request_facts_v2",
+        arms=(),
+        rollup_filter_sql=(
+            f"WHERE service_id={{service_id:String}} AND gap_bucket = toDateTime({int(b0.timestamp())}, 'UTC') "
+            "AND publication_state='visible'"
+        ),
+        settled_rollup_filter_sql=(
+            f"WHERE service_id={{service_id:String}} AND gap_bucket = toDateTime({int(b0.timestamp())}, 'UTC') "
+            "AND generation = toUInt64(1)"
+        ),
+        live_weight_mode="unweighted",
+    )
+    cte_sql = sessions._build_session_rollup_cte(sources)
+    assert "GROUP BY gap_bucket, has_ip, client_ip, ja4" in cte_sql
+    assert "GROUP BY has_ip, client_ip, ja4, gap_bucket" not in cte_sql
+
+    keyed_sql = sessions._build_keyed_sessions_page_sql(
+        sources,
+        base_s=int(b0.timestamp()),
+        end_s=int((b0 + timedelta(hours=1)).timestamp()) + 1,
+        sort_by="session_start",
+        sort_dir="desc",
+        ip_form=sessions._IP_FORM_V6,
+        flag_ja4=False,
+        ja4_values=["", "abc"],
+        extra_params={},
+    )
+    assert keyed_sql is not None
+    rollup_part, after_rollup = keyed_sql.split("\n    gap_buckets AS (", 1)
+    assert rollup_part.count("transform(ja4, jd,") == 2
+    assert "AS ja4_id" in rollup_part
+    assert "transform(ja4, jd," not in after_rollup

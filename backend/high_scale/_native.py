@@ -1256,6 +1256,7 @@ def finalize_request_object(
     emit_session_rollup: bool = False,
     emit_weighted_rollups: bool = False,
     emit_cmcd_cols: bool = False,
+    omit_v1: bool = False,
 ) -> FinalizedRequestObject | None:
     """Single-source wrapper around ``finalize_request_batch``."""
     return finalize_request_batch(
@@ -1273,4 +1274,6 @@ def finalize_request_object(
         emit_cmcd_rollup=emit_cmcd_rollup,
         emit_session_rollup=emit_session_rollup,
         emit_weighted_rollups=emit_weighted_rollups,
+        emit_cmcd_cols=emit_cmcd_cols,
+        omit_v1=omit_v1,
     )

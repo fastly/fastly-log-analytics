@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS cmcd_minute_summary
     w_util_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
     w_bl_hist SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
     w_mtp_hist SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS cmcd_minute_dims
     w_bs_true_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
     w_br_sum SimpleAggregateFunction(sum, Float64) DEFAULT 0,
     w_br_cnt SimpleAggregateFunction(sum, Float64) DEFAULT 0,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_minute_dims', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS cmcd_session_core_minute_v1
 (
     service_id LowCardinality(String),
     bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
-    generation UInt64 CODEC(ZSTD(1)),
+    generation UInt64,
     sid_h UInt64,
     cid String CODEC(ZSTD(1)),
     sf LowCardinality(String),
@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS cmcd_session_hourly_country_v1
 (
     service_id LowCardinality(String),
     bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
-    generation UInt64 CODEC(ZSTD(1)),
+    generation UInt64,
     country LowCardinality(String),
     sid_h UInt64,
     events Float64,
@@ -168,7 +168,7 @@ CREATE TABLE IF NOT EXISTS cmcd_session_hourly_asn_v1
 (
     service_id LowCardinality(String),
     bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
-    generation UInt64 CODEC(ZSTD(1)),
+    generation UInt64,
     asn UInt32,
     sid_h UInt64,
     events Float64,

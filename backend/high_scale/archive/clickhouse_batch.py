@@ -274,11 +274,13 @@ def _ensure_publication_batch_id_index(client: HttpClickHouseClient, log: loggin
             continue
         if any(isinstance(row, Mapping) and row.get("name") == "idx_batch_id" for row in idx_rows):
             continue
+        idx_spec = (
+            "bloom_filter(0.01) GRANULARITY 1"
+            if table in {"high_scale_batch_publications", "request_aggregates"}
+            else "bloom_filter(0.01) GRANULARITY 4"
+        )
         try:
-            client.execute(
-                f"ALTER TABLE {table} "
-                "ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1"
-            )
+            client.execute(f"ALTER TABLE {table} ADD INDEX IF NOT EXISTS idx_batch_id batch_id TYPE {idx_spec}")
             client.execute(f"ALTER TABLE {table} MATERIALIZE INDEX idx_batch_id SETTINGS mutations_sync = 0")
             log.info("Added and scheduled materialization of idx_batch_id on %s", table)
         except Exception as exc:
@@ -811,6 +813,7 @@ _R44_BLOOM_INDEX_SPECS: tuple[tuple[str, str], ...] = (
     ("idx_mat_cf_rid", "_cf_rid"),
     ("idx_mat_cf_edge_sid", "_cf_edge_sid"),
     ("idx_client_ip", "client_ip"),
+    ("idx_mat_cf_trace_id", "_cf_trace_id"),
 )
 _R44_BLOOM_INDEX_TABLES: tuple[str, ...] = ("request_facts", "request_facts_v2")
 
