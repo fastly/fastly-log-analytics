@@ -1970,4 +1970,34 @@ describe("cmcdFromRollup status pivot", () => {
       emptyCmcdAggregates(true),
     );
   });
+
+  it("classifies sub_bundle files as hour bundles in rejection telemetry even without kind", async () => {
+    const subKey =
+      "processed/summary_bundle/cmcd_summary/year=2027/month=01/day=15/sub_bundle=08-00-c3-n9-h0123456789abcdef.parquet";
+    const subBuf = makeSummaryBuffer([
+      { kind: "dim_totals", key: "cmcd_sid", reqs: 1 },
+      simpleBucketRow(T0, 1),
+    ]);
+    const telemetry: RollupTelemetry[] = [];
+    const source: CmcdRollupSource = {
+      cacheScope: "r61-cmcd-sub-bundle-kind",
+      async fetchJson(url: string) {
+        if (new URL(url, "http://x").searchParams.get("view") === "raw") {
+          return { files: [], next_cursor: null, complete: true };
+        }
+        return {
+          files: [makeFile(subKey, T0, T0 + 15 * 60_000, { kind: undefined })],
+          next_cursor: null,
+          complete: true,
+        };
+      },
+      async fetchFile() {
+        return fileResponse(subBuf);
+      },
+      onRollupTelemetry: (sample) => telemetry.push(sample),
+    };
+    const res = await cmcdFromRollup(rangeParams(T0, T0 + 15 * 60_000, { filters: status200Filter }), source);
+    expect(res).toBeNull();
+    expect(telemetry[0]?.rejectedKinds).toEqual({ hour: 1 });
+  });
 });
