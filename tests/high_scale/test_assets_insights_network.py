@@ -478,7 +478,8 @@ def test_crawler_disparity_window_sampling_and_domain_without_www_referer(monkey
     branch_prefix = "SELECT 'crawler_disparity_candidates' AS _q, formatRow('JSONEachRow', *) AS _r FROM ("
     assert branch_prefix in group_cand_q
     crawler_q = group_cand_q.split(branch_prefix, 1)[1].split(") UNION ALL SELECT '", 1)[0]
-    assert "sum(_sample_weight) * 4 AS w_crawls" in crawler_q
+    assert "sum(_sample_weight) AS _ua_cnt" in crawler_q
+    assert "sum(_ua_cnt) * 4 AS w_crawls" in crawler_q
 
 
 def test_batch_window_and_baseline_sampling_across_four_heavy_batches() -> None:
@@ -588,6 +589,7 @@ def test_ip_abuse_candidate_limit_2000_and_baseline_sampling() -> None:
     assert batch.parse_candidates(active, at_limit) == {
         "ip": [f"198.51.100.{i}" for i in range(2000)],
         "active": ["content_discovery"],
+        "c_cd": [f"198.51.100.{i}" for i in range(2000)],
     }
     assert batch.parse_candidates(active, above_limit) == {"ip": None}
     assert batch.parse_candidates(active, [{"k": "198.51.100.1", "c_cd": 0}]) is None
