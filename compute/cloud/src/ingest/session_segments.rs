@@ -965,10 +965,14 @@ pub enum HourBuildResult {
     },
 }
 
-fn build_limit_stop<R: Runtime>(store: &Store<'_, R>, vcpu_stop_ms: u64) -> Option<DeferReason> {
+fn build_limit_stop<R: Runtime>(
+    store: &Store<'_, R>,
+    vcpu_stop_ms: u64,
+    restore_vcpu: u64,
+) -> Option<DeferReason> {
     if !store.within_wall() {
         Some(DeferReason::Wall)
-    } else if store.vcpu_ms() >= vcpu_stop_ms {
+    } else if store.vcpu_ms().saturating_sub(restore_vcpu) >= vcpu_stop_ms {
         Some(DeferReason::Vcpu)
     } else if store
         .runtime
@@ -997,6 +1001,7 @@ pub fn maybe_build_hour<R: Runtime>(
     hour_s: i64,
     objects: &[Object],
     reserve_calls: u32,
+    restore_vcpu: u64,
 ) -> HourBuildResult {
     let full_digest = source_digest(objects);
     let d16 = digest16(&full_digest).to_owned();
@@ -1018,7 +1023,7 @@ pub fn maybe_build_hour<R: Runtime>(
         };
     }
     let vcpu_stop_ms = build_vcpu_stop_ms();
-    if let Some(reason) = build_limit_stop(store, vcpu_stop_ms) {
+    if let Some(reason) = build_limit_stop(store, vcpu_stop_ms, restore_vcpu) {
         return HourBuildResult::Deferred { reason };
     }
     let scope = super::scope(store.service);
@@ -1048,7 +1053,7 @@ pub fn maybe_build_hour<R: Runtime>(
                 reason: DeferReason::Calls,
             };
         }
-        if let Some(reason) = build_limit_stop(store, vcpu_stop_ms) {
+        if let Some(reason) = build_limit_stop(store, vcpu_stop_ms, restore_vcpu) {
             return HourBuildResult::Deferred { reason };
         }
         let body = match store.get(cdn_key, &obj.key, CDN_READ_LIMIT) {
@@ -1074,7 +1079,7 @@ pub fn maybe_build_hour<R: Runtime>(
             };
         }
     }
-    if let Some(reason) = build_limit_stop(store, vcpu_stop_ms) {
+    if let Some(reason) = build_limit_stop(store, vcpu_stop_ms, restore_vcpu) {
         return HourBuildResult::Deferred { reason };
     }
     let (rows, has_ja4, has_edge, has_status) = agg.finish();
@@ -2069,7 +2074,7 @@ mod tests {
         let d16 = digest16(&source_digest(std::slice::from_ref(&obj))).to_owned();
 
         assert_eq!(
-            maybe_build_hour(&store, "ck", hour, &[], 2),
+            maybe_build_hour(&store, "ck", hour, &[], 2, 0),
             HourBuildResult::Skipped {
                 digest16: digest16(&source_digest(&[])).to_owned(),
                 reason: SkipReason::Files,
@@ -2083,7 +2088,7 @@ mod tests {
             })
             .collect();
         assert!(matches!(
-            maybe_build_hour(&store, "ck", hour, &too_many, 2),
+            maybe_build_hour(&store, "ck", hour, &too_many, 2, 0),
             HourBuildResult::Skipped {
                 reason: SkipReason::Files,
                 ..
@@ -2091,16 +2096,24 @@ mod tests {
         ));
         rt.remaining_calls.set(5);
         assert_eq!(
-            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2, 0),
             HourBuildResult::Deferred {
                 reason: DeferReason::Calls
             }
         );
         rt.remaining_calls.set(50);
-        rt.vcpu_ms
-            .set(super::super::compaction::VCPU_STOP_MS - BUILD_VCPU_RESERVE_MS);
+        let vcpu_stop = super::super::compaction::VCPU_STOP_MS - BUILD_VCPU_RESERVE_MS;
+        rt.vcpu_ms.set(vcpu_stop);
         assert_eq!(
-            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2, 0),
+            HourBuildResult::Deferred {
+                reason: DeferReason::Vcpu
+            }
+        );
+        // Checkpoint restore vCPU is exempt (matching Run::exceeded), bounded by vcpu_stop.
+        rt.vcpu_ms.set(vcpu_stop + 120);
+        assert_eq!(
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2, 120),
             HourBuildResult::Deferred {
                 reason: DeferReason::Vcpu
             }
@@ -2108,7 +2121,7 @@ mod tests {
         rt.vcpu_ms.set(0);
         rt.heap_mib.set(Some(BUILD_HEAP_STOP_MIB));
         assert_eq!(
-            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2, 0),
             HourBuildResult::Deferred {
                 reason: DeferReason::Heap
             }
@@ -2116,20 +2129,21 @@ mod tests {
         rt.heap_mib.set(None);
         rt.fail_list.set(true);
         assert_eq!(
-            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2, 0),
             HourBuildResult::Deferred {
                 reason: DeferReason::Io
             }
         );
         rt.fail_list.set(false);
+        rt.vcpu_ms.set(vcpu_stop + 100);
         assert_eq!(
-            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2, 120),
             HourBuildResult::Built {
                 digest16: d16.clone()
             }
         );
         assert_eq!(
-            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2),
+            maybe_build_hour(&store, "ck", hour, std::slice::from_ref(&obj), 2, 120),
             HourBuildResult::AlreadyBuilt { digest16: d16 }
         );
     }
