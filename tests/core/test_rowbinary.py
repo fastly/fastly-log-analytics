@@ -46,6 +46,13 @@ def test_uuid_uses_clickhouse_little_endian_halves() -> None:
     assert raw_uuid == bytes.fromhex("0807060504030201100f0e0d0c0b0a09")
     assert body[pos + 16 : pos + 17] == b"\x02"
 
+    retired = encode_rowbinary(
+        "request_aggregates",
+        cols,
+        [("svc", datetime(2026, 12, 22, 12, 0, tzinfo=UTC), "status", "200", 0, str(u), "retired")],
+    )
+    assert retired[-1:] == b"\x03"
+
 
 def test_request_facts_direct_cf_and_invalid_values_rejected() -> None:
     cols = [

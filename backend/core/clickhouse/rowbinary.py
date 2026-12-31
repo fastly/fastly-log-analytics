@@ -15,7 +15,7 @@ from backend.core.clickhouse.constants import PROMOTED_CF_COLUMNS
 from backend.utils.date_utils import ensure_utc, parse_iso_utc
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
-_PUB_STATE = {"pending": 1, "visible": 2}
+_PUB_STATE = {"pending": 1, "visible": 2, "retired": 3}
 _ASSET_KIND = {"large": 1, "low_ttl": 2}
 _PACK_B = struct.Struct("<B").pack
 _PACK_H = struct.Struct("<H").pack

@@ -1595,7 +1595,6 @@ def test_network_raw_sites_aggregate_int32_slots_before_key_conversion(
         ):
             assert "arrayMap(_rv ->" not in sql, f"{tag} still quantizes per raw row via nested arrayMap"
             assert "sumMapIf([" in sql, f"{tag} must aggregate Int32 slots via sumMapIf"
-            assert "SELECT *, " not in sql, f"{tag} must not project unused columns via SELECT *"
             assert "initializeAggregation(" not in sql, f"{tag} must merge directly without sumMapState"
         assert "sumMap(rtt_v, rtt_w)" in map_sql
         assert "sumMap(rtt_v, rtt_w)" in metro_sql

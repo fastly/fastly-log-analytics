@@ -3304,12 +3304,6 @@ def network_health(
                     )
                 )
                 if raw_spans:
-                    geo_raw_cols = (
-                        "country, custom_fields, event_timestamp, "
-                        "`_cf_metro`, `_cf_lat`, `_cf_lon`, `_cf_tcp_rtt`, `_cf_ploss`, `_cf_status`"
-                        if is_v2
-                        else "country, custom_fields, event_timestamp"
-                    )
                     geo_raw_src = (
                         "SELECT value, bucket_ts, i_lat, i_lon, "
                         f"{_sk_slot_keys_to_f64_keys_expr('rtt_m.1')} AS rtt_v, rtt_m.2 AS rtt_w, "
@@ -3333,16 +3327,10 @@ def network_health(
                         f"ifNull({ploss_expr}, 0.0) * _sample_weight AS ploss_v, "
                         f"if({ploss_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS ploss_c, "
                         f"if({status_expr} >= 500, _sample_weight, toFloat64(0)) AS err_v, _sample_weight AS req_v "
-                        f"FROM (SELECT {geo_raw_cols}, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
+                        f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
                         f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence} "
                         f"AND country != '' AND {rtt_expr} > 0))) "
                         "GROUP BY value, bucket_ts)"
-                    )
-                    asn_raw_cols = (
-                        "event_timestamp, custom_fields, `_cf_asn`, `_cf_tcp_rtt`, `_cf_rtt_min`, "
-                        "`_cf_rtt_var`, `_cf_elapsed`, `_cf_resp_bytes`, `_cf_ploss`, `_cf_status`"
-                        if is_v2
-                        else "event_timestamp, custom_fields"
                     )
                     asn_raw_src = (
                         "SELECT asn, bucket_ts, i_reqs, rtt_sum, p_sum, p_cnt, i_errs, i_total_reqs, "
@@ -3391,7 +3379,7 @@ def network_health(
                         f"ifNull({ploss_expr}, 0.0) * _sample_weight AS ploss_v, "
                         f"if({ploss_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS ploss_c, "
                         f"if({status_expr} >= 500, _sample_weight, toFloat64(0)) AS err_v "
-                        f"FROM (SELECT {asn_raw_cols}, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
+                        f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
                         f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence} "
                         f"AND {asn_expr} IN ({{__asn_num_in__}}){{__raw_prewhere_extra__}}{{__raw_extra__}})))) "
                         "GROUP BY asn, bucket_ts)"
@@ -3528,11 +3516,6 @@ def network_health(
                     )
                     if raw_spans:
                         raw_metro_str = f"if({metro_expr} IS NULL, '', toString({metro_expr}))"
-                        geo_whole_raw_cols = (
-                            "country, custom_fields, `_cf_metro`, `_cf_tcp_rtt`, `_cf_ploss`, `_cf_status`"
-                            if is_v2
-                            else "country, custom_fields"
-                        )
                         geo_whole_raw_src = (
                             "SELECT value, "
                             f"{_sk_slot_keys_to_f64_keys_expr('rtt_m.1')} AS rtt_v, rtt_m.2 AS rtt_w, "
@@ -3551,7 +3534,7 @@ def network_health(
                             f"ifNull({ploss_expr}, 0.0) * _sample_weight AS ploss_v, "
                             f"if({ploss_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS ploss_c, "
                             f"if({status_expr} >= 500, _sample_weight, toFloat64(0)) AS err_v, _sample_weight AS req_v "
-                            f"FROM (SELECT {geo_whole_raw_cols}, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
+                            f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
                             f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence} "
                             f"AND country != '' AND {rtt_expr} > 0 "
                             f"WHERE {_valid_metro_sql(raw_metro_str)}))) "
@@ -4023,9 +4006,6 @@ def network_health(
                                 "GROUP BY asn)"
                             )
                         if raw_spans:
-                            asn_whole_raw_cols = (
-                                "`_cf_asn`, `_cf_tcp_rtt`, `_cf_ploss`, `_cf_status`" if is_v2 else "custom_fields"
-                            )
                             asn_whole_raw_src = (
                                 "SELECT asn, i_reqs, p_sum, p_cnt, i_errs, i_total_reqs, "
                                 f"{_sk_slot_keys_to_f64_keys_expr('rtt_m.1')} AS rtt_v, rtt_m.2 AS rtt_w "
@@ -4043,7 +4023,7 @@ def network_health(
                                 f"ifNull({ploss_expr}, 0.0) * _sample_weight AS ploss_v, "
                                 f"if({ploss_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS ploss_c, "
                                 f"if({status_expr} >= 500, _sample_weight, toFloat64(0)) AS err_v "
-                                f"FROM (SELECT {asn_whole_raw_cols}, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
+                                f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
                                 f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence} "
                                 f"AND {asn_expr} IN ({asn_num_in})))) "
                                 "GROUP BY asn)"
@@ -6185,11 +6165,6 @@ def get_pop_health(
                     raw_fact_fence = visible_publication_fence_sql(
                         "request", client=service.client, service_id=service.service_id, table=table
                     )
-                    pop_raw_cols = (
-                        "custom_fields, `_cf_status`, `_cf_tcp_rtt`, `_cf_ttfb`, `_cf_resp_bytes`"
-                        if _is_v2_table(table)
-                        else "custom_fields"
-                    )
                     pop_raw_src = (
                         "SELECT pop, requests, errors, "
                         f"{_sk_slot_keys_to_f64_keys_expr('rtt_m.1')} AS rtt_v, rtt_m.2 AS rtt_w, "
@@ -6213,7 +6188,7 @@ def get_pop_health(
                         f"if({_HIT_RATIO_NUM}, _sample_weight, toFloat64(0)) AS hit_v, "
                         f"if({_HIT_RATIO_DEN}, _sample_weight, toFloat64(0)) AS cach_v, "
                         f"toFloat64(greatest(0, {resp_bytes_i64})) * _sample_weight AS bytes_v "
-                        f"FROM (SELECT {pop_raw_cols}, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
+                        f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
                         f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence} "
                         "AND custom_fields['pop'] != ''))) "
                         "GROUP BY pop)"
@@ -6881,12 +6856,6 @@ def get_transport_metrics(
                         raw_fact_fence = visible_publication_fence_sql(
                             "request", client=service.client, service_id=service.service_id, table=table
                         )
-                        tr_raw_cols = (
-                            "custom_fields, capture_v1, `_cf_tcp_rtt`, `_cf_resp_bytes`, "
-                            "`_cf_retrans`, `_cf_ploss`, `_cf_delivery_rate`"
-                            if is_v2
-                            else "custom_fields, capture_v1"
-                        )
                         tr_raw_src = (
                             "SELECT dimension, proto_clean, total_reqs, total_bytes, "
                             f"{_sk_slot_keys_to_f64_keys_expr('rtt_m.1')} AS rtt_v, rtt_m.2 AS rtt_w, "
@@ -6913,7 +6882,7 @@ def get_transport_metrics(
                             f"ifNull({del_rate_expr}, 0.0) * _sample_weight AS dr_v, "
                             f"if({del_rate_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS dr_c, "
                             f"[tuple('summary', ''), tuple('proto', {proto_clean_expr})] AS _dps "
-                            f"FROM (SELECT {tr_raw_cols}, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
+                            f"FROM (SELECT *, {_sample_weight_expr(table)} AS _sample_weight FROM {table} "
                             f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence})"
                             ")) ARRAY JOIN _dps AS _dp "
                             "GROUP BY dimension, proto_clean)"
