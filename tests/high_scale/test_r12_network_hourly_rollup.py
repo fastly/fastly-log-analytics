@@ -1595,15 +1595,14 @@ def test_network_raw_sites_aggregate_int32_slots_before_key_conversion(
         ):
             assert "arrayMap(_rv ->" not in sql, f"{tag} still quantizes per raw row via nested arrayMap"
             assert "sumMapIf([" in sql, f"{tag} must aggregate Int32 slots via sumMapIf"
-        for tag, sql in (
-            ("map_v2", map_sql),
-            ("metro_whole_v2", metro_sql),
-            ("heatmap_whole_v2", hm_whole_sql),
-            ("pop_v2", pop_sql),
-        ):
-            assert "initializeAggregation('sumMapState'," in sql, tag
-        assert "initializeAggregation('sumMapIfState'," in tr_sql
-        assert "initializeAggregation(" not in hm_sql
+            assert "SELECT *, " not in sql, f"{tag} must not project unused columns via SELECT *"
+            assert "initializeAggregation(" not in sql, f"{tag} must merge directly without sumMapState"
+        assert "sumMap(rtt_v, rtt_w)" in map_sql
+        assert "sumMap(rtt_v, rtt_w)" in metro_sql
+        assert "sumMap(rtt_v, rtt_w)" in hm_whole_sql
+        assert "sumMap(rtt_v, rtt_w)" in pop_sql
+        assert "sumMap(ttfb_v, ttfb_w)" in pop_sql
+        assert "sumMapIf(rtt_v, rtt_w, dimension = 'summary')" in tr_sql
         for slot_col in ("tp_m.1", "rtt_m.1", "min_m.1", "var_m.1"):
             assert "arrayMap(_rm ->" not in hm_sql.split(slot_col, 1)[0].rsplit("AS ", 1)[-1]
             assert slot_col in hm_sql
@@ -1688,3 +1687,61 @@ def test_heatmap_v2_prewhere_inline_clean_pairs_and_cutoff_pushdown(
     small_pre, small_where = hs_network._network_hourly_pairs_split(many_pairs[:4])
     assert "generation = toUInt64(" in small_pre
     assert small_where == ""
+
+
+def test_window_rows_and_non_v2_top_asns_pin_hourly_rollup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale import aggregate_query as aq
+
+    start = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    end = start + timedelta(hours=4)
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _PlanClient:
+        _http = SimpleNamespace(_transport=object())
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+            calls.append((sql, dict(params or {})))
+            if "/* hs_network:window_rows_plan */" in sql or "/* hs_network:top_asns_plan */" in sql:
+                return [
+                    {"hour_ts": int((start + timedelta(hours=h)).timestamp()), "max_generation": 1} for h in range(4)
+                ]
+            if "/* hs_network:window_rows */" in sql:
+                return [{"total_rows": 1200}]
+            if "request_aggregates_1h_v2" in sql and "dimension='asn'" in sql:
+                return [{"asn": 13335, "cnt": 500}]
+            return []
+
+    _clear_caches()
+    aq._agg_hourly_plan_cache.clear()
+    monkeypatch.setattr(hs_network, "is_real_clickhouse_client", lambda _c: True)
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+    monkeypatch.setattr(hs_network, "_is_service_edge_only", lambda _sid: False)
+    client = _PlanClient()
+    assert hs_network._hs_window_rows_from_aggregates(client, _SVC, start, end) == 1200.0
+    win_sql = next(sql for sql, _ in calls if "/* hs_network:window_rows */" in sql)
+    assert any("/* hs_network:window_rows_plan */" in sql for sql, _ in calls)
+    assert "request_aggregates_1h_v2" in win_sql
+    assert "request_aggregates_1h_v2_marker" not in win_sql
+    assert "request_aggregates_1h_v2_dirty" not in win_sql
+    assert "generation = toUInt64(1)" in win_sql
+
+    _clear_caches()
+    aq._agg_hourly_plan_cache.clear()
+    calls.clear()
+    key_info = hs_network._window_rows_cache_key(client, _SVC, start, end)
+    assert key_info is not None
+    hs_network._window_rows_cache[key_info[0]] = 1200.0
+    network_health(
+        _svc(client),
+        NetworkHealthRequest(bucket_seconds=3600, top_n=5, sections=["heatmap"]),
+        start.isoformat(),
+        end.isoformat(),
+    )
+    assert any("/* hs_network:top_asns_plan */" in sql for sql, _ in calls)
+    asn_sql = next(sql for sql, _ in calls if "request_aggregates_1h_v2" in sql and "dimension='asn'" in sql)
+    assert "request_aggregates_1h_v2_marker" not in asn_sql
+    assert "request_aggregates_1h_v2_dirty" not in asn_sql
+    assert "generation = toUInt64(1)" in asn_sql

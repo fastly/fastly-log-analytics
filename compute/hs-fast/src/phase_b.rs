@@ -15,8 +15,8 @@ use crate::{
     write_varuint, HsFastHandle, FINALIZE_FLAG_EMIT_ASSETS_ROLLUP, FINALIZE_FLAG_EMIT_CMCD_ROLLUP,
     FINALIZE_FLAG_EMIT_DERIVED_RB, FINALIZE_FLAG_EMIT_PROJECTIONS,
     FINALIZE_FLAG_EMIT_SESSION_ROLLUP, FINALIZE_FLAG_EMIT_V2, FINALIZE_FLAG_EMIT_VALUE_ROLLUP,
-    FINALIZE_FLAG_OMIT_PROJECTIONS_JSON, FLAG_CORE, FLAG_IGNORE_NESTED, FLAG_IS_CLIENT_IP,
-    FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE, FLAG_WAF, NO_PROMOTED,
+    FINALIZE_FLAG_OMIT_PROJECTIONS_JSON, FINALIZE_FLAG_OMIT_V1, FLAG_CORE, FLAG_IGNORE_NESTED,
+    FLAG_IS_CLIENT_IP, FLAG_IS_CONTENT_ENCODING, FLAG_IS_PTYPE, FLAG_WAF, NO_PROMOTED,
 };
 use ahash::{AHashMap, AHashSet};
 use flate2::bufread::GzDecoder;
@@ -2355,7 +2355,7 @@ fn parse_ch_bool(s: &str) -> Option<u8> {
 
 #[allow(clippy::too_many_arguments)]
 fn encode_prepared_row_to_rb(
-    rb: &mut Vec<u8>,
+    rb: Option<&mut Vec<u8>>,
     rb_v2: Option<&mut Vec<u8>>,
     handle: &HsFastHandle,
     service_id: &str,
@@ -2552,38 +2552,12 @@ fn encode_prepared_row_to_rb(
         }
     }
 
-    write_str(rb, service_id);
     let event_uuid = sha1::uuid5_rowbinary(&handle.event_ns, b"event_id:", row.event_id.as_bytes());
-    rb.extend_from_slice(&event_uuid);
-    rb.extend_from_slice(&event_ms.to_le_bytes());
-    rb.extend_from_slice(&ingest_ms.to_le_bytes());
-    write_str(rb, &source.source_object_key);
-    write_str(rb, &source.source_object_version);
-    rb.extend_from_slice(&row.line_ordinal.to_le_bytes());
-    write_str(rb, transform_version);
-    rb.extend_from_slice(batch_uuid_rb);
-    rb.push(2u8); // publication_state = 'visible'
-    rb.extend_from_slice(&row.mask.to_le_bytes());
-    write_str(rb, country);
-    write_str(rb, client_ip);
-    write_str(rb, url);
-
-    write_varuint(rb, unknown_map.len());
     if unknown_map.len() > 1 {
         keys_buf.clear();
         keys_buf.extend(unknown_map.keys().cloned());
         keys_buf.sort_unstable();
-        for k in keys_buf.iter() {
-            write_str(rb, k);
-            write_str(rb, unknown_map[k.as_str()].as_str());
-        }
-    } else {
-        for (k, v) in unknown_map.iter() {
-            write_str(rb, k);
-            write_str(rb, v.as_str());
-        }
     }
-
     let mut cmcd_pairs: Vec<(&str, &str)> = Vec::new();
     if let Some(cm) = cmcd_obj {
         cmcd_pairs.reserve(cm.len());
@@ -2597,20 +2571,53 @@ fn encode_prepared_row_to_rb(
         if cmcd_pairs.len() > 1 {
             cmcd_pairs.sort_unstable_by_key(|&(k, _)| k);
         }
-        write_varuint(rb, cmcd_pairs.len());
-        for &(ck, cv) in &cmcd_pairs {
-            write_str(rb, ck);
-            write_str(rb, cv);
-        }
-    } else {
-        rb.push(0u8);
     }
 
-    for slot in promoted_vals.iter() {
-        if let Some(s) = slot {
-            write_str(rb, s.as_str());
+    if let Some(rb) = rb {
+        write_str(rb, service_id);
+        rb.extend_from_slice(&event_uuid);
+        rb.extend_from_slice(&event_ms.to_le_bytes());
+        rb.extend_from_slice(&ingest_ms.to_le_bytes());
+        write_str(rb, &source.source_object_key);
+        write_str(rb, &source.source_object_version);
+        rb.extend_from_slice(&row.line_ordinal.to_le_bytes());
+        write_str(rb, transform_version);
+        rb.extend_from_slice(batch_uuid_rb);
+        rb.push(2u8); // publication_state = 'visible'
+        rb.extend_from_slice(&row.mask.to_le_bytes());
+        write_str(rb, country);
+        write_str(rb, client_ip);
+        write_str(rb, url);
+
+        write_varuint(rb, unknown_map.len());
+        if unknown_map.len() > 1 {
+            for k in keys_buf.iter() {
+                write_str(rb, k);
+                write_str(rb, unknown_map[k.as_str()].as_str());
+            }
         } else {
+            for (k, v) in unknown_map.iter() {
+                write_str(rb, k);
+                write_str(rb, v.as_str());
+            }
+        }
+
+        if cmcd_pairs.is_empty() {
             rb.push(0u8);
+        } else {
+            write_varuint(rb, cmcd_pairs.len());
+            for &(ck, cv) in &cmcd_pairs {
+                write_str(rb, ck);
+                write_str(rb, cv);
+            }
+        }
+
+        for slot in promoted_vals.iter() {
+            if let Some(s) = slot {
+                write_str(rb, s.as_str());
+            } else {
+                rb.push(0u8);
+            }
         }
     }
 
@@ -2801,6 +2808,10 @@ pub(crate) fn finalize_request_batch(
     emit_cmcd_cols: bool,
 ) -> Result<Vec<u8>, &'static str> {
     let emit_v2 = (flags & FINALIZE_FLAG_EMIT_V2) != 0;
+    let emit_v1 = (flags & FINALIZE_FLAG_OMIT_V1) == 0;
+    if !emit_v1 && !emit_v2 {
+        return Err("omit_v1_requires_emit_v2");
+    }
     let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
     let emit_assets_rollup = emit_projections && (flags & FINALIZE_FLAG_EMIT_ASSETS_ROLLUP) != 0;
     let emit_derived_rb = emit_projections && (flags & FINALIZE_FLAG_EMIT_DERIVED_RB) != 0;
@@ -2893,7 +2904,11 @@ pub(crate) fn finalize_request_batch(
         && derived_uuids.contains_key("session_gap_buckets"))
     .then(|| SessionRollupAccumulator::new(emit_weighted_rollups));
 
-    let mut chunk_rb = Vec::with_capacity(chunk_limit.min(total_rows * 640 + 1024));
+    let mut chunk_rb = if emit_v1 {
+        Vec::with_capacity(chunk_limit.min(total_rows * 640 + 1024))
+    } else {
+        Vec::new()
+    };
     let mut chunk_row_count: usize = 0;
     let mut chunk_meta: Vec<(usize, usize, usize)> = Vec::new();
     let mut zstd_blobs: Vec<u8> = Vec::new();
@@ -2984,7 +2999,7 @@ pub(crate) fn finalize_request_batch(
             let row_start = chunk_rb.len();
             let row_start_v2 = chunk_rb_v2.len();
             encode_prepared_row_to_rb(
-                &mut chunk_rb,
+                if emit_v1 { Some(&mut chunk_rb) } else { None },
                 if emit_v2 {
                     Some(&mut chunk_rb_v2)
                 } else {
@@ -3005,17 +3020,19 @@ pub(crate) fn finalize_request_batch(
                 session_rollup_acc.as_mut(),
                 v2_url_is_probe,
             )?;
-            if chunk_row_count > 0 && chunk_rb.len() > chunk_limit {
-                flush_chunk(
-                    &chunk_rb[..row_start],
-                    chunk_row_count,
-                    &mut zstd_blobs,
-                    &mut chunk_meta,
-                )?;
-                chunk_rb.drain(..row_start);
-                chunk_row_count = 1;
-            } else {
-                chunk_row_count += 1;
+            if emit_v1 {
+                if chunk_row_count > 0 && chunk_rb.len() > chunk_limit {
+                    flush_chunk(
+                        &chunk_rb[..row_start],
+                        chunk_row_count,
+                        &mut zstd_blobs,
+                        &mut chunk_meta,
+                    )?;
+                    chunk_rb.drain(..row_start);
+                    chunk_row_count = 1;
+                } else {
+                    chunk_row_count += 1;
+                }
             }
             if emit_v2 {
                 if chunk_row_count_v2 > 0 && chunk_rb_v2.len() > chunk_limit {
@@ -3033,7 +3050,9 @@ pub(crate) fn finalize_request_batch(
             }
         }
     }
-    flush_chunk(&chunk_rb, chunk_row_count, &mut zstd_blobs, &mut chunk_meta)?;
+    if emit_v1 {
+        flush_chunk(&chunk_rb, chunk_row_count, &mut zstd_blobs, &mut chunk_meta)?;
+    }
     drop(chunk_rb);
     if emit_v2 {
         flush_chunk(

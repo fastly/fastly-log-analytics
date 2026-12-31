@@ -1025,7 +1025,13 @@ def test_reaper_from_environment_wires_clickhouse_zero_rows_checker(seed) -> Non
         )
 
     ch = MagicMock()
-    ch.execute.side_effect = [[], [], [{"row_count": 0}]]
+
+    def _exec(sql: str, *_a: object, **_kw: object) -> list[dict]:
+        if "SELECT count() AS row_count FROM `request_facts`" in sql:
+            return [{"row_count": 0}]
+        return []
+
+    ch.execute.side_effect = _exec
     env_reaper = publication_reaper.reaper_from_environment(seed.control, ch)
     assert env_reaper is not None
     res = env_reaper.reap(seed.sid, apply=True, grace_seconds=300.0)
@@ -1416,7 +1422,7 @@ def test_clickhouse_batch_has_no_rows_batches_by_domain_and_fails_closed() -> No
     err_client.execute.side_effect = RuntimeError("ch timeout")
     err_checker = publication_reaper.clickhouse_batch_has_no_rows(err_client)
     reaper = PublicationReaper(control=MagicMock(), visible_receipts=_no_receipts, zero_rows_checker=err_checker)
-    assert reaper._zero_rows_for_batches("svc-b", [("b1", "request", "1")]) == set()
+    assert reaper._zero_rows_for_batches("svc-b", [("b1", "request", "1")]) == (set(), set())
 
 
 @pytest.mark.no_postgres
@@ -1908,6 +1914,8 @@ class _ChdbParamClient:
                 if ch_type.startswith("DateTime64") and hasattr(val, "strftime"):
                     ts = val.strftime("%Y-%m-%d %H:%M:%S.") + f"{val.microsecond // 1000:03d}"
                     return f"toDateTime64('{ts}', 3, 'UTC')"
+                if ch_type == "Array(UUID)":
+                    return str(val)
                 escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
                 if ch_type == "UUID":
                     return f"toUUID('{escaped}')"
@@ -3122,14 +3130,16 @@ def test_reaper_zero_rows_for_batches_passes_max_chunks_only_without_abandon() -
 
     reaper = PublicationReaper(control=MagicMock(), visible_receipts=_no_receipts, zero_rows_checker=_checker)
     candidates = [(b, "request", "1") for b in b_ids]
-    res_budgeted = reaper._zero_rows_for_batches("svc-b", candidates)
+    res_budgeted, checked_budgeted = reaper._zero_rows_for_batches("svc-b", candidates)
     assert seen_budgets == [2]
     assert len(res_budgeted) == 50
     assert res_budgeted == {b for b, u in u_map.items() if u in sorted(u_map.values())[:50]}
+    assert checked_budgeted == set(b_ids)
 
-    res_full = reaper._zero_rows_for_batches("svc-b", candidates, max_chunks=None)
+    res_full, checked_full = reaper._zero_rows_for_batches("svc-b", candidates, max_chunks=None)
     assert seen_budgets == [2, None]
     assert res_full == set(b_ids)
+    assert checked_full == set(b_ids)
 
 
 @pytest.mark.no_postgres
@@ -3277,12 +3287,13 @@ def test_reaper_zero_rows_for_batches_isolates_domain_timeouts() -> None:
 
     _checker.batch = _batch  # type: ignore[attr-defined]
     reaper = PublicationReaper(control=MagicMock(), visible_receipts=_no_receipts, zero_rows_checker=_checker)
-    empty = reaper._zero_rows_for_batches(
+    empty, checked = reaper._zero_rows_for_batches(
         "svc-iso",
         [("b-req", "request", "1"), ("b-cmcd", "cmcd", "1")],
     )
     assert req_uuid != cmcd_uuid
     assert empty == {"b-cmcd"}
+    assert checked == {"b-cmcd"}
 
 
 class _ChdbPromoterClient(_ChdbParamClient):
@@ -4318,3 +4329,338 @@ def test_deletion_sweeper_skips_when_service_lock_busy_and_releases_on_exception
     with pytest.raises(RuntimeError, match="sources boom"):
         sweeper_err.sweep(service_id="svc")
     assert events == ["enter:svc:__deletion_sweep__:True", "exit:svc:__deletion_sweep__"]
+
+
+@pytest.mark.no_postgres
+def test_reaper_keeps_unchecked_batches_unverified_without_fallthrough(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    now = datetime(2026, 12, 31, 8, 0, tzinfo=UTC)
+    sid = "svc-unchecked"
+    b_empty, b_present, b_unchecked = "b-empty", "b-present", "b-unchecked"
+    u_empty = publication_batch_uuid(sid, "origin_summary", "1", b_empty)
+    u_present = publication_batch_uuid(sid, "origin_summary", "1", b_present)
+
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ("origin_summary",)
+    control.committed_archive_manifests.return_value = []
+    control.publication_manifest_states.return_value = {}
+    control.archive_manifest_source_states.return_value = {}
+    control.archive_manifest_domains_for_service.return_value = []
+    control.archive_manifest_domains.return_value = {}
+    control.pending_publication_manifests.return_value = [
+        {
+            "batch_id": bid,
+            "domain": "origin_summary",
+            "generation": "1",
+            "expected_rows": 5,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": (f"raw/{bid}.gz",),
+        }
+        for bid in (b_empty, b_present, b_unchecked)
+    ]
+    control.source_statuses_for_keys.return_value = {
+        f"raw/{bid}.gz": "appended" for bid in (b_empty, b_present, b_unchecked)
+    }
+    control.has_settled_durable_sources_before.return_value = True
+    control.publications_sharing_sources.return_value = []
+    control.mark_publications_superseded.return_value = 1
+
+    def _zero_checker(_sid: str, _dom: str, _uid: str) -> bool:
+        return False
+
+    def _batch(
+        _sid: str,
+        by_domain: dict[str, set[str]],
+        *,
+        max_chunks: int | None = None,  # noqa: ARG001
+        checked_out: set[str] | None = None,
+    ) -> frozenset[str]:
+        assert checked_out is not None
+        dom_uuids = by_domain["origin_summary"]
+        checked_out.update({u_empty, u_present} & dom_uuids)
+        return frozenset({u_empty} & dom_uuids)
+
+    _batch._supports_max_chunks = True  # type: ignore[attr-defined]
+    _batch._supports_checked_out = True  # type: ignore[attr-defined]
+    _zero_checker.batch = _batch  # type: ignore[attr-defined]
+
+    seen_siblings: list[str] = []
+    seen_dup: list[str] = []
+    seen_promote: list[str] = []
+
+    class _Promoter:
+        def check(self, _sid: str, _dom: str, _gen: str, uid: str, _exp: int):
+            seen_promote.append(uid)
+            return None
+
+        def promote(self, *_args: object) -> None:
+            raise AssertionError("should not promote")
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=_zero_checker,
+        duplicate_orphan_checker=lambda _s, _d, _g, uid: seen_dup.append(uid) or False,
+        publication_receipts=lambda _s, _refs: {},
+        batch_promoter=_Promoter(),
+    )
+    orig_siblings = reaper._republished_siblings
+
+    def _spy_siblings(service_id: str, candidates):
+        seen_siblings.extend(sorted(candidates))
+        return orig_siblings(service_id, candidates)
+
+    reaper._republished_siblings = _spy_siblings  # type: ignore[method-assign]
+    result = reaper.reap(sid, apply=True, grace_seconds=300.0)
+
+    assert result.superseded == (b_empty,)
+    assert seen_siblings == [b_present]
+    assert seen_promote == [u_present]
+    assert seen_dup == []
+    assert result.kept == {"clickhouse_rows_unverified": 1, "clickhouse_rows_present": 1}
+
+
+@pytest.mark.no_postgres
+def test_duplicate_orphan_checker_checks_frozen_v1_rows_against_request_facts_v2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import UUID
+
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "1")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V1_WRITE", "false")
+
+    sid = "svc-frozen-v1"
+    b_orphan = str(UUID(int=1001))
+    b_vis_v2 = str(UUID(int=1002))
+    b_pend_v2 = str(UUID(int=1003))
+    b_vis_v1_only = str(UUID(int=1004))
+    e_dup = str(UUID(int=2001))
+    e_only_v1 = str(UUID(int=2002))
+    e_only_pend = str(UUID(int=2003))
+
+    session = chdb.Session()
+    try:
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id String, domain String, generation String, "
+            "batch_digest String, expected_rows UInt64, visible_rows UInt64, quorum_acked UInt8, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        session.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), event_id UUID, "
+            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp, event_id)"
+        )
+        session.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), event_id UUID, batch_id UUID"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp, event_id)"
+        )
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{b_orphan}', '{sid}', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '2026-12-30 12:00:00.000'),"
+            f"('{b_vis_v2}', '{sid}', 'request', '1', 'd', 1, 1, 1, 'visible', 2, '2026-12-30 12:00:01.000'),"
+            f"('{b_pend_v2}', '{sid}', 'request', '1', 'd', 1, 0, 0, 'pending', 1, '2026-12-30 12:00:01.000'),"
+            f"('{b_vis_v1_only}', '{sid}', 'request', '1', 'd', 1, 1, 1, 'visible', 2, '2026-12-30 12:00:01.000')"
+        )
+        # Orphan lives only in frozen v1; visible replacement lives in v2 with +500ms precision.
+        session.query(
+            "INSERT INTO request_facts VALUES "
+            f"('{sid}', '2026-12-30 12:00:00.000', '{e_dup}', '{b_orphan}', 'pending'),"
+            f"('{sid}', '2026-12-30 12:00:00.000', '{e_dup}', '{b_vis_v1_only}', 'visible')"
+        )
+        session.query(
+            "INSERT INTO request_facts_v2 VALUES "
+            f"('{sid}', '2026-12-30 12:00:00.500', '{e_dup}', '{b_vis_v2}'),"
+            f"('{sid}', '2026-12-30 12:00:00.500', '{e_only_pend}', '{b_pend_v2}')"
+        )
+
+        checker = publication_reaper.clickhouse_batch_is_duplicate_orphan(_ChdbParamClient(session))
+        assert checker(sid, "request", "1", b_orphan) is True
+
+        # Row visible only in frozen v1 (not in v2) must fail closed.
+        session.query("TRUNCATE TABLE request_facts_v2")
+        assert checker(sid, "request", "1", b_orphan) is False
+
+        # Non-visible batch in v2 must fail closed.
+        session.query(
+            f"INSERT INTO request_facts_v2 VALUES ('{sid}', '2026-12-30 12:00:00.500', '{e_dup}', '{b_pend_v2}')"
+        )
+        assert checker(sid, "request", "1", b_orphan) is False
+
+        # Missing event_id in v2 must fail closed.
+        session.query(
+            f"INSERT INTO request_facts VALUES ('{sid}', '2026-12-30 12:00:00.000', '{e_only_v1}', '{b_orphan}', 'pending')"
+        )
+        session.query(
+            f"INSERT INTO request_facts_v2 VALUES ('{sid}', '2026-12-30 12:00:00.500', '{e_dup}', '{b_vis_v2}')"
+        )
+        assert checker(sid, "request", "1", b_orphan) is False
+    finally:
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_receipt_retirer_emits_retired_only_for_never_visible_zero_row_pg_retired_batches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    chdb = pytest.importorskip("chdb.session")
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    now = datetime(2026, 12, 31, 8, 0, tzinfo=UTC)
+    sid = "svc-retire-receipt"
+    b_zero = "b-zero-sup"
+    b_rows = "b-has-rows"
+    b_old_zero = "b-old-retired-zero"
+    b_old_rows = "b-old-retired-rows"
+    b_seen_vis = "b-seen-visible"
+    u_zero = publication_batch_uuid(sid, "request", "1", b_zero)
+    u_rows = publication_batch_uuid(sid, "request", "1", b_rows)
+    u_old_zero = publication_batch_uuid(sid, "request", "1", b_old_zero)
+    u_old_rows = publication_batch_uuid(sid, "request", "1", b_old_rows)
+    u_seen_vis = publication_batch_uuid(sid, "request", "1", b_seen_vis)
+
+    session = chdb.Session()
+    try:
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id String, domain String, generation String, "
+            "batch_digest String, expected_rows UInt64, visible_rows UInt64, quorum_acked UInt8, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        session.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), event_id UUID, "
+            "batch_id UUID, publication_state Enum8('pending' = 1, 'visible' = 2)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp, event_id)"
+        )
+        old_ts = "2026-12-01 00:00:00.000"
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{u_zero}', '{sid}', 'request', '1', 'd-zero', 5, 0, 0, 'pending', 2, '{old_ts}'),"
+            f"('{u_rows}', '{sid}', 'request', '1', 'd-rows', 5, 0, 0, 'pending', 1, '{old_ts}'),"
+            f"('{u_old_zero}', '{sid}', 'request', '1', 'd-old-z', 3, 0, 0, 'pending', 1, '{old_ts}'),"
+            f"('{u_old_rows}', '{sid}', 'request', '1', 'd-old-r', 3, 0, 0, 'pending', 1, '{old_ts}'),"
+            f"('{u_seen_vis}', '{sid}', 'request', '1', 'd-vis', 3, 3, 1, 'visible', 1, '{old_ts}')"
+        )
+        # Separate INSERT keeps v1 'visible' and v2 'pending' in distinct parts before background merge.
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{u_seen_vis}', '{sid}', 'request', '1', 'd-vis', 3, 0, 0, 'pending', 2, '{old_ts}')"
+        )
+        session.query(
+            "INSERT INTO request_facts VALUES "
+            f"('{sid}', '{old_ts}', '00000000-0000-0000-0000-000000000001', '{u_rows}', 'pending'),"
+            f"('{sid}', '{old_ts}', '00000000-0000-0000-0000-000000000002', '{u_old_rows}', 'pending')"
+        )
+        client = _ChdbPromoterClient(session)
+        retirer = publication_reaper.clickhouse_batch_receipt_retirer(client)
+        zero_checker = publication_reaper.clickhouse_batch_has_no_rows(client)
+
+        control = MagicMock()
+        control.pending_publication_domains.return_value = ("request",)
+        control.committed_archive_manifests.return_value = []
+        control.archive_manifest_source_states.return_value = {}
+        control.archive_manifest_domains_for_service.return_value = []
+        control.archive_manifest_domains.return_value = {}
+        control.pending_publication_manifests.return_value = [
+            {
+                "batch_id": b_zero,
+                "domain": "request",
+                "generation": "1",
+                "expected_rows": 5,
+                "age_seconds": 7200.0,
+                "updated_at": now,
+                "source_keys": ("raw/zero.gz",),
+            },
+            {
+                "batch_id": b_rows,
+                "domain": "request",
+                "generation": "1",
+                "expected_rows": 5,
+                "age_seconds": 7200.0,
+                "updated_at": now,
+                "source_keys": ("raw/rows.gz",),
+            },
+        ]
+        control.source_statuses_for_keys.return_value = {"raw/zero.gz": "appended", "raw/rows.gz": "appended"}
+        control.has_settled_durable_sources_before.return_value = True
+        control.publication_manifest_states.return_value = {
+            b_zero: {"status": "superseded"},
+            b_rows: {"status": "abandoned"},
+        }
+        control.retired_publication_batch_uuids.return_value = frozenset({u_old_zero, u_old_rows, u_seen_vis})
+        control.mark_publications_superseded.return_value = 1
+        control.mark_publications_abandoned.return_value = 1
+
+        reaper = PublicationReaper(
+            control=control,
+            visible_receipts=_no_receipts,
+            zero_rows_checker=zero_checker,
+            duplicate_orphan_checker=lambda _s, _d, _g, uid: uid == u_rows,
+            receipt_retirer=retirer,
+        )
+
+        # Dry run never appends retired receipts.
+        dry = reaper.reap(sid, apply=False, grace_seconds=300.0)
+        assert dry.retired_receipts == 0
+        assert client.inserts == []
+
+        # Live run retires both freshly superseded zero-row and already-retired zero-row batches only.
+        res = reaper.reap(sid, apply=True, grace_seconds=300.0)
+        assert res.superseded == (b_rows, b_zero)
+        assert res.retired_receipts == 2
+        assert res.retired_receipts_by_domain == {"request": 2}
+        rows = client.execute(
+            "SELECT batch_id, argMax(publication_state, manifest_version) AS st, "
+            "max(manifest_version) AS ver, argMax(visible_rows, manifest_version) AS vis, "
+            "argMax(quorum_acked, manifest_version) AS ack "
+            f"FROM high_scale_batch_publications WHERE service_id = '{sid}' GROUP BY batch_id"
+        )
+        by_id = {r["batch_id"]: r for r in rows}
+        assert by_id[u_zero] == {"batch_id": u_zero, "st": "retired", "ver": 3, "vis": 0, "ack": 0}
+        assert by_id[u_old_zero] == {"batch_id": u_old_zero, "st": "retired", "ver": 2, "vis": 0, "ack": 0}
+        assert by_id[u_rows]["st"] == "pending"
+        assert by_id[u_old_rows]["st"] == "pending"
+        assert by_id[u_seen_vis]["st"] == "pending"
+
+        # Backfill also runs when PG has zero pending domains left.
+        control.pending_publication_domains.return_value = ()
+        u_late = publication_batch_uuid(sid, "request", "1", "b-late-zero")
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{u_late}', '{sid}', 'request', '1', 'd-late', 1, 0, 0, 'pending', 1, '{old_ts}')"
+        )
+        control.retired_publication_batch_uuids.return_value = frozenset({u_late})
+        idle_res = reaper.reap(sid, apply=True, grace_seconds=300.0)
+        assert idle_res.retired_receipts == 1
+        assert idle_res.retired_receipts_by_domain == {"request": 1}
+
+        # Race where PG flipped to visible never emits retired.
+        u_raced = publication_batch_uuid(sid, "request", "1", "b-raced")
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{u_raced}', '{sid}', 'request', '1', 'd-raced', 1, 0, 0, 'pending', 1, '{old_ts}')"
+        )
+        control.publication_manifest_states.return_value = {"b-raced": {"status": "visible"}}
+        assert (
+            reaper._retire_ch_receipts(
+                sid,
+                newly_retired_zero_row=[("b-raced", "request", "1")],
+                grace_seconds=300.0,
+            )
+            == {}
+        )
+    finally:
+        session.close()

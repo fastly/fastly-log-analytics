@@ -1858,3 +1858,104 @@ def test_origin_dimensions_batch_skips_legacy_maps_when_precheck_empty(tmp_path:
 
     assert ev.is_set()
     assert sp_leg == [(base + timedelta(hours=2), base + timedelta(hours=2, minutes=1))]
+
+
+def test_dimensions_batch_eligible_filter_parity(tmp_path: Path) -> None:
+    import threading
+
+    from backend.high_scale.origin import _dimensions_batch_rows, _facts_scope_sql
+
+    _origin_memo.cache.clear()
+    base = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+    m_leg = base + timedelta(minutes=1)
+    end = base + timedelta(minutes=2)
+    rows: list[dict[str, Any]] = []
+    # Hot url (12 reqs) and hot oip (12 reqs), borderline url (6 in minute 0 + 5 in minute 1 = 11),
+    # tail urls (1 req each), tail oips (1 req each), and a legacy tail url (1 req in m_leg).
+    for i in range(12):
+        rows.append(_event(base + timedelta(seconds=i), "/hot", oip="203.0.113.10", ottfb=40_000.0 + i, ost=200))
+    for i in range(6):
+        rows.append(_event(base + timedelta(seconds=20 + i), "/border", oip="203.0.113.99", ottfb=80_000.0, ost=200))
+    for i in range(5):
+        rows.append(_event(m_leg + timedelta(seconds=i), "/border", oip="203.0.113.99", ottfb=90_000.0, ost=200))
+    for t in range(10):
+        rows.append(
+            _event(base + timedelta(seconds=30 + t), f"/tail/{t}", oip=f"198.51.100.{t}", ottfb=500_000.0, ost=500)
+        )
+    rows.append(_event(m_leg + timedelta(seconds=30), "/legacy-tail", oip="192.0.2.1", ottfb=300_000.0, ost=200))
+
+    db = _init_db(tmp_path, "svc-elig")
+    try:
+        _seed_dataset(db, "svc-elig", rows, legacy_summary_minutes=set(), legacy_dim_minutes={m_leg})
+        # Reset the poisoned 77777 legacy count on /legacy-tail and 192.0.2.1 so both stay below thresholds.
+        db.query(
+            "ALTER TABLE origin_minute_dimensions UPDATE requests = 1, w_requests = 1.0 "
+            "WHERE value IN ('/legacy-tail', '192.0.2.1') SETTINGS mutations_sync = 1"
+        )
+        client = _RecordingClient(db, real_ch=True)
+        svc = make_ch_test_service(client, "svc-elig", b"")
+
+        # 1. skip_legacy=False with a legacy tail url (requests=1 < 10) must still set legacy_event/spans.
+        ev = threading.Event()
+        g_leg, sp_leg = _dimensions_batch_rows(
+            svc,
+            dimensions=["url", "status", "pop", "oip"],
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            min_requests=10,
+            per_dim_limit=20,
+            legacy_event=ev,
+            pre_dims_windows=None,
+        )
+        leg_sql = client.calls[-1]
+        assert "WITH eligible AS (" in leg_sql
+        assert ev.is_set()
+        assert sp_leg == [(m_leg, end)]
+        assert {r["value"] for r in g_leg["url"]} == {"/hot", "/border"}
+        assert {r["value"] for r in g_leg["oip"]} == {"203.0.113.10", "203.0.113.99"}
+
+        # 2. hybrid (minute 0 from projection, minute 1 from facts) must retain /border (6 + 5 = 11 >= 10)
+        epoch_pairs = [(int(m_leg.timestamp()), int(end.timestamp()))]
+        hybrid_facts = _facts_scope_sql(
+            svc,
+            base.isoformat(),
+            end.isoformat(),
+            None,
+            extra_prewhere=(pk_range_or_expr(epoch_pairs, column="event_timestamp"),),
+        )
+        client.calls.clear()
+        g_hyb, _ = _dimensions_batch_rows(
+            svc,
+            dimensions=["url", "status", "pop", "oip"],
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            min_requests=10,
+            per_dim_limit=20,
+            hybrid=(hybrid_facts, epoch_pairs),
+        )
+        hyb_sql = client.calls[-1]
+        assert "eligible AS (" in hyb_sql
+        assert {r["value"] for r in g_hyb["url"]} == {"/hot", "/border"}
+        assert {r["value"] for r in g_hyb["oip"]} == {"203.0.113.10", "203.0.113.99"}
+        assert {r["value"] for r in g_hyb["status"]} == {"200", "500"}
+
+        # 3. skip_legacy=True on clean table drops all legacy clauses and retains exact rows.
+        db.query("DELETE FROM origin_minute_dimensions WHERE semantic_version < 2")
+        client.calls.clear()
+        g_skip, sp_skip = _dimensions_batch_rows(
+            svc,
+            dimensions=["url", "status", "pop", "oip"],
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            min_requests=10,
+            per_dim_limit=20,
+            pre_dims_windows=[],
+        )
+        skip_sql = client.calls[-1]
+        assert "WITH eligible AS (" in skip_sql
+        assert "countIf(" not in skip_sql
+        assert sp_skip is None
+        assert {r["value"] for r in g_skip["url"]} == {"/hot"}
+        assert {r["value"] for r in g_skip["oip"]} == {"203.0.113.10"}
+    finally:
+        _close_db(db)

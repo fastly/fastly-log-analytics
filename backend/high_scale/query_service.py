@@ -226,7 +226,11 @@ def _query_facts(
             f"AND {event_column} > {{cursor_event_id:UUID}}))"
         )
     extra_filter_sql = "".join(filter_clauses)
-    common_where = f"{visible_rollup_publication_fence_sql(domain)}{extra_filter_sql}{cursor_clause}"
+    fence_sql = visible_rollup_publication_fence_sql(domain)
+    rewrite_fence = getattr(client, "rewrite_publication_fence", None)
+    if callable(rewrite_fence):
+        fence_sql = rewrite_fence(fence_sql, params)
+    common_where = f"{fence_sql}{extra_filter_sql}{cursor_clause}"
     if domain == "request":
         micro_clause = ""
         if start_utc.microsecond:

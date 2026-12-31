@@ -6105,9 +6105,38 @@ def test_header_metrics_skips_rum_tables_when_disabled_and_uses_unpublished_clau
     assert len(client.calls) == 2
     meta_sql, extent_sql = client.calls[0][0], client.calls[1][0]
     assert "high_scale_batch_publications" in meta_sql
-    assert "PREWHERE publication_state != 'visible'" in meta_sql
+    assert "PREWHERE publication_state = 'pending'" in meta_sql
     assert "high_scale_batch_publications FINAL" not in meta_sql
     assert "rum_vitals_facts" not in meta_sql and "rum_error_facts" not in meta_sql
     assert "rum_vitals_facts" not in extent_sql and "rum_error_facts" not in extent_sql
     assert "high_scale_batch_publications FINAL" not in extent_sql
     assert "AS part" in extent_sql and "unpublished" not in extent_sql
+
+
+@pytest.mark.no_postgres
+def test_query_request_facts_rewrites_publication_fence_when_client_supports_it() -> None:
+    t0, t1 = datetime(2026, 9, 11, 20, 0, tzinfo=UTC), datetime(2026, 9, 11, 21, 0, tzinfo=UTC)
+    seen_rewrite: list[tuple[str, dict[str, Any]]] = []
+
+    class _RewritingClient(_Client):
+        def rewrite_publication_fence(self, sql: str, params: dict[str, Any] | None = None) -> str:
+            seen_rewrite.append((sql, dict(params or {})))
+            return "(batch_id NOT IN (toUUID('00000000-0000-0000-0000-0000000000aa')))"
+
+    client = _RewritingClient([_row(1, "event-1")])
+    page = query_request_facts(
+        client,
+        service_id="svc",
+        start=t0,
+        end=t1,
+        cursor_secret=b"secret",
+        watermark=_watermark(),
+        limit=10,
+        now=datetime(2026, 9, 11, 20, 6, tzinfo=UTC),
+    )
+    assert len(page.rows) == 1
+    assert len(seen_rewrite) == 1
+    assert "high_scale_batch_publications" in seen_rewrite[0][0]
+    assert seen_rewrite[0][1]["service_id"] == "svc"
+    assert "(batch_id NOT IN (toUUID('00000000-0000-0000-0000-0000000000aa')))" in client.sql
+    assert "high_scale_batch_publications" not in client.sql

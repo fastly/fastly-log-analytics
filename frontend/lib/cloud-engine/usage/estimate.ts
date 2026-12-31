@@ -1096,6 +1096,8 @@ export interface EstimatePrefill {
 }
 
 const CONVERTED = new Set(["converted", "split"]);
+const MIN_PARQUET_SAMPLE_ROWS = 100;
+const MIN_WINDOW_SAMPLE_FILES = 10;
 
 /**
  * Derives the estimator from this install: Fastly's own traffic and billing figures plus the
@@ -1178,10 +1180,14 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
         sized.reduce((sum, file) => sum + file.raw_size, 0),
     );
   }
-  if (m.parquet.rows > 0) {
+  if (m.parquet.rows >= MIN_PARQUET_SAMPLE_ROWS) {
     setInput("parquetBytesPerRow", m.parquet.bytes / m.parquet.rows);
   }
-  if (F > 0 && m.parquet.files) {
+  if (
+    F >= MIN_WINDOW_SAMPLE_FILES &&
+    m.parquet.files !== undefined &&
+    m.parquet.files >= MIN_WINDOW_SAMPLE_FILES
+  ) {
     setUnit("windowFilesPerFile", m.parquet.files / F);
   }
   if (F > 0 && inputs.logPeriodS > 0) {

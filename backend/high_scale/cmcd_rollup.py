@@ -2150,43 +2150,183 @@ def try_cmcd_rollup_aggregates(
         )
         return f"{int_sql} UNION ALL {edge_sql}"
 
-    nc_dims: list[tuple[str, str, str, str]] = []
-    # Keep top_content (cid) and rebuffer_by_asn (asn) fused only when reading cmcd_session_minute directly;
+    fused_dims: list[tuple[str, str, str, str]] = []
+    # Fuse all requested session breakdowns into one scan when reading cmcd_session_minute directly;
     # when sealed split tables are active, each reads its own much smaller table in parallel.
-    if session_hourly_plan is None and need_content_sess and need_asn_sess:
-        nc_dims.append(("content", "cid", "cid", "cid != ''"))
-        nc_dims.append(("asn", "asn", "toString(asn)", "asn > 0"))
-    if len(nc_dims) >= 2:
-        g_flags = ", ".join(f"grouping({col}) AS g_{col}" for _, col, _, _ in nc_dims)
-        kind_arms = ", ".join(f"g_{col} = 0, '{kind}'" for kind, col, _, _ in nc_dims[:-1])
-        k_arms = ", ".join(f"g_{col} = 0, {k_expr}" for _, col, k_expr, _ in nc_dims[:-1])
-        last_kind, _, last_k_expr, _ = nc_dims[-1]
-        gsets = ", ".join(f"({col}, sid_h)" for _, col, _, _ in nc_dims)
-        where_any = " OR ".join(cond for _, _, _, cond in nc_dims)
-        having_any = " OR ".join(f"(g_{col} = 0 AND {cond})" for _, col, _, cond in nc_dims)
-        content_asn_sql = (
-            f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {null_f64} AS {mtp_alias} "
-            "FROM ("
-            f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, "
-            "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn "
-            "FROM ("
-            "SELECT kind, k, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
-            "FROM ("
-            f"SELECT {g_flags}, "
-            f"multiIf({kind_arms}, '{last_kind}') AS kind, "
-            f"multiIf({k_arms}, {last_k_expr}) AS k, "
-            "max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM ({_bd_br_bl_src(('cid', 'asn'), where_any)}) "
-            f"GROUP BY GROUPING SETS ({gsets}) "
-            f"HAVING {having_any}"
-            ") GROUP BY kind, k)) WHERE rn <= {top_n:UInt32}"
+    if session_hourly_plan is None and (need_content_sess or need_asn_sess or need_country_sess):
+        if need_content_sess:
+            fused_dims.append(("content", "cid", "cid", "cid != ''"))
+        if need_asn_sess:
+            fused_dims.append(("asn", "asn", "toString(asn)", "asn > 0"))
+        if need_country_sess:
+            fused_dims.append(("country", "country", "country", "country != ''"))
+        if need_sf_sess:
+            fused_dims.append(("sf", "sf", "sf", "sf != ''"))
+        if need_st_sess:
+            fused_dims.append(("st", "st", "st", "st != ''"))
+    fused_all_sessions = len(fused_dims) >= 2
+    if fused_all_sessions:
+        need_br_bl = need_content_sess or need_asn_sess
+        need_mtp = need_country_sess
+        dim_cols_tuple = tuple(col for _, col, _, _ in fused_dims)
+        dim_sql = ", ".join(dim_cols_tuple)
+        where_any = " OR ".join(cond for _, _, _, cond in fused_dims)
+        has_sdim_in_fused = need_sf_sess or need_st_sess
+        rn_where = "kind IN ('sf', 'st') OR rn <= {top_n:UInt32}" if has_sdim_in_fused else "rn <= {top_n:UInt32}"
+        metric_minute_parts = [_cmcd_gated_col("bs_true_cnt", alias="bs_true_cnt")]
+        if need_br_bl:
+            metric_minute_parts += [
+                _cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True),
+                _cmcd_gated_col(br_cnt_col, alias=br_cnt_col),
+                _cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True),
+                _cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col),
+            ]
+        if need_mtp:
+            metric_minute_parts.append(_cmcd_gated_hist(mtp_col, alias="_mh"))
+        int_fused_sql = (
+            f"SELECT {dim_sql}, sid_h, {', '.join(metric_minute_parts)} "
+            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_any})"
         )
-        bd_branches.append(("content_and_asn", content_asn_sql))
+        if use_edge_bd and raw_gap_sessions_sql_fn is not None:
+            edge_cols = ["sid", *dim_cols_tuple, "bs"]
+            if need_br_bl:
+                edge_cols += ["br", "bl"]
+            if need_mtp:
+                edge_cols += ["mtp", "mtp_slot"]
+            if has_video_filter:
+                edge_cols.append("ot")
+            edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+            edge_outer_metrics = ["bs_true_cnt"]
+            edge_inner_metrics = ["toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt"]
+            if need_br_bl:
+                edge_outer_metrics += [br_sum_col, br_cnt_col, bl_sum_col, bl_cnt_col]
+                edge_inner_metrics += [
+                    f"toFloat64(sumIf(br * sample_w, {edge_br_cond})) AS {br_sum_col}",
+                    f"toFloat64(sumIf(sample_w, {edge_br_cond})) AS {br_cnt_col}",
+                    f"toFloat64(sumIf(bl * sample_w, {edge_bl_cond})) AS {bl_sum_col}",
+                    f"toFloat64(sumIf(sample_w, {edge_bl_cond})) AS {bl_cnt_col}",
+                ]
+            if need_mtp:
+                edge_outer_metrics.append("_mh")
+                edge_inner_metrics.append(
+                    f"CAST(sumMapIf([mtp_slot], [sample_w], {edge_mtp_cond}), 'Map(UInt16, Float64)') AS _mh"
+                )
+            edge_fused_sql = (
+                f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h, {', '.join(edge_outer_metrics)} FROM ("
+                f"SELECT {dim_sql}, sid, {', '.join(edge_inner_metrics)} "
+                f"FROM ({edge_ev}) WHERE ({where_any}) GROUP BY {dim_sql}, sid)"
+            )
+            fused_src = f"{int_fused_sql} UNION ALL {edge_fused_sql}"
+        else:
+            fused_src = int_fused_sql
+        if need_mtp:
+            # ClickHouse forbids grouping() inside aggregate functions (Code 184 ILLEGAL_AGGREGATION);
+            # ARRAY JOIN lets sumMapIf restrict map merges strictly to kind = 'country' in one scan.
+            tag_items = ", ".join(
+                f"('{kind}', if(asn > 0, toString(asn), ''))" if col == "asn" else f"('{kind}', {col})"
+                for kind, col, _, _ in fused_dims
+            )
+            reb_cond = "kind NOT IN ('sf', 'st')" if has_sdim_in_fused else "1"
+            br_bl_mid_aggs = (
+                f"sumIf({br_sum_col}, _tag.1 IN ('content', 'asn')) AS {br_sum_col}, "
+                f"sumIf({br_cnt_col}, _tag.1 IN ('content', 'asn')) AS {br_cnt_col}, "
+                f"sumIf({bl_sum_col}, _tag.1 IN ('content', 'asn')) AS {bl_sum_col}, "
+                f"sumIf({bl_cnt_col}, _tag.1 IN ('content', 'asn')) AS {bl_cnt_col}, "
+                if need_br_bl
+                else ""
+            )
+            br_bl_outer = (
+                f"if(kind IN ('content', 'asn'), toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)), {null_f64}) AS {br_alias}, "
+                f"if(kind IN ('content', 'asn'), toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)), {null_f64}) AS {bl_alias}, "
+                if need_br_bl
+                else f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, "
+            )
+            mid_br_bl_pass = f"{br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}, " if need_br_bl else ""
+            reb_mid_expr = (
+                "maxIf(bs_true_cnt, _tag.1 IN ('content', 'asn', 'country')) > 0 AS had_reb, "
+                if has_sdim_in_fused
+                else "max(bs_true_cnt) > 0 AS had_reb, "
+            )
+            reb_outer_expr = (
+                f"if({reb_cond}, toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)), {null_f64}) AS rebuffer_rate, "
+                if has_sdim_in_fused
+                else "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+            )
+            fused_body = (
+                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {mtp_alias} "
+                "FROM ("
+                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {mtp_alias}, "
+                "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn "
+                "FROM ("
+                "SELECT kind, k, toUInt64(count()) AS session_count, "
+                f"{reb_outer_expr}{br_bl_outer}"
+                f"if(kind = 'country', toNullable(sumIf({mtp_alias} * {req_alias}, {req_alias} > 0 AND {mtp_alias} IS NOT NULL AND isFinite(ifNull({mtp_alias}, 0.0))) "
+                f"/ nullIf(sumIf({req_alias}, {req_alias} > 0 AND {mtp_alias} IS NOT NULL AND isFinite(ifNull({mtp_alias}, 0.0))), 0)), {null_f64}) AS {mtp_alias} "
+                "FROM ("
+                f"SELECT kind, k, sid_h, had_reb, {mid_br_bl_pass}"
+                f"if(kind = 'country', {_exact_hist_median_sql('_mh')}, {null_f64}) AS {mtp_alias}, "
+                f"if(kind = 'country', arraySum(mapValues(_mh)), toFloat64(0)) AS {req_alias} "
+                "FROM ("
+                "SELECT _tag.1 AS kind, _tag.2 AS k, sid_h, "
+                f"{reb_mid_expr}{br_bl_mid_aggs}"
+                "sumMapIf(_mh, _tag.1 = 'country') AS _mh "
+                f"FROM ({fused_src}) "
+                f"ARRAY JOIN arrayFilter(_t -> _t.2 != '', [{tag_items}]) AS _tag "
+                "GROUP BY _tag.1, _tag.2, sid_h"
+                ")) GROUP BY kind, k)) "
+                f"WHERE {rn_where}"
+            )
+            bd_branches.append(("session_breakdowns", fused_body))
+        else:
+            g_flags = ", ".join(f"grouping({col}) AS g_{col}" for _, col, _, _ in fused_dims)
+            kind_arms = ", ".join(f"g_{col} = 0, '{kind}'" for kind, col, _, _ in fused_dims[:-1])
+            k_arms = ", ".join(f"g_{col} = 0, {k_expr}" for _, col, k_expr, _ in fused_dims[:-1])
+            last_kind, _, last_k_expr, _ = fused_dims[-1]
+            gsets = ", ".join(f"({col}, sid_h)" for _, col, _, _ in fused_dims)
+            having_any = " OR ".join(f"(grouping({col}) = 0 AND {cond})" for _, col, _, cond in fused_dims)
+            reb_outer_expr = (
+                f"if(kind NOT IN ('sf', 'st'), toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)), {null_f64}) AS rebuffer_rate, "
+                if has_sdim_in_fused
+                else "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+            )
+            br_bl_inner_aggs = (
+                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+                if need_br_bl
+                else ""
+            )
+            br_bl_outer = (
+                f"if(kind IN ('content', 'asn'), toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)), {null_f64}) AS {br_alias}, "
+                f"if(kind IN ('content', 'asn'), toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)), {null_f64}) AS {bl_alias} "
+                if need_br_bl
+                else f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias} "
+            )
+            tag_name = (
+                "content_and_asn"
+                if not has_sdim_in_fused and need_content_sess and need_asn_sess
+                else "session_breakdowns"
+            )
+            fused_body = (
+                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {null_f64} AS {mtp_alias} "
+                "FROM ("
+                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, "
+                "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn "
+                "FROM ("
+                "SELECT kind, k, toUInt64(count()) AS session_count, "
+                f"{reb_outer_expr}{br_bl_outer}"
+                "FROM ("
+                f"SELECT {g_flags}, "
+                f"multiIf({kind_arms}, '{last_kind}') AS kind, "
+                f"multiIf({k_arms}, {last_k_expr}) AS k, "
+                f"max(bs_true_cnt) > 0 AS had_reb{', ' if br_bl_inner_aggs else ''}"
+                f"{br_bl_inner_aggs}"
+                f"FROM ({fused_src}) "
+                f"GROUP BY GROUPING SETS ({gsets}) "
+                f"HAVING {having_any}"
+                ") GROUP BY kind, k)) "
+                f"WHERE {rn_where}"
+            )
+            bd_branches.append((tag_name, fused_body))
     else:
         if need_content_sess:
             cid_src = _bd_br_bl_src(("cid",), "cid != ''")
@@ -2218,7 +2358,7 @@ def try_cmcd_rollup_aggregates(
             )
             bd_branches.append(("rebuffer_by_asn", asn_body))
 
-    if need_country_sess:
+    if need_country_sess and not fused_all_sessions:
         int_country = _split_hourly_session_src(
             CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
             f"country, sid_h, bs_true_cnt, {mtp_col} AS _mh",
@@ -2276,7 +2416,7 @@ def try_cmcd_rollup_aggregates(
         )
         return f"{int_sql} UNION ALL {edge_sql}"
 
-    if need_sf_sess and need_st_sess:
+    if not fused_all_sessions and need_sf_sess and need_st_sess:
         sf_st_src = _bd_sdim_src(("sf", "st"), "sf != '' OR st != ''")
         sf_st_body = (
             "SELECT multiIf(g_sf = 0, 'sf', 'st') AS kind, multiIf(g_sf = 0, sf, st) AS k, "
@@ -2289,7 +2429,7 @@ def try_cmcd_rollup_aggregates(
             "HAVING (g_sf = 0 AND sf != '') OR (g_st = 0 AND st != ''))"
         )
         bd_branches.append(("session_dims", sf_st_body))
-    elif need_sf_sess:
+    elif not fused_all_sessions and need_sf_sess:
         sf_src = _bd_sdim_src(("sf",), "sf != ''")
         bd_branches.append(
             (
@@ -2299,7 +2439,7 @@ def try_cmcd_rollup_aggregates(
                 f"FROM ({sf_src}) GROUP BY sf",
             )
         )
-    elif need_st_sess:
+    elif not fused_all_sessions and need_st_sess:
         st_src = _bd_sdim_src(("st",), "st != ''")
         bd_branches.append(
             (

@@ -2948,6 +2948,7 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
     stmt = " ".join(
         pub_sql[pub_sql.index("CREATE TABLE IF NOT EXISTS high_scale_batch_publications") : pub_sql.index(";")].split()
     )
+    assert "publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3)" in stmt
     assert "updated_at DateTime64(3, 'UTC')" in stmt
     assert "TTL toDateTime(updated_at) + INTERVAL 120 DAY" in stmt
     assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1" in stmt
@@ -3008,6 +3009,30 @@ def test_publication_schema_and_ttl_upgrade_are_safe_and_idempotent() -> None:
         else:
             assert idx_alters == []
             assert idx_mat == []
+
+    for col_type, should_alter_enum in (
+        (None, False),
+        ("Enum8('pending' = 1, 'visible' = 2)", True),
+        ("Enum8('pending' = 1, 'visible' = 2, 'retired' = 3)", False),
+    ):
+        executed: list[str] = []
+
+        class _EnumClient:
+            def execute(self, sql: str, *_args: object, **_kwargs: object) -> list[dict[str, str]]:
+                executed.append(sql)
+                if "FROM system.columns" in sql and "name = 'publication_state'" in sql:
+                    return [{"type": col_type}] if col_type is not None else []
+                return []
+
+        promote_cf_columns_and_mvs(_EnumClient())  # type: ignore[arg-type]
+        enum_alters = [s for s in executed if "MODIFY COLUMN publication_state" in s]
+        if should_alter_enum:
+            assert enum_alters == [
+                "ALTER TABLE high_scale_batch_publications "
+                "MODIFY COLUMN publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3)"
+            ]
+        else:
+            assert enum_alters == []
 
 
 @pytest.mark.no_postgres

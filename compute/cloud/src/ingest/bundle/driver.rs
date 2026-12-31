@@ -3054,11 +3054,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 continue;
             }
             if self.stop() || self.memory_stop() || !self.room(6) {
-                return Ok(if self.is_small_dataset() {
-                    Step::Pending
-                } else {
-                    Step::Done
-                });
+                return Ok(Step::Pending);
             }
             let sub_folder = format!("{folder}subq-{q_idx}/");
             let (partials, partial_sizes) = if let Some(map) = prefetched_sub_partials {
@@ -3071,7 +3067,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     }
                 }
                 (ps, sizes)
-            } else if q_windows.len() > MAX_SOURCES && self.room(1) {
+            } else if (q_windows.len() > MAX_SOURCES
+                || (self.catalog.version == crate::ingest::catalog::VERSION
+                    && !self.is_small_dataset()))
+                && self.room(1)
+            {
                 match self.list_all(&format!("{sub_folder}partial="), None)? {
                     Some(listed) => {
                         let mut ps = Vec::new();
@@ -3658,6 +3658,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }
         }
         let folder = format!("{}{}", self.windows, hour_dir(hour));
+        let is_small = self.is_small_dataset();
+        let is_request_sub_only = A::supports_tree_fold() && !is_small;
         let (
             windows,
             source_sizes,
@@ -3678,6 +3680,17 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let Some(committed) = self.catalog_windows(state, hour, false)? else {
                 return Ok(Step::Pending);
             };
+            if is_request_sub_only {
+                return self.maybe_build_sub_bundle::<A>(
+                    state,
+                    hour,
+                    &folder,
+                    &committed,
+                    &BTreeMap::new(),
+                    Some(settled),
+                    None,
+                );
+            }
             let open_covered = open_bundle_covered(state, hour, committed.len());
             let mut sorted: Vec<&str> = committed.iter().map(|k| k.as_str()).collect();
             sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
@@ -3797,80 +3810,95 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         // Progress, not proof: a late window sorting inside the snapshot's coverage must not
         // send the snapshot back to zero, since readers check its exact coverage themselves.
         let open_covered = open_bundle_covered(state, hour, windows.len());
-        let is_small = self.is_small_dataset();
         let is_sub_eligible = A::supports_tree_fold() || is_small;
         let sub_windows_snapshot = is_sub_eligible.then(|| windows.clone());
         let sub_folder_base = folder.clone();
-        let open_capped = A::supports_tree_fold()
-            && (state.open_capped.contains_key(&hour)
-                || partials.iter().any(|k| {
-                    parse_name(k).is_some_and(|n| n.kind == NameKind::Partial)
-                        && (has_multipart_partial(k, &partials)
-                            || linear_partial_bytes(k, &partial_sizes) >= PARTIAL_PART_LIMIT as u64)
-                }));
-        let step = self.build_with_sizes_inner::<A>(
-            Job {
-                sources: windows,
-                partials,
-                final_key: None,
-                folder,
-                start: hour,
-                unit: Unit::Hour,
-                coverage: None,
-            },
-            Some(Open {
+        let step = if is_request_sub_only {
+            self.maybe_build_sub_bundle::<A>(
                 state,
-                covered: open_covered,
-                settled,
-                cached_partials,
-            }),
-            &partial_sizes,
-            &source_sizes,
-            open_partials,
-            cached_partials,
-            None,
-            None,
-            false,
-            None,
-        )?;
-        let build_pending = matches!(step, Step::Pending);
-        let can_build_sub = (is_small || open_capped || state.open_capped.contains_key(&hour))
-            && (!build_pending
-                || (self.report.stopped.is_none()
-                    && !self.stop()
-                    && !self.memory_stop()
-                    && self.publication.is_none()
-                    && self.room(6)));
-        let step = if can_build_sub {
-            if let Some(all_windows) = sub_windows_snapshot {
-                let sub_step = self.maybe_build_sub_bundle::<A>(
+                hour,
+                &sub_folder_base,
+                &windows,
+                &source_sizes,
+                Some(settled),
+                prefetched_sub_partials.as_ref(),
+            )?
+        } else {
+            let open_capped = A::supports_tree_fold()
+                && (state.open_capped.contains_key(&hour)
+                    || partials.iter().any(|k| {
+                        parse_name(k).is_some_and(|n| n.kind == NameKind::Partial)
+                            && (has_multipart_partial(k, &partials)
+                                || linear_partial_bytes(k, &partial_sizes)
+                                    >= PARTIAL_PART_LIMIT as u64)
+                    }));
+            let step = self.build_with_sizes_inner::<A>(
+                Job {
+                    sources: windows,
+                    partials,
+                    final_key: None,
+                    folder,
+                    start: hour,
+                    unit: Unit::Hour,
+                    coverage: None,
+                },
+                Some(Open {
                     state,
-                    hour,
-                    &sub_folder_base,
-                    &all_windows,
-                    &source_sizes,
-                    Some(settled),
-                    prefetched_sub_partials.as_ref(),
-                )?;
-                if build_pending {
-                    Step::Pending
+                    covered: open_covered,
+                    settled,
+                    cached_partials,
+                }),
+                &partial_sizes,
+                &source_sizes,
+                open_partials,
+                cached_partials,
+                None,
+                None,
+                false,
+                None,
+            )?;
+            let build_pending = matches!(step, Step::Pending);
+            let can_build_sub = (is_small || open_capped || state.open_capped.contains_key(&hour))
+                && (!build_pending
+                    || (self.report.stopped.is_none()
+                        && !self.stop()
+                        && !self.memory_stop()
+                        && self.publication.is_none()
+                        && self.room(6)));
+            if can_build_sub {
+                if let Some(all_windows) = sub_windows_snapshot {
+                    let sub_step = self.maybe_build_sub_bundle::<A>(
+                        state,
+                        hour,
+                        &sub_folder_base,
+                        &all_windows,
+                        &source_sizes,
+                        Some(settled),
+                        prefetched_sub_partials.as_ref(),
+                    )?;
+                    if build_pending {
+                        Step::Pending
+                    } else {
+                        sub_step
+                    }
                 } else {
-                    sub_step
+                    step
                 }
             } else {
                 step
             }
-        } else {
-            step
         };
         if let (Step::Done, Some(check), Some(keys)) = (&step, check, window_keys) {
             if let Some(marker) = check.marker.clone() {
                 let open_covered_after = open_bundle_covered(state, hour, keys.len());
                 let mut sorted: Vec<&str> = keys.iter().map(String::as_str).collect();
                 sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
-                let open_settle_at =
-                    next_open_settle_at(&sorted, open_covered_after, self.open_bundle_min());
-                let sub_settle_at = is_small
+                let open_settle_at = (!is_request_sub_only)
+                    .then(|| {
+                        next_open_settle_at(&sorted, open_covered_after, self.open_bundle_min())
+                    })
+                    .flatten();
+                let sub_settle_at = (is_small || is_request_sub_only)
                     .then(|| next_sub_settle_at(&sorted, hour, settled))
                     .flatten();
                 let next_settle_at = match (open_settle_at, sub_settle_at) {
@@ -13821,6 +13849,7 @@ mod tests {
             ..Default::default()
         };
         let mut ctx = make_ctx(&store, 1, catalog.clone());
+        ctx.bundles = format!("{}processed/summary_bundle/{CMCD_TABLE}/", scope(&svc));
         let mut state = State {
             open_inventories: BTreeMap::from([(
                 HOUR,
@@ -13944,6 +13973,7 @@ mod tests {
             vcpu_start: 0,
         };
         let mut ctx_sub = make_ctx(&store_sub, 1, catalog.clone());
+        ctx_sub.bundles = format!("{}processed/summary_bundle/{CMCD_TABLE}/", scope(&svc));
         let mut state_sub = State {
             open_inventories: BTreeMap::from([(
                 HOUR,
@@ -13961,7 +13991,7 @@ mod tests {
                 Some(&mut sub_partials),
             )
             .unwrap();
-        assert!(matches!(step, Step::Done));
+        assert!(matches!(step, Step::Pending));
         assert_eq!(rt_sub.partial_lists.get(), 0);
         let detail = ctx_sub.report.stop_detail.as_deref().unwrap();
         assert!(detail.contains("bytes=1024"), "{detail}");
@@ -15175,15 +15205,19 @@ mod tests {
         assert!(!state_rum.sub_bundles.contains_key(&(HOUR + QUARTER_S)));
         assert!(rt_rum.objects.borrow().contains_key(&expected_rum_sub));
 
-        // Request (large dataset, non-capped): must NOT build `sub_bundle=`.
+        // Request (tree-foldable, non-catalog): builds `sub_bundle=08-00-` unconditionally
+        // without `open_capped`, without writing an `open_bundle=`, and without linear partials.
         let req_windows = "processed/summary/request/";
         let req_bundles = "processed/summary_bundle/request/";
         let rt_req = RunRt::new((HOUR + 1200) as u64, 64);
-        for i in 0..15 {
+        let q0_req: Vec<String> = (0..15)
+            .map(|i| make_win(req_windows, "summary=", i))
+            .collect();
+        for key in &q0_req {
             rt_req
                 .objects
                 .borrow_mut()
-                .insert(make_win(req_windows, "summary=", i), b"w".to_vec());
+                .insert(key.clone(), b"w".to_vec());
         }
         let store_req = Store {
             runtime: &rt_req,
@@ -15205,12 +15239,168 @@ mod tests {
             .open_hour_with_check::<SmallSubFold>(&mut state_req, HOUR, HOUR + 900, None, None)
             .unwrap();
         assert!(matches!(step, Step::Done));
-        assert!(state_req.sub_bundles.is_empty());
+        assert!(state_req.open_capped.is_empty());
+        assert!(state_req.open_bundles.is_empty());
+        let expected_req_sub = quarter_bundle_key(req_bundles, HOUR, &q0_req);
+        assert_eq!(
+            state_req.sub_bundles.get(&HOUR).map(String::as_str),
+            Some(expected_req_sub.as_str())
+        );
+        assert!(rt_req.objects.borrow().contains_key(&expected_req_sub));
         assert!(!rt_req
             .objects
             .borrow()
             .keys()
-            .any(|k| k.contains("sub_bundle=")));
+            .any(|k| k.contains("open_bundle=") || k.contains("partial=")));
+    }
+
+    #[test]
+    fn request_open_hour_builds_sub_bundles_unconditionally_and_resumes_quarter_partial() {
+        let svc = test_service();
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let q0: Vec<String> = (0..3).map(win_key).collect();
+        let rt = GateRt::new(64);
+        for key in &q0 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                HOUR,
+                completed_inventory(q0.iter().cloned().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut ctx = make_ctx(&store, 1, catalog.clone());
+
+        // Settled quarter with 3 windows (< OPEN_BUNDLE_MIN) publishes `sub_bundle=08-00-`
+        // directly with no hour-wide `partial=` or `open_bundle=`.
+        let step = ctx
+            .open_hour_with_check::<SmallSubFold>(&mut state, HOUR, HOUR + QUARTER_S, None, None)
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        let pub_q0 = ctx.publication.take().expect("q0 sub_bundle publication");
+        assert!(pub_q0.file.key.contains("sub_bundle=08-00-"));
+        assert_eq!(pub_q0.start, HOUR);
+        assert_eq!(pub_q0.end, HOUR + QUARTER_S);
+        assert_eq!(pub_q0.windows, q0.iter().cloned().collect::<BTreeSet<_>>());
+        assert_eq!(
+            state.sub_bundles.get(&HOUR).map(String::as_str),
+            Some(pub_q0.file.key.as_str())
+        );
+        assert!(state.open_bundles.is_empty());
+        assert!(rt
+            .objects
+            .borrow()
+            .keys()
+            .all(|k| !k.contains("open_bundle=")));
+
+        // Repeat tick with q0 covered and q1 unsettled performs no S3 calls.
+        let lists_before = rt.partial_lists.get();
+        let writes_before = ctx.report.bytes_written;
+        rt.remaining.set(64);
+        let step2 = ctx
+            .open_hour_with_check::<SmallSubFold>(&mut state, HOUR, HOUR + QUARTER_S, None, None)
+            .unwrap();
+        assert!(matches!(step2, Step::Done));
+        assert!(ctx.publication.is_none());
+        assert_eq!(rt.partial_lists.get(), lists_before);
+        assert_eq!(ctx.report.bytes_written, writes_before);
+
+        // Late window inside settled q0 rebuilds `sub_bundle=08-00-` with the full set.
+        let late_q0 = format!(
+            "{WINDOWS}{}summary={}-{}-r1-n1.parquet",
+            hour_dir(HOUR),
+            HOUR + 4 * 60,
+            HOUR + 5 * 60
+        );
+        let mut q0_late = q0.clone();
+        q0_late.push(late_q0.clone());
+        rt.objects.borrow_mut().insert(late_q0, b"w".to_vec());
+        state.open_inventories.insert(
+            HOUR,
+            completed_inventory(q0_late.iter().cloned().collect(), false),
+        );
+        rt.remaining.set(64);
+        let step_late = ctx
+            .open_hour_with_check::<SmallSubFold>(&mut state, HOUR, HOUR + QUARTER_S, None, None)
+            .unwrap();
+        assert!(matches!(step_late, Step::Pending));
+        let pub_late = ctx.publication.take().expect("rebuilt q0 publication");
+        assert!(pub_late.file.key.contains("sub_bundle=08-00-c4-"));
+        assert_eq!(
+            pub_late.windows,
+            q0_late.iter().cloned().collect::<BTreeSet<_>>()
+        );
+        assert_ne!(pub_late.file.key, pub_q0.file.key);
+
+        // Insufficient call budget for a due quarter returns Pending, not Done.
+        let q1: Vec<String> = (15..20).map(win_key).collect();
+        for key in &q1 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        let mut all_ws = q0_late;
+        all_ws.extend(q1.iter().cloned());
+        state.open_inventories.insert(
+            HOUR,
+            completed_inventory(all_ws.iter().cloned().collect(), false),
+        );
+        rt.remaining.set(6);
+        let step_budget = ctx
+            .open_hour_with_check::<SmallSubFold>(
+                &mut state,
+                HOUR,
+                HOUR + 2 * QUARTER_S,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(step_budget, Step::Pending));
+        assert!(ctx.publication.is_none());
+
+        // Settled quarter with <= MAX_SOURCES windows resumes an existing `subq-1/partial=`.
+        let q1_names: Vec<&str> = q1[..3].iter().map(|k| file_name(k)).collect();
+        let q1_fp = partial_fp(&SmallSubFold::layout(), q1_names);
+        let q1_partial = format!(
+            "{WINDOWS}{}subq-1/partial=c3-n3-h{q1_fp:016x}.parquet",
+            hour_dir(HOUR)
+        );
+        let mut q1_acc = SmallSubFold::fresh(Unit::Hour);
+        for _ in 0..3 {
+            q1_acc.fold_source(b"w".to_vec()).unwrap();
+        }
+        rt.objects
+            .borrow_mut()
+            .insert(q1_partial.clone(), q1_acc.encode().unwrap());
+        rt.remaining.set(64);
+        ctx.report = BundleReport::default();
+        let step_q1 = ctx
+            .open_hour_with_check::<SmallSubFold>(
+                &mut state,
+                HOUR,
+                HOUR + 2 * QUARTER_S,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(step_q1, Step::Pending));
+        let pub_q1 = ctx.publication.take().expect("q1 sub_bundle publication");
+        assert!(pub_q1.file.key.contains("sub_bundle=08-15-c5-"));
+        assert_eq!(pub_q1.windows, q1.iter().cloned().collect::<BTreeSet<_>>());
+        // 1 resumed partial + 2 remaining windows.
+        assert_eq!(ctx.report.sources, 3);
+        assert!(!rt.objects.borrow().contains_key(&q1_partial));
     }
 
     #[test]

@@ -384,6 +384,8 @@ def test_transport_metrics_uses_proto_rollup_and_preserves_fallbacks(
 
     # 2a: Complete unfiltered proto rollup omits proto from request_facts and serves exact distribution.
     def _proto_hit(sql: str, params: dict) -> list[dict]:
+        if "/* hs_network:window_rows_plan */" in sql:
+            return [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 1000}]
         if "/* hs_network:proto_rollup_plan */" in sql:
@@ -626,6 +628,8 @@ def test_shielding_analysis_short_circuits_via_edge_rollup_only_when_proven(
 
     # 3a: Warm <20d window_rows (as populated by network_health) proves zero edge='false' rows -> zero request_facts queries.
     def _all_edge(sql: str, params: dict) -> list[dict]:
+        if "/* hs_network:window_rows_plan */" in sql:
+            return [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
         if "/* hs_network:window_rows */" in sql:
             return [{"total_rows": 5000}]
         if "/* hs_network:shield_edge_rollup_plan */" in sql:
@@ -1447,15 +1451,19 @@ def test_network_health_standalone_passes_window_rows_fn_for_cold_24h_shield_ski
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     c_cold = _RecordingCHClient(
         lambda sql, params: (
-            [{"total_rows": 24_000}]
-            if "/* hs_network:window_rows */" in sql
+            [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+            if "/* hs_network:window_rows_plan */" in sql
             else (
-                [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
-                if "/* hs_network:shield_edge_rollup_plan */" in sql
+                [{"total_rows": 24_000}]
+                if "/* hs_network:window_rows */" in sql
                 else (
-                    _edge_hour_rows()
-                    if "/* hs_network:shield_edge_rollup */" in sql
-                    else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                    [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+                    if "/* hs_network:shield_edge_rollup_plan */" in sql
+                    else (
+                        _edge_hour_rows()
+                        if "/* hs_network:shield_edge_rollup */" in sql
+                        else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                    )
                 )
             )
         )
@@ -1477,15 +1485,19 @@ def test_network_health_standalone_passes_window_rows_fn_for_cold_24h_shield_ski
     hs_network._invalidate_network_caches("all")
     c_warm = _RecordingCHClient(
         lambda sql, params: (
-            [{"total_rows": 24_000}]
-            if "/* hs_network:window_rows */" in sql
+            [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+            if "/* hs_network:window_rows_plan */" in sql
             else (
-                [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
-                if "/* hs_network:shield_edge_rollup_plan */" in sql
+                [{"total_rows": 24_000}]
+                if "/* hs_network:window_rows */" in sql
                 else (
-                    _edge_hour_rows()
-                    if "/* hs_network:shield_edge_rollup */" in sql
-                    else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                    [{"hour_ts": int(params["h_start"].timestamp()), "max_generation": 1}]
+                    if "/* hs_network:shield_edge_rollup_plan */" in sql
+                    else (
+                        _edge_hour_rows()
+                        if "/* hs_network:shield_edge_rollup */" in sql
+                        else (_ for _ in ()).throw(AssertionError(f"unexpected query: {sql}"))
+                    )
                 )
             )
         )

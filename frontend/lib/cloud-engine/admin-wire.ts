@@ -328,12 +328,11 @@ async function cronHistory(
 // Self-hosted task names the shared UI asks for, and the Cloud stage that plays the same role.
 const TASK_ALIASES: Record<string, readonly string[]> = { log_discovery: ["request_ingest"] };
 
-// A default-range request reads recent history first and widens only while
-// the page it asked for is not yet full: the header's "last sync" badge and
-// the recent-runs strip want one or ten rows, not a week of ten-second ticks.
-const DEFAULT_LOOKBACKS_MS = [3600_000, 86400_000, 7 * 86400_000] as const;
+// Start default-range reads at 24h so /logs cron-runs, recent runs, and schedule
+// share one covering read instead of scanning 1h and then widening to 24h.
+const DEFAULT_LOOKBACKS_MS = [86400_000, 7 * 86400_000] as const;
 // Quiet or unrun tasks shouldn't escalate initial /logs schedule loads to a 7d scan.
-const SCHEDULE_LOOKBACKS_MS = [3600_000, 86400_000] as const;
+const SCHEDULE_LOOKBACKS_MS = [86400_000] as const;
 const INITIAL_TAB_PAGE_THRESHOLD = 100;
 const WIDE_PAGE_THRESHOLD = 500;
 

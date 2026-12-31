@@ -52,6 +52,7 @@ from backend.core.clickhouse.constants import (
     REQUEST_FACTS_TABLE,
     REQUEST_FACTS_V2_STRING_CF_KEYS,
     REQUEST_FACTS_V2_TABLE,
+    ROLLUP_HOUR_DIMENSIONS,
     SESSION_GAP_BUCKETS_TABLE,
     VALUE_SUMMARY_TABLE,
     Artifact,
@@ -62,6 +63,7 @@ from backend.core.clickhouse.constants import (
     _validate_max_bytes_before_external_join,
     agg_v2_dual_write_enabled,
     agg_v2_read_enabled,
+    effective_request_facts_v1_write_enabled,
     perf_dims_v2_dual_write_enabled,
     perf_dims_v2_read_enabled,
     request_facts_read_table,
@@ -167,7 +169,11 @@ _DOMAIN_TABLES: dict[str, tuple[str, ...]] = {
     "cmcd_session_minute": (CMCD_SESSION_MINUTE_TABLE,),
     "session_gap_buckets": (SESSION_GAP_BUCKETS_TABLE,),
     "network_dimensions": ("network_minute_dimensions",),
+    "origin_summary": ("origin_minute_summary",),
+    "origin_dimensions": ("origin_minute_dimensions",),
     "performance_dimensions": ("performance_minute_dimensions",),
+    "performance_summary": ("performance_minute_summary",),
+    "performance_scatter": ("performance_scatter_samples",),
     "value_summary": (VALUE_SUMMARY_TABLE,),
     "assets_dims": (ASSETS_DIMS_TABLE,),
     "assets_hotspots": (ASSETS_HOTSPOTS_TABLE,),
@@ -186,7 +192,7 @@ def _domain_tables(domain: str) -> tuple[str, ...]:
         and REQUEST_FACTS_V2_TABLE not in tables
         and (request_facts_v2_dual_write_enabled() or request_facts_v2_read_enabled())
     ):
-        return (*tables, REQUEST_FACTS_V2_TABLE)
+        return (REQUEST_FACTS_V2_TABLE, *tables)
     if (
         domain == "request_aggregate"
         and REQUEST_AGGREGATES_V2_TABLE not in tables
@@ -439,6 +445,9 @@ class ClickHouseClient:
         self._non_empty_stale_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(
             maxsize=self._STALE_BATCH_CACHE_MAXSIZE
         )
+        self._frozen_v1_empty_batches: LRUCache[tuple[str, str, str], bool] = LRUCache(
+            maxsize=self._STALE_BATCH_CACHE_MAXSIZE
+        )
         self._stale_probe_retry_after: dict[tuple[str, str], float] = {}
         self._stale_probe_failures: dict[tuple[str, str], int] = {}
         self._batch_id_index_cache: tuple[float, frozenset[str]] | None = None
@@ -641,13 +650,14 @@ class ClickHouseClient:
                 encoded_service_id = _parameter(service_id)
                 queries = [
                     (
+                        tbl,
                         f"SELECT DISTINCT batch_id FROM `{tbl}` "
                         + (
-                            "PREWHERE service_id = {service_id:String} AND dimension = 'status' "
+                            f"PREWHERE service_id = {{service_id:String}} AND dimension IN {ROLLUP_HOUR_DIMENSIONS} "
                             "AND batch_id IN {batch_ids:Array(UUID)}"
                             if tbl in {"request_aggregates", "request_aggregates_v2"}
                             else "PREWHERE service_id = {service_id:String} AND batch_id IN {batch_ids:Array(UUID)}"
-                        )
+                        ),
                     )
                     for tbl in tables
                 ]
@@ -667,13 +677,31 @@ class ClickHouseClient:
                         param_batch_ids = "[" + ",".join(f"'{norm}'" for _, norm in chunk) + "]"
                         chunk_non_empty: set[str] = set()
                         # Check every domain table for this chunk before caching so a later chunk timeout keeps progress.
-                        for base_query in queries:
+                        for tbl, base_query in queries:
+                            frozen_v1 = tbl == REQUEST_FACTS_TABLE and not effective_request_facts_v1_write_enabled()
+                            if frozen_v1:
+                                with self._stale_batch_lock:
+                                    to_query = [
+                                        (raw_bid, norm_bid)
+                                        for raw_bid, norm_bid in chunk
+                                        if (service_id, tbl, norm_bid) not in self._frozen_v1_empty_batches
+                                    ]
+                                if not to_query:
+                                    continue
+                                tbl_param_batch_ids = (
+                                    param_batch_ids
+                                    if len(to_query) == len(chunk)
+                                    else "[" + ",".join(f"'{norm}'" for _, norm in to_query) + "]"
+                                )
+                            else:
+                                to_query = chunk
+                                tbl_param_batch_ids = param_batch_ids
                             query = f"{base_query} LIMIT {remaining}" if remaining is not None else base_query
                             rows = self._request(
                                 "execute",
                                 data={
                                     "query": query,
-                                    "param_batch_ids": param_batch_ids,
+                                    "param_batch_ids": tbl_param_batch_ids,
                                     "param_service_id": encoded_service_id,
                                 },
                                 settings=probe_settings,
@@ -682,6 +710,11 @@ class ClickHouseClient:
                             for r in rows or []:
                                 if b := str(r.get("batch_id") or ""):
                                     chunk_non_empty.add(b)
+                            if frozen_v1 and not hit_limit:
+                                with self._stale_batch_lock:
+                                    for raw_bid, norm_bid in to_query:
+                                        if raw_bid not in chunk_non_empty and norm_bid not in chunk_non_empty:
+                                            self._frozen_v1_empty_batches[(service_id, tbl, norm_bid)] = True
                             if max_kept is not None:
                                 matched_pairs = [
                                     (raw_bid, norm_bid)
@@ -769,7 +802,7 @@ class ClickHouseClient:
                 data={
                     "query": (
                         "SELECT batch_id FROM high_scale_batch_publications "
-                        "PREWHERE publication_state != 'visible' "
+                        "PREWHERE publication_state = 'pending' "
                         f"WHERE service_id = {{service_id:String}}{dom_cond} "
                         f"LIMIT {_PUB_FENCE_MAX_IDS + 1}"
                     ),
@@ -805,7 +838,7 @@ class ClickHouseClient:
                             f"PREWHERE service_id = {{service_id:String}}{dom_cond} "
                             "AND batch_id IN {batch_ids:Array(String)} "
                             "GROUP BY domain, generation, batch_id "
-                            "HAVING argMax(publication_state, manifest_version) != 'visible'"
+                            "HAVING argMax(publication_state, manifest_version) = 'pending'"
                         ),
                         "param_service_id": encoded_service_id,
                         "param_batch_ids": param_batch_ids,
@@ -824,7 +857,7 @@ class ClickHouseClient:
                         "SELECT domain, generation, batch_id, manifest_version AS latest_version, "
                         f"toUInt8(updated_at < now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
                         "FROM high_scale_batch_publications FINAL "
-                        f"WHERE service_id = {{service_id:String}}{dom_cond} AND publication_state != 'visible'"
+                        f"WHERE service_id = {{service_id:String}}{dom_cond} AND publication_state = 'pending'"
                     ),
                     "param_service_id": encoded_service_id,
                     **param_doms,
@@ -932,7 +965,7 @@ class ClickHouseClient:
                 prev = merged.get(key)
                 if prev is not None and ver < prev[0]:
                     continue
-                if str(r.get("state") or "") == "visible":
+                if str(r.get("state") or "") != "pending":
                     merged.pop(key, None)
                 else:
                     merged[key] = (ver, int(r.get("is_stale") or 0) == 1)
@@ -1615,6 +1648,11 @@ class ClickHouseClient:
             for item in stale_keys:
                 self._empty_stale_batches.pop(item, None)
                 removed_any = True
+            if table == REQUEST_FACTS_TABLE:
+                frozen_keys = [item for item in self._frozen_v1_empty_batches if item[2] in batch_ids]
+                for item in frozen_keys:
+                    self._frozen_v1_empty_batches.pop(item, None)
+                    removed_any = True
         if removed_any:
             with self._pub_fence_lock:
                 self._pub_fence_cache.clear()

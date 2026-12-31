@@ -500,7 +500,7 @@ fn save_checked(runtime: &impl Runtime, checked: &BTreeMap<String, i64>) {
 
 fn open_day_min_sources(kind: LogKind) -> usize {
     match kind {
-        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::IngestFiles => {
+        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::CronRuns | LogKind::IngestFiles => {
             FOS_USAGE_OPEN_DAY_MIN_SOURCES
         }
         _ => CHUNK_SOURCES,
@@ -509,7 +509,7 @@ fn open_day_min_sources(kind: LogKind) -> usize {
 
 fn open_day_min_bytes(kind: LogKind) -> u64 {
     match kind {
-        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::IngestFiles => {
+        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::CronRuns | LogKind::IngestFiles => {
             FOS_USAGE_OPEN_DAY_MIN_BYTES
         }
         _ => MAX_CHUNK_BYTES,
@@ -518,7 +518,7 @@ fn open_day_min_bytes(kind: LogKind) -> u64 {
 
 fn open_day_min_rows(kind: LogKind) -> u64 {
     match kind {
-        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::IngestFiles => {
+        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::CronRuns | LogKind::IngestFiles => {
             FOS_USAGE_OPEN_DAY_MIN_ROWS
         }
         _ => MAX_CHUNK_ROWS,
@@ -1653,6 +1653,7 @@ pub(in crate::telemetry) mod tests {
         let lower_open_day = [
             LogKind::FosUsage,
             LogKind::ApiTelemetry,
+            LogKind::CronRuns,
             LogKind::IngestFiles,
         ];
         for kind in lower_open_day {
@@ -1690,16 +1691,13 @@ pub(in crate::telemetry) mod tests {
         for kind in lower_open_day {
             assert!(!below_open_day_threshold(kind, &six_old, now), "{kind:?}");
         }
-        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
-            assert!(below_open_day_threshold(kind, &six_old, now), "{kind:?}");
-        }
+        assert!(below_open_day_threshold(LogKind::AdminAudit, &six_old, now));
         let twenty_four_old: Vec<Window> = (0..24).map(|i| window(old_min + i, 10, 10)).collect();
-        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
-            assert!(
-                !below_open_day_threshold(kind, &twenty_four_old, now),
-                "{kind:?}"
-            );
-        }
+        assert!(!below_open_day_threshold(
+            LogKind::AdminAudit,
+            &twenty_four_old,
+            now
+        ));
 
         let below_bytes = vec![
             window(old_min, 128 * 1024 - 1, 1),
@@ -1716,9 +1714,11 @@ pub(in crate::telemetry) mod tests {
             );
             assert!(!below_open_day_threshold(kind, &at_bytes, now), "{kind:?}");
         }
-        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
-            assert!(below_open_day_threshold(kind, &at_bytes, now), "{kind:?}");
-        }
+        assert!(below_open_day_threshold(
+            LogKind::AdminAudit,
+            &at_bytes,
+            now
+        ));
 
         let below_rows = vec![window(old_min, 10, 999), window(old_min + 1, 10, 1_000)];
         let at_rows = vec![window(old_min, 10, 1_000), window(old_min + 1, 10, 1_000)];
@@ -1726,9 +1726,7 @@ pub(in crate::telemetry) mod tests {
             assert!(below_open_day_threshold(kind, &below_rows, now), "{kind:?}");
             assert!(!below_open_day_threshold(kind, &at_rows, now), "{kind:?}");
         }
-        for kind in [LogKind::CronRuns, LogKind::AdminAudit] {
-            assert!(below_open_day_threshold(kind, &at_rows, now), "{kind:?}");
-        }
+        assert!(below_open_day_threshold(LogKind::AdminAudit, &at_rows, now));
 
         let many: Vec<Window> = (0..55).map(|i| window(i, 10, 10)).collect();
         assert_eq!(next_chunk(LogKind::FosUsage, &many, 55).len(), 24);

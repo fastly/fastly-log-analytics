@@ -315,6 +315,68 @@ describe("Cloud administrative wire parity", () => {
     expect(queryOpsLogs).toHaveBeenCalledTimes(2);
   });
 
+  it("shares one 24h cron_runs read across default /logs per_page=50, per_page=10, and cron-schedule requests", async () => {
+    const now = Date.now();
+    const recentAt = now - 15_000;
+    const earlierAt = now - 2 * 3600_000;
+    vi.mocked(adminRequest).mockResolvedValue({
+      configured: true, service_id: "fixture-service",
+      schedules: [
+        { task: "request_ingest", next_run_time: "2026-01-01T00:00:10Z", interval_s: 10 },
+        { task: "raw_delete", next_run_time: null, schedule_basis: "pending_work" },
+        { task: "catalog_gc", next_run_time: null, schedule_basis: "maintenance_turn" },
+        { task: "rum_ingest", next_run_time: null, disabled_reason: "RUM is disabled" },
+      ],
+      clock: { probe_interval_s: 15, log_period_s: 60, rum_log_period_s: null },
+      runs: [],
+    });
+    const rows = Array.from({ length: 50 }, (_, idx) => ({
+      timestamp: recentAt - idx * 1000,
+      event_id: `r-${idx}`,
+      run_id: `run-${idx}`,
+      cron_kind: "request_ingest",
+      service_id: "fixture-service",
+      started_at: recentAt - idx * 1000,
+      duration_ms: 50,
+      outcome: "done",
+    }));
+    rows.push({
+      timestamp: earlierAt,
+      event_id: "r-del",
+      run_id: "run-del",
+      cron_kind: "raw_delete",
+      service_id: "fixture-service",
+      started_at: earlierAt,
+      duration_ms: 80,
+      outcome: "done",
+    });
+    vi.mocked(queryOpsLogs).mockImplementation(async (_kind, range) => {
+      const fromMs = Date.parse(range.from);
+      const toMs = Date.parse(range.to);
+      return {
+        kind: "cron_runs", from: range.from, to: range.to,
+        rows: rows.filter((row) => row.started_at >= fromMs && row.started_at <= toMs),
+        oldestLiveMs: null, status: null,
+        stats: { listed: 1, read: 1, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 },
+      };
+    });
+    const [tabRes, recentRes, schedRes] = await Promise.all([
+      cloudAdminWire(request("/api/cron-runs?page=1&per_page=50")),
+      cloudAdminWire(request("/api/cron-runs?page=1&per_page=10")),
+      cloudAdminWire(request("/api/cron-schedule")),
+    ]);
+    expect((await tabRes!.json()).entries).toHaveLength(50);
+    expect((await recentRes!.json()).entries).toHaveLength(10);
+    const sched = await schedRes!.json();
+    expect(sched.schedules).toContainEqual(expect.objectContaining({
+      task: "raw_delete", last_run_time: new Date(earlierAt).toISOString(),
+    }));
+    expect(adminRequest).toHaveBeenCalledTimes(1);
+    expect(queryOpsLogs).toHaveBeenCalledTimes(1);
+    const [, range] = vi.mocked(queryOpsLogs).mock.calls[0];
+    expect(Date.parse(range.to) - Date.parse(range.from)).toBe(86400_000);
+  });
+
   it("does not widen /api/cron-schedule lookback solely for disabled tasks", async () => {
     const now = Date.now();
     vi.mocked(adminRequest).mockResolvedValue({
@@ -339,7 +401,7 @@ describe("Cloud administrative wire parity", () => {
     expect(res.schedules).toHaveLength(2);
     expect(queryOpsLogs).toHaveBeenCalledTimes(1);
     const [, range] = vi.mocked(queryOpsLogs).mock.calls[0];
-    expect(Date.parse(range.to) - Date.parse(range.from)).toBe(3600_000);
+    expect(Date.parse(range.to) - Date.parse(range.from)).toBe(86400_000);
   });
 
   it("caps default /api/cron-schedule lookback at 24h when an enabled task has never run", async () => {
@@ -374,9 +436,9 @@ describe("Cloud administrative wire parity", () => {
       };
     });
     const res = await (await cloudAdminWire(request("/api/cron-schedule")))!.json();
-    expect(queryOpsLogs).toHaveBeenCalledTimes(2);
+    expect(queryOpsLogs).toHaveBeenCalledTimes(1);
     const spans = vi.mocked(queryOpsLogs).mock.calls.map(([, r]) => Date.parse(r.to) - Date.parse(r.from));
-    expect(spans).toEqual([3600_000, 86400_000]);
+    expect(spans).toEqual([86400_000]);
     expect(Date.parse(res.history_to) - Date.parse(res.history_from)).toBe(86400_000);
     expect(res.schedules).toHaveLength(4);
     expect(res.schedules).toContainEqual(expect.objectContaining({
@@ -393,7 +455,7 @@ describe("Cloud administrative wire parity", () => {
     }));
   });
 
-  it("answers the header's last-sync probe from the last hour and maps log_discovery to the Cloud ingest stage", async () => {
+  it("answers the header's last-sync probe from the last 24h and maps log_discovery to the Cloud ingest stage", async () => {
     cronEvidence();
     const now = Date.now();
     vi.mocked(queryOpsLogs).mockResolvedValue({
@@ -413,11 +475,11 @@ describe("Cloud administrative wire parity", () => {
     expect(body.entries[0]).toMatchObject({ task: "request_ingest", status: "success", duration_s: 0.3 });
     expect(queryOpsLogs).toHaveBeenCalledTimes(1);
     const [, range] = vi.mocked(queryOpsLogs).mock.calls[0];
-    expect(Date.parse(range.to) - Date.parse(range.from)).toBe(3600_000);
+    expect(Date.parse(range.to) - Date.parse(range.from)).toBe(86400_000);
     expect(body.history_from).toBe(range.from);
   });
 
-  it("starts per_page=50 cron-runs reads with a 1h lookback and widens to 24h only when fewer than 50 rows exist", async () => {
+  it("starts per_page=50 cron-runs reads with a 24h lookback and widens to 7d only when fewer than 50 rows exist", async () => {
     const now = Date.now();
     vi.mocked(adminRequest).mockResolvedValue({
       configured: true, service_id: "fixture-service",
@@ -446,15 +508,15 @@ describe("Cloud administrative wire parity", () => {
     expect(full.entries).toHaveLength(50);
     expect(queryOpsLogs).toHaveBeenCalledTimes(1);
     const [, firstRange] = vi.mocked(queryOpsLogs).mock.calls[0];
-    expect(Date.parse(firstRange.to) - Date.parse(firstRange.from)).toBe(3600_000);
+    expect(Date.parse(firstRange.to) - Date.parse(firstRange.from)).toBe(86400_000);
 
     resetCronWireCache();
     vi.mocked(queryOpsLogs).mockClear();
     vi.mocked(queryOpsLogs).mockImplementation(async (_kind, range) => {
       const span = Date.parse(range.to) - Date.parse(range.from);
-      const rows = span <= 3600_000
+      const rows = span <= 86400_000
         ? makeRows(49, 20_000, "short")
-        : [...makeRows(49, 20_000, "short"), ...makeRows(2, 7200_000, "older")];
+        : [...makeRows(49, 20_000, "short"), ...makeRows(2, 2 * 86400_000, "older")];
       return {
         kind: "cron_runs", from: range.from, to: range.to, rows,
         oldestLiveMs: null, status: null,
@@ -465,7 +527,7 @@ describe("Cloud administrative wire parity", () => {
     expect(widened.entries).toHaveLength(50);
     expect(queryOpsLogs).toHaveBeenCalledTimes(2);
     const spans = vi.mocked(queryOpsLogs).mock.calls.map(([, r]) => Date.parse(r.to) - Date.parse(r.from));
-    expect(spans).toEqual([3600_000, 86400_000]);
+    expect(spans).toEqual([86400_000, 7 * 86400_000]);
   });
 
   it("defaults per_page=200 cron-runs reads to a 24h lookback without widening to 7d", async () => {
@@ -496,9 +558,9 @@ describe("Cloud administrative wire parity", () => {
     const now = Date.now();
     vi.mocked(queryOpsLogs).mockImplementation(async (_kind, range) => {
       const span = Date.parse(range.to) - Date.parse(range.from);
-      const rows = span <= 3600_000 ? [] : [
-        { timestamp: now - 7200_000, event_id: "old", run_id: "r0", cron_kind: "request_ingest",
-          service_id: "fixture-service", started_at: now - 7200_000, duration_ms: 1, outcome: "done" },
+      const rows = span <= 86400_000 ? [] : [
+        { timestamp: now - 2 * 86400_000, event_id: "old", run_id: "r0", cron_kind: "request_ingest",
+          service_id: "fixture-service", started_at: now - 2 * 86400_000, duration_ms: 1, outcome: "done" },
       ];
       return { kind: "cron_runs", from: range.from, to: range.to, rows, oldestLiveMs: null, status: null,
         stats: { listed: 1, read: 1, cached: 0, cdnHits: 0, skippedCovered: 0, ignoredCompact: 0, evicted: 0, liveRows: 0 } };
@@ -506,7 +568,7 @@ describe("Cloud administrative wire parity", () => {
     const body = await (await cloudAdminWire(request("/api/cron-runs?task=request_ingest&per_page=1")))!.json();
     expect(body.entries).toHaveLength(1);
     expect(queryOpsLogs).toHaveBeenCalledTimes(2);
-    expect(Date.parse(body.history_to) - Date.parse(body.history_from)).toBe(86400_000);
+    expect(Date.parse(body.history_to) - Date.parse(body.history_from)).toBe(7 * 86400_000);
   });
 
   it("maps native audit details and honors filtering before pagination", async () => {

@@ -422,3 +422,79 @@ def test_publish_many_preflight_rejects_unallowlisted_v2_column_before_any_pendi
     with pytest.raises(ValueError, match="ClickHouse columns must be unique internal identifiers"):
         adapter.insert_many([req, sib], max_workers=1, pre_encoded_by_batch_id={"b-req": pre})
     assert events == []
+
+
+@pytest.mark.no_postgres
+def test_execute_table_insert_cleans_up_v1_rows_when_sync_request_facts_v2_fails() -> None:
+    import time
+    from datetime import UTC, datetime
+
+    from backend.high_scale.archive.clickhouse_batch import ClickHouseBatchAdapter, PreEncodedRequestFacts
+    from backend.high_scale.archive.manifests import HighScaleBatch
+    from backend.high_scale.request_facts_v2_migration import REQUEST_FACTS_V2_COLUMNS
+
+    deletes: list[tuple[str, str]] = []
+    now = datetime.now(UTC)
+
+    class _RecordingClient:
+        def insert_rows(self, _table: str, _columns: list[str], rows: list[tuple]) -> int:
+            return len(rows)
+
+        def insert_rowbinary(self, table: str, *_a: object, **_kw: object) -> int:
+            if table == "request_facts_v2":
+                raise RuntimeError("v2 insert boom")
+            return 1
+
+        def delete_batch_rows(self, table: str, batch_id: str) -> None:
+            deletes.append((table, batch_id))
+
+        def execute(self, sql: str, *_a: object, **_kw: object) -> list[dict]:
+            if "SELECT count() AS row_count FROM `request_facts`" in sql:
+                return [{"row_count": 1}]
+            if "SELECT count() AS row_count FROM `request_facts_v2`" in sql:
+                return [{"row_count": 0}]
+            return []
+
+    adapter = ClickHouseBatchAdapter(_RecordingClient())  # type: ignore[arg-type]
+    batch = HighScaleBatch("b-req", "svc-1", "request", "1", ())
+    pre = PreEncodedRequestFacts(
+        rb_zstd_chunks=((b"v1", 1),),
+        digest="sha256:req",
+        row_count=1,
+        min_ts=now,
+        max_ts=now,
+        rb_zstd_chunks_v2=((b"v2", 1),),
+    )
+
+    # Fresh insert (existing_rows == 0) cleans up v1 table when v2 sync fails.
+    with pytest.raises(RuntimeError, match="v2 insert boom"):
+        adapter._execute_table_insert(
+            table="request_facts",
+            columns=["service_id"],
+            mapped_rows=None,
+            batch=batch,
+            batch_uuid="00000000-0000-0000-0000-000000000001",
+            existing=None,
+            version=1,
+            last_publication_at=time.monotonic(),
+            pre_encoded=pre,
+            v2_columns=REQUEST_FACTS_V2_COLUMNS,
+        )
+    assert deletes == [("request_facts", "00000000-0000-0000-0000-000000000001")]
+
+    # Retry with pre-existing full v1 rows does not delete v1 rows on transient v2 error.
+    deletes.clear()
+    with pytest.raises(RuntimeError, match="v2 insert boom"):
+        adapter._execute_table_insert(
+            table="request_facts",
+            columns=["service_id"],
+            mapped_rows=None,
+            batch=batch,
+            batch_uuid="00000000-0000-0000-0000-000000000001",
+            existing={"manifest_version": 1},
+            version=1,
+            last_publication_at=time.monotonic(),
+            pre_encoded=pre,
+            v2_columns=REQUEST_FACTS_V2_COLUMNS,
+        )
+    assert deletes == []

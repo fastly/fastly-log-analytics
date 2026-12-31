@@ -85,7 +85,9 @@ def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
 
     sqls = [sql for sql, _, _ in client.calls]
     assert not any("/* insight:group_rollup_" in s for s in sqls)
-    insight_sqls = [s for s in sqls if "/* hs_network:window_rows */" not in s]
+    insight_sqls = [
+        s for s in sqls if "/* hs_network:window_rows */" not in s and "/* hs_network:window_rows_plan */" not in s
+    ]
     markers = {re.search(r"/\* insight:(\w+) \*/", s).group(1) for s in insight_sqls}  # type: ignore[union-attr]
     assert {
         "group_fact_window",

@@ -409,7 +409,9 @@ def test_pop_health_24h_uses_rollup_errors_and_skips_fact_tdigest(monkeypatch: p
     data_calls = [
         (s, p)
         for s, p in client.calls
-        if "/* hs_network:window_rows */" not in s and "/* network:v2_coverage */" not in s
+        if "/* hs_network:window_rows */" not in s
+        and "/* hs_network:window_rows_plan */" not in s
+        and "/* network:v2_coverage */" not in s
     ]
     assert len(data_calls) == 1
     sql = data_calls[0][0]

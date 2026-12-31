@@ -1,6 +1,72 @@
+import { abortError } from "./abort";
 import type { components } from "./cloud-api.generated";
+import { dashboardCacheIdentity } from "./dashboard/sources";
 import { fetchCloudMetadata, versionedCloudStaticUrl } from "./metadata-cache";
 import type { ProductRole } from "@/types/product-role";
+
+type LiveServicesSnapshot = { status: number; contentType: string | null; body: string };
+type InFlightLiveServices = {
+  controller: AbortController;
+  users: number;
+  value: Promise<LiveServicesSnapshot>;
+};
+
+const inFlightLiveServices = new Map<string | null, InFlightLiveServices>();
+
+async function fetchLiveServices(signal: AbortSignal): Promise<Response> {
+  signal.throwIfAborted();
+  const identity = dashboardCacheIdentity();
+  let entry = inFlightLiveServices.get(identity);
+  if (!entry) {
+    const controller = new AbortController();
+    let value: Promise<LiveServicesSnapshot>;
+    try {
+      value = fetch("/api/services", { signal: controller.signal }).then(async (response) => ({
+        status: response.status,
+        contentType: response.headers.get("content-type"),
+        body: await response.text(),
+      }));
+    } catch (err) {
+      value = Promise.reject(err);
+    }
+    const created: InFlightLiveServices = { controller, users: 0, value };
+    inFlightLiveServices.set(identity, created);
+    const forget = () => {
+      if (inFlightLiveServices.get(identity) === created) {
+        inFlightLiveServices.delete(identity);
+      }
+    };
+    void value.then(forget, forget);
+    entry = created;
+  }
+  const shared = entry;
+  shared.users += 1;
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_, reject) => {
+    onAbort = () => reject(signal.reason ?? abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const snapshot = await Promise.race([shared.value, aborted]);
+    signal.throwIfAborted();
+    const body = snapshot.status === 204 || snapshot.status === 205 || snapshot.status === 304
+      ? null
+      : snapshot.body;
+    return new Response(body, {
+      status: snapshot.status,
+      headers: snapshot.contentType ? { "content-type": snapshot.contentType } : undefined,
+    });
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    shared.users -= 1;
+    if (shared.users === 0 && signal.aborted) {
+      shared.controller.abort(signal.reason ?? abortError());
+      if (inFlightLiveServices.get(identity) === shared) {
+        inFlightLiveServices.delete(identity);
+      }
+    }
+  }
+}
 
 export interface CloudServiceStatusOptions {
   role?: ProductRole;
@@ -46,7 +112,7 @@ export async function cloudServiceStatus(
     (match[2] === "versions" || !isAnalyst)
   ) {
     // Bootstrap skips live snippet probes, so bypass its seeded metadata entry for attached faro_version.
-    const live = await fetch("/api/services", { signal: request.signal });
+    const live = await fetchLiveServices(request.signal);
     if (!live.ok) return live;
     const livePayload = await live.json() as typeof payload;
     const liveService = livePayload.services?.find((item) => item.service_id === targetServiceId);
