@@ -368,7 +368,12 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals" in sql_min
     assert "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals" in sql_min
     assert "['_ua_stem', '_ref_dom']" not in sql_min
-    assert "WHERE ref_stem != '' GROUP BY ref_stem, is_w HAVING ref_stem IN ['google']" in sql_min
+    assert "WHERE ref_stem != '' AND (ref_stem IN ['google']) GROUP BY ref_stem, is_w" in sql_min
+    assert "HAVING ref_stem" not in sql_min
+    assert (
+        "((custom_fields['referer'] != '' AND custom_fields['referer'] != '-') "
+        "OR multiSearchAnyCaseInsensitive(custom_fields['ua'], ['-user', '-externalfetcher']))" in sql_min
+    )
     assert "_ua_stem IN ['google']" not in sql_min
     assert "_ref_dom IN ['google']" not in sql_min
     assert "has(['google']" not in sql_min
@@ -413,7 +418,12 @@ def test_crawler_disparity_referrals_structural_optimizations() -> None:
     assert "arrayStringConcat(_cd_bots3, char(0))" in sql_full
     assert "toLowCardinality(if(multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher'])," in sql_full
     assert sql_full.count("translate(ref_stem, 'aeiou', '') IN _cd_cons3") == 1
-    assert "HAVING ref_stem IN _cd_bots" in sql_full
+    assert "WHERE ref_stem != '' AND (ref_stem IN _cd_bots" in sql_full
+    assert "HAVING ref_stem" not in sql_full
+    assert (
+        "((`_cf_referer` != '' AND `_cf_referer` != '-') "
+        "OR multiSearchAnyCaseInsensitive(`_cf_ua`, ['-user', '-externalfetcher']))" in sql_full
+    )
     assert sql_full.count("JSONExtract({cb3:String}, 'Array(String)')") == 1
     assert "has(" not in sql_full
     assert "if(_ua_stem != '', _ua_stem, _ref_dom) AS ref_stem" in sql_full
@@ -774,3 +784,141 @@ def test_crawler_disparity_referrals_low_cardinality_json_with_parity_chdb(
             new_w, new_b = new_by_bot[bot]
             assert new_b == old_b
             assert new_w == (old_w if phase == "both" else 0)
+
+
+@pytest.mark.parametrize("table,use_cf", [("request_facts", False), ("request_facts_v2", True)])
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_crawler_disparity_candidates_groups_distinct_ua_first_chdb_parity(
+    table: str,
+    use_cf: bool,
+    weighted: bool,
+    enable_analyzer: int,
+) -> None:
+    from backend.high_scale._common import visible_fact_clauses
+    from backend.high_scale.insights.sql_queries import (
+        _BOT_STEM,
+        _CRAWLER_TOKEN,
+        _sample_weight_sql,
+        crawler_disparity_candidates_sql,
+    )
+
+    chdb_session = pytest.importorskip("chdb.session")
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    bid = "11111111-1111-4111-8111-111111111111"
+    with chdb_session.Session() as sess:
+        sess.query("SET session_timezone = 'UTC'")
+        sess.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        sess.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{bid}', 'visible', 1, '2026-12-29 10:00:00.000')"
+        )
+        if table == "request_facts_v2":
+            sess.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "custom_fields Map(String, String), `_cf_ua` LowCardinality(String) DEFAULT '', "
+                "`_cf_sample_prob` Nullable(Float64) DEFAULT NULL"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+            sess.query(
+                f"""
+                INSERT INTO request_facts_v2
+                SELECT
+                    'svc1',
+                    toDateTime64('2026-12-29 11:10:00.000', 3, 'UTC') + toIntervalSecond(number % 600),
+                    toUUID('{bid}'),
+                    map(),
+                    multiIf(
+                        number % 4 = 0, 'Googlebot/2.1',
+                        number % 4 = 1, 'GOOGLEBOT/2.1',
+                        number % 4 = 2, 'Mozilla/5.0 Chrome/131.0',
+                        ''
+                    ),
+                    if(number % 5 = 0, CAST(0.5, 'Nullable(Float64)'), CAST(NULL, 'Nullable(Float64)'))
+                FROM numbers(240)
+                """
+            )
+        else:
+            sess.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+            sess.query(
+                f"""
+                INSERT INTO request_facts
+                SELECT
+                    'svc1',
+                    toDateTime64('2026-12-29 11:10:00.000', 3, 'UTC') + toIntervalSecond(number % 600),
+                    toUUID('{bid}'),
+                    'visible',
+                    mapUpdate(
+                        map('ua', multiIf(
+                            number % 4 = 0, 'Googlebot/2.1',
+                            number % 4 = 1, 'GOOGLEBOT/2.1',
+                            number % 4 = 2, 'Mozilla/5.0 Chrome/131.0',
+                            ''
+                        )),
+                        if(number % 5 = 0, map('sample_prob', '0.5'), map())
+                    )
+                FROM numbers(240)
+                """
+            )
+
+        params: dict[str, Any] = {
+            "service_id": "svc1",
+            "window_start": w_start.strftime("%Y-%m-%d %H:%M:%S.000"),
+            "window_end": now.strftime("%Y-%m-%d %H:%M:%S.000"),
+        }
+        new_sql = crawler_disparity_candidates_sql(
+            use_cf=use_cf,
+            params=params,
+            window_hours=1.0,
+            window_start=w_start,
+            window_end=now,
+            weight_counts=weighted,
+            constant_sample_weight=(not weighted),
+            table=table,
+        )
+        inner_part = new_sql.split(f"FROM {table} PREWHERE ", 1)[1].split("GROUP BY _ua", 1)[0]
+        assert "multiSearchAnyCaseInsensitive(" not in inner_part
+        assert "extract(" not in inner_part
+        assert "replaceRegexpOne(" not in inner_part
+        assert "lower(" not in inner_part
+
+        ua_col = _column_expr("ua", table)
+        scope = " AND ".join(visible_fact_clauses("request", table=table))
+        sw_proj = f", {_sample_weight_sql(table)} AS _sample_weight" if weighted else ""
+        sw_keep = ", _sample_weight" if weighted else ""
+        w_cnt = "sum(_sample_weight)" if weighted else "count()"
+        old_sql = rewrite_materialized_cf(
+            f"SELECT bot_stem, {w_cnt} AS w_crawls FROM ("
+            f"SELECT toLowCardinality({_BOT_STEM}) AS bot_stem{sw_keep} FROM ("
+            f"SELECT extract(lower({ua_col}), {_CRAWLER_TOKEN}) AS raw_tok{sw_proj} "
+            f"FROM {table} PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            "AND event_timestamp < {window_end:DateTime64(3)} "
+            f"AND {ua_col} != '' AND multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
+            ") WHERE raw_tok != '') WHERE bot_stem != '' GROUP BY bot_stem HAVING w_crawls >= 50",
+            params,
+            use_cf=use_cf,
+            table=table,
+        )
+
+        def _exec(sql: str) -> list[tuple[str, float]]:
+            raw = str(sess.query(f"{sql} SETTINGS enable_analyzer={enable_analyzer}", "JSONEachRow", params=params))
+            return sorted(
+                (str(r["bot_stem"]), float(r["w_crawls"])) for line in raw.splitlines() if (r := json.loads(line))
+            )
+
+        new_rows = _exec(new_sql)
+        assert new_rows == _exec(old_sql)
+        assert new_rows == [("google", 144.0 if weighted else 120.0)]

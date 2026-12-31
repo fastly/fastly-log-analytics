@@ -2406,7 +2406,8 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert "toDateTime(" not in crawler_exact_cand
         assert "toDateTime(" not in crawler_exact_refs
         assert "toDateTime(" not in crawler_exact_site
-        assert "sum(_sample_weight) AS w_crawls" in crawler_exact_cand
+        assert "sum(_sample_weight)" in crawler_exact_cand
+        assert "sum(_ua_cnt) AS w_crawls" in crawler_exact_cand
         assert "sumIf(_sample_weight, is_w) AS w_crawls" in crawler_exact_bots
         assert "sumIf(bot_resp_bytes, is_w) AS w_bytes" in crawler_exact_bots
 
@@ -2462,7 +2463,8 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
         assert crawler_site_wins
         assert sum(int(b) - int(a) for a, b in crawler_site_wins) == 180
         assert ") * 20, 1)" in crawler_site
-        assert "sum(_sample_weight) * 20 AS w_crawls" in crawler_cand_sql
+        assert "sum(_sample_weight)" in crawler_cand_sql
+        assert "sum(_ua_cnt) * 20 AS w_crawls" in crawler_cand_sql
         assert "sumIf(_sample_weight, is_w) * 20 AS w_crawls" in crawler_bots_sql
         assert "sumIf(bot_resp_bytes, is_w) * 20 AS w_bytes" in crawler_bots_sql
         assert "toDateTime(" in crawler_refs_sql
