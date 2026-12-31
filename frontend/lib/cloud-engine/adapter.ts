@@ -1361,7 +1361,9 @@ async function cloudSectionRollup(
           )
         : true;
     if (path === "/api/rum/analytics") {
-      await ensureRumRawManifest();
+      if (resourcesOnly || !deferResources) {
+        await ensureRumRawManifest();
+      }
     } else if (route.prefetchRollupManifest !== false) {
       rollupManifest = await prefetchRollupManifest(serviceId, start, end, request, entryMetaEpoch, {
         summaryFirst: route.prefetchSummaryFirst,
