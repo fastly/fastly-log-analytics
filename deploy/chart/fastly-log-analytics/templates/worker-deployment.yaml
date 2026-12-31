@@ -56,7 +56,7 @@ spec:
             - name: HIGH_SCALE_MAX_BATCH_BYTES
               value: {{ .Values.workers.env.HIGH_SCALE_MAX_BATCH_BYTES | default "6291456" | quote }}
             - name: HIGH_SCALE_MAX_BATCH_OBJECTS
-              value: {{ .Values.workers.env.HIGH_SCALE_MAX_BATCH_OBJECTS | default "10" | quote }}
+              value: {{ .Values.workers.env.HIGH_SCALE_MAX_BATCH_OBJECTS | default "50" | quote }}
             - name: HIGH_SCALE_PUBLISH_MAX_WORKERS
               value: {{ .Values.workers.env.HIGH_SCALE_PUBLISH_MAX_WORKERS | default "3" | quote }}
             - name: HIGH_SCALE_BATCH_DECODED_MAX_BYTES

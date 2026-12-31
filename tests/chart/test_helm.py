@@ -370,18 +370,20 @@ def test_valkey_backplane_renders_the_full_ingest_fleet():
     worker_env = _env(_deployment(docs, "worker"))
     assert worker_env["HIGH_SCALE_WORKER_THREADS"]["value"] == "1"
     assert worker_env["HIGH_SCALE_MAX_BATCH_BYTES"]["value"] == "6291456"
-    assert worker_env["HIGH_SCALE_MAX_BATCH_OBJECTS"]["value"] == "10"
+    assert worker_env["HIGH_SCALE_MAX_BATCH_OBJECTS"]["value"] == "50"
     assert worker_env["HIGH_SCALE_PUBLISH_MAX_WORKERS"]["value"] == "3"
     assert worker_env["HIGH_SCALE_BATCH_DECODED_MAX_BYTES"]["value"] == "67108864"
     assert "HIGH_SCALE_INSERT_MAX_CHUNK_BYTES" not in worker_env
 
     override_docs = _render(
         *VALKEY,
+        "workers.env.HIGH_SCALE_MAX_BATCH_OBJECTS=",
         "workers.env.HIGH_SCALE_PUBLISH_MAX_WORKERS=2",
         "workers.env.HIGH_SCALE_BATCH_DECODED_MAX_BYTES=33554432",
         "workers.env.HIGH_SCALE_INSERT_MAX_CHUNK_BYTES=8912896",
     )
     override_env = _env(_deployment(override_docs, "worker"))
+    assert override_env["HIGH_SCALE_MAX_BATCH_OBJECTS"]["value"] == "50"
     assert override_env["HIGH_SCALE_PUBLISH_MAX_WORKERS"]["value"] == "2"
     assert override_env["HIGH_SCALE_BATCH_DECODED_MAX_BYTES"]["value"] == "33554432"
     assert override_env["HIGH_SCALE_INSERT_MAX_CHUNK_BYTES"]["value"] == "8912896"
