@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -271,7 +272,9 @@ def collect_pytest_node_ids(root: Path, files: list[str], ignore_e2e_security: b
     if ignore_e2e_security:
         cmd.append("--ignore=tests/e2e_security")
     cmd.extend(files)
-    proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True, check=False)
+    env = os.environ.copy()
+    env.pop("FLA_REQUIRE_GATES", None)
+    proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
         raise RuntimeError(f"pytest collection failed (exit {proc.returncode}):\n{detail}")

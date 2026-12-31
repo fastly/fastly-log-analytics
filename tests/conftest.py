@@ -69,13 +69,22 @@ def _hang_log_file():
     return _hang_log
 
 
+def _hang_dump_delay(item) -> float:
+    marker = item.get_closest_marker("timeout")
+    if marker is not None:
+        raw = marker.args[0] if marker.args else marker.kwargs.get("timeout")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > _HANG_DUMP_AFTER_S:
+            return max(_HANG_DUMP_AFTER_S, float(raw) - 15.0)
+    return _HANG_DUMP_AFTER_S
+
+
 @_pytest_for_hooks.hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
     import faulthandler
 
     log = _hang_log_file()
     log.write(f"--- {item.nodeid}\n")
-    faulthandler.dump_traceback_later(_HANG_DUMP_AFTER_S, repeat=False, file=log)
+    faulthandler.dump_traceback_later(_hang_dump_delay(item), repeat=False, file=log)
 
 
 @_pytest_for_hooks.hookimpl(trylast=True)
@@ -131,18 +140,26 @@ def _install_chdb_isolation() -> None:
 
     global _chdb_cleanup_fn
     lock = threading.Lock()
-    state: dict[str, str | None] = {"dir": None}
+    state: dict[str, object | None] = {"dir": None, "anchor": None}
     seq = itertools.count(1)
     live_conns: weakref.WeakSet = weakref.WeakSet()
+    orig_connection = sqlitelike.Connection
 
     def _cleanup() -> None:
         with lock:
             conns = list(live_conns)
             live_conns.clear()
+            anchor = state["anchor"]
+            state["anchor"] = None
             path = state["dir"]
             state["dir"] = None
         for conn in conns:
             conn.close()
+        if anchor is not None:
+            try:
+                anchor.close()
+            except Exception:
+                pass
         if path is not None:
             shutil.rmtree(path, ignore_errors=True)
 
@@ -153,10 +170,17 @@ def _install_chdb_isolation() -> None:
                 path = tempfile.mkdtemp(prefix=f"fla-chdb-{_os.getpid()}-")
                 state["dir"] = path
                 atexit.register(_cleanup)
+            if state["anchor"] is None:
+                anchor = orig_connection(path)
+                try:
+                    anchor.query("SET max_threads = 1")
+                except Exception:
+                    anchor.close()
+                    raise
+                state["anchor"] = anchor
             return path
 
     _chdb_cleanup_fn = _cleanup
-    orig_connection = sqlitelike.Connection
 
     class _IsolatedChdbConnection(orig_connection):
         _fla_chdb_isolated = True
@@ -184,7 +208,7 @@ def _install_chdb_isolation() -> None:
             if iso_db is not None and getattr(self, "_conn", None) is not None:
                 self._fla_iso_db = None
                 try:
-                    self._conn.query(f"DROP DATABASE IF EXISTS `{iso_db}`")
+                    self._conn.query(f"DROP DATABASE IF EXISTS `{iso_db}` SYNC")
                 except (RuntimeError, chdb.ChdbError):
                     pass
             super().close()
@@ -215,6 +239,8 @@ _chdb_cleanup_fn = None
 @_pytest_for_hooks.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """Install chDB isolation and fail fast when a required gate's Docker or Postgres is unreachable."""
+    if getattr(config.option, "collectonly", False):
+        return
     _install_chdb_isolation()
     if hasattr(config, "workerinput"):
         return

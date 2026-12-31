@@ -66,26 +66,20 @@ _DOMAIN_TABLES = {
 @contextmanager
 def _isolated_chdb() -> Iterator[tuple[Any, str]]:
     chdb_session = pytest.importorskip("chdb.session")
-    db_name = f"r45_cmcd_r_{uuid4().hex[:12]}"
     with chdb_session.Session() as db:
         db.query("SET session_timezone='UTC'")
-        db.query(f"CREATE DATABASE {db_name}")
-        db.query(f"USE {db_name}")
-        try:
-            for filename in (
-                "publication_schema.sql",
-                "request_schema.sql",
-                "cmcd_schema.sql",
-                "cmcd_rollup_schema.sql",
-            ):
-                ddl = prepare_schema_sql((SQL_ROOT / filename).read_text("utf-8"), replicated=False)
-                cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
-                for stmt in cleaned.split(";"):
-                    if stmt.strip():
-                        db.query(stmt.strip())
-            yield db, db_name
-        finally:
-            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+        for filename in (
+            "publication_schema.sql",
+            "request_schema.sql",
+            "cmcd_schema.sql",
+            "cmcd_rollup_schema.sql",
+        ):
+            ddl = prepare_schema_sql((SQL_ROOT / filename).read_text("utf-8"), replicated=False)
+            cleaned = "\n".join(line for line in ddl.splitlines() if not line.lstrip().startswith("--"))
+            for stmt in cleaned.split(";"):
+                if stmt.strip():
+                    db.query(stmt.strip())
+        yield db, ""
 
 
 def _ch_type(val: Any) -> str:
