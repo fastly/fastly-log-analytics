@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS cmcd_session_minute
     w_bl_cnt_all SimpleAggregateFunction(sum, Float64) DEFAULT 0,
     w_mtp_hist_v SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
     w_mtp_hist_all SimpleAggregateFunction(sumMap, Map(UInt16, Float64)) CODEC(ZSTD(1)),
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_session_minute', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

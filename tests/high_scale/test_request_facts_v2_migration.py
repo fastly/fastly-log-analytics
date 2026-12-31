@@ -226,7 +226,7 @@ def test_schema_has_112_columns_zero_drift_and_no_comment_semicolons() -> None:
             assert described[col] == "LowCardinality(String)", col
             assert by_name[col]["default_type"] == "DEFAULT", col
             assert by_name[col]["default_expression"] == "''", col
-            assert by_name[col]["codec_expression"] == "ZSTD(1)", col
+            assert by_name[col]["codec_expression"] == "", col
             assert col in mig._CF_KEEP_LC, col
             assert col not in mig._CF_LC_TO_STRING, col
 

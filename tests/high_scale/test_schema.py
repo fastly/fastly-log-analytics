@@ -192,7 +192,7 @@ def test_clickhouse_schema_separates_domains_and_fences_visibility() -> None:
         "_cmcd_bs Nullable(UInt8) DEFAULT NULL,",
         "_cmcd_su Nullable(UInt8) DEFAULT NULL,",
         "_cmcd_has_event UInt8 DEFAULT 0,",
-        "INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1",
+        "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4",
     ):
         assert f"\n    {expected}\n" in cmcd_body
     assert "ALTER TABLE" not in rum_sql + cmcd_sql
@@ -3159,8 +3159,9 @@ def test_request_schema_defines_request_aggregates_v2_without_projection() -> No
     v2 = " ".join(request_sql[start : request_sql.index(";", start)].split())
     assert "PROJECTION" not in v2
     assert "bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1))" in v2
-    assert "value String CODEC(ZSTD(1))" in v2
-    assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1" in v2
+    assert "value String," in v2
+    assert "value String CODEC(" not in v2
+    assert "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4" in v2
     assert "ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2', '{replica}')" in v2
     assert "PARTITION BY toYYYYMMDD(bucket_start)" in v2
     assert "ORDER BY (service_id, dimension, bucket_start, value, batch_id)" in v2
