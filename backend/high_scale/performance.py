@@ -1799,6 +1799,32 @@ def _hist_nearest_rank_us_sql(q: str) -> str:
     return _hist_nearest_rank_q_us_sql(q, f"arrayFirst((p, c) -> c >= {rank}, sk_pairs, cum_w).1")
 
 
+def _hist_slot_expr(us_expr: str) -> str:
+    """Map rounded Int64 microseconds to a UInt16 log-grid slot (0 for non-positive values)."""
+    raw_s = f"toInt32(floor(log(greatest(1.0, toFloat64({us_expr})) / 100.0) / log(600000.0) * 672.0))"
+    s0 = f"greatest(0, least(671, {raw_s}))"
+    s_in = (
+        f"if({s0} + 1 < 672 AND {us_expr} >= _hist_bounds[{s0} + 2], {s0} + 1, "
+        f"if({s0} > 0 AND {us_expr} < _hist_bounds[{s0} + 1], {s0} - 1, {s0}))"
+    )
+    s_out = f"if({us_expr} < 100, least(-1, {raw_s}), greatest(672, {raw_s}))"
+    return (
+        f"if({us_expr} <= 0, toUInt16(0), "
+        f"toUInt16(if({us_expr} >= 100 AND {us_expr} < 60000000, {s_in}, {s_out}) + 1000))"
+    )
+
+
+def _hist_slot_mid_us_sql(slot_expr: str) -> str:
+    """Map a UInt16 slot from ``_hist_slot_expr`` back to its 672-bucket log-grid centroid."""
+    idx = f"greatest(1, least(672, toInt32({slot_expr}) - 999))"
+    return (
+        f"if({slot_expr} = 0, 0.0, "
+        f"if({slot_expr} >= 1000 AND {slot_expr} < 1672, "
+        f"sqrt(toFloat64(_hist_bounds[{idx}]) * toFloat64(_hist_bounds[{idx} + 1])), "
+        f"100.0 * pow(600000.0, (toFloat64(toInt32({slot_expr}) - 1000) + 0.5) / 672.0)))"
+    )
+
+
 def _facts_histogram_percentile_rows(
     service: HighScaleService,
     *,
@@ -1815,9 +1841,10 @@ def _facts_histogram_percentile_rows(
     params["limit"] = _TOP_N
     key_expr = _asn_key_expr(table) if dimension == "asn" else "url"
     key_order = _key_tie_order_sql(dimension == "asn")
+    mid_expr = _hist_slot_mid_us_sql("slot")
     sql = (
-        f"/* perf:{marker} */ SELECT "
-        "value, req_count, "
+        f"/* perf:{marker} */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+        "SELECT value, req_count, "
         "round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
         f"round({_hist_nearest_rank_us_sql('0.5')} / 1000.0, 2) AS p50_ms, "
         f"round({_hist_nearest_rank_us_sql('0.95')} / 1000.0, 2) AS p95_ms, "
@@ -1827,37 +1854,22 @@ def _facts_histogram_percentile_rows(
         "  FROM ("
         "    SELECT value, sum(cnt) AS req_count, sum(part_sum_us) AS sum_us, "
         "    min(part_min_us) AS min_us, max(part_max_us) AS max_us, "
-        "    arraySort(x -> x.1, groupArray((mid_us, toUInt64(cnt)))) AS sk_pairs "
+        f"    arraySort(x -> x.1, groupArray(({mid_expr}, toUInt64(cnt)))) AS sk_pairs "
         "    FROM ("
-        "      SELECT value, mid_us, count() AS cnt, "
+        "      SELECT value, slot, count() AS cnt, "
         "      sum(toFloat64(us)) AS part_sum_us, min(toFloat64(us)) AS part_min_us, max(toFloat64(us)) AS part_max_us "
         "      FROM ("
-        "        SELECT value, us, "
-        "        if(us <= 0, 0.0, "
-        "          if(us >= 100 AND us < 60000000, "
-        "            sqrt(toFloat64(b_lo) * toFloat64(b_hi)), "
-        "            100.0 * pow(600000.0, (toFloat64(s_out) + 0.5) / 672.0))) AS mid_us "
+        f"        SELECT value, us, {_hist_slot_expr('us')} AS slot "
         "        FROM ("
-        f"          WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS bounds "
-        "          SELECT value, us, "
-        "          if(us < 100, least(-1, raw_s), greatest(672, raw_s)) AS s_out, "
-        "          bounds[if(s0 + 1 < 672 AND us >= bounds[s0 + 2], s0 + 2, if(s0 > 0 AND us < bounds[s0 + 1], s0, s0 + 1))] AS b_lo, "
-        "          bounds[if(s0 + 1 < 672 AND us >= bounds[s0 + 2], s0 + 3, if(s0 > 0 AND us < bounds[s0 + 1], s0 + 1, s0 + 2))] AS b_hi "
+        "          SELECT value, toInt64(assumeNotNull(round(raw_elapsed))) AS us "
         "          FROM ("
-        "            SELECT value, us, raw_s, greatest(0, least(671, raw_s)) AS s0 "
-        "            FROM ("
-        "              SELECT value, toInt64(assumeNotNull(round(raw_elapsed))) AS us, "
-        "              toInt32(floor(log(greatest(1.0, toFloat64(abs(toInt64(assumeNotNull(round(raw_elapsed)))))) / 100.0) / log(600000.0) * 672.0)) AS raw_s "
-        "              FROM ("
-        f"                SELECT {key_expr} AS value, {_elapsed_us_expr(table)} AS raw_elapsed "
-        f"                FROM {table} WHERE {where}"
-        "              ) "
-        "              WHERE value != '' AND raw_elapsed IS NOT NULL AND isFinite(raw_elapsed) AND abs(raw_elapsed) < 9e18"
-        "            )"
-        "          )"
-        "        ) "
+        f"            SELECT {key_expr} AS value, {_elapsed_us_expr(table)} AS raw_elapsed "
+        f"            FROM {table} WHERE {where}"
+        "          ) "
+        "          WHERE value != '' AND raw_elapsed IS NOT NULL AND isFinite(raw_elapsed) AND abs(raw_elapsed) < 9e18"
+        "        )"
         "      ) "
-        "      GROUP BY value, mid_us"
+        "      GROUP BY value, slot"
         "    ) "
         f"    GROUP BY value HAVING req_count > {min_requests}"
         "  )"
@@ -1882,15 +1894,16 @@ def _facts_histogram_percentile_batch(
     params["limit"] = _TOP_N
     asn_key = _asn_key_expr(table)
     key_projections = [("asn_key", asn_key) if d == "asn" else ("url_key", "url") for d in dimensions]
-    gsets = [f"({key_alias}, mid_us)" for key_alias, _ in key_projections]
+    gsets = [f"({key_alias}, slot)" for key_alias, _ in key_projections]
     dim_arms = ", ".join(
         f"grouping({key_alias}) = 0, '{d}'" for d, (key_alias, _) in zip(dimensions, key_projections, strict=True)
     )
     val_arms = ", ".join(f"grouping({key_alias}) = 0, {key_alias}" for key_alias, _ in key_projections)
     min_reqs_expr = f"if(out_dim = 'asn', {_MIN_ASN_REQUESTS}, {_MIN_URL_REQUESTS})"
     tie_expr = "if(out_dim = 'asn', toInt64OrNull(out_val), CAST(NULL, 'Nullable(Int64)')) ASC NULLS LAST, out_val ASC"
+    mid_expr = _hist_slot_mid_us_sql("slot")
     sql = (
-        "/* perf:top_dims_fallback */ "
+        f"/* perf:top_dims_fallback */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
         "SELECT out_dim AS dimension, out_val AS value, req_count, avg_ms, p50_ms, p95_ms, p99_ms "
         "FROM ("
         "  SELECT out_dim, out_val, req_count, avg_ms, p50_ms, p95_ms, p99_ms, "
@@ -1907,36 +1920,21 @@ def _facts_histogram_percentile_batch(
         "      FROM ("
         "        SELECT out_dim, out_val, sum(cnt) AS req_count, sum(part_sum_us) AS sum_us, "
         "        min(part_min_us) AS min_us, max(part_max_us) AS max_us, "
-        "        arraySort(x -> x.1, groupArray((mid_us, toUInt64(cnt)))) AS sk_pairs "
+        f"        arraySort(x -> x.1, groupArray(({mid_expr}, toUInt64(cnt)))) AS sk_pairs "
         "        FROM ("
         f"          SELECT multiIf({dim_arms}, '') AS out_dim, multiIf({val_arms}, '') AS out_val, "
-        "          mid_us, count() AS cnt, "
+        "          slot, count() AS cnt, "
         "          sum(toFloat64(us)) AS part_sum_us, min(toFloat64(us)) AS part_min_us, max(toFloat64(us)) AS part_max_us "
         "          FROM ("
-        f"            SELECT {', '.join(k for k, _ in key_projections)}, us, "
-        "            if(us <= 0, 0.0, "
-        "              if(us >= 100 AND us < 60000000, "
-        "                sqrt(toFloat64(b_lo) * toFloat64(b_hi)), "
-        "                100.0 * pow(600000.0, (toFloat64(s_out) + 0.5) / 672.0))) AS mid_us "
+        f"            SELECT {', '.join(k for k, _ in key_projections)}, us, {_hist_slot_expr('us')} AS slot "
         "            FROM ("
-        f"              WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS bounds "
-        f"              SELECT {', '.join(k for k, _ in key_projections)}, us, "
-        "              if(us < 100, least(-1, raw_s), greatest(672, raw_s)) AS s_out, "
-        "              bounds[if(s0 + 1 < 672 AND us >= bounds[s0 + 2], s0 + 2, if(s0 > 0 AND us < bounds[s0 + 1], s0, s0 + 1))] AS b_lo, "
-        "              bounds[if(s0 + 1 < 672 AND us >= bounds[s0 + 2], s0 + 3, if(s0 > 0 AND us < bounds[s0 + 1], s0 + 1, s0 + 2))] AS b_hi "
+        f"              SELECT {', '.join(k for k, _ in key_projections)}, toInt64(assumeNotNull(round(raw_elapsed))) AS us "
         "              FROM ("
-        f"                SELECT {', '.join(k for k, _ in key_projections)}, us, raw_s, greatest(0, least(671, raw_s)) AS s0 "
-        "                FROM ("
-        f"                  SELECT {', '.join(k for k, _ in key_projections)}, toInt64(assumeNotNull(round(raw_elapsed))) AS us, "
-        "                  toInt32(floor(log(greatest(1.0, toFloat64(abs(toInt64(assumeNotNull(round(raw_elapsed)))))) / 100.0) / log(600000.0) * 672.0)) AS raw_s "
-        "                  FROM ("
-        f"                    SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
-        f"                    {_elapsed_us_expr(table)} AS raw_elapsed "
-        f"                    FROM {table} WHERE {where}"
-        "                  ) "
-        "                  WHERE raw_elapsed IS NOT NULL AND isFinite(raw_elapsed) AND abs(raw_elapsed) < 9e18"
-        "                )"
-        "              )"
+        f"                SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
+        f"                {_elapsed_us_expr(table)} AS raw_elapsed "
+        f"                FROM {table} WHERE {where}"
+        "              ) "
+        "              WHERE raw_elapsed IS NOT NULL AND isFinite(raw_elapsed) AND abs(raw_elapsed) < 9e18"
         "            )"
         "          ) "
         f"          GROUP BY GROUPING SETS ({', '.join(gsets)}) "

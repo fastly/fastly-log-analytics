@@ -2514,39 +2514,6 @@ def _dimensions_batch_rows(
     if hybrid is not None:
         hybrid_facts, epoch_pairs = hybrid
         params.update(hybrid_facts.params)
-        ctes = [f"CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds"]
-        if gated_dims:
-            proj_elig = _dimension_eligible_source(
-                _hybrid_proj_where(where, epoch_pairs), gated_dims, hourly_plan=hourly_plan
-            )
-            f_key_projs = [f"{_FACTS_DIM_SPECS[dim][1]} AS {_FACTS_DIM_SPECS[dim][0]}" for dim in gated_dims]
-            f_gsets = [f"({_FACTS_DIM_SPECS[dim][0]})" for dim in gated_dims]
-            f_dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, '{dim}'" for dim in gated_dims[:-1])
-            f_val_arms = ", ".join(
-                f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, {_FACTS_DIM_SPECS[dim][0]}" for dim in gated_dims[:-1]
-            )
-            last_f_dim = gated_dims[-1]
-            last_f_col = _FACTS_DIM_SPECS[last_f_dim][0]
-            f_havings = " OR ".join(
-                f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0 AND {_FACTS_DIM_SPECS[dim][0]} != '')" for dim in gated_dims
-            )
-            dim_expr = f"multiIf({f_dim_arms}, '{last_f_dim}')" if f_dim_arms else f"'{last_f_dim}'"
-            val_expr = f"multiIf({f_val_arms}, {last_f_col})" if f_val_arms else last_f_col
-            facts_elig = (
-                f"SELECT {dim_expr} AS dimension, {val_expr} AS value, sum(_sample_weight) AS requests "
-                f"FROM (SELECT _sample_weight, {', '.join(f_key_projs)} FROM {hybrid_facts.base}) "
-                f"GROUP BY GROUPING SETS ({', '.join(f_gsets)}) HAVING {f_havings}"
-                if len(gated_dims) > 1
-                else (
-                    f"SELECT '{last_f_dim}' AS dimension, {last_f_col} AS value, sum(_sample_weight) AS requests "
-                    f"FROM (SELECT _sample_weight, {f_key_projs[0]} FROM {hybrid_facts.base}) "
-                    f"WHERE {last_f_col} != '' GROUP BY {last_f_col}"
-                )
-            )
-            ctes.append(
-                f"eligible AS (SELECT dimension, value FROM ({proj_elig} UNION ALL {facts_elig}) "
-                f"GROUP BY dimension, value HAVING {eligible_having})"
-            )
         source = _hybrid_dim_source(
             where,
             dim_placeholders,
@@ -2554,11 +2521,9 @@ def _dimensions_batch_rows(
             epoch_pairs,
             dimensions,
             hourly_plan=hourly_plan,
-            eligible_cte=eligible_cte_name,
-            eligible_dims=gated_dims or None,
         )
         sql = (
-            f"/* origin:dimensions_batch */ WITH {', '.join(ctes)} "
+            f"/* origin:dimensions_batch */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
             "SELECT dimension, value, "
             "groupBitAnd(capture_v1) OVER () AS captured, requests, origin_5xx, latency_q, latency_n "
             "FROM ("

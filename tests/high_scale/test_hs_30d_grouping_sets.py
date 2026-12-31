@@ -408,6 +408,11 @@ def test_performance_facts_grouping_sets_parity_and_query_reduction(
         _assert_no_grouping_alias_collision(real_client.calls[0])
         assert [{k: v for k, v in r.items() if k != "dimension"} for r in hist_batch["url"]] == hist_urls
         assert [{k: v for k, v in r.items() if k != "dimension"} for r in hist_batch["asn"]] == hist_asns
+        hist_batch_sql = real_client.calls[0]
+        assert "GROUP BY GROUPING SETS ((url_key, slot), (asn_key, slot))" in hist_batch_sql
+        assert hist_batch_sql.count("assumeNotNull(round(raw_elapsed))") == 1
+        pre_group = hist_batch_sql.split("GROUP BY GROUPING SETS", 1)[0].split("count() AS cnt", 1)[1]
+        assert "sqrt(" not in pre_group and "pow(" not in pre_group
 
     exp_dump = expected.model_dump(exclude={"section_timings", "response_cache"})
     act_dump = actual.model_dump(exclude={"section_timings", "response_cache"})

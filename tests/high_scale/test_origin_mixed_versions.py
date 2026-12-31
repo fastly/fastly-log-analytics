@@ -1934,7 +1934,8 @@ def test_dimensions_batch_eligible_filter_parity(tmp_path: Path) -> None:
             hybrid=(hybrid_facts, epoch_pairs),
         )
         hyb_sql = client.calls[-1]
-        assert "eligible AS (" in hyb_sql
+        assert "eligible AS (" not in hyb_sql
+        assert hyb_sql.count("FROM request_facts") == 1
         assert {r["value"] for r in g_hyb["url"]} == {"/hot", "/border"}
         assert {r["value"] for r in g_hyb["oip"]} == {"203.0.113.10", "203.0.113.99"}
         assert {r["value"] for r in g_hyb["status"]} == {"200", "500"}

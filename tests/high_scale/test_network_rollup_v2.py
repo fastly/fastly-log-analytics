@@ -2059,3 +2059,174 @@ def test_map_metro_v2_hourly_and_hybrid_two_step_chdb_parity(
         mm_calls = nl_client.matching("/* hs_network:map_metro_v2 */")
         assert len(mm_calls) == 2 and "sumMap(sk_v, sk_w)" in mm_calls[1]
         assert _data_only(fb_nl) == _data_only(base_nl)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+@pytest.mark.parametrize("use_v2_facts", [True, False])
+@pytest.mark.parametrize("with_ready_cf", [True, False])
+def test_network_raw_fallback_wrappers_rewrite_cf_without_star_subquery(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_analyzer: int,
+    use_v2_facts: bool,
+    with_ready_cf: bool,
+) -> None:
+    """All 7 raw fallback wrappers avoid SELECT * so client.py rewrites custom_fields to _cf_* cleanly."""
+    import re
+
+    from chdb.session import Session
+
+    from backend.core.clickhouse.client import rewrite_materialized_cf_sql
+    from backend.core.clickhouse.constants import (
+        _MATERIALIZED_CF_KEYS,
+        REQUEST_FACTS_TABLE,
+        REQUEST_FACTS_V2_STRING_CF_KEYS,
+        REQUEST_FACTS_V2_TABLE,
+    )
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    _clear_caches()
+    table = REQUEST_FACTS_V2_TABLE if use_v2_facts else REQUEST_FACTS_TABLE
+    ready_keys = (
+        (REQUEST_FACTS_V2_STRING_CF_KEYS if use_v2_facts else _MATERIALIZED_CF_KEYS) if with_ready_cf else frozenset()
+    )
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1" if use_v2_facts else "0")
+
+    class _CfRewritingChdbClient(_ChdbClient):
+        def execute(
+            self, sql: str, params: dict[str, Any] | None = None, *, settings: Any = None, rewrite_cf: bool = True
+        ) -> list[dict[str, Any]]:
+            bound = dict(params or {})
+            sql_nostr = re.sub(r"'(?:\\.|''|[^'\\])*'", "''", sql)
+            upper = sql_nostr.lstrip().upper()
+            has_star = bool(
+                re.search(r"(?:\bSELECT\s+(?:DISTINCT\s+|ALL\s+)?\*|\.\s*\*)", upper)
+                and (upper.startswith("WITH") or re.search(r"\b(?:FROM|JOIN)\s*\(\s*(?:WITH|SELECT)\b", upper))
+            )
+            assert not has_star, f"SELECT * wrapper still triggers has_star_subquery:\n{sql[:400]}"
+            rewritten = (
+                rewrite_materialized_cf_sql(sql, bound, ready_keys=ready_keys, table=table)
+                if (rewrite_cf and "custom_fields[" in sql)
+                else sql
+            )
+            return super().execute(rewritten, bound)
+
+    s_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    e_dt = datetime(2026, 12, 25, 10, 2, tzinfo=UTC)
+    edge_plan = hs_network._NetworkV2Plan(
+        status="v2",
+        edges=((s_dt, s_dt + timedelta(minutes=1)),),
+        gap_spans=(),
+        has_pre_v3=False,
+    )
+    with Session() as db:
+        db.query(f"SET session_timezone='UTC', date_time_input_format='best_effort', enable_analyzer={enable_analyzer}")
+        for fname in (
+            "publication_schema.sql",
+            "request_schema.sql",
+            "request_facts_v2_schema.sql",
+            "network_schema.sql",
+        ):
+            ddl = prepare_schema_sql((_SCHEMA_DIR / fname).read_text("utf-8"), replicated=False)
+            for stmt in ddl.split(";"):
+                cleaned = "\n".join(line for line in stmt.splitlines() if not line.lstrip().startswith("--")).strip()
+                if cleaned:
+                    db.query(cleaned)
+        for dom in ("request", "network_dimensions"):
+            db.query(
+                "INSERT INTO high_scale_batch_publications "
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                "quorum_acked, publication_state, manifest_version, updated_at) VALUES "
+                f"('{_BID_1}', '{_SVC}', '{dom}', '1', 'd', 1, 1, 1, 'visible', 1, "
+                "toDateTime64('2026-12-25 10:01:00.000', 3, 'UTC'))"
+            )
+        if use_v2_facts:
+            db.query(
+                "INSERT INTO request_facts_v2 "
+                "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, "
+                "line_ordinal, transform_version, batch_id, country, client_ip, url, custom_fields, cmcd, capture_v1, "
+                "`_cf_city`, `_cf_region`, `_cf_metro`, `_cf_lat`, `_cf_lon`, `_cf_asn`, `_cf_tcp_rtt`, `_cf_rtt_min`, "
+                "`_cf_rtt_var`, `_cf_ploss`, `_cf_status`, `_cf_ttfb`, `_cf_elapsed`, `_cf_resp_bytes`, `_cf_cache`, "
+                "`_cf_c_speed`, `_cf_pop`, `_cf_transport`, `_cf_proto`, `_cf_retrans`, `_cf_delivery_rate`, `_cf_sample_prob`) "
+                "VALUES "
+                f"('{_SVC}', generateUUIDv4(), toDateTime64('2026-12-25 10:00:30.000', 3, 'UTC'), "
+                "toDateTime64('2026-12-25 10:01:00.000', 3, 'UTC'), 'k', '1', 1, '1', "
+                f"'{_BID_1}', 'US', toIPv6('1.2.3.4'), '/a', "
+                "{'city':'Denver','region':'CO','pop':'DEN','cache':'HIT','c_speed':'broadband','transport':'tcp','proto':'2.0'}, "
+                "{}, 4294967295, 'Denver', 'CO', 751, 39.7, -104.9, 13335, 25000, 20000, 1000, 0.01, 200, 0.05, "
+                "12000, 4096, 'HIT', 'broadband', 'DEN', 'tcp', '2.0', 1, 1000000, 0.5)"
+            )
+        else:
+            db.query(
+                "INSERT INTO request_facts "
+                "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, "
+                "line_ordinal, transform_version, batch_id, publication_state, country, client_ip, url, custom_fields, cmcd, capture_v1, "
+                "`_cf_city`, `_cf_region`, `_cf_metro`, `_cf_lat`, `_cf_lon`, `_cf_asn`, `_cf_tcp_rtt`, `_cf_rtt_min`, "
+                "`_cf_rtt_var`, `_cf_ploss`, `_cf_status`, `_cf_ttfb`, `_cf_elapsed`, `_cf_resp_bytes`, `_cf_cache`, "
+                "`_cf_c_speed`, `_cf_pop`, `_cf_transport`, `_cf_proto`, `_cf_retrans`, `_cf_delivery_rate`, `_cf_sample_prob`) "
+                "VALUES "
+                f"('{_SVC}', generateUUIDv4(), toDateTime64('2026-12-25 10:00:30.000', 3, 'UTC'), "
+                "toDateTime64('2026-12-25 10:01:00.000', 3, 'UTC'), 'k', '1', 1, '1', "
+                f"'{_BID_1}', 'visible', 'US', '1.2.3.4', '/a', "
+                "{'city':'Denver','region':'CO','metro':'751','lat':'39.7','lon':'-104.9','asn':'13335',"
+                "'tcp_rtt':'25000','rtt_min':'20000','rtt_var':'1000','ploss':'0.01','status':'200','ttfb':'0.05',"
+                "'elapsed':'12000','resp_bytes':'4096','cache':'HIT','c_speed':'broadband','pop':'DEN',"
+                "'transport':'tcp','proto':'2.0','retrans':'1','delivery_rate':'1000000','sample_prob':'0.5'}, "
+                "{}, 4294967295, 'Denver', 'CO', '751', '39.7', '-104.9', '13335', '25000', '20000', '1000', '0.01', "
+                "'200', '0.05', '12000', '4096', 'HIT', 'broadband', 'DEN', 'tcp', '2.0', '1', '1000000', '0.5')"
+            )
+        db.query(
+            "INSERT INTO network_minute_dimensions "
+            "(service_id, batch_id, bucket_start, dimension, value, c_speed, requests, w_requests, semantic_version) VALUES "
+            f"('{_SVC}', '{_BID_1}', toDateTime64('2026-12-25 10:01:00.000', 3, 'UTC'), 'summary', '', '', 1, 1.0, 3), "
+            f"('{_SVC}', '{_BID_1}', toDateTime64('2026-12-25 10:01:00.000', 3, 'UTC'), 'asn', '13335', 'broadband', 1, 1.0, 3), "
+            f"('{_SVC}', '{_BID_1}', toDateTime64('2026-12-25 10:01:00.000', 3, 'UTC'), 'pop', 'DEN', '', 1, 1.0, 3)"
+        )
+        client = _CfRewritingChdbClient(db)
+        svc = _svc(client)
+        nh = network_health(
+            svc,
+            NetworkHealthRequest(start_time=s_dt.isoformat(), end_time=e_dt.isoformat(), bucket_seconds=60),
+            s_dt.isoformat(),
+            e_dt.isoformat(),
+            v2_plan=edge_plan,
+        )
+        assert nh.has_data is True
+        nq = network_quality(
+            svc, NetworkQualityRequest(region_country="US"), s_dt.isoformat(), e_dt.isoformat(), v2_plan=edge_plan
+        )
+        assert nq.by_country
+        pop = get_pop_health(svc, s_dt, e_dt, v2_plan=edge_plan)
+        assert pop.data
+        tr = get_transport_metrics(svc, s_dt.isoformat(), e_dt.isoformat(), v2_plan=edge_plan)
+        assert tr.total_requests > 0
+        # Also trigger metro_whole_v2 (geo_whole_raw_src).
+        _clear_caches()
+        fake_hp = hs_network._NetworkHourlyPlan(
+            clean_pairs=((int(s_dt.timestamp()), 1),),
+            minute_spans=((int((s_dt + timedelta(minutes=1)).timestamp()), int(e_dt.timestamp())),),
+        )
+        network_health(
+            svc,
+            NetworkHealthRequest(start_time=s_dt.isoformat(), end_time=e_dt.isoformat(), bucket_seconds=60),
+            s_dt.isoformat(),
+            e_dt.isoformat(),
+            v2_plan=edge_plan,
+            hourly_plan_fn=lambda _g: fake_hp,
+        )
+        if with_ready_cf:
+            pop_sqls = client.matching("/* hs_network:pop_v2 */")
+            assert pop_sqls and "`_cf_pop` != ''" in pop_sqls[0]
+            for tag in (
+                "map_metro_v2",
+                "metro_whole_v2",
+                "heatmap_whole_v2",
+                "heatmap_v2",
+                "quality_v2",
+                "pop_v2",
+                "transport_v2",
+            ):
+                matched = [q for q in client.matching(f"/* hs_network:{tag} */") if f"FROM {table}" in q]
+                assert matched, f"missing raw query for {tag}"
+                for q in matched:
+                    assert "custom_fields[" not in q, f"unrewritten custom_fields[ in {tag}:\n{q}"
