@@ -1070,6 +1070,36 @@ describe("measureEstimate", () => {
     expect(measuredUnits.windowFilesPerFile).toBe(true);
   });
 
+  it("keeps default parquetBytesPerRow and windowFilesPerFile below minimum sample floors", () => {
+    const tail = measureEstimate({
+      ...base,
+      parquet: { bytes: 91_541, rows: 6, files: 3 },
+    });
+    expect(tail.inputs.parquetBytesPerRow).toBe(DEFAULT_INPUTS.parquetBytesPerRow);
+    expect(tail.measuredInputs.parquetBytesPerRow).toBeUndefined();
+    expect(tail.units.windowFilesPerFile).toBe(DEFAULT_UNITS.windowFilesPerFile);
+    expect(tail.measuredUnits.windowFilesPerFile).toBeUndefined();
+
+    const tinyFiles = measureEstimate({
+      ...base,
+      files: base.files.slice(0, 3),
+      parquet: { bytes: 91_541, rows: 6, files: 3 },
+    });
+    expect(tinyFiles.inputs.parquetBytesPerRow).toBe(DEFAULT_INPUTS.parquetBytesPerRow);
+    expect(tinyFiles.measuredInputs.parquetBytesPerRow).toBeUndefined();
+    expect(tinyFiles.units.windowFilesPerFile).toBe(DEFAULT_UNITS.windowFilesPerFile);
+    expect(tinyFiles.measuredUnits.windowFilesPerFile).toBeUndefined();
+
+    const atFloor = measureEstimate({
+      ...base,
+      parquet: { bytes: 8_800, rows: 100, files: 10 },
+    });
+    expect(atFloor.inputs.parquetBytesPerRow).toBe(88);
+    expect(atFloor.measuredInputs.parquetBytesPerRow).toBe(true);
+    expect(atFloor.units.windowFilesPerFile).toBe(0.1);
+    expect(atFloor.measuredUnits.windowFilesPerFile).toBe(true);
+  });
+
   it("starts the compaction toggle from the service's setting", () => {
     const off = measureEstimate(base);
     expect(off.compaction).toEqual(DEFAULT_COMPACTION);

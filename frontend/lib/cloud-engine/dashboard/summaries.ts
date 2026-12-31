@@ -170,6 +170,7 @@ const RAW_DAY_COMPACT =
 export const isDayCompactKey = (key: string): boolean => RAW_DAY_COMPACT.test(key);
 export const isHourCompactKey = (key: string): boolean => RAW_COMPACT.test(key);
 const HOUR_MS = 3_600_000;
+const QUARTER_MS = 900_000;
 
 function utcHourKey(ms: number): string {
   const d = new Date(ms);
@@ -185,6 +186,8 @@ const HOUR_BUNDLE =
   /(?:^|\/)processed\/summary_bundle\/request\/(?:sha256=[0-9a-f]{64}\/)?(year=\d+\/month=\d+\/day=\d+\/)hour_bundle=(\d{2})-(c(\d+)-n(\d+)-h[0-9a-f]{16}\.parquet)$/;
 const OPEN_BUNDLE =
   /(?:^|\/)processed\/summary_bundle\/request\/(?:sha256=[0-9a-f]{64}\/)?(year=\d+\/month=\d+\/day=\d+\/)open_bundle=(\d{2})-(\d+)-(c(\d+)-n(\d+)-h[0-9a-f]{16}\.parquet)$/;
+const SUB_BUNDLE =
+  /(?:^|\/)processed\/summary_bundle\/request\/(?:sha256=[0-9a-f]{64}\/)?(year=\d+\/month=\d+\/day=\d+\/)sub_bundle=(\d{2})-(00|15|30|45)-(c(\d+)-n(\d+)-h[0-9a-f]{16}\.parquet)$/;
 const DAY_BUNDLE =
   /(?:^|\/)processed\/summary_bundle\/request\/(?:sha256=[0-9a-f]{64}\/)?(year=\d+\/month=\d+\/day=\d+\/)day_bundle=(c(\d+)-n(\d+)-h[0-9a-f]{16}\.parquet)$/;
 
@@ -223,6 +226,8 @@ export function planSummaries(
   const partialHours = new Set<string>();
   const partialDays = new Set<string>();
   const dayCompactHours = new Set<string>();
+  const compactSpansByHour = new Map<string, { startMs: number; endMs: number }[]>();
+  const invalidCompactHours = new Set<string>();
   const interiorDayCompacts: {
     id: string;
     file: ManifestFile;
@@ -278,6 +283,19 @@ export function planSummaries(
     if (!windowMatch && !compactMatch) continue;
     const day = (windowMatch ?? compactMatch)![1];
     const hour = (windowMatch ?? compactMatch)![2];
+    if (compactMatch) {
+      const hourKey = `${day}hour=${hour}/`;
+      const startMs = Date.parse(file.start);
+      const endMs = Date.parse(file.end);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
+        invalidCompactHours.add(hourKey);
+      } else {
+        compactSpansByHour.set(hourKey, [
+          ...(compactSpansByHour.get(hourKey) ?? []),
+          { startMs, endMs },
+        ]);
+      }
+    }
     if (Date.parse(file.start) < fromMs || Date.parse(file.end) > toMs) {
       const hourKey = `${day}hour=${hour}/`;
       partialHours.add(hourKey);
@@ -383,6 +401,69 @@ export function planSummaries(
       claim(file, held);
     }
   }
+  const rowsOf = (set: [string, RawWindow][]) => set.reduce((sum, [, w]) => sum + w.rows, 0);
+  const subBundles = byKind(SUB_BUNDLE).sort(
+    (a, b) =>
+      Number(b.match[5]) - Number(a.match[5]) ||
+      Number(b.match[6]) - Number(a.match[6]) ||
+      (a.file.key < b.file.key ? 1 : a.file.key > b.file.key ? -1 : 0),
+  );
+  const claimedSubQuarters = new Set<number>();
+  const hasStraddlingCompact = (hourKey: string, qStart: number, qEnd: number) =>
+    invalidCompactHours.has(hourKey) ||
+    (compactSpansByHour.get(hourKey) ?? []).some(
+      (span) =>
+        span.startMs < qEnd &&
+        span.endMs > qStart &&
+        (span.startMs < qStart || span.endMs > qEnd),
+    );
+  for (const { file, match } of subBundles) {
+    const hourKey = `${match[1]}hour=${match[2]}/`;
+    if (dayCompactHours.has(hourKey)) continue;
+    const qStart = Date.parse(file.start);
+    const qEnd = Date.parse(file.end);
+    if (!Number.isFinite(qStart) || !Number.isFinite(qEnd) || qEnd <= qStart) continue;
+    if (qStart < fromMs || qEnd > toMs) continue;
+    if (qStart % QUARTER_MS !== 0 || qEnd - qStart !== QUARTER_MS) continue;
+    if (utcHourKey(qStart) !== hourKey || new Date(qStart).getUTCMinutes() !== Number(match[3])) {
+      continue;
+    }
+    if (claimedSubQuarters.has(qStart)) continue;
+    const windows = unclaimed((w) => {
+      if (w.day !== match[1] || w.hour !== match[2]) return false;
+      const wStart = Date.parse(w.file.start);
+      const wEnd = Date.parse(w.file.end);
+      return Number.isFinite(wStart) && Number.isFinite(wEnd) && wStart >= qStart && wEnd <= qEnd;
+    });
+    if (windows.length === 0) continue;
+    const unlisted = windows.filter(([id]) => !listedWindows.has(id));
+    if (
+      unlisted.length > 0 &&
+      unlisted.every(([, w]) => !w.compacted) &&
+      rowsOf(unlisted) === Number(match[6]) &&
+      hourBundleName(unlisted.map(([, w]) => w)) === match[4]
+    ) {
+      claim(file, unlisted);
+      claimedSubQuarters.add(qStart);
+      continue;
+    }
+    const held = rowsOf(windows) === Number(match[6])
+      ? windows
+      : unlisted.some(([, w]) => w.compacted) && rowsOf(unlisted) === Number(match[6])
+        ? unlisted
+        : null;
+    if (!held) continue;
+    const list = held.map(([, w]) => w);
+    const hasCompact = list.some((w) => w.compacted);
+    const matchesSub = hasCompact
+      ? !hasStraddlingCompact(hourKey, qStart, qEnd) &&
+        list.reduce((sum, w) => sum + w.sources, 0) <= Number(match[5])
+      : hourBundleName(list) === match[4];
+    if (matchesSub) {
+      claim(file, held);
+      claimedSubQuarters.add(qStart);
+    }
+  }
   for (const { file, match } of byKind(WINDOW_SUMMARY)) {
     const id = `${match[1]}${match[2]}`;
     if (interior.has(id) && !claimed.has(id)) {
@@ -479,7 +560,7 @@ export function planSummaries(
   };
 }
 
-/** Plans day bundles, then hour bundles, then window summaries, so the fewest files answer. */
+/** Plans day bundles, hour bundles, open/quarter sub bundles, then window summaries, so the fewest files answer. */
 export function planCoarsestFirst(
   rawFiles: readonly ManifestFile[],
   summaryFiles: readonly ManifestFile[],
@@ -489,11 +570,12 @@ export function planCoarsestFirst(
   const days = summaryFiles.filter((f) => f.key.includes("/day_bundle="));
   const hours = summaryFiles.filter((f) => f.key.includes("/hour_bundle="));
   const open = summaryFiles.filter((f) => f.key.includes("/open_bundle="));
+  const subs = summaryFiles.filter((f) => f.key.includes("/sub_bundle="));
   const windows = summaryFiles.filter((f) => f.key.includes("/summary="));
   const p1 = planSummaries(rawFiles, days, fromMs, toMs);
   const p2 = planSummaries(p1.raw, hours, fromMs, toMs);
-  // Window summaries ride along so the open bundle's set proof sees which are listed.
-  const p2b = planSummaries(p2.raw, [...open, ...windows], fromMs, toMs);
+  // Window summaries ride along so open and sub bundles' set proofs see which are listed.
+  const p2b = planSummaries(p2.raw, [...open, ...subs, ...windows], fromMs, toMs);
   const p3 = planSummaries(p2b.raw, windows, fromMs, toMs);
   const p4 = planSummaries(p3.raw, summaryFiles, fromMs, toMs);
   return {

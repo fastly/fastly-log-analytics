@@ -482,6 +482,86 @@ describe("Cloud RUM status and versions services lookup", () => {
     });
   });
 
+  it("shares one live /api/services read between concurrent attached RUM status and versions requests", async () => {
+    const attached = {
+      services: [{ service_id: "fixture-a", capture: "attached", rum_enabled: true, rum: { enabled: true, faro_version: "2.18.0" } }],
+    };
+    const pending: Array<{ resolve: (response: Response) => void; signal?: AbortSignal | null }> = [];
+    const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/bootstrap") {
+        return Promise.resolve(Response.json({ ...nativeBootstrap, services: attached.services }));
+      }
+      if (path === "/api/services") {
+        return new Promise<Response>((resolve) => {
+          pending.push({ resolve, signal: init?.signal });
+        });
+      }
+      return Promise.resolve(Response.json({ versions: ["2.17.0", "2.13.0"], default: "2.17.0" }));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const servicesCalls = () => fetcher.mock.calls.filter(([input]) => String(input) === "/api/services").length;
+
+    expect((await handleCloudAnalyticalRequest(request("/api/bootstrap")))?.ok).toBe(true);
+    const status = cloudServiceStatus(request("/api/services/fixture-a/rum/status"), { role: "admin" });
+    const versions = cloudServiceStatus(request("/api/services/fixture-a/rum/versions"), { role: "admin" });
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    pending[0].resolve(Response.json(attached));
+
+    expect(await (await status)!.json()).toMatchObject({ enabled: true, faro_version: "2.18.0" });
+    expect(await (await versions)!.json()).toMatchObject({
+      current: "2.18.0",
+      update_available: false,
+      managed_externally: true,
+    });
+    expect(servicesCalls()).toBe(1);
+  });
+
+  it("isolates abort and identity across concurrent live /api/services reads for attached RUM", async () => {
+    const attached = {
+      services: [{ service_id: "fixture-a", capture: "attached", rum_enabled: true, rum: { enabled: true, faro_version: "2.18.0" } }],
+    };
+    const pending: Array<{ resolve: (response: Response) => void; signal?: AbortSignal | null }> = [];
+    let currentUser = { id: "user-a", display_name: "User A", role: "admin" };
+    const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/api/bootstrap") {
+        return Promise.resolve(Response.json({ ...nativeBootstrap, user: currentUser, services: attached.services }));
+      }
+      if (path === "/api/services") {
+        return new Promise<Response>((resolve) => {
+          pending.push({ resolve, signal: init?.signal });
+        });
+      }
+      return Promise.resolve(Response.json({ versions: ["2.17.0", "2.13.0"], default: "2.17.0" }));
+    });
+    vi.stubGlobal("fetch", fetcher);
+    const servicesCalls = () => fetcher.mock.calls.filter(([input]) => String(input) === "/api/services").length;
+
+    updateDashboardCacheIdentity("user-a:admin");
+    expect((await handleCloudAnalyticalRequest(request("/api/bootstrap")))?.ok).toBe(true);
+    const owner = new AbortController();
+    const aborted = cloudServiceStatus(
+      new Request("http://localhost/api/services/fixture-a/rum/status", { signal: owner.signal }),
+      { role: "admin" },
+    );
+    const sibling = cloudServiceStatus(request("/api/services/fixture-a/rum/versions"), { role: "admin" });
+    await vi.waitFor(() => expect(pending).toHaveLength(1));
+    owner.abort();
+    await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
+    expect(pending[0].signal?.aborted).not.toBe(true);
+
+    currentUser = { id: "user-b", display_name: "User B", role: "admin" };
+    updateDashboardCacheIdentity("user-b:admin");
+    expect((await handleCloudAnalyticalRequest(request("/api/bootstrap")))?.ok).toBe(true);
+    const otherIdentity = cloudServiceStatus(request("/api/services/fixture-a/rum/status"), { role: "admin" });
+    await vi.waitFor(() => expect(pending).toHaveLength(2));
+    pending.forEach(({ resolve }) => resolve(Response.json(attached)));
+    expect(await (await sibling)!.json()).toMatchObject({ current: "2.18.0", managed_externally: true });
+    expect(await (await otherIdentity)!.json()).toMatchObject({ enabled: true, faro_version: "2.18.0" });
+    expect(servicesCalls()).toBe(2);
+  });
+
   it("uses native bootstrap to satisfy /api/services without extra lookups across cold RUM reads", async () => {
     const fetcher = vi.fn(async (input: RequestInfo | URL) => {
       const path = String(input);

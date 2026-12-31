@@ -2507,6 +2507,190 @@ describe("projected dashboard summaries", () => {
     expect(fallbackPlan.raw.map((f) => f.key)).toEqual([unknownSizeCompact.key]);
   });
 
+  it("plans aligned 15-minute sub_bundle files in planCoarsestFirst before loose window summaries with zero double-count", () => {
+    const dayPrefix = "year=2027/month=01/day=15/";
+    const sha = "a".repeat(64);
+    const h0 = Date.UTC(2027, 0, 15, 9, 0, 0) / 1000;
+    const makeWindow = (startOff: number, endOff: number, rows: number, tag: string): { raw: ManifestFile; sum: ManifestFile; sumName: string } => {
+      const startSec = h0 + startOff;
+      const endSec = h0 + endOff;
+      const suffix = `${startSec}-${endSec}-${tag}-n${rows}`;
+      const raw: ManifestFile = {
+        key: `processed/request/${dayPrefix}hour=09/window=${suffix}.parquet`,
+        start: iso(startSec),
+        end: iso(endSec),
+        size: 1000,
+        rows,
+      };
+      const sumName = `summary=${suffix}.parquet`;
+      const sum: ManifestFile = {
+        key: `processed/summary/request/${dayPrefix}hour=09/${sumName}`,
+        start: iso(startSec),
+        end: iso(endSec),
+        size: 200,
+        rows,
+        kind: "window",
+      };
+      return { raw, sum, sumName };
+    };
+    const makeSub = (
+      minute: number,
+      wins: readonly { raw: ManifestFile; sumName: string }[],
+      opts?: { keyMinute?: number; startOffset?: number; endOffset?: number; shaPrefix?: boolean; rowsOverride?: number; sourcesOverride?: number; fpOverride?: string; keySuffix?: string },
+    ): ManifestFile => {
+      const rows = opts?.rowsOverride ?? wins.reduce((s, w) => s + w.raw.rows, 0);
+      const sources = opts?.sourcesOverride ?? wins.length;
+      const fp = opts?.fpOverride ?? fingerprint(wins.map((w) => w.sumName).sort()).toString(16).padStart(16, "0");
+      const mm = String(opts?.keyMinute ?? minute).padStart(2, "0");
+      const prefix = opts?.shaPrefix === false ? "" : `sha256=${sha}/`;
+      const startSec = h0 + (opts?.startOffset ?? minute * 60);
+      const endSec = h0 + (opts?.endOffset ?? (minute + 15) * 60);
+      return {
+        key: `processed/summary_bundle/request/${prefix}${dayPrefix}sub_bundle=09-${mm}-c${sources}-n${rows}-h${fp}${opts?.keySuffix ?? ""}.parquet`,
+        start: iso(startSec),
+        end: iso(endSec),
+        size: 400,
+        rows,
+        kind: "hour",
+        sources,
+      };
+    };
+
+    const q0 = [makeWindow(0, 360, 10, "a"), makeWindow(360, 720, 12, "b"), makeWindow(720, 900, 8, "c")];
+    const q1 = [makeWindow(900, 1200, 15, "d"), makeWindow(1200, 1500, 15, "e")];
+    const q1Late = makeWindow(1500, 1800, 5, "f");
+    const q2 = [makeWindow(1800, 2100, 20, "g"), makeWindow(2100, 2700, 25, "h")];
+    const q3 = [makeWindow(2700, 3150, 11, "i"), makeWindow(3150, 3600, 9, "j")];
+    const allWins = [...q0, ...q1, ...q2, ...q3];
+
+    const sub0 = makeSub(0, q0);
+    const sub1 = makeSub(15, q1);
+    const sub2 = makeSub(30, q2);
+    const sub3 = makeSub(45, q3);
+    const hourFp = fingerprint(allWins.map((w) => w.sumName).sort()).toString(16).padStart(16, "0");
+    const hourRows = allWins.reduce((s, w) => s + w.raw.rows, 0);
+    const hourBundle: ManifestFile = {
+      key: `processed/summary_bundle/request/sha256=${sha}/${dayPrefix}hour_bundle=09-c${allWins.length}-n${hourRows}-h${hourFp}.parquet`,
+      start: iso(h0),
+      end: iso(h0 + 3600),
+      size: 600,
+      rows: hourRows,
+      kind: "hour",
+      sources: allWins.length,
+    };
+
+    // Partial hour [09:05, 10:00): Q0 falls back to loose summaries (+ raw straddling 09:05); Q1..Q3 use sub_bundle=.
+    const partial = planCoarsestFirst(
+      allWins.map((w) => w.raw),
+      [sub0, sub1, sub2, sub3, ...allWins.map((w) => w.sum)],
+      (h0 + 300) * 1000,
+      (h0 + 3600) * 1000,
+    );
+    expect(partial.summaries.map((s) => s.file.key).sort()).toEqual(
+      [sub1.key, sub2.key, sub3.key, q0[1].sum.key, q0[2].sum.key].sort(),
+    );
+    expect(partial.raw.map((f) => f.key)).toEqual([q0[0].raw.key]);
+    const covered = partial.summaries.flatMap((s) => s.covers.map((f) => f.key));
+    expect(new Set(covered).size).toBe(covered.length);
+    expect(new Set([...covered, ...partial.raw.map((f) => f.key)])).toEqual(
+      new Set(allWins.map((w) => w.raw.key)),
+    );
+
+    // Full hour with hour_bundle: hour_bundle wins over sub_bundle= and loose summaries.
+    const full = planCoarsestFirst(
+      allWins.map((w) => w.raw),
+      [hourBundle, sub0, sub1, sub2, sub3, ...allWins.map((w) => w.sum)],
+      h0 * 1000,
+      (h0 + 3600) * 1000,
+    );
+    expect(full.summaries.map((s) => s.file.key)).toEqual([hourBundle.key]);
+    expect(full.raw).toEqual([]);
+
+    // Late window in Q1 when discovery omits covered loose summaries: sub1 covers q1, summary= covers q1Late.
+    const withUnlisted = planCoarsestFirst(
+      [...q1, q1Late].map((w) => w.raw),
+      [sub1, q1Late.sum],
+      (h0 + 900) * 1000,
+      (h0 + 1800) * 1000,
+    );
+    expect(withUnlisted.summaries.map((s) => [s.file.key, s.covers.length]).sort()).toEqual(
+      [[q1Late.sum.key, 1], [sub1.key, 2]].sort(),
+    );
+    expect(withUnlisted.raw).toEqual([]);
+
+    // Stale sub_bundle alongside all listed loose summaries (including late window): falls back to loose summaries.
+    const staleFallback = planCoarsestFirst(
+      [...q1, q1Late].map((w) => w.raw),
+      [sub1, ...q1.map((w) => w.sum), q1Late.sum],
+      (h0 + 900) * 1000,
+      (h0 + 1800) * 1000,
+    );
+    expect(staleFallback.summaries.map((s) => s.file.key).sort()).toEqual(
+      [...q1.map((w) => w.sum.key), q1Late.sum.key].sort(),
+    );
+    expect(staleFallback.raw).toEqual([]);
+
+    // Mismatched fingerprint or unaligned bounds fall back to loose summaries.
+    const badFp = makeSub(15, q1, { fpOverride: "deadbeefdeadbeef" });
+    const unaligned = makeSub(15, q1, { startOffset: 600, endOffset: 1500 });
+    const rejected = planCoarsestFirst(
+      q1.map((w) => w.raw),
+      [badFp, unaligned, ...q1.map((w) => w.sum)],
+      h0 * 1000,
+      (h0 + 3600) * 1000,
+    );
+    expect(rejected.summaries.map((s) => s.file.key).sort()).toEqual(q1.map((w) => w.sum.key).sort());
+
+    // Duplicate valid sub_bundle for the same quarter prefers higher sources, then rows, then lexical key.
+    const sub2LexHigh = makeSub(30, q2, { shaPrefix: false });
+    const sub2LexLow = makeSub(30, q2, { shaPrefix: true });
+    const deduped = planCoarsestFirst(
+      q2.map((w) => w.raw),
+      [sub2LexLow, sub2LexHigh, ...q2.map((w) => w.sum)],
+      (h0 + 1800) * 1000,
+      (h0 + 2700) * 1000,
+    );
+    expect(deduped.summaries.map((s) => s.file.key)).toEqual([sub2LexHigh.key]);
+    expect(deduped.raw).toEqual([]);
+
+    // Compact wholly inside a quarter matches sub_bundle=; compact straddling the boundary blocks claiming sub_bundle=.
+    const insideCompact: ManifestFile = {
+      key: `processed/request/${dayPrefix}hour=09/compact=${h0 + 900}-${h0 + 1800}-c2-n30-0123456789abcdef.parquet`,
+      start: iso(h0 + 900),
+      end: iso(h0 + 1800),
+      size: 2000,
+      rows: 30,
+    };
+    const compactHit = planCoarsestFirst([insideCompact], [sub1], (h0 + 900) * 1000, (h0 + 1800) * 1000);
+    expect(compactHit.raw).toEqual([]);
+    expect(compactHit.summaries.map((s) => s.file.key)).toEqual([sub1.key]);
+
+    const straddlingCompact: ManifestFile = {
+      key: `processed/request/${dayPrefix}hour=09/compact=${h0 + 600}-${h0 + 1200}-c2-n30-fedcba9876543210.parquet`,
+      start: iso(h0 + 600),
+      end: iso(h0 + 1200),
+      size: 2000,
+      rows: 30,
+    };
+    const innerCompact: ManifestFile = {
+      key: `processed/request/${dayPrefix}hour=09/compact=${h0 + 1200}-${h0 + 1800}-c2-n30-1122334455667788.parquet`,
+      start: iso(h0 + 1200),
+      end: iso(h0 + 1800),
+      size: 2000,
+      rows: 30,
+    };
+    const compactStraddle = planCoarsestFirst(
+      [straddlingCompact, innerCompact],
+      [sub1],
+      h0 * 1000,
+      (h0 + 3600) * 1000,
+    );
+    expect(compactStraddle.summaries).toEqual([]);
+    expect(compactStraddle.raw.map((f) => f.key).sort()).toEqual(
+      [innerCompact.key, straddlingCompact.key].sort(),
+    );
+  });
+
   it("plans whole-day day_compacts with a matching day_bundle in planCoarsestFirst", () => {
     const dayPrefix = "year=2026/month=12/day=03/";
     const d0 = Date.UTC(2026, 11, 3, 0, 0, 0) / 1000;
