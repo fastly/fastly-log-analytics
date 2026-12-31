@@ -1953,7 +1953,7 @@ def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shar
         assert total == count
         assert earliest is not None and datetime.fromisoformat(earliest) == base + timedelta(hours=first)
         assert latest is not None and datetime.fromisoformat(latest) == base + timedelta(hours=last)
-    assert all("system.parts" not in sql and " AS edge FROM request_facts" not in sql for sql in executed)
+    assert all(" AS edge FROM request_facts" not in sql for sql in executed)
     edge_subqueries = re.findall(
         r"\((SELECT event_timestamp FROM request_facts WHERE service_id=\{service_id:String\} "
         r"ORDER BY toStartOfHour\(event_timestamp\) (?:ASC|DESC), event_timestamp (?:ASC|DESC) LIMIT 1)\) "

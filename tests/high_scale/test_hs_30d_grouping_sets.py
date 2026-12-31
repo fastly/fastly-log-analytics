@@ -509,7 +509,7 @@ def test_visible_receipts_uses_non_final_argmax_on_replacing_merge_tree() -> Non
     assert len(client.calls) == 2
     for sql in client.calls:
         assert " FINAL" not in sql
-        assert "PREWHERE batch_id IN" in sql
+        assert "PREWHERE service_id={service_id:String} AND batch_id IN" in sql
         assert "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
 
 
