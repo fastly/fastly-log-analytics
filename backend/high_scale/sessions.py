@@ -2687,6 +2687,7 @@ def _enrich_paginated_sessions(
     *,
     request_timestamp: str | None = None,
     include_rtt: bool = True,
+    include_cmcd: bool = True,
     table: str | None = None,
 ) -> None:
     target = request_facts_read_table() if table is None else table
@@ -2698,6 +2699,8 @@ def _enrich_paginated_sessions(
     pk_starts: list[str] = []
     pk_ends: list[str] = []
     intervals: list[tuple[int, int]] = []
+    orig_scan_start = _as_dt(params.get("scan_start"))
+    orig_end_time = _as_dt(params.get("end_time"))
     enrich_params: dict[str, Any] = dict(params)
     min_start: datetime | None = None
     max_end: datetime | None = None
@@ -2785,11 +2788,17 @@ def _enrich_paginated_sessions(
         pk_join_on = "client_ip = pk.pk_ip AND custom_fields['ja4'] = pk.pk_ja4"
     merged_windows = _merged_enrich_time_windows(intervals)
     time_windows_sql = ""
-    if len(merged_windows) >= 2:
+    if merged_windows:
         full_span = merged_windows[-1][1] - merged_windows[0][0]
         covered_span = sum(hi - lo for lo, hi in merged_windows)
-        if full_span > 0 and covered_span * 4 < full_span * 3:
+        if len(merged_windows) >= 2 and full_span > 0 and covered_span * 4 < full_span * 3:
             time_windows_sql = f" AND {pk_range_or_expr(merged_windows)}"
+        elif orig_scan_start is not None and orig_end_time is not None:
+            orig_lo_s = int(ensure_utc(orig_scan_start).replace(microsecond=0).timestamp())
+            orig_end_utc = ensure_utc(orig_end_time)
+            orig_hi_s = int(orig_end_utc.replace(microsecond=0).timestamp()) + (1 if orig_end_utc.microsecond else 0)
+            if merged_windows[0][0] > orig_lo_s or merged_windows[-1][1] < orig_hi_s:
+                time_windows_sql = f" AND {pk_range_or_expr([(merged_windows[0][0], merged_windows[-1][1])])}"
     is_real_ch = is_real_clickhouse_client(service.client)
     use_prewhere = is_real_ch and not has_non_publication_subquery(where)
     enrich_filter_sql = (
@@ -2812,6 +2821,12 @@ def _enrich_paginated_sessions(
         f"    {'quantileTDigest(0.5)(en_tcp_rtt)' if is_real_ch else 'median(en_tcp_rtt)'} / 1000.0 AS en_median_rtt_ms, "
         if include_rtt
         else ""
+    )
+    cmcd_src_col = ",         cmcd['sid'] AS en_cmcd_sid " if include_cmcd else " "
+    cmcd_select_expr = (
+        "    toUInt64(round(sumIf(en_w, en_cmcd_sid != ''))) AS en_streaming_reqs "
+        if include_cmcd
+        else "    toUInt64(0) AS en_streaming_reqs "
     )
     enrich_sql = (
         "/* sessions:enrich */ "
@@ -2845,8 +2860,7 @@ def _enrich_paginated_sessions(
         f"        {status_expr} AS en_status, "
         f"        {bytes_expr} AS en_bytes, "
         f"        {edge_expr} AS en_edge, "
-        f"        {enrich_w} AS en_w, "
-        "        cmcd['sid'] AS en_cmcd_sid "
+        f"        {enrich_w} AS en_w{cmcd_src_col}"
         f"    FROM {target} "
         "    INNER JOIN page_keys AS pk "
         f"        ON {pk_join_on} "
@@ -2869,7 +2883,7 @@ def _enrich_paginated_sessions(
         "    toUInt64(round(sum(en_bytes * en_w))) AS en_total_bytes, "
         "    toUInt64(round(sumIf(en_w, en_edge IN ('1', 'true')))) AS en_edge_count, "
         "    toUInt64(round(sumIf(en_w, en_edge IN ('0', 'false')))) AS en_shield_count, "
-        "    toUInt64(round(sumIf(en_w, en_cmcd_sid != ''))) AS en_streaming_reqs "
+        f"{cmcd_select_expr}"
         "FROM en_rows "
         "GROUP BY row_idx"
     )
@@ -4369,6 +4383,12 @@ def sessions_endpoint(
         page_params = {**params, "limit": req.limit, "offset": (req.page - 1) * req.limit}
         active_fields = set(svcconfig.active_log_field_ids(svc_cfg)) if svc_cfg is not None else None
         include_rtt = active_fields is None or ("tcp_rtt" in active_fields) or ("client_rtt_us" in active_fields)
+        include_cmcd = (
+            svc_cfg is None
+            or active_fields is None
+            or svcconfig.is_cmcd_enabled(svc_cfg)
+            or ("cmcd_sid" in active_fields)
+        )
         keyed_page_args: dict[str, Any] = {
             "base_s": int(start_dt.timestamp()),
             "end_s": int(end_dt.timestamp()) + 1,
@@ -4764,6 +4784,7 @@ def sessions_endpoint(
                     params,
                     request_timestamp=request_timestamp_expr,
                     include_rtt=include_rtt,
+                    include_cmcd=include_cmcd,
                     table=table,
                 ),
                 source="fact",
@@ -4797,7 +4818,7 @@ def sessions_endpoint(
             has_ja4 = "ja4" in active_fields
             has_edge = "edge" in active_fields
             has_edge_sid = "edge_sid" in active_fields
-            has_cmcd = svcconfig.is_cmcd_enabled(svc_cfg) or ("cmcd_sid" in active_fields)
+            has_cmcd = include_cmcd
         else:
             post_enrich_flags = use_slim_index or used_session_rollup
             has_rtt = bool(first.get("any_rtt")) or (

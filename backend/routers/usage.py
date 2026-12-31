@@ -13,6 +13,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from backend.config import get_fastly_api_key
+from backend.config import get_status as _DEFAULT_GET_STATUS
 from backend.core.clickhouse import get_clickhouse_client
 from backend.core.clickhouse.constants import (
     REQUEST_FACTS_V2_TABLE,
@@ -284,8 +285,11 @@ def _compute_prefill_rates(
         result[rate] = float(global_rates.get(rate, svcconfig._USAGE_LOGGING_DEFAULTS[rate]))
 
     prov: dict[str, Any] = {}
+    cfg: dict[str, Any] | None = None
+    cfg_loaded = False
     try:
         cfg = svcconfig.load_config(source["name"])
+        cfg_loaded = True
         if cfg:
             raw_prov = cfg.get("provisioning")
             prov = raw_prov if isinstance(raw_prov, dict) else {}
@@ -333,7 +337,10 @@ def _compute_prefill_rates(
         logger.debug("_compute_prefill_rates: step failed (ignored)", exc_info=True)
 
     try:
-        cached_status = svcconfig.get_status(source["name"])
+        if cfg_loaded and svcconfig.get_status is _DEFAULT_GET_STATUS:
+            cached_status = svcconfig.get_status(source["name"], config=cfg) if cfg is not None else {}
+        else:
+            cached_status = svcconfig.get_status(source["name"])
         if cached_status:
             avg_kb = cached_status.get("avg_log_size_kb")
             if avg_kb:

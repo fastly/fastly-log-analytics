@@ -428,3 +428,38 @@ def test_prefill_edge_ratio_uses_request_aggregates_and_matching_v2_fence(monkey
     else:
         assert "FROM request_facts " in sql
         assert "publication_state='visible'" in sql
+
+
+@pytest.mark.no_postgres
+def test_compute_prefill_rates_loads_service_config_once(monkeypatch):
+    calls: list[str] = []
+    cfg_data = {
+        "service_id": "svc-once",
+        "provisioning": {"sample_rate": 50},
+        "status": {
+            "avg_log_size_kb": 12.345,
+            "earliest_log_at": "2026-12-01T00:00:00Z",
+            "latest_log_at": "2026-12-05T00:00:00Z",
+        },
+    }
+
+    def _load(sid: str):
+        calls.append(sid)
+        return cfg_data
+
+    monkeypatch.setattr(config, "load_config", _load)
+    monkeypatch.setattr(config, "load_usage_logging_config", lambda: {})
+
+    rates, _prov = usage._compute_prefill_rates(
+        {"name": "svc-once", "service_id": "svc-once"}, include_metadata_averages=False
+    )
+    assert calls == ["svc-once"]
+    assert rates["sample_rate"] == 50
+    assert rates["avg_log_file_size_kb"] == 12.35
+    assert rates["data_days"] == 5
+
+    # get_status keeps backwards compatibility and accepts config= directly.
+    assert config.get_status("svc-once", config=cfg_data)["avg_log_size_kb"] == 12.345
+    assert calls == ["svc-once"]
+    assert config.get_status("svc-once")["avg_log_size_kb"] == 12.345
+    assert calls == ["svc-once", "svc-once"]

@@ -507,16 +507,22 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
         assert ctp_sql.count("FROM rum_vitals_facts") == 1
         assert ctp_sql.count("FROM rum_error_facts") == 1
         assert "vitals_base AS MATERIALIZED" in ctp_sql
+        assert ctp_sql.count("lower(metric_name) AS metric_name_l") == 1
         assert "SETTINGS enable_materialized_cte = 1" in ctp_sql
         assert "sample_rate" not in ctp_sql
         assert "GROUP BY bucket_col, metric_name_l" in ctp_sql
         assert "GROUP BY GROUPING SETS ((browser), (os), (device))" in ctp_sql
+        assert not any("/* rum_analytics_slowest_rids */" in sql for sql, _ in client.calls)
         slow_sql = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
         slow_params = next(p for sql, p in client.calls if "/* rum_analytics_slowest */" in sql)
-        assert "event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')}" in slow_sql
-        assert "event_timestamp < {req_edge_end:DateTime64(3, 'UTC')}" in slow_sql
-        assert slow_params["req_edge_start"] == datetime(2026, 12, 20, 10, 25, tzinfo=UTC)
-        assert slow_params["req_edge_end"] == datetime(2026, 12, 20, 10, 33, tzinfo=UTC)
+        assert "ttlb_rows AS MATERIALIZED" in slow_sql
+        assert slow_sql.count("FROM rum_vitals_facts") == 1
+        assert "SETTINGS enable_materialized_cte = 1" in slow_sql
+        assert "req_edge_min_bound:DateTime64(3, 'UTC')" in slow_sql
+        assert "req_edge_max_bound:DateTime64(3, 'UTC')" in slow_sql
+        assert "SELECT req_id FROM ttlb_rows WHERE req_id != ''" in slow_sql
+        assert slow_params["req_edge_min_bound"] == datetime(2026, 12, 20, 9, 50, tzinfo=UTC)
+        assert slow_params["req_edge_max_bound"] == datetime(2026, 12, 20, 11, 10, tzinfo=UTC)
         assert unfiltered["beacon_count"] == 2
         assert unfiltered["error_count"] == 1
         assert unfiltered["vitals"]["lcp"]["p75"] == 3.88
@@ -545,7 +551,7 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
             2,
         )
 
-        # Filtered run keeps rum_analytics_slowest_rids and excludes r_miss.
+        # Filtered run scans rum_vitals_facts ttlb once via ttlb_rows AS MATERIALIZED and excludes r_miss.
         client.calls.clear()
         hs_rum._rum_memo.cache.clear()
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
@@ -555,7 +561,10 @@ def test_rum_folded_vitals_envs_quantiles_and_probe_rids_chdb_parity(
                 "2026-12-20T11:00:00Z",
                 filters={"browser": {"mode": "include", "values": ["Chrome"]}},
             )
-        assert any("/* rum_analytics_slowest_rids */" in sql for sql, _ in client.calls)
+        assert not any("/* rum_analytics_slowest_rids */" in sql for sql, _ in client.calls)
+        filt_slow = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
+        assert filt_slow.count("FROM rum_vitals_facts") == 1
+        assert "ttlb_rows AS MATERIALIZED" in filt_slow
         assert filtered["beacon_count"] == 1
         assert filtered["environments"]["browsers"] == {"Chrome": 1}
 
@@ -700,14 +709,28 @@ def test_rum_3branch_parity_subsampled_and_req_edge_bounds_chdb(
         assert [p["path"] for p in res["worst_pages"]] == ["/p1", "/p2"]
         assert res["slowest_urls"][0]["edge_avg"] == 40.0
 
-        # Empty ttlb window skips request_facts completely on live path.
+        # Empty ttlb window prunes request_facts to 0 rows via ttlb_rows AS MATERIALIZED.
         client.calls.clear()
         hs_rum._rum_memo.cache.clear()
         hs_rum._rum_probe_memo.cache.clear()
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
             empty_res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-20T10:25:00Z")
-        slow_empty = next(sql for sql, _ in client.calls if "/* rum_analytics_slowest */" in sql)
-        assert "FROM request_facts" not in slow_empty
+        slow_empty, slow_empty_params = next(
+            (sql, p) for sql, p in client.calls if "/* rum_analytics_slowest */" in sql
+        )
+        assert slow_empty.count("FROM rum_vitals_facts") == 1
+        assert "ttlb_rows AS MATERIALIZED" in slow_empty
+        rendered_empty = _bind_params(slow_empty, slow_empty_params).replace(
+            "SETTINGS enable_materialized_cte = 1",
+            f"SETTINGS enable_materialized_cte = 1, enable_analyzer = {enable_analyzer}",
+        )
+        explain_empty = str(db.query(f"EXPLAIN indexes = 1 {rendered_empty}"))
+        req_explain = explain_empty.split("request_facts", 1)[1].split("MaterializingCTE", 1)[0]
+        assert (
+            "Prewhere filter column:  0" in req_explain
+            or "Filter column: 0" in req_explain
+            or "Parts: 0/" in req_explain
+        )
         assert empty_res["slowest_urls"] == []
 
         # Sub-sampled session (sample_rate < 1) preserves maxMapIf weighting in 3-branch scan.

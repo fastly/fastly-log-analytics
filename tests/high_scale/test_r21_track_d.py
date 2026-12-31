@@ -229,7 +229,8 @@ def test_crawler_disparity_referrals_short_circuits_and_guards_domain(monkeypatc
         assert (
             f"toLowCardinality(substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1)) AS _ref_dom" in sql
         )
-        assert "HAVING ref_stem IN ['google']" in sql
+        assert "WHERE ref_stem != '' AND (ref_stem IN ['google']) GROUP BY ref_stem, is_w" in sql
+        assert "HAVING ref_stem" not in sql
 
 
 @pytest.mark.parametrize("stride", [1, 20], ids=["stride1", "stride20"])

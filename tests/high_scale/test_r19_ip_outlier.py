@@ -267,6 +267,26 @@ def test_evaluator_low_volume_and_1h_and_empty_rollup_unchanged(monkeypatch: pyt
     assert "group_candidates" in empty_rec
     assert " * 4 AS rs_w_total" in empty_rec["group_candidates"]
 
+    # Unsampled v2 1h (row_sample_stride=1, window_sample_stride=1): fuses ip_outlier and ip_abuse into one scan.
+    unsampled_rec = _eval_with_fake_ch(
+        monkeypatch,
+        service_id="svc-r19-unsampled-1h",
+        window_hours=1.0,
+        baseline_hours=24.0,
+        now=now,
+        est_window_rows=500_000.0,
+        row_sample_stride=1,
+        hour_counts={h: 500_000 for h in hc_1},
+        use_v2=True,
+    )
+    assert "group_candidates" in unsampled_rec
+    unsampled_sql = unsampled_rec["group_candidates"]
+    assert "if(_tag = 1, 'batch_ip_outlier_candidates', 'batch_ip_abuse_candidates') AS _q" in unsampled_sql
+    assert "SELECT 'batch_ip_outlier_candidates' AS _q" not in unsampled_sql
+    assert "SELECT 'batch_ip_abuse_candidates' AS _q" not in unsampled_sql
+    assert "cityHash64(" not in unsampled_sql
+    assert " * 4 AS rs_w_total" not in unsampled_sql
+
 
 def test_build_ip_outlier_window_sample_plan_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 12, 29, 2, 0, 0, tzinfo=UTC)

@@ -669,13 +669,25 @@ def _rum_analytics_compute(
         f"AND _cf_rid IN (SELECT req_id FROM rum_vitals_facts PREWHERE {ttlb_prewhere}"
         f"{ttlb_req_where_clause})"
     )
+    req_edge_ttlb_subquery_filter = "AND _cf_rid != '' AND _cf_rid IN (SELECT req_id FROM ttlb_rows WHERE req_id != '')"
 
-    def _req_edge_cte(rid_filter: str, *, use_param_bounds: bool = False) -> str:
+    def _req_edge_cte(rid_filter: str, *, use_param_bounds: bool = False, clamp_bounds: bool = False) -> str:
         req_asn_expr = "ifNull(toString(any(`_cf_asn`)), '')" if req_is_v2 else "any(_cf_asn)"
         if use_param_bounds:
             time_bounds = (
                 "AND event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')} "
                 "AND event_timestamp < {req_edge_end:DateTime64(3, 'UTC')} "
+            )
+        elif clamp_bounds:
+            time_bounds = (
+                "AND event_timestamp >= greatest("
+                "{req_edge_min_bound:DateTime64(3, 'UTC')}, "
+                "coalesce((SELECT minOrNull(event_timestamp) - INTERVAL 5 MINUTE FROM ttlb_rows WHERE req_id != ''), "
+                "toDateTime64('2999-01-01 00:00:00', 3, 'UTC'))) "
+                "AND event_timestamp < least("
+                "{req_edge_max_bound:DateTime64(3, 'UTC')}, "
+                "coalesce((SELECT maxOrNull(event_timestamp) + INTERVAL 2 MINUTE FROM ttlb_rows WHERE req_id != ''), "
+                "toDateTime64('1970-01-01 00:00:00', 3, 'UTC'))) "
             )
         else:
             time_bounds = (
@@ -872,19 +884,11 @@ def _rum_analytics_compute(
         f"ORDER BY count DESC, error_message, error_file, error_line, error_col LIMIT 3"
     )
     ttlb_where_clause = f" WHERE {rem_sql}" if live_ch and rem_sql else ("" if live_ch else f" WHERE {ttlb_where}")
-    rid_probe_sql = (
-        "/* rum_analytics_slowest_rids */ SELECT "
-        f"groupUniqArray({_SLOWEST_RID_PROBE_CAP + 1})(req_id) AS sample_rids, "
-        "minOrNull(event_timestamp) AS min_ttlb_ts, "
-        "maxOrNull(event_timestamp) AS max_ttlb_ts "
-        f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_req_where_clause}"
-    )
 
     if live_ch:
         ctx = contextvars.copy_context
         pool: ThreadPoolExecutor | None = None
         exc_fut: Future[Any] | None = None
-        rid_fut: Future[Any] | None = None
         if need_rate_probe:
 
             def _fetch_rate_probe() -> list[dict[str, Any]]:
@@ -898,16 +902,10 @@ def _rum_analytics_compute(
                     )
                 return list(service.client.execute(rate_probe_sql, params) or ())
 
-            # Start ctp_fut as soon as rate_fut returns instead of waiting for rid_fut.
-            pool = ThreadPoolExecutor(max_workers=4)
+            pool = ThreadPoolExecutor(max_workers=3)
             try:
                 rate_fut = pool.submit(ctx().run, _fetch_rate_probe)
                 exc_fut = pool.submit(ctx().run, service.client.execute, exceptions_sql, params)
-                rid_fut = (
-                    pool.submit(ctx().run, service.client.execute, rid_probe_sql, params)
-                    if captured_rids is None
-                    else None
-                )
                 sampled_kinds = {str(r.get("kind") or "") for r in rate_fut.result()}
             except BaseException:
                 pool.shutdown(wait=True)
@@ -1067,7 +1065,7 @@ def _rum_analytics_compute(
                     "WITH "
                     "vitals_base AS MATERIALIZED ("
                     f"SELECT {bucket_sql} AS bucket_col, {beacon_expr} AS {beacon_col}, "
-                    "lower(metric_name) AS metric_name_l, metric_name = 'page_load' AS is_pl, "
+                    "metric_name_l, metric_name = 'page_load' AS is_pl, "
                     f"startsWith(metric_name, 'event_') AS is_ev, metric_value, {rating_code} AS rc, "
                     "browser, os, device, pathname "
                     "FROM (SELECT event_timestamp, req_id, request_event_id, client_id, event_id, "
@@ -1261,13 +1259,21 @@ def _rum_analytics_compute(
             f"{_slowest_from_preagg(no_edge_pre)}"
         )
 
-        def _build_slowest_sql(rid_filter: str, *, use_param_bounds: bool = False) -> str:
-            ts_sel = "" if use_param_bounds else "event_timestamp, "
+        def _build_slowest_sql(
+            rid_filter: str,
+            *,
+            use_param_bounds: bool = False,
+            materialize_ttlb: bool = False,
+            clamp_bounds: bool = False,
+        ) -> str:
+            ts_sel = "" if (use_param_bounds and not clamp_bounds) else "event_timestamp, "
+            cte_kw = "ttlb_rows AS MATERIALIZED" if materialize_ttlb else "ttlb_rows AS"
+            settings_tail = " SETTINGS enable_materialized_cte = 1" if materialize_ttlb else ""
             return (
-                f"/* rum_analytics_slowest */ WITH ttlb_rows AS ("
+                f"/* rum_analytics_slowest */ WITH {cte_kw} ("
                 f"SELECT {ts_sel}req_id, resource_url, asn, metric_value{ttlb_w_sel} "
                 f"FROM rum_vitals_facts PREWHERE {ttlb_prewhere}{ttlb_where_clause}), "
-                f"{_req_edge_cte(rid_filter, use_param_bounds=use_param_bounds)}, "
+                f"{_req_edge_cte(rid_filter, use_param_bounds=use_param_bounds, clamp_bounds=clamp_bounds)}, "
                 f"ttlb_joined AS ("
                 f"SELECT resource_url, "
                 f"if(startsWith(raw_asn, 'AS'), substring(raw_asn, 3), raw_asn) AS asn_key, "
@@ -1279,45 +1285,59 @@ def _rum_analytics_compute(
                 f"FROM ttlb_rows AS v LEFT JOIN req_edge AS r ON v.req_id != '' AND r.rid = v.req_id)) "
                 f"SELECT kind_k.1 AS kind, kind_k.2 AS k, {edge_final} "
                 f"{_slowest_from_preagg(edge_pre)}"
+                f"{settings_tail}"
             )
 
         def _run_slowest() -> list[dict[str, Any]]:
             if captured_rids is not None:
-                rids = captured_rids
-                edge_bounds = captured_edge_bounds
-            else:
-                rid_rows = (
-                    rid_fut.result() if rid_fut is not None else (service.client.execute(rid_probe_sql, params) or ())
-                )
-                rids = list(dict.fromkeys(str(rid) for r in rid_rows for rid in (r.get("sample_rids") or ()) if rid))
-                edge_bounds = _extract_ttlb_bounds(rid_rows)
-            if not rids:
-                return service.client.execute(slowest_no_edge_sql, params) or []
-            slowest_params = dict(params)
-            use_param_bounds = edge_bounds is not None
-            if edge_bounds is not None:
-                edge_start, edge_end = _clamp_req_edge_bounds(edge_bounds, start, end)
-                slowest_params["req_edge_start"] = edge_start
-                slowest_params["req_edge_end"] = edge_end
-            if len(rids) <= _SLOWEST_RID_PROBE_CAP:
-                rid_placeholders: list[str] = []
-                for idx, rid_val in enumerate(rids):
-                    pname = f"rid_{idx}"
-                    slowest_params[pname] = rid_val
-                    rid_placeholders.append(f"{{{pname}:String}}")
+                if not captured_rids:
+                    return service.client.execute(slowest_no_edge_sql, params) or []
+                slowest_params = dict(params)
+                use_param_bounds = captured_edge_bounds is not None
+                if captured_edge_bounds is not None:
+                    edge_start, edge_end = _clamp_req_edge_bounds(captured_edge_bounds, start, end)
+                    slowest_params["req_edge_start"] = edge_start
+                    slowest_params["req_edge_end"] = edge_end
+                if len(captured_rids) <= _SLOWEST_RID_PROBE_CAP:
+                    rid_placeholders: list[str] = []
+                    for idx, rid_val in enumerate(captured_rids):
+                        pname = f"rid_{idx}"
+                        slowest_params[pname] = rid_val
+                        rid_placeholders.append(f"{{{pname}:String}}")
+                    return (
+                        service.client.execute(
+                            _build_slowest_sql(
+                                f"AND _cf_rid IN ({', '.join(rid_placeholders)})",
+                                use_param_bounds=use_param_bounds,
+                            ),
+                            slowest_params,
+                        )
+                        or []
+                    )
                 return (
                     service.client.execute(
                         _build_slowest_sql(
-                            f"AND _cf_rid IN ({', '.join(rid_placeholders)})",
+                            req_edge_ttlb_subquery_filter,
                             use_param_bounds=use_param_bounds,
+                            materialize_ttlb=True,
                         ),
                         slowest_params,
                     )
                     or []
                 )
+            slowest_params = {
+                **params,
+                "req_edge_min_bound": start - _REQ_EDGE_MAX_MARGIN,
+                "req_edge_max_bound": end + _REQ_EDGE_MAX_MARGIN,
+            }
             return (
                 service.client.execute(
-                    _build_slowest_sql(req_edge_subquery_filter, use_param_bounds=use_param_bounds),
+                    _build_slowest_sql(
+                        req_edge_ttlb_subquery_filter,
+                        use_param_bounds=False,
+                        materialize_ttlb=True,
+                        clamp_bounds=True,
+                    ),
                     slowest_params,
                 )
                 or []

@@ -279,7 +279,7 @@ def test_rum_analytics_30d_empty_sample_falls_back_to_unsampled(
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         res = hs_rum.rum_analytics(svc, "2026-10-28T00:00:00Z", "2026-11-27T00:00:00Z")
 
-    assert len(client.calls) == 8
+    assert len(client.calls) == 7
     assert any("event_timestamp >= toDateTime(" in sql for sql in calls[1:4])
     assert all("event_timestamp >= toDateTime(" not in sql for sql in calls[4:])
     assert res["beacon_count"] == 7
@@ -317,8 +317,11 @@ def test_rum_analytics_30d_small_dataset_runs_exact_without_sampling(
 
     assert any("/* rum_analytics_sample_probe */" in sql for sql, _ in client.calls)
     data_calls = [sql for sql, _ in client.calls if "/* rum_analytics_sample_probe */" not in sql]
-    assert len(data_calls) == 4
-    assert any("/* rum_analytics_slowest_rids */" in sql for sql in data_calls)
+    assert len(data_calls) == 3
+    assert not any("/* rum_analytics_slowest_rids */" in sql for sql in data_calls)
+    slow_small = next(sql for sql in data_calls if "/* rum_analytics_slowest */" in sql)
+    assert "ttlb_rows AS MATERIALIZED" in slow_small
+    assert slow_small.count("FROM rum_vitals_facts") == 1
     assert all("event_timestamp >= toDateTime(" not in sql for sql in data_calls)
     assert all("transform(" not in sql for sql in data_calls)
     assert res["beacon_count"] == 1200
@@ -526,7 +529,10 @@ def test_rum_slowest_30d_prunes_req_pk_and_weights_cleanly(monkeypatch: pytest.M
     assert "transform(" not in sql_cap
     assert "* 60.000000) AS w" in sql_cap
     assert "rid_0" not in params_cap
-    assert "AND _cf_rid IN (SELECT req_id FROM rum_vitals_facts PREWHERE" in sql_cap
+    assert "ttlb_rows AS MATERIALIZED" in sql_cap
+    assert sql_cap.count("FROM rum_vitals_facts") == 1
+    assert "AND _cf_rid IN (SELECT req_id FROM ttlb_rows WHERE req_id != '')" in sql_cap
+    assert "SETTINGS enable_materialized_cte = 1" in sql_cap
 
     # Varying day weights without sub-sampling keep transform(...) but omit sample_rate.
     sql_vary, _ = _run(
@@ -551,7 +557,7 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
             if "/* rum_analytics_sample_rate_probe */" in sql:
                 return sampled_kinds
             if "/* rum_analytics_slowest_rids */" in sql:
-                return rid_rows
+                raise AssertionError("live path must not issue rum_analytics_slowest_rids")
             if "/* rum_analytics_any_data */" in sql:
                 return [{"has_data": 1}]
             return []
@@ -563,13 +569,7 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
 
     sql_unit, params_unit = _run(
         sampled_kinds=[],
-        rid_rows=[
-            {
-                "sample_rids": ["r'a\\b"],
-                "min_ttlb_ts": datetime(2026, 11, 25, 10, 0, 30, tzinfo=UTC),
-                "max_ttlb_ts": datetime(2026, 11, 25, 11, 59, 30, tzinfo=UTC),
-            }
-        ],
+        rid_rows=[],
         svc_id="svc-slowest-unit-2h",
     )
     assert "sample_rate" not in sql_unit
@@ -577,19 +577,23 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
     assert "toUInt64(sum(edge_cnt)) AS matched_requests" in sql_unit
     assert "quantilesExactInclusiveState(0.5, 0.95, 0.99)" in sql_unit
     assert "ARRAY JOIN [('url'," in sql_unit
-    assert "AND _cf_rid IN ({rid_0:String})" in sql_unit
-    assert "AND event_timestamp >= {req_edge_start:DateTime64(3, 'UTC')}" in sql_unit
-    assert "AND event_timestamp < {req_edge_end:DateTime64(3, 'UTC')}" in sql_unit
+    assert "ttlb_rows AS MATERIALIZED" in sql_unit
+    assert sql_unit.count("FROM rum_vitals_facts") == 1
+    assert "AND _cf_rid IN (SELECT req_id FROM ttlb_rows WHERE req_id != '')" in sql_unit
+    assert "req_edge_min_bound:DateTime64(3, 'UTC')" in sql_unit
+    assert "req_edge_max_bound:DateTime64(3, 'UTC')" in sql_unit
     assert "INTERVAL 10 MINUTE" not in sql_unit
-    # Clamped inside [start - 10m, end + 10m] while tightening inner bounds.
-    assert params_unit["req_edge_start"] == datetime(2026, 11, 25, 9, 55, 30, tzinfo=UTC)
-    assert params_unit["req_edge_end"] == datetime(2026, 11, 25, 12, 1, 30, tzinfo=UTC)
-    assert params_unit["rid_0"] == "r'a\\b"
+    assert params_unit["req_edge_min_bound"] == datetime(2026, 11, 25, 9, 50, tzinfo=UTC)
+    assert params_unit["req_edge_max_bound"] == datetime(2026, 11, 25, 12, 10, tzinfo=UTC)
+    assert "SETTINGS enable_materialized_cte = 1" in sql_unit
 
     sql_sub, _ = _run(sampled_kinds=[{"kind": "ttlb"}], rid_rows=[], svc_id="svc-slowest-sub-2h")
     assert "sample_rate" in sql_sub
     assert "toUInt64(round(sum(req_w))) AS requests" in sql_sub
-    assert "FROM request_facts PREWHERE" not in sql_sub
+    assert "ttlb_rows AS MATERIALIZED" in sql_sub
+    assert sql_sub.count("FROM rum_vitals_facts") == 1
+    assert "AND _cf_rid IN (SELECT req_id FROM ttlb_rows WHERE req_id != '')" in sql_sub
+    assert "SETTINGS enable_materialized_cte = 1" in sql_sub
 
 
 def test_rum_analytics_counts_trends_pages_splits_vital_and_env_branches(monkeypatch: pytest.MonkeyPatch) -> None:

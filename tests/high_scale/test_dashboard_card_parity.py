@@ -2406,16 +2406,35 @@ def test_header_metrics_single_flight_coalescing_zero_staleness(monkeypatch: pyt
     from concurrent.futures import ThreadPoolExecutor
 
     from backend.high_scale import dashboard as hs_dashboard
+    from backend.repositories.utils import response_cache
 
     hs_dashboard._header_metrics_cache.clear()
     monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
     monkeypatch.setattr("backend.config.is_rum_enabled", lambda _cfg: False)
     entered = threading.Event()
     release = threading.Event()
-    barrier = threading.Barrier(2, timeout=2.0)
+    follower_waiting = threading.Event()
+    allow_follower = threading.Event()
     call_count = 0
     call_lock = threading.Lock()
     current_rows = 100
+
+    class _NotifyWaitEvent:
+        def __init__(self, inner: threading.Event, on_wait: threading.Event) -> None:
+            self._inner = inner
+            self._on_wait = on_wait
+
+        def wait(self, timeout: float | None = None) -> bool:
+            self._on_wait.set()
+            return self._inner.wait(timeout=timeout)
+
+        def set(self) -> None:
+            self._inner.set()
+
+    def _watch_flight(key_prefix: str) -> None:
+        with response_cache._registry_lock:
+            slot = next(v for k, v in response_cache._registry.items() if k.startswith(key_prefix))
+            slot.event = _NotifyWaitEvent(slot.event, follower_waiting)  # type: ignore[assignment]
 
     class _CoalesceClient:
         def execute(self, sql: str, _params=None):
@@ -2442,14 +2461,18 @@ def test_header_metrics_single_flight_coalescing_zero_staleness(monkeypatch: pyt
     ext_a: dict[str, Any] = {}
     ext_b: dict[str, Any] = {}
 
-    def _run_extent(target: dict[str, Any]) -> None:
-        barrier.wait()
+    def _run_extent(target: dict[str, Any], wait_for_leader: bool) -> None:
+        if wait_for_leader:
+            assert allow_follower.wait(timeout=2.0)
         target.update(hs_dashboard._query_all_source_extents(client, "svc-hm-sf", include_rum=False))
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        fa = pool.submit(_run_extent, ext_a)
-        fb = pool.submit(_run_extent, ext_b)
+        fa = pool.submit(_run_extent, ext_a, False)
+        fb = pool.submit(_run_extent, ext_b, True)
         assert entered.wait(timeout=2.0)
+        _watch_flight("hs_header_extents:")
+        allow_follower.set()
+        assert follower_waiting.wait(timeout=2.0)
         release.set()
         fa.result(timeout=3.0)
         fb.result(timeout=3.0)
@@ -2469,17 +2492,23 @@ def test_header_metrics_single_flight_coalescing_zero_staleness(monkeypatch: pyt
     current_rows = 200
     entered.clear()
     release.clear()
+    follower_waiting.clear()
+    allow_follower.clear()
     hs_dashboard._header_metrics_cache.clear()
     svc = HighScaleService(service_id="svc-hm-sf", client=client, cursor_secret=b"s", request_watermark=None)
 
-    def _run_hm() -> dict[str, Any]:
-        barrier.wait()
+    def _run_hm(wait_for_leader: bool) -> dict[str, Any]:
+        if wait_for_leader:
+            assert allow_follower.wait(timeout=2.0)
         return hs_dashboard.header_metrics(svc)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        ha = pool.submit(_run_hm)
-        hb = pool.submit(_run_hm)
+        ha = pool.submit(_run_hm, False)
+        hb = pool.submit(_run_hm, True)
         assert entered.wait(timeout=2.0)
+        _watch_flight("hs_header_metrics:")
+        allow_follower.set()
+        assert follower_waiting.wait(timeout=2.0)
         release.set()
         res_a = ha.result(timeout=3.0)
         res_b = hb.result(timeout=3.0)

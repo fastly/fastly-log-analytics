@@ -2129,6 +2129,203 @@ def test_enrich_paginated_sessions_prunes_distant_time_windows() -> None:
     assert len(merged) == hs_sessions._MAX_ENRICH_TIME_WINDOWS
     assert merged[0][0] == 0 and merged[-1][1] == 39 * 3600 + 60
 
+    # Single contiguous span strictly narrower than [scan_start, end_time) still prunes.
+    client.calls.clear()
+    narrow_params = {
+        "service_id": "svc-win",
+        "scan_start": datetime(2026, 9, 8, 12, 0, 0, tzinfo=UTC),
+        "end_time": datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC),
+    }
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-win", client=client),  # type: ignore[arg-type]
+        close_rows,
+        "service_id={service_id:String}",
+        narrow_params,
+    )
+    single_sql = client.calls[0][0]
+    expected_lo = int(datetime(2026, 9, 15, 11, 50, 0, tzinfo=UTC).timestamp())
+    expected_hi = int(datetime(2026, 9, 15, 12, 0, 1, tzinfo=UTC).timestamp())
+    assert (
+        f"AND ((event_timestamp >= toDateTime({expected_lo}, 'UTC') "
+        f"AND event_timestamp < toDateTime({expected_hi}, 'UTC')))"
+    ) in single_sql
+
+    # Dense multi-span strictly narrower than [scan_start, end_time) also emits the covering span.
+    client.calls.clear()
+    dense_rows = [
+        {
+            "ip": "203.0.113.10",
+            "ja4": "j1",
+            "session_start": "2026-09-15T11:40:00Z",
+            "session_end": "2026-09-15T11:48:00Z",
+            "req_count": 5,
+        },
+        {
+            "ip": "203.0.113.11",
+            "ja4": "j1",
+            "session_start": "2026-09-15T11:51:00Z",
+            "session_end": "2026-09-15T12:00:00Z",
+            "req_count": 5,
+        },
+    ]
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-win", client=client),  # type: ignore[arg-type]
+        dense_rows,
+        "service_id={service_id:String}",
+        narrow_params,
+    )
+    dense_sql = client.calls[0][0]
+    dense_lo = int(datetime(2026, 9, 15, 11, 40, 0, tzinfo=UTC).timestamp())
+    assert (
+        f"AND ((event_timestamp >= toDateTime({dense_lo}, 'UTC') "
+        f"AND event_timestamp < toDateTime({expected_hi}, 'UTC')))"
+    ) in dense_sql
+
+    # Single span covering the full [scan_start, end_time) adds no redundant window clause.
+    client.calls.clear()
+    full_params = {
+        "service_id": "svc-win",
+        "scan_start": datetime(2026, 9, 15, 11, 50, 0, tzinfo=UTC),
+        "end_time": datetime(2026, 9, 15, 12, 0, 1, tzinfo=UTC),
+    }
+    hs_sessions._enrich_paginated_sessions(
+        SimpleNamespace(service_id="svc-win", client=client),  # type: ignore[arg-type]
+        close_rows,
+        "service_id={service_id:String}",
+        full_params,
+    )
+    assert "event_timestamp >= toDateTime(" not in client.calls[0][0]
+
+
+def test_enrich_paginated_sessions_gates_cmcd_map_read_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import re
+
+    import chdb
+
+    from backend.high_scale import sessions as hs_sessions
+    from backend.high_scale.sessions import sessions_endpoint
+
+    db_name = "test_enrich_cmcd_gate"
+    with chdb.session.Session() as db:
+        db.query(f"CREATE DATABASE IF NOT EXISTS {db_name}")
+        db.query(
+            f"""
+            CREATE TABLE {db_name}.request_facts (
+                service_id String,
+                event_timestamp DateTime64(3, 'UTC'),
+                precise_timestamp DateTime64(3, 'UTC'),
+                batch_id UUID,
+                publication_state String,
+                country String,
+                client_ip String,
+                url String,
+                custom_fields Map(String, String),
+                cmcd Map(String, String),
+                sample_rate Float64
+            ) ENGINE = MergeTree()
+            ORDER BY (service_id, event_timestamp)
+            """
+        )
+        db.query(
+            f"""
+            CREATE TABLE {db_name}.high_scale_batch_publications (
+                batch_id UUID,
+                service_id String,
+                domain String,
+                generation String,
+                publication_state String,
+                manifest_version UInt64
+            ) ENGINE = MergeTree()
+            ORDER BY tuple()
+            """
+        )
+        bid = "00000000-0000-0000-0000-000000000099"
+        db.query(
+            f"INSERT INTO {db_name}.high_scale_batch_publications VALUES "
+            f"('{bid}', 'svc-cmcd', 'request', '1', 'visible', 1)"
+        )
+        db.query(
+            f"""
+            INSERT INTO {db_name}.request_facts VALUES
+            ('svc-cmcd', toDateTime64('2026-09-15 11:55:00.000', 3, 'UTC'),
+             toDateTime64('2026-09-15 11:55:00.250', 3, 'UTC'), '{bid}', 'visible', 'US',
+             '203.0.113.10', '/seg1.m4s',
+             map('ja4', 'j1', 'status', '200', 'resp_bytes', '512', 'edge', '1', 'ua', 'UA1'),
+             map('sid', 'stream-1'), 1.0)
+            """
+        )
+        db.query(f"USE {db_name}")
+        monkeypatch.setattr("backend.high_scale.sessions.request_facts_read_table", lambda: "request_facts")
+        monkeypatch.setattr("backend.high_scale.sessions.session_rollup_read_enabled", lambda: False)
+
+        class _ChdbClient(FakeRealCHClient):
+            def __init__(self) -> None:
+                super().__init__(self._run)
+
+            def _run(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+                if "sessions:ja4_dict" in sql:
+                    return [{"ja4": "j1", "has_ipv6": 0}]
+                if "request_aggregates_1h_v2_marker" in sql or "request_aggregates" in sql:
+                    return []
+                if "sessions:page" in sql or "needs_fallback_row" in sql:
+                    return [
+                        {
+                            "ip": "203.0.113.10",
+                            "jid": 1,
+                            "session_start": "2026-09-15 11:55:00.000",
+                            "session_end": "2026-09-15 11:55:00.000",
+                            "req_count": 1,
+                            "total_sessions": 1,
+                            "needs_fallback": 0,
+                        }
+                    ]
+                rendered = sql
+                for k, v in params.items():
+                    if isinstance(v, datetime):
+                        lit = f"'{v.astimezone(UTC).strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}'"
+                    else:
+                        lit = f"'{str(v).replace(chr(39), chr(92) + chr(39))}'"
+                    rendered = re.sub(rf"\{{{re.escape(k)}:[^}}]+\}}", lit, rendered)
+                raw = str(db.query(rendered, "JSON")).strip()
+                return list(json.loads(raw).get("data", [])) if raw else []
+
+        try:
+            for cmcd_on in (False, True):
+                hs_sessions._ja4_dict_cache.clear()
+                hs_sessions._sessions_memo.cache.clear()
+                hs_sessions._sessions_memo._telemetry_cache.clear()
+                monkeypatch.setattr(
+                    "backend.config.load_config",
+                    lambda _sid, _on=cmcd_on: {"service_id": _sid, "cmcd": {"enabled": _on}},
+                )
+                monkeypatch.setattr(
+                    "backend.config.active_log_field_ids",
+                    lambda _cfg: ["url", "status", "edge", "ja4", "ua"],
+                )
+                client = _ChdbClient()
+                res = sessions_endpoint(
+                    SimpleNamespace(service_id="svc-cmcd", client=client),  # type: ignore[arg-type]
+                    SessionsRequest(limit=10, sort_by="session_start", sort_dir="desc"),
+                    "2026-09-08T12:00:00Z",
+                    "2026-09-15T12:00:00Z",
+                )
+                enrich_sql = next(sql for sql, _, _ in client.calls if "sessions:enrich" in sql)
+                assert "event_timestamp >= toDateTime(" in enrich_sql
+                assert res["sessions"][0]["unique_urls"] == 1
+                assert res["sessions"][0]["country"] == "US"
+                if cmcd_on:
+                    assert "cmcd['sid'] AS en_cmcd_sid" in enrich_sql
+                    assert res["sessions"][0]["is_streaming"] is True
+                    assert res["has_cmcd"] is True
+                else:
+                    assert "cmcd['sid']" not in enrich_sql
+                    assert "toUInt64(0) AS en_streaming_reqs" in enrich_sql
+                    assert res["sessions"][0]["is_streaming"] is False
+                    assert res["has_cmcd"] is False
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
 
 def test_sessions_skips_cmcd_projection_facts_probe_when_cfg_none(monkeypatch: pytest.MonkeyPatch) -> None:
     from backend.high_scale import sessions as hs_sessions

@@ -2083,15 +2083,12 @@ def _base_sql(
                 f" AND cityHash64({ls_hash_ip}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
             )
             probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
-            ls_sub_clause = ""
-            if row_sample_stride > 1 and window_start is not None and window_end is not None:
-                sub_s = trailing_subwindow_seconds(
-                    _to_utc_epoch_s(window_end) - _to_utc_epoch_s(window_start),
-                    est_window_rows,
-                    min_seconds=1200,
-                )
-                if sub_s is not None:
-                    ls_sub_clause = f" AND event_timestamp >= toDateTime({_to_utc_epoch_s(window_end) - sub_s}, 'UTC')"
+            ls_sub_clause = _orphaned_deep_crawl_subwindow_clause(
+                row_sample_stride=row_sample_stride,
+                window_start=window_start,
+                window_end=window_end,
+                est_window_rows=est_window_rows,
+            )
             # Filter scope, window bounds, non-empty IP, and client_ip hash in PREWHERE before ZSTD url scanning.
             from_clause = (
                 f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
@@ -2471,6 +2468,9 @@ def low_and_slow_candidates_sql(
     constant_sample_weight: bool = False,
     table: str | None = None,
     has_url_is_probe: bool = False,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    est_window_rows: float | None = None,
 ) -> str:
     """Phase 1: window-only candidate IPs meeting hit and time-span floors without reading ``url``."""
     target = request_facts_read_table() if table is None else table
@@ -2479,6 +2479,12 @@ def low_and_slow_candidates_sql(
     ip_col = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
     ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
+    ls_sub_clause = _orphaned_deep_crawl_subwindow_clause(
+        row_sample_stride=row_sample_stride,
+        window_start=window_start,
+        window_end=window_end,
+        est_window_rows=est_window_rows,
+    )
     entity_sample = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
     weighted = weight_counts and not constant_sample_weight
     hits_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
@@ -2488,7 +2494,7 @@ def low_and_slow_candidates_sql(
             f"SELECT {_v2_format_non_null_ip_sql('_ip')} AS ip FROM ("
             f"SELECT {ip_col} AS _ip FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
-            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
             f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
             f"GROUP BY _ip HAVING {hits_expr} >= 5 "
             "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
@@ -2499,7 +2505,7 @@ def low_and_slow_candidates_sql(
             "/* insight:low_and_slow_candidates */ "
             f"SELECT {ip_col} AS ip FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
-            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
             f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
             f"GROUP BY ip HAVING {hits_expr} >= 5 "
             "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
@@ -2518,6 +2524,9 @@ def low_and_slow_sql(
     constant_sample_weight: bool = False,
     table: str | None = None,
     has_url_is_probe: bool = False,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    est_window_rows: float | None = None,
 ) -> str:
     """Phase 2: probe-filtered low-and-slow scan restricted to candidate IPs."""
     target = request_facts_read_table() if table is None else table
@@ -2526,6 +2535,12 @@ def low_and_slow_sql(
     ip_col = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
     url_col = _column_expr("url", target)
     probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
+    ls_sub_clause = _orphaned_deep_crawl_subwindow_clause(
+        row_sample_stride=row_sample_stride,
+        window_start=window_start,
+        window_end=window_end,
+        est_window_rows=est_window_rows,
+    )
     probe_where = f" WHERE ({_PROBE_PREWHERE})"
     entity_sample = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
     weighted = weight_counts and not constant_sample_weight
@@ -2538,7 +2553,7 @@ def low_and_slow_sql(
             f"SELECT {ip_col} AS _ip, {url_col} AS url, event_timestamp{weight_proj} "
             f"FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
-            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
             f"{probe_col_pre} AND isNotNull(client_ip) AND {ip_in_sql}{entity_sample}{probe_where}) "
             f"SELECT {_v2_format_non_null_ip_sql('_ip')} AS ip, hits, distinct_paths, span_s, rps FROM ("
             f"SELECT _ip, {hits_expr} AS hits, uniqCombined(url) AS distinct_paths, "
@@ -2554,7 +2569,7 @@ def low_and_slow_sql(
             f"SELECT {ip_col} AS ip, {url_col} AS url, event_timestamp{weight_proj} "
             f"FROM {target} PREWHERE {scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
-            "AND event_timestamp < {window_end:DateTime64(3)}"
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
             f"{probe_col_pre} AND {ip_in_sql}{entity_sample}{probe_where}) "
             f"SELECT ip, {hits_expr} AS hits, uniqCombined(url) AS distinct_paths, "
             f"{span_expr} AS span_s, round({hits_expr} * 1.0 / nullIf({span_expr}, 0), 5) AS rps "
@@ -2719,18 +2734,30 @@ def crawler_disparity_candidates_sql(
         row_sample_exact=row_sample_exact,
     )
     weighted = weight_counts and not constant_sample_weight
-    sw_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
-    sw_keep = ", _sample_weight" if weighted else ""
-    w_cnt_expr = "sum(_sample_weight)" if weighted else "count()"
+    if weighted:
+        distinct_ua_sql = (
+            "SELECT _ua, sum(_sample_weight) AS _ua_cnt FROM ("
+            f"SELECT {ua_col} AS _ua, {_sample_weight_sql(target)} AS _sample_weight "
+            f"FROM {target} PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+            f"AND {ua_col} != '') GROUP BY _ua"
+        )
+    else:
+        distinct_ua_sql = (
+            f"SELECT {ua_col} AS _ua, count() AS _ua_cnt "
+            f"FROM {target} PREWHERE {scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+            f"AND {ua_col} != '' GROUP BY _ua"
+        )
     sql = (
         "/* insight:crawler_disparity_candidates */ "
-        f"SELECT bot_stem, {w_cnt_expr}{w_scale} AS w_crawls FROM ("
-        f"SELECT toLowCardinality({_BOT_STEM}) AS bot_stem{sw_keep} FROM ("
-        f"SELECT extract(lower({ua_col}), {_CRAWLER_TOKEN}) AS raw_tok{sw_proj} "
-        f"FROM {target} PREWHERE {scope} "
-        "AND event_timestamp >= {window_start:DateTime64(3)} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-        f"AND {ua_col} != '' AND multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})"
+        f"SELECT bot_stem, sum(_ua_cnt){w_scale} AS w_crawls FROM ("
+        f"SELECT _ua_cnt, toLowCardinality({_BOT_STEM}) AS bot_stem FROM ("
+        f"SELECT _ua_cnt, extract(lower(_ua), {_CRAWLER_TOKEN}) AS raw_tok FROM ("
+        f"{distinct_ua_sql}"
+        f") WHERE multiSearchAnyCaseInsensitive(_ua, {_CRAWLER_UA_NEEDLES})"
         ") WHERE raw_tok != '') WHERE bot_stem != '' GROUP BY bot_stem HAVING w_crawls >= 50"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
@@ -2938,6 +2965,10 @@ def crawler_disparity_referrals_sql(
     main_where_parts = [ip_non_empty]
     if batch_fence:
         main_where_parts.append(batch_fence)
+    main_where_parts.append(
+        f"(({ref_col} != '' AND {ref_col} != '-') "
+        f"OR multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']))"
+    )
     main_where_parts.append(f"NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES})")
     main_where = " AND ".join(main_where_parts)
     inner_is_w_b = "event_timestamp >= {window_start:DateTime64(3)} AS is_w, " if phase == "both" else ""
@@ -2960,9 +2991,8 @@ def crawler_disparity_referrals_sql(
         f"FROM {target} PREWHERE {pk_scope} "
         f"{time_bounds}AND {ua_col} != '' "
         f"WHERE {main_where})) "
-        "WHERE ref_stem != '' "
-        f"{inner_group} "
-        f"HAVING {match_ref_stem}) "
+        f"WHERE ref_stem != '' AND ({match_ref_stem}) "
+        f"{inner_group}) "
         f"ARRAY JOIN arrayZip({bots_ref}, {cons_ref}, {doms_ref}) AS b "
         "WHERE b.1 = ref_stem "
         "OR (length(b.2) >= 3 AND b.2 = translate(ref_stem, 'aeiou', '')) "
@@ -3070,7 +3100,8 @@ def fused_fastly_error_and_rfd_sql(
         f"FROM {target} PREWHERE {scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{filter_pred} "
-        "WHERE _is_fe OR _is_rfd"
+        "AND (custom_fields['fastly_error'] != '' "
+        "OR (custom_fields['ja4'] != '' AND custom_fields['p_type'] != 'hosting'))"
         ") "
         "GROUP BY GROUPING SETS ((_fe_k), (_rfd_k)) "
         "HAVING (_g_fe = 0 AND _fe_k != '' AND _fe_w >= 5 "
@@ -3247,9 +3278,9 @@ def fused_sbv_and_shield_edge_only_sql(
         f"{_column_expr('ua', target)} AS _raw_ua, "
         f"{ua_expr}"
         "toLowCardinality(custom_fields['pop']) AS _pop, "
-        f"if(is_w AND {oip_ok_expr}, {oip_col}, '') AS _oip, "
-        f"toUInt8(is_w AND {oip_ok_expr}) AS _is_oip, "
-        f"if(is_w AND {oip_ok_expr} AND {oip_5xx_expr}, toUInt8(1), toUInt8(0)) AS _oip_5xx, "
+        f"if(is_w, if({oip_ok_expr}, {oip_col}, ''), '') AS _oip, "
+        f"if(is_w, toUInt8({oip_ok_expr}), toUInt8(0)) AS _is_oip, "
+        f"if(is_w, if({oip_ok_expr} AND {oip_5xx_expr}, toUInt8(1), toUInt8(0)), toUInt8(0)) AS _oip_5xx, "
         f"{sw_select}"
         "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
         "event_timestamp < {window_start:DateTime64(3)} AS is_b, "

@@ -826,3 +826,102 @@ def test_low_and_slow_v2_native_ip_grouping_array_ipv6_and_probe_skip_index_chdb
     big_p2_sql = sql_queries.low_and_slow_sql(big_in, table="request_facts_v2", has_url_is_probe=True)
     big_rows = client.execute(big_p2_sql, {**params, **big_params})
     assert sorted(r["ip"] for r in big_rows) == ["198.51.100.10", "2001:db8::abcd"]
+
+
+def test_low_and_slow_two_phase_applies_trailing_subwindow_and_partial_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale.capture import ALL_CAPTURED, insight_capture_mask
+    from backend.high_scale.insights import evaluator
+
+    now = datetime(2026, 12, 29, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=24)
+    cand_sql = sql_queries.low_and_slow_candidates_sql(
+        row_sample_stride=500,
+        table="request_facts_v2",
+        has_url_is_probe=True,
+        window_start=w_start,
+        window_end=now,
+        est_window_rows=200_000_000.0,
+    )
+    p2_sql = sql_queries.low_and_slow_sql(
+        "client_ip IN JSONExtract({cand_ls_ip_0:String}, 'Array(IPv6)')",
+        row_sample_stride=500,
+        table="request_facts_v2",
+        has_url_is_probe=True,
+        window_start=w_start,
+        window_end=now,
+        est_window_rows=200_000_000.0,
+    )
+    fb_sql = sql_queries._base_sql(
+        sql_queries.DETECTIONS["low_and_slow"],
+        "low_and_slow",
+        baseline_hours=168.0,
+        window_hours=24.0,
+        baseline_start=w_start - timedelta(hours=168),
+        window_start=w_start,
+        window_end=now,
+        row_sample_stride=500,
+        table="request_facts_v2",
+        has_url_is_probe=True,
+        est_window_rows=200_000_000.0,
+    )
+    sub_s = sql_queries.trailing_subwindow_seconds(86400, 200_000_000.0, min_seconds=1200)
+    assert sub_s is not None
+    expected_clause = f"AND event_timestamp >= toDateTime({int(now.timestamp()) - sub_s}, 'UTC')"
+    assert expected_clause in fb_sql
+    assert expected_clause in cand_sql
+    assert expected_clause in p2_sql
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    monkeypatch.setattr(evaluator, "is_real_clickhouse_client", lambda _c: True)
+    monkeypatch.setattr(evaluator, "_window", lambda *_a, **_kw: (w_start - timedelta(hours=168), w_start, now))
+    monkeypatch.setattr(evaluator, "_has_url_is_probe", lambda *_a, **_kw: True)
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: list(ALL_FIELDS))
+    monkeypatch.setattr("backend.high_scale.network._hs_estimated_window_rows", lambda *_a, **_kw: 200_000_000.0)
+    monkeypatch.setattr("backend.high_scale.network._network_row_count_stride", lambda _rows: 500)
+    seen: list[str] = []
+
+    class _SubCH:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            del params
+            seen.append(sql)
+            if "/* insight:history */" in sql:
+                return [
+                    {
+                        "earliest": w_start - timedelta(hours=168),
+                        "window_total": 1000,
+                        "min_sample_prob": 1.0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": ALL_CAPTURED,
+                        "window_captured": ALL_CAPTURED,
+                        "insight_mask": insight_capture_mask(ALL_FIELDS),
+                        "window_mask": insight_capture_mask(ALL_FIELDS),
+                    }
+                ]
+            if "/* insight:low_and_slow_candidates */" in sql:
+                return [{"ip": "198.51.100.7"}]
+            if "/* insight:low_and_slow */" in sql:
+                return [{"ip": "198.51.100.7", "hits": 5, "distinct_paths": 5, "span_s": 3600, "rps": 0.00139}]
+            return []
+
+    payload, _ = evaluator._evaluate(
+        SimpleNamespace(service_id="svc-ls-sub-parity", client=_SubCH()),  # type: ignore[arg-type]
+        24.0,
+        168.0,
+        None,
+        now.isoformat(),
+        False,
+        "",
+        {},
+        frozenset(ALL_FIELDS),
+        bypass_history_cache=True,
+    )
+    cand_q = next(s for s in seen if "/* insight:low_and_slow_candidates */" in s)
+    p2_q = next(s for s in seen if "/* insight:low_and_slow */" in s)
+    assert expected_clause in cand_q
+    assert expected_clause in p2_q
+    ls_card = next(c for c in payload["insights"] if c["id"] == "low_and_slow")
+    assert ls_card.get("_approx") is True

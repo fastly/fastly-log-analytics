@@ -2549,6 +2549,9 @@ def _evaluate(
                         constant_sample_weight=unsampled_real_ch,
                         table=table,
                         has_url_is_probe=probe_col_ready,
+                        window_start=window_start,
+                        window_end=now,
+                        est_window_rows=est_window_rows,
                     )
                 ),
                 query_params,
@@ -2557,7 +2560,7 @@ def _evaluate(
             )
 
             def _run_low_and_slow() -> tuple[list[tuple[str, dict[str, Any]]], dict[str, Any] | None]:
-                used_partial = False
+                used_partial = standalone_partial_sub_s is not None
                 try:
                     cand_rows = trace.run(
                         "low_and_slow_candidates",
@@ -2565,14 +2568,17 @@ def _evaluate(
                         source="fact",
                     )
                     if not cand_rows:
-                        return _finish([]), None
+                        return _apply_partial_window(
+                            _finish([]), standalone_partial_sub_s if used_partial else None, window_span_s
+                        )
                     if len(cand_rows) > _LOW_AND_SLOW_CANDIDATE_LIMIT:
-                        used_partial = standalone_partial_sub_s is not None
                         raw_rows = trace.run(definition.id, lambda: _exec(sql, query_params), source=source)
                     else:
                         cand_ips = sorted({str(r.get("ip") or "") for r in cand_rows if r.get("ip")})
                         if not cand_ips:
-                            return _finish([]), None
+                            return _apply_partial_window(
+                                _finish([]), standalone_partial_sub_s if used_partial else None, window_span_s
+                            )
                         ip_params: dict[str, Any] = {}
                         ip_in_sql = low_and_slow_ip_in_clause(cand_ips, "cand_ls_ip", ip_params, is_v2=is_v2)
                         phase2_params = {**query_params, **ip_params}
@@ -2585,6 +2591,9 @@ def _evaluate(
                                     constant_sample_weight=unsampled_real_ch,
                                     table=table,
                                     has_url_is_probe=probe_col_ready,
+                                    window_start=window_start,
+                                    window_end=now,
+                                    est_window_rows=est_window_rows,
                                 )
                             ),
                             phase2_params,
@@ -3931,8 +3940,6 @@ def _evaluate(
             fused_io_ia_sql = ""
             if (
                 is_v2
-                and row_sample_stride > 1
-                and window_sample_stride(window_hours) > 1
                 and io_unit is not None
                 and ia_unit is not None
                 and _has_compatible_mux_params(io_unit)

@@ -1443,7 +1443,8 @@ fn execute_compact_run<R: Runtime>(
             if cleared_pending
                 && run.report.stopped.is_none()
                 && run.within_limits()
-                && run.store.vcpu_ms() < super::session_segments::build_vcpu_stop_ms()
+                && run.store.vcpu_ms().saturating_sub(run.restore_vcpu)
+                    < super::session_segments::build_vcpu_stop_ms()
                 && run.remaining() > run.tail + 9
             {
                 run.report.more_pending = true;
@@ -1737,8 +1738,16 @@ fn hydrate_pending_session_segments<R: Runtime>(
     let hydrate_stopped = |run: &Run<'_, '_, R>, added: usize, inspected: usize| {
         added >= MAX_HYDRATE_SEG_HOURS
             || inspected >= MAX_HYDRATE_SEG_INSPECTED
-            || run.store.vcpu_ms() >= build_vcpu_stop_ms
+            || run.store.vcpu_ms().saturating_sub(run.restore_vcpu) >= build_vcpu_stop_ms
             || !run.within_limits()
+    };
+    let discovery_store = Store {
+        runtime: run.store.runtime,
+        service: run.store.service,
+        access_key: run.store.access_key.clone(),
+        secret_key: run.store.secret_key.clone(),
+        started: run.store.started,
+        vcpu_start: run.store.vcpu_start.saturating_add(run.restore_vcpu),
     };
     'days: for (day, hours) in by_day.into_iter().rev() {
         if run.remaining() <= reserve || hydrate_stopped(run, added, inspected) {
@@ -1746,7 +1755,7 @@ fn hydrate_pending_session_segments<R: Runtime>(
         }
         let fetched = if hours.len() > 1 {
             match super::catalog::discovery::page_reserving_with_watermark(
-                run.store,
+                &discovery_store,
                 day,
                 day + 86_400,
                 false,
@@ -1797,7 +1806,7 @@ fn hydrate_pending_session_segments<R: Runtime>(
                     break 'days;
                 }
                 let page = match super::catalog::discovery::page_reserving_with_watermark(
-                    run.store,
+                    &discovery_store,
                     hour,
                     hour + 3600,
                     false,
@@ -1897,6 +1906,7 @@ fn build_session_segments<R: Runtime>(run: &mut Run<'_, '_, R>) {
             hour_s,
             &hour_objs,
             run.tail + 2,
+            run.restore_vcpu,
         ) {
             super::session_segments::HourBuildResult::Built { digest16 } => {
                 run.state.session_seg_built.insert(hour_s, digest16);
@@ -9174,6 +9184,214 @@ mod tests {
         assert!(!run_defer.report.more_pending);
         assert!(!run_defer.changed);
         assert_eq!(run_defer.request_recheck_at, Some(now + REQUEST_MIN_AGE_S));
+    }
+
+    #[test]
+    fn session_segments_vcpu_checks_subtract_restore_vcpu() {
+        let day = 1_767_225_600i64;
+        let (h0, h1) = (day, day + 3600);
+        let now = (day + 86_400 + 3600) as u64;
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let pq0 = test_session_parquet(h0, "192.0.2.1");
+        let pq1 = test_session_parquet(h1, "192.0.2.2");
+        let w0 = super::super::processed_key(&root, h0, h0 + 60, "abcdef012345s0", 1);
+        let w1 = super::super::processed_key(&root, h1, h1 + 60, "abcdef012345s0", 1);
+        let rt = SegCompactRt::new(now);
+        rt.base.fos.borrow_mut().insert(w0.clone(), pq0.clone());
+        rt.base.fos.borrow_mut().insert(w1.clone(), pq1.clone());
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut wm_value = super::super::catalog::prepare_reserving(
+            &store,
+            &Value::Object(Default::default()),
+            "ingest",
+            "",
+            &[
+                super::super::worker::Output {
+                    key: w0.clone(),
+                    rows: 1,
+                    bytes: pq0.len() as u64,
+                    ..Default::default()
+                },
+                super::super::worker::Output {
+                    key: w1.clone(),
+                    rows: 1,
+                    bytes: pq1.len() as u64,
+                    ..Default::default()
+                },
+            ],
+            &[],
+            &[],
+            &[],
+            0,
+        )
+        .unwrap();
+        wm_value["catalog"]["compaction_due"] = Value::Bool(true);
+        let wm_head = super::super::catalog::head(&wm_value).unwrap();
+        let wm_record = crate::admin::Record {
+            generation: "1".into(),
+            value: wm_value.clone(),
+        };
+        let day_key = wm_head.days[&day].clone();
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert(WATERMARK_KEY.into(), (1, wm_value.clone()));
+        let state = State {
+            state_epoch: STATE_EPOCH,
+            clean_target: Some(MAX_COMPACT_BYTES),
+            catalog_generation: Some(wm_head.generation),
+            clean_days: [(day, day_key)].into_iter().collect(),
+            session_seg_pending: [h0, h1].into_iter().collect(),
+            ..State::default()
+        };
+        rt.base
+            .kv
+            .borrow_mut()
+            .insert(STATE_KEY.into(), (1, serde_json::to_value(&state).unwrap()));
+        let state_before = rt.base.kv.borrow()[STATE_KEY].1.clone();
+        let build_stop = super::super::session_segments::build_vcpu_stop_ms();
+
+        // Raw vCPU >= build_stop (200 >= 180) still hydrates and builds when restore_vcpu (120)
+        // puts effective vCPU below build_stop (80 < 180).
+        rt.vcpu_ms.set(build_stop + 20);
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root: root.clone(),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 1,
+            now,
+            state: state.clone(),
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 120,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: Some(wm_head.generation),
+            watermark_days: [day].into_iter().collect(),
+            request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
+            lease_held: false,
+            lease_secs: 70,
+        };
+        hydrate_pending_session_segments(&mut run, Some(&wm_record), Some(&wm_head));
+        assert_eq!(run.session_seg_candidates.len(), 2);
+        build_session_segments(&mut run);
+        assert_eq!(run.report.session_seg_built, 2);
+        assert_eq!(run.report.session_seg_deferred, 0);
+
+        // Once effective vCPU hits build_stop (300 - 120 == 180), hydration stops and execute
+        // does not spin more_pending after clearing a stale pending hour.
+        let h_empty = day + 7200;
+        let mut pending_state = state;
+        pending_state.session_seg_pending.insert(h_empty);
+        rt.vcpu_ms.set(build_stop + 120);
+        let mut run_stop = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root,
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 1,
+            now,
+            state: pending_state,
+            replaced: Some(state_before),
+            generation: Some("1".into()),
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 120,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: Some(wm_head.generation),
+            watermark_days: [day].into_iter().collect(),
+            request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
+            lease_held: false,
+            lease_secs: 70,
+        };
+        let report_stop = execute_compact_run(
+            &mut run_stop,
+            Some(wm_record.clone()),
+            Some(&wm_head),
+            Some(wm_head.generation),
+            Some(true),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(report_stop.session_seg_built, 0);
+        assert!(!report_stop.more_pending);
+
+        // With raw vCPU = build_stop + 20 and restore_vcpu = 120 (effective 80 < 180), clearing a
+        // stale empty pending hour while remaining unbuilt hours stay pending sets more_pending.
+        let mut run_clear = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root: Dataset::Request.root(&svc),
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 1,
+            now,
+            state: State {
+                state_epoch: STATE_EPOCH,
+                clean_target: Some(MAX_COMPACT_BYTES),
+                catalog_generation: Some(wm_head.generation),
+                clean_days: [(day, wm_head.days[&day].clone())].into_iter().collect(),
+                session_seg_pending: [h0, h_empty].into_iter().collect(),
+                ..State::default()
+            },
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 120,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: Some(wm_head.generation),
+            watermark_days: [day].into_iter().collect(),
+            request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
+            lease_held: false,
+            lease_secs: 70,
+        };
+        rt.vcpu_ms.set(build_stop + 20);
+        let cleared =
+            hydrate_pending_session_segments(&mut run_clear, Some(&wm_record), Some(&wm_head));
+        assert!(cleared);
+        assert!(!run_clear.state.session_seg_pending.contains(&h_empty));
+        assert_eq!(run_clear.session_seg_candidates.len(), 1);
     }
 
     #[test]

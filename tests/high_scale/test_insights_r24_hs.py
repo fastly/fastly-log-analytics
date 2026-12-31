@@ -583,7 +583,6 @@ def test_orphaned_deep_crawl_two_phase_prewhere_and_chdb_parity(
 def test_rum_ctp_starts_before_rid_probe_finishes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
     ctp_started = threading.Event()
-    rid_released = threading.Event()
     events: list[str] = []
 
     class _OverlapClient:
@@ -596,19 +595,14 @@ def test_rum_ctp_starts_before_rid_probe_finishes(monkeypatch: pytest.MonkeyPatc
                 events.append("rate_done")
                 return []
             if "/* rum_analytics_slowest_rids */" in sql:
-                events.append("rid_started")
-                # If ctp_fut were blocked behind rid_fut, this wait would time out!
-                assert ctp_started.wait(timeout=3.0), "counts_trends_pages_sql waited for rid_probe_sql"
-                rid_released.set()
-                events.append("rid_done")
-                return [{"sample_rids": ["r1"], "min_ttlb_ts": None, "max_ttlb_ts": None}]
+                raise AssertionError("slowest must not issue a separate rid_probe_sql scan")
             if "/* rum_analytics_counts_trends_pages */" in sql:
                 events.append("ctp_started")
                 ctp_started.set()
                 return []
             if "/* rum_analytics_slowest */" in sql:
-                assert rid_released.is_set(), "slowest ran before rid_probe_sql finished"
-                assert "r1" in (params or {}).values()
+                assert ctp_started.wait(timeout=3.0), "slowest did not overlap counts_trends_pages_sql"
+                assert "ttlb_rows AS MATERIALIZED" in sql
                 events.append("slowest_done")
                 return []
             return []
@@ -622,6 +616,6 @@ def test_rum_ctp_starts_before_rid_probe_finishes(monkeypatch: pytest.MonkeyPatc
     with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
         hs_rum.rum_analytics(svc, "2026-11-25T10:00:00Z", "2026-11-25T10:20:00Z")  # type: ignore[arg-type]
     assert "ctp_started" in events and "slowest_done" in events
-    assert events.index("rate_done") < events.index("ctp_started") < events.index("rid_done")
-    assert events.index("rid_done") < events.index("slowest_done")
+    assert events.index("rate_done") < events.index("ctp_started")
+    assert events.index("rate_done") < events.index("slowest_done")
     assert chdb.__version__
