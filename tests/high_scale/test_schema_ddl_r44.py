@@ -223,7 +223,14 @@ def test_r44_all_four_sql_files_execute_in_chdb() -> None:
         assert indices["request_facts_v2"]["idx_batch_id"] == ("bloom_filter(0.01)", 4)
 
         for table in ("rum_vitals_facts", "rum_error_facts"):
-            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+            for idx_name in (
+                "idx_rum_req_id",
+                "idx_rum_client_id",
+                "idx_rum_edge_sid",
+                "idx_rum_trace_id",
+                "idx_batch_id",
+            ):
+                assert indices[table][idx_name] == ("bloom_filter(0.01)", 4), (table, idx_name)
         for table in ("request_aggregates_v2", "network_minute_dimensions"):
             assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 4)
 
@@ -520,8 +527,10 @@ def test_live_map_and_r44_bloom_drift_heals_idempotently_and_warns_on_failure(
                 cmcd Map(String, String),
                 _cf_rid String DEFAULT '',
                 _cf_edge_sid LowCardinality(String) DEFAULT '',
+                _cf_trace_id String DEFAULT '',
                 INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 1,
                 INDEX idx_mat_cf_edge_sid _cf_edge_sid TYPE bloom_filter(0.01) GRANULARITY 1,
+                INDEX idx_mat_cf_trace_id _cf_trace_id TYPE bloom_filter(0.01) GRANULARITY 1,
                 INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1,
                 INDEX idx_client_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1
             ) ENGINE = MergeTree()
@@ -536,7 +545,7 @@ def test_live_map_and_r44_bloom_drift_heals_idempotently_and_warns_on_failure(
         """)
         db.query(
             "INSERT INTO request_facts VALUES ('svc', toDateTime64('2026-12-25 12:00:00', 3, 'UTC'), "
-            "generateUUIDv4(), '1.2.3.4', map('k', 'v'), map(), 'rid-1', 'esid-1')"
+            "generateUUIDv4(), '1.2.3.4', map('k', 'v'), map(), 'rid-1', 'esid-1', 'trace-1')"
         )
         client = _ChdbClient(db)
         clickhouse_batch._ensure_map_basic_settings(client, logging.getLogger("test.drift"))  # type: ignore[arg-type]
@@ -553,6 +562,7 @@ def test_live_map_and_r44_bloom_drift_heals_idempotently_and_warns_on_failure(
         indices = _indices_by_table(db, db_name)["request_facts"]
         assert indices["idx_mat_cf_rid"] == ("bloom_filter(0.01)", 4)
         assert indices["idx_mat_cf_edge_sid"] == ("bloom_filter(0.01)", 4)
+        assert indices["idx_mat_cf_trace_id"] == ("bloom_filter(0.01)", 4)
         assert indices["idx_client_ip"] == ("bloom_filter(0.01)", 4)
         assert indices["idx_batch_id"] == ("bloom_filter(0.01)", 1)
         assert not any("MATERIALIZE INDEX" in s.upper() for s in client.statements)
@@ -562,6 +572,7 @@ def test_live_map_and_r44_bloom_drift_heals_idempotently_and_warns_on_failure(
             "(DROP INDEX idx_client_ip)",
             "(DROP INDEX idx_mat_cf_edge_sid)",
             "(DROP INDEX idx_mat_cf_rid)",
+            "(DROP INDEX idx_mat_cf_trace_id)",
         ]
 
         client.statements.clear()
@@ -731,7 +742,7 @@ def test_r61_hot_tables_codecs_and_batch_id_granularity_in_chdb() -> None:
         sess_codecs = _codecs_for_table(db, db_name, "session_gap_buckets")
         assert sess_codecs["gap_bucket"] == "CODEC(Delta(4), ZSTD(1))"
         assert sess_codecs["client_ip"] == ""
-        assert sess_codecs["ja4"] == "CODEC(ZSTD(1))"
+        assert sess_codecs["ja4"] == ""
 
         cmcd_sess_codecs = _codecs_for_table(db, db_name, "cmcd_session_minute")
         assert cmcd_sess_codecs["mtp_hist_v"] == "CODEC(ZSTD(1))"

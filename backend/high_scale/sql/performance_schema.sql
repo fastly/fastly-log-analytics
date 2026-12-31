@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS performance_minute_dimensions
     w_latency_count Float64 DEFAULT 0,
     w_latency_sum_ms Nullable(Float64) DEFAULT NULL,
     latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS performance_minute_dimensions_v2
     w_latency_count Float64 DEFAULT 0,
     w_latency_sum_ms Nullable(Float64) DEFAULT NULL,
     latency_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dimensions_v2', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -71,7 +71,7 @@ CREATE TABLE IF NOT EXISTS performance_hourly_dimensions_v1
     bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
     dimension LowCardinality(String),
     value String CODEC(ZSTD(1)),
-    generation UInt64 CODEC(ZSTD(1)),
+    generation UInt64,
     requests Float64,
     latency_count Float64,
     latency_sum_ms Nullable(Float64),
@@ -153,7 +153,7 @@ CREATE TABLE IF NOT EXISTS performance_minute_summary
     w_ttl_1m_1h Float64 DEFAULT 0,
     w_ttl_1h_1d Float64 DEFAULT 0,
     w_ttl_gt_1d Float64 DEFAULT 0,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_summary', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)
@@ -172,7 +172,7 @@ CREATE TABLE IF NOT EXISTS performance_scatter_samples
     semantic_version UInt8 DEFAULT 1,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_scatter_samples', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

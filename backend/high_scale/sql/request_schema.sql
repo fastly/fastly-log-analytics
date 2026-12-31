@@ -204,7 +204,7 @@ CREATE TABLE IF NOT EXISTS request_aggregates_1h_v2
     dimension LowCardinality(String),
     value String CODEC(ZSTD(1)),
     request_count UInt64,
-    generation UInt64 CODEC(ZSTD(1)),
+    generation UInt64,
     w_request_count Float64 DEFAULT 0,
     PROJECTION proj_client_ip_ge_100
     (
@@ -399,7 +399,7 @@ CREATE TABLE IF NOT EXISTS request_insight_hourly_settled_v1
     cf_ua LowCardinality(String),
     cf_referer LowCardinality(String),
     cf_waf_sig LowCardinality(String),
-    generation UInt64 CODEC(ZSTD(1)),
+    generation UInt64,
     request_count Float64,
     row_count UInt64
 )
