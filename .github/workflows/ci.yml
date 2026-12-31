@@ -349,7 +349,7 @@ jobs:
         #   Run 2: terraform tests serial, --cov-append so the single
         #          --cov-fail-under=85 gate sees the COMBINED coverage.
         run: |
-          uv run pytest -n auto -m "not terraform_cli and not flaky_quarantine" --ignore=tests/e2e_security --cov=backend --cov-report=
+          timeout --signal=INT --kill-after=30 40m uv run pytest -n auto --max-worker-restart=0 -m "not terraform_cli and not flaky_quarantine" --ignore=tests/e2e_security --cov=backend --cov-report=
           uv run pytest -n 0 -m terraform_cli --cov=backend --cov-append --cov-report=term --cov-fail-under=85
 
       - name: High-Scale disposable real-store journey
@@ -362,16 +362,27 @@ jobs:
       - name: Worker-crash diagnostics (memory and kernel log)
         # pytest-xdist reports a killed worker only as "node down: Not properly terminated";
         # capture whether the kernel OOM-killed it or it aborted natively.
-        if: failure()
+        if: failure() || cancelled()
         run: |
           free -m || true
+          ps -eo pid,ppid,stat,etime,pcpu,pmem,args --sort=-pcpu | head -n 30 || true
           sudo dmesg 2>/dev/null | grep -iE "killed process|out of memory|oom|segfault|general protection" | tail -20 || true
           # Per-worker stack dumps written ~45s into any test that is about to hit the 60s ceiling
-          # (tests/conftest.py hang forensics); the last `--- nodeid` header names the stuck test.
+          # (tests/conftest.py hang forensics). Print each worker's last header and any traceback
+          # blocks even when a subsequent test began before the run failed or timed out.
           for f in /tmp/fla-hang-*.log; do
-            # Print the whole dump of the stuck test (last header to EOF); a fixed tail cut off the
-            # thread that was actually blocked.
-            [ -s "$f" ] && grep -q "most recent call first" "$f" && { echo "=== $f"; awk 'index($0, "--- ") == 1 { buf = "" } { buf = buf $0 "\n" } END { printf "%s", buf }' "$f"; }
+            [ -s "$f" ] || continue
+            echo "=== $f (last header)"
+            awk 'index($0, "--- ") == 1 { h = $0 } END { if (h) print h }' "$f"
+            if grep -q "most recent call first" "$f"; then
+              echo "=== $f (traceback blocks)"
+              awk '
+                function flush() { if (has_tb) printf "%s", buf }
+                index($0, "--- ") == 1 { flush(); buf = $0 "\n"; has_tb = 0; next }
+                { buf = buf $0 "\n"; if (index($0, "most recent call first") > 0) has_tb = 1 }
+                END { flush() }
+              ' "$f" | tail -n 250
+            fi
           done || true
 
       - name: Observability guard (no OTEL_EXPORTER=console in deploy files)
