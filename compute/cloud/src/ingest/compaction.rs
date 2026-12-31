@@ -32,6 +32,7 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 pub const STATE_EPOCH: u8 = 3;
 pub const STATE_KEY: &str = "ingest:compact_state";
@@ -2100,15 +2101,61 @@ fn file_hour(key: &str) -> Option<i64> {
     Some(start - start.rem_euclid(3600))
 }
 
+fn remaining_bloom_hashes(writer: &checkpoint::Writer) -> usize {
+    let used: usize = writer
+        .bloom_hashes
+        .iter()
+        .map(|rg| rg.values().map(Vec::len).sum::<usize>())
+        .sum();
+    checkpoint::MAX_TOTAL_BLOOM_HASHES.saturating_sub(used)
+}
+
+fn extract_source_bloom_hashes(
+    writer: &checkpoint::Writer,
+    bytes: &Bytes,
+    metadata: &ParquetMetaData,
+    extract_bloom: bool,
+) -> Vec<BTreeMap<String, Vec<u64>>> {
+    let rgs = metadata.num_row_groups();
+    if !extract_bloom
+        || rgs == 0
+        || rgs > crate::ingest::bloom_sidecar::MAX_O2BF_ROW_GROUPS
+        || writer.metadata().num_row_groups() + rgs
+            > crate::ingest::bloom_sidecar::MAX_O2BF_ROW_GROUPS
+    {
+        return Vec::new();
+    }
+    let remaining = remaining_bloom_hashes(writer);
+    if remaining == 0 {
+        return Vec::new();
+    }
+    crate::ingest::bloom_sidecar::extract_bf_hashes_with_metadata_capped(
+        bytes.clone(),
+        metadata,
+        remaining,
+    )
+}
+
 /// Appends merged window files as one sorted row group, or each as it is when they are a lone
 /// single group or don't rewrite to the same schema, row count and at most their bytes. An
 /// error carries how many of them were appended before it.
 fn append_merged(
     writer: &mut checkpoint::Writer,
-    merge: &[(Bytes, ParquetMetaData)],
+    merge: &[(Bytes, Arc<ParquetMetaData>)],
+    extract_bloom: bool,
 ) -> Result<(), (usize, String)> {
     let single = merge.len() == 1 && merge[0].1.num_row_groups() <= 1;
-    if let Some((bytes, metadata, bf_hashes)) = (!single).then(|| rewrite(merge)).flatten() {
+    let can_rewrite_bloom = extract_bloom
+        && writer.metadata().num_row_groups() < crate::ingest::bloom_sidecar::MAX_O2BF_ROW_GROUPS;
+    let remaining = if can_rewrite_bloom {
+        remaining_bloom_hashes(writer)
+    } else {
+        0
+    };
+    if let Some((bytes, metadata, bf_hashes)) = (!single)
+        .then(|| rewrite(merge, can_rewrite_bloom && remaining > 0, remaining))
+        .flatten()
+    {
         if writer.accepts(&metadata) {
             return writer
                 .append(&bytes, &metadata, bf_hashes)
@@ -2116,7 +2163,7 @@ fn append_merged(
         }
     }
     for (appended, (bytes, metadata)) in merge.iter().enumerate() {
-        let bf_hashes = crate::ingest::bloom_sidecar::extract_bf_hashes(bytes.clone());
+        let bf_hashes = extract_source_bloom_hashes(writer, bytes, metadata, extract_bloom);
         writer
             .append(bytes, metadata, bf_hashes)
             .map_err(|error| (appended, error))?;
@@ -2126,13 +2173,15 @@ fn append_merged(
 
 #[allow(clippy::type_complexity)]
 fn rewrite(
-    merge: &[(Bytes, ParquetMetaData)],
+    merge: &[(Bytes, Arc<ParquetMetaData>)],
+    extract_bloom: bool,
+    max_bloom_hashes: usize,
 ) -> Option<(Bytes, ParquetMetaData, Vec<BTreeMap<String, Vec<u64>>>)> {
-    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
     let mut batches = Vec::new();
-    for (bytes, _) in merge {
-        let reader = ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
-            .ok()?
+    for (bytes, metadata) in merge {
+        let arrow_meta = ArrowReaderMetadata::try_new(metadata.clone(), Default::default()).ok()?;
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes.clone(), arrow_meta)
             .build()
             .ok()?;
         for batch in reader {
@@ -2155,7 +2204,7 @@ fn rewrite(
     if !batches.first()?.schema().fields().iter().all(supported) {
         return None;
     }
-    let metadata = merge[0]
+    let kv_metadata = merge[0]
         .1
         .file_metadata()
         .key_value_metadata()
@@ -2167,21 +2216,29 @@ fn rewrite(
         })
         .unwrap_or_default();
     let batch_refs: Vec<_> = batches.iter().collect();
-    let bytes = Bytes::from(super::convert::write_sorted(&batch_refs, metadata).ok()?);
+    let (bytes, metadata) =
+        super::convert::write_sorted_with_metadata(&batch_refs, kv_metadata).ok()?;
     drop(batch_refs);
-    let bf_hashes = vec![crate::ingest::bloom_sidecar::extract_bf_hashes_from_batches(&batches)];
-    drop(batches);
+    let bytes = Bytes::from(bytes);
     let rows: u64 = merge
         .iter()
         .map(|(_, m)| m.file_metadata().num_rows() as u64)
         .sum();
     let input: usize = merge.iter().map(|(b, _)| b.len()).sum();
-    let reader = SerializedFileReader::new(bytes.clone()).ok()?;
-    let metadata = reader.metadata().clone();
     if metadata.file_metadata().num_rows() as u64 == rows
         && metadata.num_row_groups() == 1
         && bytes.len() <= input
     {
+        let bf_hashes = if extract_bloom && max_bloom_hashes > 0 {
+            vec![
+                crate::ingest::bloom_sidecar::extract_bf_hashes_from_batches_capped(
+                    &batches,
+                    max_bloom_hashes,
+                ),
+            ]
+        } else {
+            Vec::new()
+        };
         Some((bytes, metadata, bf_hashes))
     } else {
         None
@@ -3618,7 +3675,7 @@ impl<R: Runtime> Run<'_, '_, R> {
         let mut next = 0usize;
         let mut bytes_read = 0u64;
         let mut rows_read = 0u64;
-        let mut merge: Vec<(Bytes, ParquetMetaData)> = Vec::new();
+        let mut merge: Vec<(Bytes, Arc<ParquetMetaData>)> = Vec::new();
         let mut merge_rows = 0u64;
         while next + merge.len() < group.len() {
             if writer
@@ -3630,8 +3687,9 @@ impl<R: Runtime> Run<'_, '_, R> {
             let source = &group[next + merge.len()];
             let mergeable = source.rows <= MERGE_SOURCE_ROWS;
             if !merge.is_empty() && (!mergeable || merge_rows + source.rows > MERGE_GROUP_ROWS) {
+                let extract_bloom = self.affordable(12);
                 let w = writer.as_mut().ok_or("compact_writer_missing")?;
-                if let Err((appended, error)) = append_merged(w, &merge) {
+                if let Err((appended, error)) = append_merged(w, &merge, extract_bloom) {
                     next += appended;
                     let key = group[next].key.clone();
                     self.record_rejected_input(group, next, next, &key, error);
@@ -3665,16 +3723,18 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
             let bytes = Bytes::from(bytes);
             let reader = SerializedFileReader::new(bytes.clone()).map_err(|e| e.to_string())?;
-            if reader.metadata().file_metadata().num_rows() as u64 != source.rows {
+            let metadata = Arc::new(reader.metadata().clone());
+            drop(reader);
+            if metadata.file_metadata().num_rows() as u64 != source.rows {
                 self.report
                     .errors
                     .push("compact_source_row_count_mismatch".into());
                 self.report.more_pending = true;
                 return Ok(Outcome::Stop);
             }
-            let w = writer.get_or_insert_with(|| checkpoint::Writer::new(reader.metadata()));
+            let w = writer.get_or_insert_with(|| checkpoint::Writer::new(&metadata));
             if mergeable {
-                if !w.accepts(reader.metadata()) {
+                if !w.accepts(&metadata) {
                     let matched = next + merge.len();
                     self.record_rejected_input(
                         group,
@@ -3688,11 +3748,12 @@ impl<R: Runtime> Run<'_, '_, R> {
                 bytes_read += source.size;
                 rows_read += source.rows;
                 merge_rows += source.rows;
-                merge.push((bytes, reader.metadata().clone()));
+                merge.push((bytes, metadata));
                 continue;
             }
-            let bf_hashes = crate::ingest::bloom_sidecar::extract_bf_hashes(bytes.clone());
-            if let Err(error) = w.append(&bytes, reader.metadata(), bf_hashes) {
+            let extract_bloom = self.affordable(12);
+            let bf_hashes = extract_source_bloom_hashes(w, &bytes, &metadata, extract_bloom);
+            if let Err(error) = w.append(&bytes, &metadata, bf_hashes) {
                 self.record_rejected_input(group, next, next, &source.key, error);
                 return Ok(Outcome::Stop);
             }
@@ -3702,8 +3763,9 @@ impl<R: Runtime> Run<'_, '_, R> {
         }
         let mut stop = self.exceeded();
         if !merge.is_empty() && stop != Some("heap_limit") {
+            let extract_bloom = self.affordable(12);
             let w = writer.as_mut().ok_or("compact_writer_missing")?;
-            if let Err((appended, error)) = append_merged(w, &merge) {
+            if let Err((appended, error)) = append_merged(w, &merge, extract_bloom) {
                 next += appended;
                 let key = group[next].key.clone();
                 self.record_rejected_input(group, next, next, &key, error);
@@ -4197,7 +4259,7 @@ impl<R: Runtime> Run<'_, '_, R> {
         let initial_next = job.next;
         let initial_parts = job.etags.len();
         let initial_copy = job.copying.clone();
-        let mut merge: Vec<(Bytes, ParquetMetaData)> = Vec::new();
+        let mut merge: Vec<(Bytes, Arc<ParquetMetaData>)> = Vec::new();
         let mut merge_rows = 0u64;
         while job.next + merge.len() < job.sources.len() {
             if let (true, Some(writer)) = (merge.is_empty(), writer.as_mut()) {
@@ -4212,8 +4274,9 @@ impl<R: Runtime> Run<'_, '_, R> {
             if !merge.is_empty()
                 && (large || !mergeable || merge_rows + source.rows > MERGE_GROUP_ROWS)
             {
+                let extract_bloom = self.affordable(12);
                 let w = writer.as_mut().ok_or("compact_writer_missing")?;
-                if let Err((appended, error)) = append_merged(w, &merge) {
+                if let Err((appended, error)) = append_merged(w, &merge, extract_bloom) {
                     job.next += appended;
                     let key = job.sources[job.next].key.clone();
                     let matched = job.next;
@@ -4276,13 +4339,15 @@ impl<R: Runtime> Run<'_, '_, R> {
             }
             let bytes = Bytes::from(bytes);
             let reader = SerializedFileReader::new(bytes.clone()).map_err(|e| e.to_string())?;
-            if reader.metadata().file_metadata().num_rows() as u64 != source.rows {
+            let metadata = Arc::new(reader.metadata().clone());
+            drop(reader);
+            if metadata.file_metadata().num_rows() as u64 != source.rows {
                 self.abort_job(job, "compact_source_row_count_mismatch".into());
                 return Ok(());
             }
-            let w = writer.get_or_insert_with(|| checkpoint::Writer::new(reader.metadata()));
+            let w = writer.get_or_insert_with(|| checkpoint::Writer::new(&metadata));
             if mergeable {
-                if !w.accepts(reader.metadata()) {
+                if !w.accepts(&metadata) {
                     let matched = job.next + merge.len();
                     self.reject_input(job, matched, &source.key, "compact_schema_mismatch".into());
                     return Ok(());
@@ -4290,11 +4355,12 @@ impl<R: Runtime> Run<'_, '_, R> {
                 bytes_read += source.size;
                 rows_read += source.rows;
                 merge_rows += source.rows;
-                merge.push((bytes, reader.metadata().clone()));
+                merge.push((bytes, metadata));
                 continue;
             }
-            let bf_hashes = crate::ingest::bloom_sidecar::extract_bf_hashes(bytes.clone());
-            if let Err(error) = w.append(&bytes, reader.metadata(), bf_hashes) {
+            let extract_bloom = self.affordable(12);
+            let bf_hashes = extract_source_bloom_hashes(w, &bytes, &metadata, extract_bloom);
+            if let Err(error) = w.append(&bytes, &metadata, bf_hashes) {
                 let matched = job.next;
                 self.reject_input(job, matched, &source.key, error);
                 return Ok(());
@@ -4305,8 +4371,9 @@ impl<R: Runtime> Run<'_, '_, R> {
             job.next += 1;
         }
         if !merge.is_empty() {
+            let extract_bloom = self.affordable(12);
             let w = writer.as_mut().ok_or("compact_writer_missing")?;
-            if let Err((appended, error)) = append_merged(w, &merge) {
+            if let Err((appended, error)) = append_merged(w, &merge, extract_bloom) {
                 job.next += appended;
                 let key = job.sources[job.next].key.clone();
                 let matched = job.next;
@@ -5942,6 +6009,44 @@ mod tests {
         assert_eq!(empty.cas_conflicts, 0);
         assert_eq!(empty.bloom_written, 0);
         assert_eq!(empty.sources_skipped, 0);
+    }
+
+    #[test]
+    fn extract_source_bloom_hashes_skips_when_unaffordable_or_exhausted() {
+        let bytes = Bytes::from(test_parquet_bytes(2));
+        let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+        let meta = Arc::new(reader.metadata().clone());
+        let writer = checkpoint::Writer::new(&meta);
+
+        assert!(extract_source_bloom_hashes(&writer, &bytes, &meta, false).is_empty());
+        let extracted = extract_source_bloom_hashes(&writer, &bytes, &meta, true);
+        assert_eq!(
+            extracted,
+            crate::ingest::bloom_sidecar::extract_bf_hashes(bytes.clone())
+        );
+
+        let mut full_writer = checkpoint::Writer::new(&meta);
+        let mut filler = BTreeMap::new();
+        filler.insert(
+            "ip".to_string(),
+            (0..checkpoint::MAX_TOTAL_BLOOM_HASHES as u64).collect(),
+        );
+        full_writer.bloom_hashes.push(filler);
+        assert!(extract_source_bloom_hashes(&full_writer, &bytes, &meta, true).is_empty());
+
+        let m1 = (bytes.clone(), meta.clone());
+        let m2 = (bytes, meta);
+        let (rewritten, rewritten_meta, bf_skipped) = rewrite(&[m1, m2], false, 100).unwrap();
+        assert!(bf_skipped.is_empty());
+        let reparsed = SerializedFileReader::new(rewritten).unwrap();
+        assert_eq!(
+            rewritten_meta.file_metadata().num_rows(),
+            reparsed.metadata().file_metadata().num_rows()
+        );
+        assert_eq!(
+            rewritten_meta.num_row_groups(),
+            reparsed.metadata().num_row_groups()
+        );
     }
 
     #[test]
