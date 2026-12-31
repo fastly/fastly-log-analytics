@@ -4689,9 +4689,10 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         assert not ov and set(specs) == {"combined"}
         comb_sql, _ = specs["combined"]
         assert "/* insight:batch_network_asn_baseline */" in comb_sql
-        assert "GROUPING SETS" not in comb_sql
-        assert "UNION ALL" in comb_sql
+        assert "GROUP BY GROUPING SETS (" in comb_sql
+        assert "UNION ALL" not in comb_sql
         assert comb_sql.count("high_scale_batch_publications") == 1
+        assert "WITH vis AS (" not in comb_sql and ", vis AS (" not in comb_sql
         assert "ARRAY JOIN" not in comb_sql
         assert "ploss" in comb_sql
         if flag == "true":
@@ -5824,23 +5825,39 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
     assert "toFloat64(`_cf_delivery_rate`)" not in v2_sql
     assert "toFloat64(`_cf_rtt_var`)" not in v2_sql
     assert "toFloat64(`_cf_retrans`)" not in v2_sql
-    assert "countIf(amp_hit)" in v2_sql and "countIf(mdd_hit)" in v2_sql
+    assert "countIf(is_amp = 1 AND amp_hit)" in v2_sql and "countIf(is_mdd = 1 AND mdd_hit)" in v2_sql
+    v2_pre = v2_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert "(isNotNull(`_cf_asn`) OR isNotNull(`_cf_metro`))" in v2_pre
+    assert "isNotNull(`_cf_tcp_rtt`) AND `_cf_tcp_rtt` > 0" in v2_pre
+    assert "isNotNull(`_cf_delivery_rate`) AND `_cf_delivery_rate` > 0" in v2_pre
     outer_sql = v2_sql.split("FROM (SELECT ", 1)[0]
     assert "transform(" not in outer_sql
     for pname in v2_params:
         assert v2_sql.count(pname) == 1, pname
 
-    # Single-detector v2 paths also drop redundant toFloat64 casts.
-    for det_id, banned in (
-        ("network_asn_health", ("toFloat64(`_cf_rtt_var`)", "toFloat64(`_cf_retrans`)")),
-        ("asn_metro_performance", ("toFloat64(`_cf_tcp_rtt`)", "arrayZip(")),
-        ("metro_delivery_degradation", ("toFloat64(`_cf_delivery_rate`)",)),
+    # Single-detector v2 paths also drop redundant toFloat64 casts and move null/zero checks into PREWHERE before transform.
+    for det_id, banned, required_pre in (
+        ("network_asn_health", ("toFloat64(`_cf_rtt_var`)", "toFloat64(`_cf_retrans`)"), "isNotNull(`_cf_asn`)"),
+        (
+            "asn_metro_performance",
+            ("toFloat64(`_cf_tcp_rtt`)", "arrayZip("),
+            "isNotNull(`_cf_tcp_rtt`) AND `_cf_tcp_rtt` > 0",
+        ),
+        (
+            "metro_delivery_degradation",
+            ("toFloat64(`_cf_delivery_rate`)",),
+            "isNotNull(`_cf_delivery_rate`) AND `_cf_delivery_rate` > 0",
+        ),
     ):
         s_specs, s_ov = batches._build_network_asn_phase2_specs(
             {det_id}, win_rows, filter_clause="", baseline_hours=2.0, baseline_start=b_start, window_start=w_start
         )
         assert not s_ov and set(s_specs) == {det_id}
         s_sql, s_params = s_specs[det_id]
+        s_pre = s_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+        assert required_pre in s_pre, f"{det_id}: {s_pre}"
+        if "transform(" in s_pre:
+            assert s_pre.index(required_pre) < s_pre.index("transform("), f"{det_id}: {s_pre}"
         for b_frag in banned:
             assert b_frag not in s_sql, f"{det_id}: {b_frag}"
         for pname in s_params:

@@ -426,3 +426,162 @@ def test_r47_error_spikes_prewhere_new_probe_urls_and_fp_spread_24h(monkeypatch:
     assert "GROUP BY GROUPING SETS ((_fp), (_cipher))" in fp_24h
     assert "* 4 AS fp_w_reqs" in fp_24h and "* 4 AS c_w_reqs" in fp_24h
     assert "toDateTime(" in fp_24h
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+def test_r62_ip_abuse_per_detector_candidates_and_legacy_gate_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    all_dets = {"content_discovery", "credential_enumeration", "session_harvesting", "orphaned_deep_crawl"}
+    ts_w = (_W_START_1H + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.000")
+    ip_cd = "198.51.100.21"
+    ip_ce = "198.51.100.22"
+    ip_sh = "198.51.100.23"
+    ip_od = "198.51.100.24"
+    ip_od_leg = "198.51.100.25"
+
+    v2_rows: list[str] = []
+    v1_rows: list[str] = []
+
+    def _add(ip: str, url: str, status: int, *, edge_sid: str = "", referer: str = "", cap: int = 32768) -> None:
+        cf = f"map('status', '{status}', 'edge_sid', '{edge_sid}', 'referer', '{referer}')"
+        v2_rows.append(
+            f"('{_SVC}', '{ts_w}', '{_B_VIS}', 'US', toIPv6('::ffff:{ip}'), '{url}', 0, {cf}, {cap}, "
+            f"{status}, '{edge_sid}', '{referer}', NULL, NULL, NULL, NULL, NULL, NULL, '', NULL, '', '', '', NULL, '', NULL)"
+        )
+        v1_rows.append(f"('{_SVC}', '{ts_w}', '{_B_VIS}', 'visible', 'US', '{ip}', '{url}', {cf}, {cap})")
+
+    # ip_cd: only content_discovery (plus non-qualifying edge_sid/auth noise that per-det gating skips).
+    for i in range(24):
+        _add(ip_cd, f"/missing/{i}", 404, edge_sid="noise-sid")
+    _add(ip_cd, "/login/noise", 200, edge_sid="noise-sid")
+    # ip_ce: only credential_enumeration.
+    for i in range(22):
+        _add(ip_ce, f"/login/{i}", 401 if i % 2 == 0 else 403)
+    for _ in range(5):
+        _add(ip_ce, "/login/ok", 200)
+    # ip_sh: only session_harvesting (plus empty-edge_sid noise that PREWHERE skips).
+    for i in range(23):
+        _add(ip_sh, f"/s/{i}", 200, edge_sid=f"sid-{i}")
+    for _ in range(10):
+        _add(ip_sh, "/static/noise", 200, edge_sid="")
+    # ip_od: only orphaned_deep_crawl with modern capture_v1 != 0 (no legacy rows).
+    for i in range(55):
+        _add(ip_od, f"/a/b/c/{i % 12}", 200, referer="-", cap=32768)
+    # ip_od_leg: 6 proven (/0..5) + 6 overlapping legacy (/4..9) -> union=10 passes candidates,
+    # od_w_distinct=6 (<10), od_w_possible_distinct=6+6=12 (>=10) passes HAVING for legacy follow-up.
+    for i in range(6):
+        for _ in range(5):
+            _add(ip_od_leg, f"/d/e/f/{i}", 200, referer="-", cap=32768)
+    for i in range(4, 10):
+        for _ in range(5):
+            _add(ip_od_leg, f"/d/e/f/{i}", 200, referer="", cap=0)
+
+    with chdb_session.Session(path=str(tmp_path / f"r62_ia_{int(use_v2)}_{analyzer}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        _create_pair(db)
+        db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_rows))
+        db.query("INSERT INTO request_facts VALUES " + ", ".join(v1_rows))
+
+        base_params: dict[str, Any] = {
+            "service_id": _SVC,
+            "baseline_start": _B_START,
+            "window_start": _W_START_1H,
+            "window_end": _NOW,
+            "baseline_hours": 2.0,
+            "window_hours": 1.0,
+            "auth_regex": _AUTH_REGEX,
+        }
+        cand_sql = batches._build_ip_abuse_candidates(
+            all_dets,
+            present=set(),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=1.0,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+        )
+        cand_rows = _run(db, cand_sql, base_params, analyzer=analyzer)
+        parsed = batches._parse_ip_abuse_candidates(all_dets, cand_rows)
+        assert parsed is not None
+        assert set(parsed["c_cd"] or []) == {ip_cd}
+        assert set(parsed["c_ce"] or []) == {ip_ce}
+        assert set(parsed["c_sh"] or []) == {ip_sh}
+        assert set(parsed["c_od"] or []) == {ip_od, ip_od_leg}
+
+        p_gated: dict[str, Any] = {}
+        sql_gated, _ = batches._build_ip_abuse(
+            all_dets,
+            present=set(),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=1.0,
+            baseline_hours=2.0,
+            candidates=parsed,
+            candidate_params=p_gated,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+        )
+        # Per-detector PREWHERE preserves sh/od lowcard check and gates auth regex on ce_ips.
+        pre_marker = " WHERE (if(" if use_v2 else " WHERE (client_ip != ''"
+        pre_gated = sql_gated.split(" PREWHERE ", 1)[1].split(pre_marker, 1)[0]
+        assert ("`_cf_edge_sid` != ''" if use_v2 else "custom_fields['edge_sid'] != ''") in pre_gated
+        assert ("`_cf_referer` IN ('', '-')" if use_v2 else "custom_fields['referer'] IN ('', '-')") in pre_gated
+        assert "if(" in sql_gated and "match(url, {auth_regex:String})" in sql_gated
+        assert "if(od_w_legacy_rows > 0," in sql_gated
+        rows_gated = _run(db, sql_gated, {**base_params, **p_gated}, analyzer=analyzer)
+
+        # Compare against un-gated collapsed candidate list (no per-detector keys).
+        p_full: dict[str, Any] = {}
+        sql_full, _ = batches._build_ip_abuse(
+            all_dets,
+            present=set(),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=1.0,
+            baseline_hours=2.0,
+            candidates={"ip": list(parsed["ip"] or []), "active": list(parsed["active"] or [])},
+            candidate_params=p_full,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+        )
+        rows_full = _run(db, sql_full, {**base_params, **p_full}, analyzer=analyzer)
+
+        ext_gated = batches._extract_ip_abuse(rows_gated, all_dets, window_hours=1.0, baseline_hours=2.0)
+        ext_full = batches._extract_ip_abuse(rows_full, all_dets, window_hours=1.0, baseline_hours=2.0)
+        assert ext_gated == ext_full
+        assert [x[0] for x in ext_gated["content_discovery"]] == [ip_cd]
+        assert [x[0] for x in ext_gated["credential_enumeration"]] == [ip_ce]
+        assert [x[0] for x in ext_gated["session_harvesting"]] == [ip_sh]
+        assert [x[0] for x in ext_gated["orphaned_deep_crawl"]] == [ip_od]
+        # Modern ip_od has exact od_w_possible_distinct == od_w_distinct == 12.
+        by_ip_gated = {r["ip"]: r for r in rows_gated}
+        assert int(by_ip_gated[ip_od]["od_w_legacy_rows"]) == 0
+        assert int(by_ip_gated[ip_od]["od_w_possible_distinct"]) == int(by_ip_gated[ip_od]["od_w_distinct"]) == 12
+        # Overlapping legacy ip_od_leg passes HAVING with upper bound 12 (6 + 6), so legacy follow-up can resolve it.
+        assert ip_od_leg in by_ip_gated
+        assert int(by_ip_gated[ip_od_leg]["od_w_distinct"]) == 6
+        assert int(by_ip_gated[ip_od_leg]["od_w_legacy_rows"]) == 30
+        assert int(by_ip_gated[ip_od_leg]["od_w_possible_distinct"]) == 12
+
+        # Sampled window (w_stride > 1) must NOT narrow detectors to per-detector subsets.
+        p_samp: dict[str, Any] = {}
+        sql_samp, _ = batches._build_ip_abuse(
+            all_dets,
+            present=set(),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=24.0,
+            baseline_hours=2.0,
+            candidates=parsed,
+            candidate_params=p_samp,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+        )
+        assert "_in_c_cd" not in sql_samp and "_in_c_ce" not in sql_samp
