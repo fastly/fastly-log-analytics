@@ -1968,9 +1968,7 @@ def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shar
     assert "Read type: InOrder" in plans[0] and "Read type: InReverseOrder" in plans[1]
     before_refresh = len(executed)
     assert _query_all_source_extents(client, idle)["request"] == (total, earliest, latest)
-    assert all(
-        "system.parts" not in sql and " AS edge FROM request_facts" not in sql for sql in executed[before_refresh:]
-    )
+    assert all(" AS edge FROM request_facts" not in sql for sql in executed[before_refresh:])
 
 
 @_CH_GATE

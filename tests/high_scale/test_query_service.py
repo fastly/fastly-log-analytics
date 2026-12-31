@@ -6062,9 +6062,13 @@ def test_insights_weighted_fact_sql_scopes_sample_weight_and_propagates_ctes(mon
             assert "_sample_weight" not in guard_part, insight_id
         assert "sum(_sample_weight)" in body or "sumIf(_sample_weight" in body, insight_id
 
+    assert (
+        "sum(_sample_weight)"
+        in queries["impossible_distance"][0].split("grouped AS (", 1)[1].split("with_pops AS (", 1)[0]
+    )
     for cte_prefix in ("with_pops AS (", "flagged AS ("):
         segment = queries["impossible_distance"][0].split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
-        assert "_sample_weight" in segment
+        assert "_grp_w" in segment
     for cte_prefix in ("pre AS (", "tagged AS (", "classified AS ("):
         segment = crawler_sql.split(cte_prefix, 1)[1].split(" FROM ", 1)[0]
         assert "_sample_weight" in segment
