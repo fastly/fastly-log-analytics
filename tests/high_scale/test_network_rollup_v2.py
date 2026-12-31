@@ -2230,3 +2230,576 @@ def test_network_raw_fallback_wrappers_rewrite_cf_without_star_subquery(
                 assert matched, f"missing raw query for {tag}"
                 for q in matched:
                     assert "custom_fields[" not in q, f"unrewritten custom_fields[ in {tag}:\n{q}"
+
+
+@pytest.mark.no_postgres
+def test_scatter_cold_window_rows_ignores_stale_header_cache_no_duplicate() -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient, make_ch_test_service
+    from tests.high_scale.test_pk_sampling import _parse_windows
+
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    sample_row = {"rtt_ms": 11.0, "ttfb_ms": 22.0, "cache_state": "HIT"}
+    sid = "svc-scatter-cold-hdr"
+
+    def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* network:v2_coverage */" in sql:
+            return [{"dim_legacy": 0, "dim_pre_v3": 0, "summary_rows": 0, "uncovered_minutes": 0, "gap_buckets": []}]
+        if "AS ttfb_ms" in sql:
+            return [sample_row] * 80
+        return []
+
+    hs_network._window_rows_cache.clear()
+    hs_network._network_v2_plan_cache.clear()
+    _network_memo.cache.clear()
+    client = FakeRealCHClient(_handler)
+    hdr_key = (sid, hs_network.client_cache_token(client))
+    hs_dashboard._header_metrics_cache.set(
+        hdr_key,
+        {
+            "request": {
+                "total_rows": 100_000_000,
+                "earliest_log_at": start_24h.isoformat(),
+                "latest_log_at": end.isoformat(),
+            }
+        },
+    )
+    try:
+        rows = hs_network._run_network_quality_scatter(
+            make_ch_test_service(client, sid, b"secret"),
+            start_24h,
+            end,
+            None,
+            table="request_facts",
+        )
+        sc_direct = [sql for sql, _, _ in client.calls if "AS ttfb_ms" in sql]
+        assert len(rows) == 80
+        assert len(sc_direct) == 1
+        assert sum(hi - lo for lo, hi in _parse_windows(sc_direct[0].split("PREWHERE", 1)[1])) == 16 * 30
+
+        client.calls.clear()
+        hs_network._window_rows_cache.clear()
+        hs_network._network_v2_plan_cache.clear()
+        _network_memo.cache.clear()
+        resp = network_bundle(
+            make_ch_test_service(client, sid, b"secret"),
+            NetworkBundleRequest(sections=["quality"], bucket_seconds=300, top_n=10),
+            start_24h.isoformat(),
+            end.isoformat(),
+        )
+        sc_bundle = [sql for sql, _, _ in client.calls if "AS ttfb_ms" in sql]
+        assert resp.quality is not None and len(resp.quality.scatter) == 80
+        assert len(sc_bundle) == 1
+        assert sum(hi - lo for lo, hi in _parse_windows(sc_bundle[0].split("PREWHERE", 1)[1])) == 16 * 30
+    finally:
+        hs_dashboard._header_metrics_cache._cache.clear()
+        hs_network._window_rows_cache.clear()
+        hs_network._network_v2_plan_cache.clear()
+        _network_memo.cache.clear()
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_map_metro_v2_two_step_with_raw_spans_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale import network_hourly_rollup as nhr
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+    monkeypatch.setattr(hs_network, "visible_publication_fence_sql", lambda *_a, **_kw: "1=1")
+
+    hour_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    hour_ts = int(hour_dt.timestamp())
+    edge_min_dt = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    raw_edge_dt = datetime(2026, 12, 25, 11, 5, 30, tzinfo=UTC)
+    gen = 987654321
+
+    def _geo_min_row(
+        ts: datetime, val: str, reqs: float, sk_v: list[float], sk_w: list[float], sem_ver: int
+    ) -> dict[str, Any]:
+        return {
+            "service_id": _SVC,
+            "bucket_start": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "dimension": "geo",
+            "value": val,
+            "c_speed": "B",
+            "requests": int(reqs),
+            "errors": 1 if int(reqs) % 4 == 0 else 0,
+            "tcp_rtt_count": int(reqs),
+            "tcp_rtt_sum": 15000.0 * reqs,
+            "tcp_rtt_p50_us": None,
+            "tcp_rtt_p95_us": None,
+            "tcp_rtt_p99_us": None,
+            "ploss_sum": 0.01 * reqs,
+            "ploss_count": int(reqs),
+            "ttfb_p50_us": None,
+            "ttfb_p95_us": None,
+            "batch_id": _BID_1,
+            "publication_state": "visible",
+            "bytes": 1000,
+            "cache_hits": 0,
+            "cache_cacheable": 0,
+            "delivery_rate_sum": 0.0,
+            "delivery_rate_count": 0,
+            "non_tq_count": 0,
+            "retrans_pos_count": 0,
+            "retrans_unverified_count": 0,
+            "tcp_count": int(reqs),
+            "lat": 37.3,
+            "lon": -121.9,
+            "ttfb_count": 0,
+            "tcp_rtt_sk_v": sk_v,
+            "tcp_rtt_sk_w": [int(w) for w in sk_w] if sem_ver < 3 else [],
+            "ttfb_sk_v": [],
+            "ttfb_sk_w": [],
+            "rtt_min_sk_v": [],
+            "rtt_min_sk_w": [],
+            "rtt_cong_sk_v": [],
+            "rtt_cong_sk_w": [],
+            "rtt_var_sk_v": [],
+            "rtt_var_sk_w": [],
+            "throughput_sk_v": [],
+            "throughput_sk_w": [],
+            "semantic_version": sem_ver,
+            "w_requests": reqs,
+            "w_errors": float(1 if int(reqs) % 4 == 0 else 0),
+            "w_tcp_rtt_count": reqs,
+            "w_ploss_count": reqs,
+            "w_bytes": 1000.0,
+            "w_cache_hits": 0.0,
+            "w_cache_cacheable": 0.0,
+            "w_delivery_rate_sum": 0.0,
+            "w_delivery_rate_count": 0.0,
+            "w_non_tq_count": 0.0,
+            "w_retrans_pos_count": 0.0,
+            "w_retrans_unverified_count": 0.0,
+            "w_tcp_count": reqs,
+            "w_ttfb_count": 0.0,
+            "w_tcp_rtt_sum": 15000.0 * reqs,
+            "w_ploss_sum": 0.01 * reqs,
+            "tcp_rtt_sk_wf": sk_w if sem_ver >= 3 else [],
+            "ttfb_sk_wf": [],
+            "rtt_min_sk_wf": [],
+            "rtt_cong_sk_wf": [],
+            "rtt_var_sk_wf": [],
+            "throughput_sk_wf": [],
+        }
+
+    def _geo_hr_row(val: str, reqs: float, sk_v: list[float], sk_w: list[float]) -> dict[str, Any]:
+        return {
+            "service_id": _SVC,
+            "bucket_start": hour_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "dimension": "geo",
+            "value": val,
+            "c_speed": "B",
+            "generation": gen,
+            "requests": reqs,
+            "errors": float(1 if int(reqs) % 4 == 0 else 0),
+            "tcp_rtt_count": reqs,
+            "tcp_rtt_sum": 15000.0 * reqs,
+            "ploss_sum": 0.01 * reqs,
+            "ploss_count": reqs,
+            "bytes": 1000.0,
+            "cache_hits": 0.0,
+            "cache_cacheable": 0.0,
+            "delivery_rate_sum": 0.0,
+            "delivery_rate_count": 0.0,
+            "non_tq_count": 0.0,
+            "retrans_pos_count": 0.0,
+            "retrans_unverified_count": 0.0,
+            "tcp_count": reqs,
+            "ttfb_count": 0.0,
+            "lat": 37.3,
+            "lon": -121.9,
+            "tcp_rtt_sk_v": sk_v,
+            "tcp_rtt_sk_wf": sk_w,
+            "ttfb_sk_v": [],
+            "ttfb_sk_wf": [],
+            "rtt_min_sk_v": [],
+            "rtt_min_sk_wf": [],
+            "rtt_cong_sk_v": [],
+            "rtt_cong_sk_wf": [],
+            "rtt_var_sk_v": [],
+            "rtt_var_sk_wf": [],
+            "throughput_sk_v": [],
+            "throughput_sk_wf": [],
+        }
+
+    min_rows: list[dict[str, Any]] = []
+    hr_rows: list[dict[str, Any]] = []
+    for i in range(105):
+        metro = str(800 + i) if i < 100 else ""
+        val = f"US\tCity{i:03d}\tCA\t{metro}"
+        reqs = float(500 - i)
+        sk_v, sk_w = [12000.0 + i * 50.0, 25000.0 + i * 50.0], [1.0, 2.0]
+        sem_ver = 3 if i < 2 else 2
+        min_rows.append(_geo_min_row(hour_dt, val, reqs, sk_v, sk_w, sem_ver))
+        hr_rows.append(_geo_hr_row(val, reqs, sk_v, sk_w))
+    min_rows.append(_geo_min_row(edge_min_dt, "US\tCity000\tCA\t800", 12.0, [14000.0, 28000.0], [2.0, 1.0], 3))
+    min_rows.append(_geo_min_row(edge_min_dt, "US\tMinEdge\tNY\t501", 600.0, [9000.0, 18000.0], [3.0, 2.0], 2))
+
+    raw_events = [
+        {
+            "event_id": "raw-geo-1",
+            "timestamp": raw_edge_dt.isoformat(),
+            "country": "US",
+            "city": "City000",
+            "region": "CA",
+            "metro": "800",
+            "lat": 37.3,
+            "lon": -121.9,
+            "asn": 13335,
+            "tcp_rtt": 35000.0,
+            "ploss": 0.02,
+            "status": 500,
+        },
+        {
+            "event_id": "raw-geo-2",
+            "timestamp": raw_edge_dt.isoformat(),
+            "country": "US",
+            "city": "RawEdgeTop",
+            "region": "TX",
+            "metro": "623",
+            "lat": 32.8,
+            "lon": -96.8,
+            "asn": 13335,
+            "tcp_rtt": 18000.0,
+            "ploss": 0.01,
+            "status": 200,
+        },
+    ]
+
+    def _data_only(resp: Any) -> dict[str, Any]:
+        d = resp.model_dump(mode="json")
+        d.pop("section_timings", None)
+        d.pop("debug_queries", None)
+        return d
+
+    with Session() as db:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        _seed_db(db, raw_events, dim_rows=min_rows, include_agg_rows=False, batch_ids=(_BID_1,))
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, event_id, event_timestamp, batch_id, publication_state, line_ordinal, "
+            "country, custom_fields, capture_v1) VALUES "
+            f"('{_SVC}', 'raw-geo-weight', toDateTime64('2026-12-25 11:05:30.000', 3, 'UTC'), "
+            f"'{_BID_1}', 'visible', 10, 'US', "
+            "{'city':'RawEdgeTop','region':'TX','metro':'623','lat':'32.8','lon':'-96.8',"
+            "'asn':'13335','tcp_rtt':'18000','ploss':'0.01','status':'200','sample_prob':'0.001'}, 4294967295)"
+        )
+        db.query(
+            f"INSERT INTO {nhr.NETWORK_HOURLY_V1_TABLE} FORMAT JSONEachRow\n"
+            + "\n".join(json.dumps(r) for r in hr_rows)
+        )
+        req = NetworkHealthRequest(bucket_seconds=3600, top_n=5, sections=["buckets", "metro_leaderboard"])
+
+        # Case A: sealed hour + open minutes + raw trailing edge.
+        hyb_s, hyb_e = "2026-12-25T10:00:00Z", "2026-12-25T11:05:45Z"
+        edge_plan_a = hs_network._NetworkV2Plan(
+            "v2", (), ((datetime(2026, 12, 25, 11, 5, tzinfo=UTC), datetime(2026, 12, 25, 11, 5, 45, tzinfo=UTC)),)
+        )
+        hp_a = hs_network._NetworkHourlyPlan(
+            clean_pairs=((hour_ts, gen),),
+            minute_spans=((int(edge_min_dt.timestamp()), int(edge_min_dt.timestamp()) + 300),),
+        )
+        _clear_caches()
+        base_a = network_health(
+            _svc(_ChdbClient(db)), req, hyb_s, hyb_e, v2_plan=edge_plan_a, hourly_plan_fn=lambda _g: None
+        )
+        _clear_caches()
+        client_a = _ChdbClient(db)
+        opt_a = network_health(_svc(client_a), req, hyb_s, hyb_e, v2_plan=edge_plan_a, hourly_plan_fn=lambda _g: hp_a)
+        s1_a = client_a.matching("/* hs_network:map_metro_v2 */")[0]
+        s2_a = client_a.matching("/* hs_network:map_metro_v2_sketches */")[0]
+        assert "sumMap" not in s1_a and "tcp_rtt_sk_v" not in s1_a
+        assert "FROM request_facts" in s1_a and "FROM request_facts" in s2_a
+        assert "sumMapIf([" in s2_a and "value IN (" in s2_a and "City104" not in s2_a
+        assert _data_only(opt_a) == _data_only(base_a)
+        assert "Rawedgetop" in opt_a.metro_leaderboard[0].city
+
+        # Case B: sealed hour + raw trailing edge only (empty minute_spans).
+        raw_only_s, raw_only_e = "2026-12-25T10:00:00Z", "2026-12-25T11:00:45Z"
+        edge_plan_b = hs_network._NetworkV2Plan(
+            "v2", (), ((raw_edge_dt - timedelta(seconds=30), raw_edge_dt + timedelta(seconds=15)),)
+        )
+        hp_b = hs_network._NetworkHourlyPlan(clean_pairs=((hour_ts, gen),), minute_spans=())
+        _clear_caches()
+        base_b = network_health(
+            _svc(_ChdbClient(db)), req, raw_only_s, raw_only_e, v2_plan=edge_plan_b, hourly_plan_fn=lambda _g: None
+        )
+        _clear_caches()
+        client_b = _ChdbClient(db)
+        opt_b = network_health(
+            _svc(client_b), req, raw_only_s, raw_only_e, v2_plan=edge_plan_b, hourly_plan_fn=lambda _g: hp_b
+        )
+        s1_b = client_b.matching("/* hs_network:map_metro_v2 */")[0]
+        s2_b = client_b.matching("/* hs_network:map_metro_v2_sketches */")[0]
+        assert "sumMap" not in s1_b and "network_minute_dimensions" not in s1_b
+        assert "network_minute_dimensions" not in s2_b and "FROM request_facts" in s2_b
+        assert _data_only(opt_b) == _data_only(base_b)
+
+        # Case C: control character in a raw-only geo value triggers single-query fallback with exact parity.
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, event_id, event_timestamp, batch_id, publication_state, line_ordinal, "
+            "country, custom_fields, capture_v1) VALUES "
+            f"('{_SVC}', 'raw-geo-nl', toDateTime64('2026-12-25 11:05:30.000', 3, 'UTC'), "
+            f"'{_BID_1}', 'visible', 99, 'US', "
+            "{'city':'Line\\nBreak','region':'TX','metro':'623','lat':'32.8','lon':'-96.8',"
+            "'asn':'13335','tcp_rtt':'19000','ploss':'0.01','status':'200','sample_prob':'0.001'}, 4294967295)"
+        )
+        _clear_caches()
+        base_c = network_health(
+            _svc(_ChdbClient(db)), req, hyb_s, hyb_e, v2_plan=edge_plan_a, hourly_plan_fn=lambda _g: None
+        )
+        _clear_caches()
+        client_c = _ChdbClient(db)
+        fb_c = network_health(_svc(client_c), req, hyb_s, hyb_e, v2_plan=edge_plan_a, hourly_plan_fn=lambda _g: hp_a)
+        assert not client_c.matching("/* hs_network:map_metro_v2_sketches */")
+        mm_c = client_c.matching("/* hs_network:map_metro_v2 */")
+        assert len(mm_c) == 2 and "sumMap(sk_v, sk_w)" in mm_c[1] and "_hist_bounds" in mm_c[1]
+        assert _data_only(fb_c) == _data_only(base_c)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_heatmap_v2_flattened_minute_branch_chdb_parity(monkeypatch: pytest.MonkeyPatch, enable_analyzer: int) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale import network_hourly_rollup as nhr
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(hs_network, "resolve_asn_display_labels", lambda _sid, asns: {a: f"AS{a}" for a in asns})
+    monkeypatch.setattr(hs_network, "visible_publication_fence_sql", lambda *_a, **_kw: "1=1")
+
+    hour_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    hour_ts = int(hour_dt.timestamp())
+    min_dt = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    raw_dt = datetime(2026, 12, 25, 11, 5, 30, tzinfo=UTC)
+    gen = 11223344
+
+    def _asn_min_row(
+        ts: datetime,
+        cs: str,
+        reqs: float,
+        rtt_v: list[float],
+        rtt_w: list[float],
+        cong_v: list[float],
+        sem_ver: int,
+    ) -> dict[str, Any]:
+        return {
+            "service_id": _SVC,
+            "bucket_start": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "dimension": "asn",
+            "value": "13335",
+            "c_speed": cs,
+            "requests": int(reqs),
+            "errors": 1,
+            "tcp_rtt_count": int(reqs),
+            "tcp_rtt_sum": 12000.0 * reqs,
+            "tcp_rtt_p50_us": None,
+            "tcp_rtt_p95_us": None,
+            "tcp_rtt_p99_us": None,
+            "ploss_sum": 0.02 * reqs,
+            "ploss_count": int(reqs),
+            "ttfb_p50_us": None,
+            "ttfb_p95_us": None,
+            "batch_id": _BID_1,
+            "publication_state": "visible",
+            "bytes": 1000,
+            "cache_hits": 0,
+            "cache_cacheable": 0,
+            "delivery_rate_sum": 0.0,
+            "delivery_rate_count": 0,
+            "non_tq_count": 0,
+            "retrans_pos_count": 0,
+            "retrans_unverified_count": 0,
+            "tcp_count": int(reqs),
+            "lat": None,
+            "lon": None,
+            "ttfb_count": 0,
+            "tcp_rtt_sk_v": rtt_v,
+            "tcp_rtt_sk_w": [int(w) for w in rtt_w] if sem_ver < 3 else [],
+            "ttfb_sk_v": [],
+            "ttfb_sk_w": [],
+            "rtt_min_sk_v": [10000.0],
+            "rtt_min_sk_w": [int(reqs)] if sem_ver < 3 else [],
+            "rtt_cong_sk_v": cong_v,
+            "rtt_cong_sk_w": [int(reqs)] if sem_ver < 3 else [],
+            "rtt_var_sk_v": [500.0],
+            "rtt_var_sk_w": [int(reqs)] if sem_ver < 3 else [],
+            "throughput_sk_v": [2_000_000.0],
+            "throughput_sk_w": [int(reqs)] if sem_ver < 3 else [],
+            "semantic_version": sem_ver,
+            "w_requests": reqs,
+            "w_errors": 1.0,
+            "w_tcp_rtt_count": reqs,
+            "w_ploss_count": reqs,
+            "w_bytes": 1000.0,
+            "w_cache_hits": 0.0,
+            "w_cache_cacheable": 0.0,
+            "w_delivery_rate_sum": 0.0,
+            "w_delivery_rate_count": 0.0,
+            "w_non_tq_count": 0.0,
+            "w_retrans_pos_count": 0.0,
+            "w_retrans_unverified_count": 0.0,
+            "w_tcp_count": reqs,
+            "w_ttfb_count": 0.0,
+            "w_tcp_rtt_sum": 12000.0 * reqs,
+            "w_ploss_sum": 0.02 * reqs,
+            "tcp_rtt_sk_wf": rtt_w if sem_ver >= 3 else [],
+            "ttfb_sk_wf": [],
+            "rtt_min_sk_wf": [reqs] if sem_ver >= 3 else [],
+            "rtt_cong_sk_wf": [reqs] if sem_ver >= 3 else [],
+            "rtt_var_sk_wf": [reqs] if sem_ver >= 3 else [],
+            "throughput_sk_wf": [reqs] if sem_ver >= 3 else [],
+        }
+
+    min_rows = [
+        _asn_min_row(hour_dt, "broadband", 4.0, [10000.0, 20000.0], [2.0, 2.0], [-1500.0], 3),
+        _asn_min_row(min_dt, "broadband", 3.0, [8000.0, 16000.0], [1.0, 2.0], [-2000.0], 3),
+        _asn_min_row(min_dt + timedelta(minutes=1), "mobile", 2.0, [12000.0], [2.0], [3000.0], 2),
+        _asn_min_row(min_dt + timedelta(minutes=2), "", 1.0, [15000.0], [1.0], [0.0], 3),
+    ]
+    hr_rows = [
+        {
+            "service_id": _SVC,
+            "bucket_start": hour_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "dimension": "asn",
+            "value": "13335",
+            "c_speed": "broadband",
+            "generation": gen,
+            "requests": 4.0,
+            "errors": 1.0,
+            "tcp_rtt_count": 4.0,
+            "tcp_rtt_sum": 48000.0,
+            "ploss_sum": 0.08,
+            "ploss_count": 4.0,
+            "bytes": 1000.0,
+            "cache_hits": 0.0,
+            "cache_cacheable": 0.0,
+            "delivery_rate_sum": 0.0,
+            "delivery_rate_count": 0.0,
+            "non_tq_count": 0.0,
+            "retrans_pos_count": 0.0,
+            "retrans_unverified_count": 0.0,
+            "tcp_count": 4.0,
+            "ttfb_count": 0.0,
+            "lat": None,
+            "lon": None,
+            "tcp_rtt_sk_v": [10000.0, 20000.0],
+            "tcp_rtt_sk_wf": [2.0, 2.0],
+            "ttfb_sk_v": [],
+            "ttfb_sk_wf": [],
+            "rtt_min_sk_v": [10000.0],
+            "rtt_min_sk_wf": [4.0],
+            "rtt_cong_sk_v": [-1500.0],
+            "rtt_cong_sk_wf": [4.0],
+            "rtt_var_sk_v": [500.0],
+            "rtt_var_sk_wf": [4.0],
+            "throughput_sk_v": [2_000_000.0],
+            "throughput_sk_wf": [4.0],
+        }
+    ]
+    raw_events = [
+        {
+            "event_id": "raw-asn-1",
+            "timestamp": raw_dt.isoformat(),
+            "country": "US",
+            "city": "SF",
+            "region": "CA",
+            "metro": "807",
+            "asn": 13335,
+            "tcp_rtt": 25000.0,
+            "rtt_min": 10000.0,
+            "rtt_var": 800.0,
+            "ploss": 0.01,
+            "status": 200,
+            "cache": "HIT",
+            "resp_bytes": 2000,
+            "elapsed": 1000.0,
+            "c_speed": "broadband",
+        }
+    ]
+    edge_plan = hs_network._NetworkV2Plan(
+        "v2", (), ((datetime(2026, 12, 25, 11, 5, tzinfo=UTC), datetime(2026, 12, 25, 11, 5, 45, tzinfo=UTC)),)
+    )
+    hp = hs_network._NetworkHourlyPlan(
+        clean_pairs=((hour_ts, gen),),
+        minute_spans=((int(min_dt.timestamp()), int(min_dt.timestamp()) + 300),),
+    )
+
+    with Session() as db:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        _seed_db(db, raw_events, dim_rows=min_rows, include_agg_rows=False, batch_ids=(_BID_1,))
+        db.query(
+            f"INSERT INTO {nhr.NETWORK_HOURLY_V1_TABLE} FORMAT JSONEachRow\n"
+            + "\n".join(json.dumps(r) for r in hr_rows)
+        )
+        req = NetworkHealthRequest(bucket_seconds=3600, top_n=5, sections=["heatmap"])
+
+        # Hybrid (hourly + flattened minute + raw).
+        _clear_caches()
+        hyb_client = _ChdbClient(db)
+        hyb_resp = network_health(
+            _svc(hyb_client),
+            req,
+            "2026-12-25T10:00:00Z",
+            "2026-12-25T11:05:45Z",
+            v2_plan=edge_plan,
+            hourly_plan_fn=lambda _g: hp,
+        )
+        hyb_sql = hyb_client.matching("/* hs_network:heatmap_v2 */")[0]
+        hyb_min_before = hyb_sql.split("FROM network_minute_dimensions", 1)[0].rsplit("UNION ALL", 1)[-1]
+        hyb_min_after = hyb_sql.split("FROM network_minute_dimensions", 1)[1].split("UNION ALL", 1)[0]
+        assert "sumMap" not in hyb_min_before
+        assert "GROUP BY asn, bucket_ts" not in hyb_min_after
+
+        # Minute + raw only (flattened minute, no hourly plan).
+        _clear_caches()
+        min_client = _ChdbClient(db)
+        min_resp = network_health(
+            _svc(min_client),
+            req,
+            "2026-12-25T10:00:00Z",
+            "2026-12-25T11:05:45Z",
+            v2_plan=edge_plan,
+            hourly_plan_fn=lambda _g: None,
+        )
+        min_sql = min_client.matching("/* hs_network:heatmap_v2 */")[0]
+        min_before = min_sql.split("FROM network_minute_dimensions", 1)[0].rsplit("FROM (", 1)[-1]
+        min_after = min_sql.split("FROM network_minute_dimensions", 1)[1].split("UNION ALL", 1)[0]
+        assert "sumMap" not in min_before
+        assert "GROUP BY asn, bucket_ts" not in min_after
+
+        d_hyb = hyb_resp.model_dump(mode="json")
+        d_min = min_resp.model_dump(mode="json")
+        for d in (d_hyb, d_min):
+            d.pop("section_timings", None)
+            d.pop("debug_queries", None)
+        assert d_hyb == d_min
+        assert hyb_resp.heatmap[0].buckets[0].rtt_congestion_us is not None
+
+
+@pytest.mark.no_postgres
+def test_get_transport_metrics_passes_gap_spans_to_hourly_plan_fn() -> None:
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient, make_ch_test_service
+
+    _clear_caches()
+    seen: list[tuple[tuple[datetime, datetime], ...]] = []
+    client = FakeRealCHClient(lambda _sql, _p: [])
+    plan = hs_network._NetworkV2Plan("v2", (), ())
+    get_transport_metrics(
+        make_ch_test_service(client, _SVC, b"secret"),
+        "2026-12-25T10:00:00Z",
+        "2026-12-25T11:00:00Z",
+        v2_plan=plan,
+        hourly_plan_fn=lambda gaps: seen.append(gaps) or None,
+    )
+    assert seen == [()]
