@@ -447,7 +447,7 @@ def test_rolling_1h_minute_fast_dims_parity_and_conn_requests_edges(
         for dim in conn_dims:
             assert (conn_res[dim].request_count, conn_res[dim].top_values) == expected_conn[dim], dim
 
-        # 3. _query_client_ip_aggregate pass1 PREWHERE filters weighted and unweighted heavy rows with exact parity.
+        # 3. Small total skips pass1 pigeonhole and falls back directly with exact parity (seed*4=400 >= 490/3).
         ip_rows = [
             ("2026-12-25 10:20:00", "client_ip", "198.51.100.10", 150, 0.0, _BID_VIS, "visible"),
             ("2026-12-25 10:25:00", "client_ip", "198.51.100.11", 1, 160.0, _BID_REPUB, "visible"),
@@ -463,6 +463,35 @@ def test_rolling_1h_minute_fast_dims_parity_and_conn_requests_edges(
             )
         )
         client.calls.clear()
+        small_ip_resp = hs_dashboard._query_client_ip_aggregate(
+            client,
+            service_id=_SVC,
+            start=start,
+            end=end,
+            watermark=_wm(),
+            limit=3,
+        )
+        assert not any("ph_seed" in sql for sql, _ in client.calls)
+        assert small_ip_resp.request_count == 490
+        assert small_ip_resp.top_values == (("198.51.100.12", 170), ("198.51.100.11", 160), ("198.51.100.10", 150))
+
+        # 4. Larger total runs pass1 PREWHERE + pass2 exact lookup for weighted and unweighted heavy rows.
+        heavy_ip_rows = [
+            ("2026-12-25 10:20:00", "client_ip", "198.51.100.20", 600, 0.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:25:00", "client_ip", "198.51.100.21", 1, 700.0, _BID_REPUB, "visible"),
+            ("2026-12-25 10:25:00", "client_ip", "198.51.100.22", 50, 0.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:20:00", "client_ip", "198.51.100.22", 500, 0.0, _BID_VIS, "visible"),
+            ("2026-12-25 10:20:00", "client_ip", "198.51.100.99", 9999, 0.0, _BID_PENDING, "visible"),
+        ]
+        db.query(
+            "INSERT INTO request_aggregates_v2 "
+            "(service_id, bucket_start, dimension, value, request_count, batch_id, publication_state, w_request_count) VALUES "
+            + ", ".join(
+                f"('{_SVC}', '{ts}', '{d}', '{v}', {c}, '{bid}', '{st}', {w})"
+                for ts, d, v, c, w, bid, st in heavy_ip_rows
+            )
+        )
+        client.calls.clear()
         ip_resp = hs_dashboard._query_client_ip_aggregate(
             client,
             service_id=_SVC,
@@ -473,8 +502,9 @@ def test_rolling_1h_minute_fast_dims_parity_and_conn_requests_edges(
         )
         pass1_sql = next(sql for sql, _ in client.calls if "ph_seed" in sql)
         assert "PREWHERE " in pass1_sql and ">= {ph_seed:Float64} WHERE " in pass1_sql
-        assert ip_resp.request_count == 490
-        assert ip_resp.top_values == (("198.51.100.12", 170), ("198.51.100.11", 160), ("198.51.100.10", 150))
+        assert any("AND value IN (" in sql for sql, _ in client.calls)
+        assert ip_resp.request_count == 2340
+        assert ip_resp.top_values == (("198.51.100.21", 700), ("198.51.100.20", 600), ("198.51.100.22", 550))
 
 
 def test_minute_grouped_top_query_handles_uint64_cmcd_metric() -> None:
