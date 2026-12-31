@@ -583,9 +583,10 @@ def test_assets_memo_key_separates_flag_state(monkeypatch: pytest.MonkeyPatch) -
     assert len(combined_calls) == 1
     cov_sql = cov_calls[0]
     assert cov_sql.count(ASSETS_DIMS_TABLE) == 1
+    assert cov_sql.count(ASSETS_HOTSPOTS_TABLE) == 1
     assert cov_sql.count("request_aggregates") == 1
     assert cov_sql.count("high_scale_batch_publications") == 4
-    assert "pending_hotspot_buckets" in cov_sql
+    assert "hs_dirty_buckets" in cov_sql
     assert f"groupUniqArray({hs_service._ASSETS_MAX_UNCOVERED_MINUTES + 1})(" in cov_sql
     assert "kind = 'dim' AND out_requests > 0" in combined_calls[0]
     assert hs_service.visible_publication_fence_sql("assets_dims") in cov_sql
@@ -674,7 +675,7 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     assert not any("assets:combined" in s for s in client.calls)
     assert _normalized_payload(rollup_gap) == _normalized_payload(raw_gap)
 
-    # Legacy semantic_version row in assets_minute_dims forces fallback.
+    # Legacy semantic_version row in assets_minute_dims excludes that slice instead of full fallback (50% <= 50%).
     legacy_bid = str(uuid4())
     _insert_publication(sess, legacy_bid, "assets_dims")
     sess.query(
@@ -686,9 +687,19 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         f"'API/Dynamic', 'MISS', 'uncompressed', 0, 0, 1, 100, 0, 0, 0, 0, '{legacy_bid}', 'visible')"
     )
     _clear_assets_memo()
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    raw_legacy_dim = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    _clear_assets_memo()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
     client.calls.clear()
-    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
-    assert any("assets:combined" in s for s in client.calls)
+    rollup_legacy_dim = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert not any("assets:combined" in s for s in client.calls)
+    assert _normalized_payload(rollup_legacy_dim) == _normalized_payload(raw_legacy_dim)
 
     # Pending assets_hotspots batches outside the query window (or with no rows in window) stay on rollup.
     for tbl in (
@@ -812,7 +823,7 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         assert not any("assets:combined" in s for s in client.calls)
         assert _normalized_payload(rollup_eu) == _normalized_payload(raw_eu)
 
-    # Legacy semantic_version row in assets_minute_hotspots forces fallback.
+    # Legacy semantic_version row in assets_minute_hotspots excludes that slice instead of full fallback (50% <= 50%).
     sess.query("TRUNCATE TABLE high_scale_batch_publications")
     for tbl in ("request_facts", "request_aggregates", "assets_minute_dims", "assets_minute_hotspots"):
         sess.query(f"TRUNCATE TABLE {tbl}")
@@ -827,9 +838,20 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         f"'large', '/old.js', 200, 'JavaScript/CSS', 1, 20000, 0.0, 0, 0, '{legacy_hs_bid}', 'visible')"
     )
     _clear_assets_memo()
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    raw_legacy_hs = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    _clear_assets_memo()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
     client.calls.clear()
-    hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
-    assert any("assets:combined" in s for s in client.calls)
+    rollup_legacy_hs = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
+    )
+    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert not any("assets:combined" in s for s in client.calls)
+    assert _normalized_payload(rollup_legacy_hs) == _normalized_payload(raw_legacy_hs)
+    assert all(row.url != "/old.js" for row in rollup_legacy_hs.large_uncompressed_assets)
 
 
 def test_assets_rollup_partial_uncovered_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -877,6 +899,17 @@ def test_assets_rollup_partial_uncovered_chdb_parity(monkeypatch: pytest.MonkeyP
             "pop": "SFO",
             "country": "US",
         },
+        {
+            "timestamp": "2026-12-20T10:08:15Z",
+            "url": "/assets/tail-eight.js",
+            "cache": "MISS",
+            "status": "200",
+            "resp_bytes": "15000",
+            "resp_header_content_encoding": "",
+            "ttl": "120",
+            "pop": "SFO",
+            "country": "US",
+        },
     )
     sess = chdb.session.Session()
     _init_chdb_schema(sess)
@@ -892,8 +925,8 @@ def test_assets_rollup_partial_uncovered_chdb_parity(monkeypatch: pytest.MonkeyP
     svc = make_ch_test_service(client, _SVC, b"")
 
     for start, end in (
-        ("2026-12-20T10:01:00Z", "2026-12-20T10:06:00Z"),
-        ("2026-12-20T10:00:30Z", "2026-12-20T10:06:30Z"),
+        ("2026-12-20T10:01:00Z", "2026-12-20T10:09:00Z"),
+        ("2026-12-20T10:00:30Z", "2026-12-20T10:09:30Z"),
     ):
         _clear_assets_memo()
         monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
@@ -917,6 +950,22 @@ def test_assets_rollup_partial_uncovered_chdb_parity(monkeypatch: pytest.MonkeyP
         assert "toDateTime64('2026-12-20 10:04:00.000', 3, 'UTC')" in combined_sql
         assert "toDateTime64('2026-12-20 10:06:00.000', 3, 'UTC')" in combined_sql
         assert _normalized_payload(rollup_res) == _normalized_payload(raw_res)
+
+    # Window with >50% uncovered minutes (3/5 = 60%) falls back to assets:combined with exact parity.
+    _clear_assets_memo()
+    monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+    raw_over = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:06:00Z"
+    )
+    _clear_assets_memo()
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+    client.calls.clear()
+    fallback_over = hs_service.assets_aggregates(
+        svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:06:00Z"
+    )
+    assert any("assets:combined" in s for s in client.calls)
+    assert not any("assets:rollup_combined" in s for s in client.calls)
+    assert _normalized_payload(fallback_over) == _normalized_payload(raw_over)
 
     # All-uncovered subwindow (dim_rows == 0, uncovered_minutes > 0) falls back cleanly.
     _clear_assets_memo()
@@ -967,7 +1016,7 @@ def test_assets_rollup_uncovered_cap_and_fail_closed(monkeypatch: pytest.MonkeyP
     )
     assert ok_res == ([], [])
     assert any("assets:rollup_combined" in s for s in ok_calls)
-    assert f"groupArrayIf({cap})(" in ok_calls[0]
+    assert f"groupArrayIf({cap + 1})(" in ok_calls[0]
 
     for bad_cov in (
         {
@@ -1090,7 +1139,8 @@ def test_assets_rollup_excludes_pending_hotspot_buckets_instead_of_full_fallback
     )
     assert ok_res == ([], [])
     assert "PREWHERE updated_at >= now() - INTERVAL 300 SECOND" in ok_calls[0]
-    assert "pending_hotspot_buckets" in ok_calls[0]
+    assert "hs_dirty_buckets" in ok_calls[0]
+    assert ok_calls[0].count(ASSETS_HOTSPOTS_TABLE) == 1
     combined = next(s for s in ok_calls if "assets:rollup_combined" in s)
     assert "2026-12-20 10:15:00" in combined
     assert "2026-12-20 10:17:00" in combined
@@ -1109,3 +1159,204 @@ def test_assets_rollup_excludes_pending_hotspot_buckets_instead_of_full_fallback
     )
     assert too_many_res is None
     assert not any("assets:rollup_combined" in s for s in too_many_calls)
+
+
+def test_assets_rollup_large_gap_single_legacy_and_mixed_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend import config as svcconfig
+
+    chdb = pytest.importorskip("chdb")
+    monkeypatch.setattr(svcconfig, "load_config", lambda _sid: {"service_id": _SVC})
+    monkeypatch.setattr(
+        svcconfig,
+        "active_log_field_ids",
+        lambda _cfg: ["url", "cache", "ttl", "resp_header_content_encoding", "resp_bytes", "status"],
+    )
+
+    def _insert_fact(
+        sess: Any, bid: str, ts: datetime, url: str, resp_bytes: int, ttl: int = 120, enc: str = ""
+    ) -> None:
+        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S.000")
+        cf = (
+            f"map('status', '200', 'cache', 'MISS', 'resp_bytes', '{resp_bytes}', 'ttl', '{ttl}', "
+            f"'resp_header_content_encoding', '{enc}', '_fla_encoding_captured_v1', '1')"
+        )
+        sess.query(
+            "INSERT INTO request_facts ("
+            "service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, "
+            "line_ordinal, transform_version, country, client_ip, url, custom_fields, cmcd, capture_v1, batch_id, "
+            "publication_state, _cf_cache, _cf_status, _cf_resp_bytes, _cf_ttl, _cf_resp_header_content_encoding, "
+            "_cf__fla_encoding_captured_v1"
+            f") VALUES ('{_SVC}', '{uuid4()}', toDateTime64('{ts_str}', 3, 'UTC'), "
+            f"toDateTime64('{ts_str}', 3, 'UTC'), 'obj', 'v1', 0, 'v1', 'US', '198.51.100.1', '{url}', "
+            f"{cf}, map(), {ALL_CAPTURED}, '{bid}', 'visible', 'MISS', '200', '{resp_bytes}', '{ttl}', '{enc}', '1')"
+        )
+
+    def _reset_and_init() -> tuple[Any, _ChdbRealClient, Any]:
+        sess = chdb.session.Session()
+        _init_chdb_schema(sess)
+        client = _ChdbRealClient(sess)
+        svc = make_ch_test_service(client, _SVC, b"")
+        return sess, client, svc
+
+    def _assert_rollup_matches_raw(
+        svc: Any, client: _ChdbRealClient, start_iso: str, end_iso: str, *, expect_rollup: bool
+    ) -> tuple[Any, list[str]]:
+        _clear_assets_memo()
+        monkeypatch.delenv("HIGH_SCALE_ASSETS_ROLLUP_READ", raising=False)
+        raw_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start_iso, end_iso)
+        _clear_assets_memo()
+        monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+        client.calls.clear()
+        rollup_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start_iso, end_iso)
+        assert any("assets:rollup_combined" in s for s in client.calls) is expect_rollup
+        assert any("assets:combined" in s for s in client.calls) is (not expect_rollup)
+        assert _normalized_payload(rollup_res) == _normalized_payload(raw_res)
+        return rollup_res, list(client.calls)
+
+    # Anchor relative to UTC today so rows stay inside the tables' 30-day TTL on any date.
+    start_30d = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=29)
+    end_30d = start_30d + timedelta(days=30)
+    base_24h = start_30d + timedelta(days=20)
+    end_24h = base_24h + timedelta(days=1)
+
+    # 1. >120-minute contiguous gap (150 minutes) in 24h overflows minutes -> uses hour buckets -> 1 span.
+    sess, client, svc = _reset_and_init()
+    req_bid, agg_bid, dim_bid, hs_bid = (str(uuid4()) for _ in range(4))
+    for bid, dom in (
+        (req_bid, "request"),
+        (agg_bid, "request_aggregate"),
+        (dim_bid, "assets_dims"),
+        (hs_bid, "assets_hotspots"),
+    ):
+        _insert_publication(sess, bid, dom)
+    d_cov_24h = base_24h + timedelta(hours=1)
+    _insert_fact(sess, req_bid, d_cov_24h + timedelta(seconds=10), "/covered.js", 15000)
+    _insert_fact(sess, req_bid, base_24h + timedelta(hours=2, minutes=10, seconds=10), "/gap-150.js", 25000)
+    sess.query(
+        "INSERT INTO assets_minute_dims (service_id, bucket_start, asset_type, cache_status, "
+        "content_encoding_norm, is_compressed, is_compressible, requests, bytes, missing_ttl, "
+        "missing_encoding, capture_v1, semantic_version, batch_id, publication_state) VALUES "
+        f"('{_SVC}', toDateTime('{d_cov_24h:%Y-%m-%d %H:%M:%S}', 'UTC'), 'JavaScript/CSS', 'MISS', 'uncompressed', "
+        f"0, 1, 1, 15000, 0, 0, {ALL_CAPTURED}, 1, '{dim_bid}', 'visible')"
+    )
+    sess.query(
+        "INSERT INTO assets_minute_hotspots (service_id, bucket_start, kind, url, status, asset_type, "
+        "requests, bytes, ttl_sum, ttl_count, semantic_version, batch_id, publication_state) VALUES "
+        f"('{_SVC}', toDateTime('{d_cov_24h:%Y-%m-%d %H:%M:%S}', 'UTC'), 'large', '/covered.js', 200, "
+        f"'JavaScript/CSS', 1, 15000, 0.0, 0, 1, '{hs_bid}', 'visible'), "
+        f"('{_SVC}', toDateTime('{d_cov_24h:%Y-%m-%d %H:%M:%S}', 'UTC'), 'low_ttl', '/covered.js', 200, "
+        f"'JavaScript/CSS', 1, 0, 120.0, 1, 1, '{hs_bid}', 'visible')"
+    )
+    agg_vals = ", ".join(
+        f"('{_SVC}', toDateTime('{(base_24h + timedelta(hours=2, minutes=m)):%Y-%m-%d %H:%M:%S}', 'UTC'), "
+        f"'status', '200', 1, '{agg_bid}', 'visible')"
+        for m in range(150)
+    )
+    sess.query(
+        "INSERT INTO request_aggregates (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+        + agg_vals
+    )
+    _, calls_150 = _assert_rollup_matches_raw(
+        svc, client, base_24h.strftime("%Y-%m-%dT%H:%M:%SZ"), end_24h.strftime("%Y-%m-%dT%H:%M:%SZ"), expect_rollup=True
+    )
+    comb_150 = next(s for s in calls_150 if "assets:rollup_combined" in s)
+    assert f"toDateTime('{(base_24h + timedelta(hours=2)):%Y-%m-%d %H:%M:%S}', 'UTC')" in comb_150
+    assert f"toDateTime('{(base_24h + timedelta(hours=5)):%Y-%m-%d %H:%M:%S}', 'UTC')" in comb_150
+
+    # 2. Single legacy dim row + single legacy hotspot row in 30d stays on rollup with fused hotspot scan.
+    sess, client, svc = _reset_and_init()
+    req_bid, agg_bid, dim_bid, hs_bid, leg_d_bid, leg_h_bid = (str(uuid4()) for _ in range(6))
+    for bid, dom in (
+        (req_bid, "request"),
+        (agg_bid, "request_aggregate"),
+        (dim_bid, "assets_dims"),
+        (hs_bid, "assets_hotspots"),
+        (leg_d_bid, "assets_dims"),
+        (leg_h_bid, "assets_hotspots"),
+    ):
+        _insert_publication(sess, bid, dom)
+    d_ok = start_30d + timedelta(days=1, minutes=5)
+    d_leg_dim = start_30d + timedelta(days=5, minutes=10)
+    d_leg_hs = start_30d + timedelta(days=12, minutes=15)
+    _insert_fact(sess, req_bid, d_ok, "/ok.js", 12000)
+    _insert_fact(sess, req_bid, d_leg_dim, "/leg-dim.js", 16000)
+    _insert_fact(sess, req_bid, d_leg_hs, "/leg-hs.js", 18000)
+    sess.query(
+        "INSERT INTO assets_minute_dims (service_id, bucket_start, asset_type, cache_status, "
+        "content_encoding_norm, is_compressed, is_compressible, requests, bytes, missing_ttl, "
+        "missing_encoding, capture_v1, semantic_version, batch_id, publication_state) VALUES "
+        f"('{_SVC}', toDateTime('{d_ok:%Y-%m-%d %H:%M:%S}', 'UTC'), 'JavaScript/CSS', 'MISS', 'uncompressed', "
+        f"0, 1, 1, 12000, 0, 0, {ALL_CAPTURED}, 1, '{dim_bid}', 'visible'), "
+        f"('{_SVC}', toDateTime('{d_leg_dim:%Y-%m-%d %H:%M:%S}', 'UTC'), 'API/Dynamic', 'MISS', 'uncompressed', "
+        f"0, 0, 9, 99999, 0, 0, 0, 0, '{leg_d_bid}', 'visible')"
+    )
+    sess.query(
+        "INSERT INTO assets_minute_hotspots (service_id, bucket_start, kind, url, status, asset_type, "
+        "requests, bytes, ttl_sum, ttl_count, semantic_version, batch_id, publication_state) VALUES "
+        f"('{_SVC}', toDateTime('{d_ok:%Y-%m-%d %H:%M:%S}', 'UTC'), 'large', '/ok.js', 200, "
+        f"'JavaScript/CSS', 1, 12000, 0.0, 0, 1, '{hs_bid}', 'visible'), "
+        f"('{_SVC}', toDateTime('{d_ok:%Y-%m-%d %H:%M:%S}', 'UTC'), 'low_ttl', '/ok.js', 200, "
+        f"'JavaScript/CSS', 1, 0, 120.0, 1, 1, '{hs_bid}', 'visible'), "
+        f"('{_SVC}', toDateTime('{d_leg_hs:%Y-%m-%d %H:%M:%S}', 'UTC'), 'large', '/old.js', 200, "
+        f"'JavaScript/CSS', 5, 50000, 0.0, 0, 0, '{leg_h_bid}', 'visible')"
+    )
+    start_30d_iso = start_30d.strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_30d_iso = end_30d.strftime("%Y-%m-%dT%H:%M:%SZ")
+    res_30d, calls_30d = _assert_rollup_matches_raw(svc, client, start_30d_iso, end_30d_iso, expect_rollup=True)
+    cov_30d = next(s for s in calls_30d if "assets:rollup_coverage" in s)
+    assert cov_30d.count(ASSETS_HOTSPOTS_TABLE) == 1
+    assert all(r.url != "/old.js" for r in res_30d.large_uncompressed_assets)
+
+    # 3. >120 distinct dirty hours across 10 days in 30d overflows hour list -> uses day buckets (10/30 <= 50%).
+    agg_125_vals = ", ".join(
+        f"('{_SVC}', toDateTime('{(start_30d + timedelta(days=h // 13, hours=h % 13)):%Y-%m-%d %H:%M:%S}', 'UTC'), "
+        f"'status', '200', 1, '{agg_bid}', 'visible')"
+        for h in range(125)
+    )
+    sess.query(
+        "INSERT INTO request_aggregates (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+        + agg_125_vals
+    )
+    _assert_rollup_matches_raw(svc, client, start_30d_iso, end_30d_iso, expect_rollup=True)
+
+    # 4. Mixed rollup + raw: uncovered + legacy dim + legacy hotspot + recent pending + abandoned pending + edges.
+    pend_bid = str(uuid4())
+    stale_bid = str(uuid4())
+    sess.query(
+        f"INSERT INTO high_scale_batch_publications VALUES ('{pend_bid}', '{_SVC}', 'assets_hotspots', "
+        "'1', 'dg', 1, 0, 0, 'pending', 1, now()), "
+        f"('{stale_bid}', '{_SVC}', 'assets_hotspots', '1', 'dg', 1, 0, 0, 'pending', 1, now() - INTERVAL 600 SECOND)"
+    )
+    d_pend = start_30d + timedelta(days=15, minutes=20)
+    _insert_fact(sess, req_bid, start_30d + timedelta(seconds=30), "/edge-start.js", 14000)
+    _insert_fact(sess, req_bid, d_pend, "/pend.js", 19000)
+    sess.query(
+        "INSERT INTO assets_minute_hotspots (service_id, bucket_start, kind, url, status, asset_type, "
+        "requests, bytes, ttl_sum, ttl_count, semantic_version, batch_id, publication_state) VALUES "
+        f"('{_SVC}', toDateTime('{d_pend:%Y-%m-%d %H:%M:%S}', 'UTC'), 'large', '/inflight.js', 200, "
+        f"'JavaScript/CSS', 3, 30000, 0.0, 0, 1, '{pend_bid}', 'visible'), "
+        f"('{_SVC}', toDateTime('{d_ok:%Y-%m-%d %H:%M:%S}', 'UTC'), 'large', '/abandoned.js', 200, "
+        f"'JavaScript/CSS', 3, 30000, 0.0, 0, 1, '{stale_bid}', 'visible')"
+    )
+    res_mixed, _ = _assert_rollup_matches_raw(
+        svc,
+        client,
+        (start_30d + timedelta(seconds=15)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        end_30d_iso,
+        expect_rollup=True,
+    )
+    mixed_urls = {r.url for r in res_mixed.large_uncompressed_assets}
+    assert "/edge-start.js" in mixed_urls and "/pend.js" in mixed_urls
+    assert "/inflight.js" not in mixed_urls and "/abandoned.js" not in mixed_urls
+
+    # 5. >50% dirty days in 30d (16/30) falls back to full-window raw assets:combined with exact parity.
+    agg_16d_vals = ", ".join(
+        f"('{_SVC}', toDateTime('{(start_30d + timedelta(days=14 + d, hours=1)):%Y-%m-%d %H:%M:%S}', 'UTC'), "
+        f"'status', '200', 1, '{agg_bid}', 'visible')"
+        for d in range(16)
+    )
+    sess.query(
+        "INSERT INTO request_aggregates (service_id, bucket_start, dimension, value, request_count, batch_id, publication_state) VALUES "
+        + agg_16d_vals
+    )
+    _assert_rollup_matches_raw(svc, client, start_30d_iso, end_30d_iso, expect_rollup=False)

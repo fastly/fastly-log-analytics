@@ -1011,7 +1011,7 @@ def _build_session_rollup_cte(sources: _SessionPageSources) -> str:
             {sources.rollup_filter_sql}
             GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id
         )
-        GROUP BY has_ip, client_ip, ja4, gap_bucket"""
+        GROUP BY gap_bucket, has_ip, client_ip, ja4"""
         )
     for arm in sources.arms:
         branches.append(
@@ -1283,6 +1283,9 @@ def _build_packed_sessions_page_sql(
     allow_ipv6: bool = False,
     table: str | None = None,
     assume_bounds_enforced: bool = False,
+    flag_ja4: bool = True,
+    include_total_window: bool = True,
+    offset_is_zero: bool = False,
 ) -> tuple[str, dict[str, Any]] | None:
     """Pack session GROUP BY keys into fixed-width integers when all bits fit.
 
@@ -1417,7 +1420,11 @@ def _build_packed_sessions_page_sql(
         jid_expr = f"bitAnd(pk, {j_mask})"
         needs_fallback_expr = f"toUInt8(bitShiftRight(pk, {j_bits}) = 0 OR bitAnd(pk, {j_mask}) = {unknown_jid})"
     empty_jid = ja4_values.index("") if "" in ja4_values else None
-    any_ja4_expr = f"max(toUInt8(jid != {empty_jid})) OVER ()" if empty_jid is not None else "toUInt8(1)"
+    any_ja4_expr = (
+        (f"max(toUInt8(jid != {empty_jid})) OVER ()" if empty_jid is not None else "toUInt8(1)")
+        if flag_ja4
+        else "toUInt8(0)"
+    )
     filter_kw = "WHERE" if has_non_publication_subquery(where) else "PREWHERE"
     sql = f"""/* sessions:page */
     WITH gap_buckets AS ({gap_buckets_with}
@@ -1443,6 +1450,8 @@ def _build_packed_sessions_page_sql(
         ja4_select_expr="jid",
         any_ja4_expr=any_ja4_expr,
         order_by=f"{packed_sort_by} {sort_dir}, {_PACKED_MS_TIE_ORDER_SQL}",
+        include_total_window=include_total_window,
+        offset_is_zero=offset_is_zero,
     )
     return sql, ja4_params
 
@@ -1782,6 +1791,7 @@ def _build_keyed_sessions_page_sql(
     group_by = "ip128, kg" if wide else "k"
     rollup_cte_sql = ""
     if has_rollup:
+        ja4_id_expr = f"transform(ja4, jd, {ja4_ids_sql}, toUInt64(0))"
         rollup_cte_arms: list[str] = []
         if sources.settled_rollup_filter_sql is not None:
             ja4_sources.append(
@@ -1791,7 +1801,7 @@ def _build_keyed_sessions_page_sql(
             GROUP BY ja4"""
             )
             rollup_cte_arms.append(
-                f"""SELECT has_ip, client_ip, ja4,
+                f"""SELECT has_ip, client_ip, {ja4_id_expr} AS ja4_id,
             b_min_ms,
             b_max_ms,
             if(w_b_reqs > 0, w_b_reqs, toFloat64(b_reqs)) AS b_reqs
@@ -1812,7 +1822,7 @@ def _build_keyed_sessions_page_sql(
                     else "toFloat64(sum(b_reqs)) AS b_reqs"
                 )
                 rollup_cte_arms.append(
-                    f"""SELECT has_ip, client_ip, ja4,
+                    f"""SELECT has_ip, client_ip, {ja4_id_expr} AS ja4_id,
             toInt64(min(b_min_ms)) AS b_min_ms,
             toInt64(max(b_max_ms)) AS b_max_ms,
             {reqs_expr}
@@ -1822,7 +1832,7 @@ def _build_keyed_sessions_page_sql(
                 )
             else:
                 rollup_cte_arms.append(
-                    f"""SELECT has_ip, client_ip, ja4,
+                    f"""SELECT has_ip, client_ip, {ja4_id_expr} AS ja4_id,
             toInt64(min(b_min_ms)) AS b_min_ms,
             toInt64(max(b_max_ms)) AS b_max_ms,
             sum(batch_w_reqs) AS b_reqs
@@ -1841,14 +1851,13 @@ def _build_keyed_sessions_page_sql(
         rollup_cte_sql = f"""rollup_gap_buckets AS (
         {" UNION ALL ".join(rollup_cte_arms)}
     ),\n    """
-        ja4_id_expr = f"transform(ja4, jd, {ja4_ids_sql}, toUInt64(0))"
         if wide:
             branches.append(
                 f"""SELECT
             reinterpretAsUInt128(reinterpretAsFixedString(client_ip)) AS ip128,
             toUInt32(bitOr(
                 bitShiftLeft(toUInt64(if(has_ip = 1, {_KEY_IP}, {_KEY_BLANK_IP})), {j_bits}),
-                {ja4_id_expr}
+                ja4_id
             )) AS pj,
             b_min_ms,
             b_max_ms,
@@ -1863,7 +1872,7 @@ def _build_keyed_sessions_page_sql(
                 bitShiftLeft(toUInt64(multiIf(has_ip != 1, {_KEY_BLANK_IP}, bitAnd(_ip_num, {_V4_MAPPED_MASK_SQL}) = {_V4_MAPPED_PREFIX_SQL}, {_KEY_IP}, {_KEY_OTHER_IP})), {32 + j_bits}),
                 bitOr(
                     bitShiftLeft(toUInt64(if(has_ip = 1, toUInt32(byteSwap(_ip_num)), 0)), {j_bits}),
-                    {ja4_id_expr}
+                    ja4_id
                 )
             ) AS pk,
             b_min_ms,
@@ -3921,6 +3930,121 @@ def _sources_for_slots(
     )
 
 
+_SUFFIX_EXTEND_KEY_CHUNK_SIZE = 200
+
+
+def _query_slots_for_keys(
+    service: HighScaleService,
+    slot_items: list[tuple[int, _SessionSlot]],
+    *,
+    tag: str,
+    prefix: str,
+    table: str,
+    req_ts_sql: str,
+    is_real_ch: bool,
+    keys: list[tuple[int, str, str]],
+) -> dict[int, dict[tuple[int, str, str], tuple[int, int, float]]]:
+    if not slot_items or not keys:
+        return {}
+    settled_items = [(idx, s) for idx, s in slot_items if s.kind == "settled"]
+    live_items = [(idx, s) for idx, s in slot_items if s.kind == "live"]
+    raw_items = [(idx, s) for idx, s in slot_items if s.kind == "raw"]
+    settled_by_epoch = {int(s.start_dt.timestamp()): idx for idx, s in settled_items}
+    live_by_epoch = {int(s.start_dt.timestamp()): idx for idx, s in live_items}
+    by_slot_key: dict[int, dict[tuple[int, str, str], tuple[int, int, float]]] = {}
+    sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets") if live_items else ""
+
+    for chunk_start in range(0, len(keys), _SUFFIX_EXTEND_KEY_CHUNK_SIZE):
+        chunk = keys[chunk_start : chunk_start + _SUFFIX_EXTEND_KEY_CHUNK_SIZE]
+        tup_sql = ", ".join(
+            f"(toUInt8({h}), toIPv6({_escape_sql_str(ip)}), {_escape_sql_str(j)})" for h, ip, j in chunk
+        )
+        branches: list[str] = []
+        q_params: dict[str, Any] = {"service_id": service.service_id}
+        if settled_items:
+            if len(settled_items) == 1:
+                _idx, s = settled_items[0]
+                settled_pred = (
+                    f"gap_bucket = toDateTime({int(s.start_dt.timestamp())}, 'UTC') "
+                    f"AND generation = toUInt64({s.generation})"
+                )
+            else:
+                pair_lits = ", ".join(
+                    f"(toDateTime({int(s.start_dt.timestamp())}, 'UTC'), toUInt64({s.generation}))"
+                    for _idx, s in settled_items
+                )
+                settled_pred = f"(gap_bucket, generation) IN ({pair_lits})"
+            branches.append(
+                "SELECT toUInt8(0) AS kind_code, toInt64(toUnixTimestamp(gap_bucket)) AS bucket_key, "
+                "has_ip, IPv6NumToString(client_ip) AS ip_v6, toString(ja4) AS ja4, "
+                "toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms, "
+                "if(w_b_reqs > 0, w_b_reqs, toFloat64(b_reqs)) AS b_reqs "
+                f"FROM {SESSION_GAP_BUCKETS_SETTLED_TABLE} "
+                f"WHERE service_id={{service_id:String}} AND {settled_pred} "
+                f"AND (has_ip, client_ip, ja4) IN ({tup_sql})"
+            )
+        if live_items:
+            if len(live_items) == 1:
+                _idx, s = live_items[0]
+                live_bucket_pred = f"gap_bucket = toDateTime({int(s.start_dt.timestamp())}, 'UTC')"
+            else:
+                bucket_lits = ", ".join(f"toDateTime({int(s.start_dt.timestamp())}, 'UTC')" for _idx, s in live_items)
+                live_bucket_pred = f"gap_bucket IN ({bucket_lits})"
+            branches.append(
+                "SELECT toUInt8(1) AS kind_code, toInt64(toUnixTimestamp(gap_bucket)) AS bucket_key, "
+                "has_ip, IPv6NumToString(client_ip) AS ip_v6, toString(ja4) AS ja4, "
+                "toInt64(min(b_min_ms)) AS b_min_ms, toInt64(max(b_max_ms)) AS b_max_ms, "
+                "sum(batch_w_reqs) AS b_reqs "
+                "FROM ("
+                "SELECT gap_bucket, has_ip, client_ip, ja4, batch_id, "
+                "min(b_min_ms) AS b_min_ms, max(b_max_ms) AS b_max_ms, "
+                "if(sum(w_b_reqs) > 0, sum(w_b_reqs), toFloat64(sum(b_reqs))) AS batch_w_reqs "
+                f"FROM {SESSION_GAP_BUCKETS_TABLE} "
+                f"WHERE service_id={{service_id:String}} AND {live_bucket_pred} "
+                f"AND publication_state='visible' AND {sess_fence} "
+                f"AND (has_ip, client_ip, ja4) IN ({tup_sql}) "
+                "GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id"
+                ") GROUP BY gap_bucket, has_ip, client_ip, ja4"
+            )
+        for s_idx, slot in raw_items:
+            s_sql, s_params = _slot_keyed_sql_and_params(
+                service,
+                slot,
+                prefix=f"{prefix}_{s_idx}",
+                table=table,
+                req_ts_sql=req_ts_sql,
+                is_real_ch=is_real_ch,
+                include_reqs=True,
+                keys=chunk,
+            )
+            q_params.update(s_params)
+            branches.append(
+                f"SELECT toUInt8(2) AS kind_code, toInt64({s_idx}) AS bucket_key, "
+                "has_ip, IPv6NumToString(client_ip) AS ip_v6, toString(ja4) AS ja4, "
+                f"toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms, toFloat64(b_reqs) AS b_reqs FROM ({s_sql})"
+            )
+        rows = service.client.execute(f"/* {tag} */ {' UNION ALL '.join(branches)}", q_params) or []
+        for r in rows:
+            kind_code = int(r.get("kind_code") or 0)
+            bucket_key = int(r.get("bucket_key") or 0)
+            if kind_code == 0:
+                slot_idx = settled_by_epoch.get(bucket_key)
+            elif kind_code == 1:
+                slot_idx = live_by_epoch.get(bucket_key)
+            else:
+                slot_idx = bucket_key
+            if slot_idx is None:
+                continue
+            raw_ip = str(r.get("ip_v6") or "")
+            canon_ip = _v2_ip_to_ch_ipv6(raw_ip) or raw_ip
+            by_slot_key.setdefault(slot_idx, {})[(int(r.get("has_ip") or 0), canon_ip, str(r.get("ja4") or ""))] = (
+                int(r.get("b_min_ms") or 0),
+                int(r.get("b_max_ms") or 0),
+                float(r.get("b_reqs") or 0.0),
+            )
+    return by_slot_key
+
+
 def _extend_session_end_suspects(
     service: HighScaleService,
     page_rows: list[dict[str, Any]],
@@ -3945,46 +4069,35 @@ def _extend_session_end_suspects(
             _row_ts_ms(row.get("session_start")),
             _row_ts_ms(row.get("session_end")),
         )
-    extended: dict[int, tuple[int, int]] = {}
-    earliest_slot = cut_idx
-    steps = 0
+    lookback_items: list[tuple[int, _SessionSlot]] = []
     for slot_idx in range(cut_idx - 1, -1, -1):
-        if not active:
-            break
-        if steps >= _SUFFIX_MAX_EXTEND_BUCKETS:
-            return False
         slot = slots[slot_idx]
         if slot.kind == "empty":
             break
-        steps += 1
-        keys = sorted({(h, ip, j) for h, ip, j, _s, _e in active.values()})
-        sql, s_params = _slot_keyed_sql_and_params(
-            service,
-            slot,
-            prefix=f"ext_{slot_idx}",
-            table=table,
-            req_ts_sql=req_ts_sql,
-            is_real_ch=is_real_ch,
-            include_reqs=False,
-            keys=keys,
-        )
-        rows = (
-            service.client.execute(
-                "/* sessions:suffix_extend */ "
-                "SELECT has_ip, IPv6NumToString(client_ip) AS ip_v6, ja4, b_min_ms, b_max_ms "
-                f"FROM ({sql})",
-                {"service_id": service.service_id, **s_params},
-            )
-            or []
-        )
-        by_key: dict[tuple[int, str, str], tuple[int, int]] = {}
-        for r in rows:
-            raw_ip = str(r.get("ip_v6") or "")
-            canon_ip = _v2_ip_to_ch_ipv6(raw_ip) or raw_ip
-            by_key[(int(r.get("has_ip") or 0), canon_ip, str(r.get("ja4") or ""))] = (
-                int(r.get("b_min_ms") or 0),
-                int(r.get("b_max_ms") or 0),
-            )
+        if len(lookback_items) >= _SUFFIX_MAX_EXTEND_BUCKETS:
+            break
+        lookback_items.append((slot_idx, slot))
+    if not lookback_items:
+        return True
+
+    keys = sorted({(h, ip, j) for h, ip, j, _s, _e in active.values()})
+    lookback_by_slot = _query_slots_for_keys(
+        service,
+        lookback_items,
+        tag="sessions:suffix_extend",
+        prefix="ext",
+        table=table,
+        req_ts_sql=req_ts_sql,
+        is_real_ch=is_real_ch,
+        keys=keys,
+    )
+
+    extended: dict[int, tuple[int, int]] = {}
+    earliest_slot = cut_idx
+    for slot_idx, _slot in lookback_items:
+        if not active:
+            break
+        by_key = lookback_by_slot.get(slot_idx, {})
         for idx, (h, ip, j, cur_min_ms, se_ms) in list(active.items()):
             hit = by_key.get((h, ip, j))
             if hit is None or (cur_min_ms // 1000) - (hit[1] // 1000) > _GAP_BUCKET_SECONDS:
@@ -3999,47 +4112,35 @@ def _extend_session_end_suspects(
     if not extended:
         return True
 
-    ext_keys = sorted(
-        {
-            (
-                _row_ip_to_key_pair(str(page_rows[idx].get("ip") or ""))[0],  # type: ignore[index]
-                _row_ip_to_key_pair(str(page_rows[idx].get("ip") or ""))[1],  # type: ignore[index]
-                str(page_rows[idx].get("ja4") or ""),
-            )
-            for idx in extended
-        }
+    ext_keys_set: set[tuple[int, str, str]] = set()
+    for idx in extended:
+        pair = _row_ip_to_key_pair(str(page_rows[idx].get("ip") or ""))
+        if pair is None:
+            return False
+        ext_keys_set.add((pair[0], pair[1], str(page_rows[idx].get("ja4") or "")))
+    ext_keys = sorted(ext_keys_set)
+
+    tail_items = [(s_idx, slots[s_idx]) for s_idx in range(cut_idx, len(slots)) if slots[s_idx].kind != "empty"]
+    tail_by_slot = _query_slots_for_keys(
+        service,
+        tail_items,
+        tag="sessions:suffix_extend_reqs",
+        prefix="exr",
+        table=table,
+        req_ts_sql=req_ts_sql,
+        is_real_ch=is_real_ch,
+        keys=ext_keys,
     )
-    branches: list[str] = []
-    q_params: dict[str, Any] = {"service_id": service.service_id}
-    for s_idx in range(earliest_slot, len(slots)):
-        slot = slots[s_idx]
-        if slot.kind == "empty":
-            continue
-        s_sql, s_params = _slot_keyed_sql_and_params(
-            service,
-            slot,
-            prefix=f"exr_{s_idx}",
-            table=table,
-            req_ts_sql=req_ts_sql,
-            is_real_ch=is_real_ch,
-            include_reqs=True,
-            keys=ext_keys,
-        )
-        q_params.update(s_params)
-        branches.append(
-            f"SELECT has_ip, IPv6NumToString(client_ip) AS ip_v6, ja4, b_min_ms, b_max_ms, b_reqs FROM ({s_sql})"
-        )
-    all_buckets = service.client.execute(
-        f"/* sessions:suffix_extend_reqs */ {' UNION ALL '.join(branches)}",
-        q_params,
-    )
+
     by_key_buckets: dict[tuple[int, str, str], list[tuple[int, int, float]]] = {}
-    for r in all_buckets:
-        raw_ip = str(r.get("ip_v6") or "")
-        canon_ip = _v2_ip_to_ch_ipv6(raw_ip) or raw_ip
-        by_key_buckets.setdefault((int(r.get("has_ip") or 0), canon_ip, str(r.get("ja4") or "")), []).append(
-            (int(r.get("b_min_ms") or 0), int(r.get("b_max_ms") or 0), float(r.get("b_reqs") or 0.0))
-        )
+    for s_idx in range(earliest_slot, len(slots)):
+        slot_map = lookback_by_slot.get(s_idx) if s_idx < cut_idx else tail_by_slot.get(s_idx)
+        if not slot_map:
+            continue
+        for k in ext_keys:
+            hit = slot_map.get(k)
+            if hit is not None:
+                by_key_buckets.setdefault(k, []).append(hit)
     for idx, (_e_slot, new_ss_ms) in extended.items():
         row = page_rows[idx]
         pair = _row_ip_to_key_pair(str(row.get("ip") or ""))
@@ -4733,6 +4834,8 @@ def sessions_endpoint(
                             allow_ipv6=has_ipv6,
                             table=table,
                             assume_bounds_enforced=not precise_bounds,
+                            flag_ja4=(svc_cfg is None),
+                            offset_is_zero=(page_params["offset"] == 0),
                         )
                     )
                     if packed is not None:
