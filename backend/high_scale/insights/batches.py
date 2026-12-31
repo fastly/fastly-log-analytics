@@ -3532,11 +3532,13 @@ def _build_ip_outlier_and_abuse_candidates_fused(
     window_end: datetime | None = None,
     row_sample_stride: int = 1,
     window_sample_plan: BaselineSamplePlan | None = None,
+    table: str | None = None,
 ) -> str:
     """Single v2 window scan serving ``batch_ip_outlier_candidates`` and ``batch_ip_abuse_candidates``."""
-    table = request_facts_read_table()
-    if table != REQUEST_FACTS_V2_TABLE:
+    resolved_table = table if table is not None else request_facts_read_table()
+    if resolved_table != REQUEST_FACTS_V2_TABLE:
         raise ValueError("fused ip_outlier/ip_abuse candidate scan requires request_facts_v2")
+    table = resolved_table
     w_stride = _window_sample_stride(window_hours)
     ia_w_scale = f" * {w_stride}" if w_stride > 1 else ""
     stride = max(1, row_sample_stride)

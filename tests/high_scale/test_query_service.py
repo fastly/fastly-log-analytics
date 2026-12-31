@@ -4210,7 +4210,7 @@ def test_crawler_disparity_guard_reads_only_window_rows() -> None:
     assert "intDiv(toUnixTimestamp(event_timestamp), 300) % 4 = 0" not in sql
     assert "toDateTime(" in sql
     assert "HAVING w_crawls >= 50" in sql
-    assert "multiSearchAnyCaseInsensitive(custom_fields['ua']" in sql
+    assert "multiSearchAnyCaseInsensitive(_ua," in sql
 
 
 def test_vary_fragmentation_and_ddos_detection_events_r55_sql_and_short_circuit() -> None:

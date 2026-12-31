@@ -3959,6 +3959,7 @@ def _evaluate(
                         window_end=now,
                         row_sample_stride=row_sample_stride,
                         window_sample_plan=ip_outlier_window_sample_plan,
+                        table=table,
                     ),
                     params,
                     use_cf=use_cf,

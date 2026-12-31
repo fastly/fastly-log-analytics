@@ -778,10 +778,11 @@ def test_evaluator_fuses_io_ia_only_when_v2_sampled_and_unstratified(monkeypatch
     assert "batch_ip_outlier_candidates" in gc_fused[0] and "batch_ip_abuse_candidates" in gc_fused[0]
     assert "GROUP BY _ip_raw HAVING _is_io OR _is_ia" in gc_fused[0]
 
-    # Case 2: v2, row_sample_stride=1 (500k rows), 24h -> NOT fused
+    # Case 2: v2, row_sample_stride=1 (500k rows), 24h -> also FUSED (single window scan since R62)
     gc_exact = _run_eval(500_000.0, 1, has_hour_counts=False)
     assert len(gc_exact) == 1
-    assert "row_number() OVER (PARTITION BY _tag)" not in gc_exact[0]
+    assert "row_number() OVER (PARTITION BY _tag)" in gc_exact[0]
+    assert "batch_ip_outlier_candidates" in gc_exact[0] and "batch_ip_abuse_candidates" in gc_exact[0]
 
     # Case 3: v2, row_sample_stride=100 (125M rows), 24h WITH hour counts -> FUSED with per-branch masks
     gc_strat = _run_eval(125_000_000.0, 100, has_hour_counts=True)
