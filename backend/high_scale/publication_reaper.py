@@ -163,8 +163,7 @@ def _fetch_visible_receipt_rows(
         rows.extend(
             client.execute(
                 f"SELECT {select_cols} FROM high_scale_batch_publications "
-                f"PREWHERE batch_id IN ({literals}) "
-                "WHERE service_id={service_id:String} "
+                f"PREWHERE service_id={{service_id:String}} AND batch_id IN ({literals}) "
                 "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) = 'visible'",
                 {"service_id": service_id},
             )
@@ -794,6 +793,8 @@ class BatchReceiptRetirer:
         min_age_seconds: float,
         limit: int = _MAX_RETIRED_RECEIPTS_PER_SWEEP,
         after: tuple[str, str, str] | None = None,
+        per_domain_limit: int | None = None,
+        domain_after: Mapping[str, tuple[str, str]] | None = None,
     ) -> tuple[list[dict[str, Any]], tuple[str, str, str] | None]:
         if not service_id:
             return [], None
@@ -801,9 +802,18 @@ class BatchReceiptRetirer:
         page_limit = max(1, int(limit))
         params: dict[str, Any] = {"service_id": service_id}
         after_clause = ""
-        if after is not None:
+        if domain_after:
+            exclusions: list[str] = []
+            for idx, (dom, (gen, bid)) in enumerate(sorted(domain_after.items())):
+                dk, gk, bk = f"da_d_{idx}", f"da_g_{idx}", f"da_b_{idx}"
+                exclusions.append(
+                    f"(domain = {{{dk}:String}} AND (generation, batch_id) <= ({{{gk}:String}}, {{{bk}:String}}))"
+                )
+                params.update({dk: dom, gk: gen, bk: bid})
+            after_clause = "WHERE NOT (" + " OR ".join(exclusions) + ") "
+        elif after is not None:
             after_clause = (
-                "AND (domain, generation, batch_id) > "
+                "WHERE (domain, generation, batch_id) > "
                 "({after_domain:String}, {after_generation:String}, {after_batch_id:String}) "
             )
             params.update(
@@ -813,11 +823,21 @@ class BatchReceiptRetirer:
                     "after_batch_id": after[2],
                 }
             )
+        use_per_domain = per_domain_limit is not None or domain_after is not None or after is None
+        if use_per_domain:
+            default_per_domain = _NO_ROWS_MAX_CHUNKS_PER_SWEEP * _NO_ROWS_BLOOM_PROBE_THRESHOLD
+            eff_per_domain = max(
+                1,
+                int(per_domain_limit) if per_domain_limit is not None else min(page_limit, default_per_domain),
+            )
+            limit_clause = f"LIMIT {eff_per_domain} BY domain"
+        else:
+            limit_clause = f"LIMIT {page_limit}"
         rows = self._client.execute(
             f"SELECT domain, generation, batch_id, {_RETIRE_RECEIPT_COLUMNS}, "
             "min(updated_at) AS earliest_updated_at "
             f"FROM {_PUBLICATION_TABLE} "
-            "WHERE service_id={service_id:String} "
+            "PREWHERE service_id={service_id:String} "
             f"{after_clause}"
             "GROUP BY domain, generation, batch_id "
             "HAVING argMax(publication_state, manifest_version) = 'pending' "
@@ -826,7 +846,7 @@ class BatchReceiptRetirer:
             "AND argMax(quorum_acked, manifest_version) = 0 "
             f"AND max(updated_at) < now() - INTERVAL {min_age_s} SECOND "
             "ORDER BY domain, generation, batch_id "
-            f"LIMIT {page_limit}",
+            f"{limit_clause}",
             params,
         )
         if not isinstance(rows, list) or not rows:
@@ -982,7 +1002,8 @@ class PublicationReaper:
         self._next_interval: dict[str, float] = {}
         self._cursor: dict[str, tuple[datetime, str] | None] = {}
         self._pending_cursor: dict[str, tuple[datetime, str] | None] = {}
-        self._retire_cursor: dict[str, tuple[str, str, str] | None] = {}
+        self._retire_domain_cursors: dict[str, dict[str, tuple[str, str]]] = {}
+        self._retire_domain_turn: dict[str, int] = {}
 
     def maybe_reap(self, service_id: str) -> ReapResult | None:
         now = self._clock()
@@ -1314,6 +1335,7 @@ class PublicationReaper:
         by_domain: Mapping[str, AbstractSet[str]],
         *,
         max_chunks: int | None = _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
+        checked_out: dict[str, set[str]] | None = None,
     ) -> set[tuple[str, str]]:
         if self._zero_rows_checker is None or not by_domain:
             return set()
@@ -1321,14 +1343,18 @@ class PublicationReaper:
         empty_pairs: set[tuple[str, str]] = set()
         if callable(batch_fn):
             supports_budget = bool(getattr(batch_fn, "_supports_max_chunks", False))
+            supports_checked = bool(getattr(batch_fn, "_supports_checked_out", False))
             for dom, dom_uuids in by_domain.items():
                 if not dom_uuids:
                     continue
+                dom_checked: set[str] = set()
+                kwargs: dict[str, Any] = {}
+                if max_chunks is not None and supports_budget:
+                    kwargs["max_chunks"] = max_chunks
+                if supports_checked:
+                    kwargs["checked_out"] = dom_checked
                 try:
-                    if max_chunks is not None and supports_budget:
-                        dom_empty = batch_fn(service_id, {dom: dom_uuids}, max_chunks=max_chunks)
-                    else:
-                        dom_empty = batch_fn(service_id, {dom: dom_uuids})
+                    dom_empty = batch_fn(service_id, {dom: dom_uuids}, **kwargs)
                 except Exception:
                     logger.warning(
                         "high-scale publication reaper retired-receipt zero-row check failed",
@@ -1336,19 +1362,27 @@ class PublicationReaper:
                         exc_info=True,
                     )
                     continue
+                if checked_out is not None:
+                    checked_out[dom] = dom_checked if supports_checked else set(dom_uuids)
                 empty_pairs.update((dom, uid) for uid in dom_empty)
             return empty_pairs
         for dom, dom_uuids in by_domain.items():
+            dom_checked = set()
             for uid in dom_uuids:
                 try:
-                    if self._zero_rows_checker(service_id, dom, uid):
-                        empty_pairs.add((dom, uid))
+                    is_empty = bool(self._zero_rows_checker(service_id, dom, uid))
                 except Exception:
                     logger.warning(
                         "high-scale publication reaper retired-receipt zero-row check failed",
                         extra={"service_id": service_id, "domain": dom, "batch_uuid": uid},
                         exc_info=True,
                     )
+                    continue
+                dom_checked.add(uid)
+                if is_empty:
+                    empty_pairs.add((dom, uid))
+            if checked_out is not None:
+                checked_out[dom] = dom_checked
         return empty_pairs
 
     def _retire_ch_receipts(
@@ -1363,6 +1397,7 @@ class PublicationReaper:
         counts: Counter[str] = Counter()
         budget = _MAX_RETIRED_RECEIPTS_PER_SWEEP
         excluded_refs: set[PublicationRef] = set()
+        fresh_refs: list[PublicationRef] = []
         try:
             if newly_retired_zero_row:
                 candidate_ids = [bid for bid, _dom, _gen in newly_retired_zero_row]
@@ -1372,45 +1407,128 @@ class PublicationReaper:
                     for bid, dom, gen in newly_retired_zero_row
                     if pg_states.get(bid, {}).get("status") in {"superseded", "abandoned"}
                 ][:budget]
-                if fresh_refs:
-                    excluded_refs.update(fresh_refs)
-                    budget -= len(fresh_refs)
-                    counts.update(self._receipt_retirer.retire_receipts(service_id, fresh_refs))
+                excluded_refs.update(fresh_refs)
+                budget -= len(fresh_refs)
 
             retired_lookup = getattr(self._control, "retired_publication_batch_uuids", None)
+            all_by_domain: dict[str, list[dict[str, Any]]] = {}
+            by_domain_rows: dict[str, list[dict[str, Any]]] = {}
+            pending_known: dict[PublicationRef, Mapping[str, Any]] = {}
+            cursors = self._retire_domain_cursors.setdefault(service_id, {})
+            prev_cursors = dict(cursors)
+            per_domain_limit = 0
             if budget > 0 and callable(retired_lookup):
-                pending_rows, next_cursor = self._receipt_retirer.list_pending_receipts(
+                per_domain_limit = min(budget, _NO_ROWS_MAX_CHUNKS_PER_SWEEP * _NO_ROWS_BLOOM_PROBE_THRESHOLD)
+                pending_rows, _unused_cursor = self._receipt_retirer.list_pending_receipts(
                     service_id,
                     min_age_seconds=grace_seconds,
                     limit=budget,
-                    after=self._retire_cursor.get(service_id),
+                    per_domain_limit=per_domain_limit,
+                    domain_after=prev_cursors or None,
                 )
-                self._retire_cursor[service_id] = next_cursor
-                by_domain_rows: dict[str, list[dict[str, Any]]] = {}
                 for row in pending_rows:
                     ref = (row["domain"], row["generation"], row["batch_id"])
-                    if ref not in excluded_refs:
+                    all_by_domain.setdefault(row["domain"], []).append(row)
+                    if ref in excluded_refs:
+                        pending_known[ref] = row
+                    else:
                         by_domain_rows.setdefault(row["domain"], []).append(row)
-                matched_by_domain: dict[str, set[str]] = {}
-                known_receipts: dict[PublicationRef, Mapping[str, Any]] = {}
-                for dom, dom_rows in by_domain_rows.items():
-                    timestamps = [
-                        ts
-                        for row in dom_rows
-                        if (ts := _parse_utc_timestamp(row.get("earliest_updated_at"))) is not None
-                    ]
-                    since = (
-                        min(timestamps) - timedelta(hours=1) if timestamps else datetime.now(UTC) - timedelta(days=120)
+
+            if fresh_refs:
+                counts.update(
+                    self._receipt_retirer.retire_receipts(
+                        service_id,
+                        fresh_refs,
+                        known_receipts=pending_known or None,
                     )
-                    pg_retired = retired_lookup(service_id, dom, since=since)
-                    for row in dom_rows:
-                        uid = row["batch_id"]
-                        if uid in pg_retired:
-                            matched_by_domain.setdefault(dom, set()).add(uid)
-                            known_receipts[(dom, row["generation"], uid)] = row
-                if matched_by_domain:
-                    empty_pairs = self._zero_rows_for_uuids(service_id, matched_by_domain)
-                    confirmed_refs = [ref for ref in known_receipts if (ref[0], ref[2]) in empty_pairs][:budget]
+                )
+
+            if budget > 0 and callable(retired_lookup):
+                for dom in list(prev_cursors):
+                    if dom not in all_by_domain:
+                        cursors.pop(dom, None)
+                for dom, dom_all_rows in all_by_domain.items():
+                    if dom in by_domain_rows:
+                        continue
+                    if len(dom_all_rows) < per_domain_limit:
+                        cursors.pop(dom, None)
+                    else:
+                        cursors[dom] = (dom_all_rows[-1]["generation"], dom_all_rows[-1]["batch_id"])
+
+                ordered_domains = sorted(by_domain_rows)
+                if ordered_domains:
+                    turn = self._retire_domain_turn.get(service_id, 0) % len(ordered_domains)
+                    rotated_domains = ordered_domains[turn:] + ordered_domains[:turn]
+                    known_receipts: dict[PublicationRef, Mapping[str, Any]] = {}
+                    confirmed_refs: list[PublicationRef] = []
+                    next_turn = (turn + 1) % len(ordered_domains)
+                    for idx, dom in enumerate(rotated_domains):
+                        if budget <= 0:
+                            next_turn = (turn + idx) % len(ordered_domains)
+                            break
+                        dom_rows = by_domain_rows[dom]
+                        timestamps = [
+                            ts
+                            for row in dom_rows
+                            if (ts := _parse_utc_timestamp(row.get("earliest_updated_at"))) is not None
+                        ]
+                        since = (
+                            min(timestamps) - timedelta(hours=1)
+                            if timestamps
+                            else datetime.now(UTC) - timedelta(days=120)
+                        )
+                        pg_retired = retired_lookup(service_id, dom, since=since)
+                        matched_uids: set[str] = set()
+                        for row in dom_rows:
+                            uid = row["batch_id"]
+                            if uid in pg_retired:
+                                matched_uids.add(uid)
+                                known_receipts[(dom, row["generation"], uid)] = row
+                        empty_pairs: set[tuple[str, str]] = set()
+                        checked_by_dom: dict[str, set[str]] = {}
+                        if matched_uids:
+                            empty_pairs = self._zero_rows_for_uuids(
+                                service_id,
+                                {dom: matched_uids},
+                                max_chunks=_NO_ROWS_MAX_CHUNKS_PER_SWEEP,
+                                checked_out=checked_by_dom,
+                            )
+                        checked_uids = checked_by_dom.get(dom, set())
+                        confirmed_dom: list[PublicationRef] = []
+                        new_cursor: tuple[str, str] | None = None
+                        completed_dom = True
+                        budget_exhausted = False
+                        for row in all_by_domain[dom]:
+                            gen = row["generation"]
+                            uid = row["batch_id"]
+                            ref = (dom, gen, uid)
+                            if ref in excluded_refs or uid not in matched_uids:
+                                new_cursor = (gen, uid)
+                                continue
+                            if uid not in checked_uids:
+                                completed_dom = False
+                                break
+                            if (dom, uid) in empty_pairs:
+                                if len(confirmed_dom) < budget:
+                                    confirmed_dom.append(ref)
+                                    new_cursor = (gen, uid)
+                                else:
+                                    completed_dom = False
+                                    budget_exhausted = True
+                                    break
+                                continue
+                            new_cursor = (gen, uid)
+                        if confirmed_dom:
+                            confirmed_refs.extend(confirmed_dom)
+                            budget -= len(confirmed_dom)
+                        if completed_dom and len(all_by_domain[dom]) < per_domain_limit:
+                            cursors.pop(dom, None)
+                        elif new_cursor is not None:
+                            cursors[dom] = new_cursor
+                        if budget_exhausted:
+                            next_turn = (turn + idx) % len(ordered_domains)
+                            break
+                    self._retire_domain_turn[service_id] = next_turn
                     if confirmed_refs:
                         counts.update(
                             self._receipt_retirer.retire_receipts(

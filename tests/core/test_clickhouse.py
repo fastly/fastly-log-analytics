@@ -3114,9 +3114,83 @@ def test_pending_batches_use_final_above_probe_limit_on_chdb(settings, monkeypat
         "rum": {shared_id},
     }
     assert len(queries) == 2
+    assert "PREWHERE service_id = {service_id:String} AND publication_state = 'pending'" in queries[0]
     assert "LIMIT 251" in queries[0]
-    assert "FROM high_scale_batch_publications FINAL" in queries[1]
+    assert "FINAL" not in queries[1]
+    assert "GROUP BY domain, generation, batch_id" in queries[1]
+    assert "HAVING argMax(publication_state, manifest_version) = 'pending'" in queries[1]
     assert "PREWHERE batch_id IN" not in queries[1]
+
+
+@pytest.mark.no_postgres
+def test_query_non_visible_batches_stale_unmerged_rows_avoid_final_and_filter_domains_on_chdb(
+    settings, monkeypatch
+) -> None:
+    from pathlib import Path
+
+    from chdb.session import Session
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    stale_vis_ids = [str(UUID(int=i + 1)) for i in range(150)]
+    stale_ret_ids = [str(UUID(int=1000 + i)) for i in range(150)]
+    live_req_id = str(UUID(int=2001))
+    live_rum_id = str(UUID(int=2002))
+    db_name = f"test_nonvis_stale_{uuid4().hex[:12]}"
+    ddl = prepare_schema_sql(
+        Path("backend/high_scale/sql/publication_schema.sql").read_text(encoding="utf-8"), replicated=False
+    )
+    queries: list[str] = []
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    with Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        try:
+            db.query(f"USE {db_name}")
+            for statement in filter(str.strip, ddl.split(";")):
+                db.query(statement)
+            v1_rows = [
+                f"('{bid}', 'svc_alpha', 'request', '1', 'd', 1, 0, 0, 'pending', 1, now64(3))"
+                for bid in (*stale_vis_ids, *stale_ret_ids, live_req_id)
+            ] + [f"('{live_rum_id}', 'svc_alpha', 'rum', '1', 'd', 1, 0, 0, 'pending', 1, now64(3))"]
+            v2_rows = [
+                f"('{bid}', 'svc_alpha', 'request', '1', 'd', 1, 1, 1, 'visible', 2, now64(3))" for bid in stale_vis_ids
+            ] + [
+                f"('{bid}', 'svc_alpha', 'request', '1', 'd', 1, 0, 0, 'retired', 2, now64(3))" for bid in stale_ret_ids
+            ]
+            cols = (
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                "quorum_acked, publication_state, manifest_version, updated_at)"
+            )
+            # Two separate INSERTs keep v1 'pending' and v2 'visible'/'retired' unmerged in separate parts.
+            db.query(f"INSERT INTO high_scale_batch_publications {cols} VALUES " + ", ".join(v1_rows))
+            db.query(f"INSERT INTO high_scale_batch_publications {cols} VALUES " + ", ".join(v2_rows))
+
+            def _chdb_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+                queries.append(data["query"])
+                sql = data["query"]
+                for key, val in data.items():
+                    if not key.startswith("param_") or key == "param_batch_ids":
+                        continue
+                    param_name = key.removeprefix("param_")
+                    sql = sql.replace(f"{{{param_name}:String}}", f"'{val}'")
+                if "param_batch_ids" in data:
+                    sql = sql.replace("{batch_ids:Array(String)}", data["param_batch_ids"])
+                return json.loads(str(db.query(sql, "JSON")))["data"]
+
+            monkeypatch.setattr(c, "_request", _chdb_request)
+            all_res = c.query_non_visible_batches("svc_alpha")
+            assert {(r["domain"], r["batch_id"]) for r in all_res} == {
+                ("request", live_req_id),
+                ("rum", live_rum_id),
+            }
+            req_res = c.query_non_visible_batches("svc_alpha", domains=["request"])
+            assert {(r["domain"], r["batch_id"]) for r in req_res} == {("request", live_req_id)}
+            assert all("FINAL" not in q for q in queries)
+            assert all("PREWHERE service_id = {service_id:String}" in q for q in queries)
+        finally:
+            c.close()
+            db.query("USE default")
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
 
 
 @pytest.mark.no_postgres

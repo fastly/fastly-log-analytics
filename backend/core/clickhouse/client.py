@@ -801,9 +801,8 @@ class ClickHouseClient:
                 "execute",
                 data={
                     "query": (
-                        "SELECT batch_id FROM high_scale_batch_publications "
-                        "PREWHERE publication_state = 'pending' "
-                        f"WHERE service_id = {{service_id:String}}{dom_cond} "
+                        "SELECT DISTINCT batch_id FROM high_scale_batch_publications "
+                        f"PREWHERE service_id = {{service_id:String}} AND publication_state = 'pending'{dom_cond} "
                         f"LIMIT {_PUB_FENCE_MAX_IDS + 1}"
                     ),
                     "param_service_id": encoded_service_id,
@@ -848,16 +847,24 @@ class ClickHouseClient:
                 )
                 or []
             )
-        # Past the bloom-filter sweet spot, FINAL merges sorted PK streams in one pass with no IN set.
+        # Deduplicate candidate pending batches without FINAL so >250 stale unmerged
+        # v1='pending' rows for already-visible/retired batches never trigger a full merge.
         return (
             self._request(
                 "execute",
                 data={
                     "query": (
-                        "SELECT domain, generation, batch_id, manifest_version AS latest_version, "
-                        f"toUInt8(updated_at < now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
-                        "FROM high_scale_batch_publications FINAL "
-                        f"WHERE service_id = {{service_id:String}}{dom_cond} AND publication_state = 'pending'"
+                        "SELECT domain, generation, batch_id, max(manifest_version) AS latest_version, "
+                        "toUInt8(argMax(updated_at, manifest_version) < "
+                        f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
+                        "FROM high_scale_batch_publications "
+                        f"PREWHERE service_id = {{service_id:String}}{dom_cond} "
+                        "WHERE batch_id IN ("
+                        "SELECT batch_id FROM high_scale_batch_publications "
+                        f"PREWHERE service_id = {{service_id:String}} AND publication_state = 'pending'{dom_cond}"
+                        ") "
+                        "GROUP BY domain, generation, batch_id "
+                        "HAVING argMax(publication_state, manifest_version) = 'pending'"
                     ),
                     "param_service_id": encoded_service_id,
                     **param_doms,

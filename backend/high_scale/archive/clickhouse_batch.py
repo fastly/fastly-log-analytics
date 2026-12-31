@@ -171,7 +171,7 @@ def _extract_mv_select_sql(mv_name: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
-_PUBLICATION_TTL_DAYS = 120
+_PUBLICATION_TTL_DAYS = 60
 _PUBLICATION_TTL_SQL = f"toDateTime(updated_at) + INTERVAL {_PUBLICATION_TTL_DAYS} DAY"
 _PUBLICATION_TTL_PRESENT_RE = re.compile(
     rf"TTL\s+toDateTime\(updated_at\)\s*\+\s*(?:toIntervalDay\({_PUBLICATION_TTL_DAYS}\)|INTERVAL\s+{_PUBLICATION_TTL_DAYS}\s+DAY)",
@@ -975,12 +975,52 @@ def _ensure_cmcd_default_columns(client: HttpClickHouseClient, log: logging.Logg
         log.warning("Failed to promote cmcd_projection_facts _cmcd_* columns: %s", exc)
 
 
+def _ensure_publication_updated_at_index(client: HttpClickHouseClient, log: logging.Logger) -> None:
+    try:
+        table_rows = (
+            client.execute(
+                "SELECT name FROM system.tables "
+                "WHERE database = currentDatabase() AND name = 'high_scale_batch_publications'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect high_scale_batch_publications existence for idx_updated_at: %s", exc)
+        return
+    if not table_rows:
+        return
+    try:
+        idx_rows = (
+            client.execute(
+                "SELECT name FROM system.data_skipping_indices "
+                "WHERE database = currentDatabase() "
+                "AND table = 'high_scale_batch_publications' "
+                "AND name = 'idx_updated_at'"
+            )
+            or []
+        )
+    except Exception as exc:
+        log.warning("Failed to inspect high_scale_batch_publications idx_updated_at: %s", exc)
+        return
+    if any(isinstance(row, Mapping) and row.get("name") == "idx_updated_at" for row in idx_rows):
+        return
+    try:
+        client.execute(
+            "ALTER TABLE high_scale_batch_publications "
+            "ADD INDEX IF NOT EXISTS idx_updated_at updated_at TYPE minmax GRANULARITY 4"
+        )
+        log.info("Added idx_updated_at minmax index to high_scale_batch_publications")
+    except Exception as exc:
+        log.warning("Failed to add idx_updated_at to high_scale_batch_publications: %s", exc)
+
+
 def promote_cf_columns_and_mvs(client: HttpClickHouseClient, log: logging.Logger | None = None) -> None:
     """Upgrade legacy MATERIALIZED ``_cf_*`` columns to direct ``DEFAULT ''`` columns and update MVs."""
     active_log = log or logging.getLogger(__name__)
     _ensure_publication_table_ttl(client, active_log)
     _ensure_publication_state_enum(client, active_log)
     _ensure_publication_batch_id_index(client, active_log)
+    _ensure_publication_updated_at_index(client, active_log)
     _ensure_performance_summary_ttl_columns(client, active_log)
     _ensure_network_dimension_columns(client, active_log)
     _ensure_network_by_dim_projection_dropped(client, active_log)
