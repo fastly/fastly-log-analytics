@@ -94,9 +94,10 @@ def _norm_rows(rows: list[dict]) -> list[tuple]:
 @contextmanager
 def _dual_schema_chdb(service_id: str = "svc-r35"):
     chdb_session = pytest.importorskip("chdb.session")
-    b_start = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
-    w_start = datetime(2026, 12, 2, 0, 0, tzinfo=UTC)
-    w_end = datetime(2026, 12, 2, 1, 0, tzinfo=UTC)
+    # Stay inside the 30-day ClickHouse table TTL regardless of the calendar date.
+    w_end = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    w_start = w_end - timedelta(hours=1)
+    b_start = w_start - timedelta(days=1)
     b_ts = (b_start + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.000")
     w_ts = (w_start + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.000")
 

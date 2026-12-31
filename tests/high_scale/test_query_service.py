@@ -5796,6 +5796,8 @@ def test_fast_publication_fence_sessions_index_fast_and_filtered_bundle_optimiza
                     {
                         "ip": "203.0.113.7",
                         "ja4": "t13d",
+                        "jid": 0,
+                        "needs_fallback": 0,
                         "session_start": datetime(2026, 1, 1, 10, 0, tzinfo=UTC),
                         "session_end": datetime(2026, 1, 1, 10, 5, tzinfo=UTC),
                         "req_count": 10,
@@ -5940,8 +5942,10 @@ def test_sessions_long_window_avoids_minute_stride_sampling_and_decoder_expands_
 
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             self.calls.append((sql, params or {}))
+            if "request_aggregates_1h_v2_marker" in sql or "request_aggregates" in sql:
+                return []
             if "sessions:page" in sql:
-                return self._rows
+                return [{**r, "jid": 0, "needs_fallback": 0} for r in self._rows]
             if "sessions:enrich" in sql:
                 return [
                     {
@@ -6001,8 +6005,10 @@ def test_enrich_paginated_sessions_bounds_clickhouse_http_form_fields_at_limit_5
 
         def execute(self, sql: str, params: dict | None = None) -> list[dict]:
             self.calls.append((sql, params or {}))
+            if "request_aggregates_1h_v2_marker" in sql or "request_aggregates" in sql:
+                return []
             if "sessions:page" in sql:
-                return self._rows
+                return [{**r, "jid": 0, "needs_fallback": 0} for r in self._rows]
             if "sessions:enrich" in sql:
                 return []
             raise AssertionError(sql)

@@ -202,7 +202,7 @@ def test_bubbleup_allows_pii_filter_keys_for_admin():
 
 def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
     import json
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
     from pathlib import Path
     from types import SimpleNamespace
     from uuid import uuid4
@@ -210,6 +210,8 @@ def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
     from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
 
     chdb = pytest.importorskip("chdb.session")
+    # Stay inside the 30-day ClickHouse table TTL regardless of the calendar date.
+    day = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y-%m-%d")
     sql_root = Path(__file__).resolve().parents[2] / "backend" / "high_scale" / "sql"
     svc_id = "svc-bubbleup-chdb"
     bid = str(uuid4())
@@ -235,9 +237,9 @@ def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
         fact_rows = []
         agg_counts: dict[tuple[str, str, str], int] = {}
         specs = [
-            ("2026-12-01 00:30:10.000", "200", "HIT", "SJC", "/ok?a=1", "198.51.100.1", 6),
-            ("2026-12-01 01:00:40.000", "500", "MISS", "EWR", "/boom?x=1", "198.51.100.2", 3),
-            ("2026-12-01 01:01:10.000", "500", "MISS", "EWR", "/boom?x=2", "198.51.100.2", 3),
+            (f"{day} 00:30:10.000", "200", "HIT", "SJC", "/ok?a=1", "198.51.100.1", 6),
+            (f"{day} 01:00:40.000", "500", "MISS", "EWR", "/boom?x=1", "198.51.100.2", 3),
+            (f"{day} 01:01:10.000", "500", "MISS", "EWR", "/boom?x=2", "198.51.100.2", 3),
         ]
         ordinal = 0
         for ts_str, status, cache, pop, url, ip, count in specs:
@@ -305,10 +307,10 @@ def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
 
         # Whole-minute unfiltered non-PII dims: zero request_facts scans.
         req_whole = _make_req(
-            start_time="2026-12-01T01:00:00Z",
-            end_time="2026-12-01T01:02:00Z",
-            baseline_start_time="2026-12-01T00:30:00Z",
-            baseline_end_time="2026-12-01T00:31:00Z",
+            start_time=f"{day}T01:00:00Z",
+            end_time=f"{day}T01:02:00Z",
+            baseline_start_time=f"{day}T00:30:00Z",
+            baseline_end_time=f"{day}T00:31:00Z",
             dimensions=["status", "cache", "pop", "url"],
         )
         res_whole = bubbleup(svc_real, req_whole, DummyContext(), req_whole.start_time, req_whole.end_time)
@@ -324,10 +326,10 @@ def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
         # Partial edge stitches 3 (edge) + 3 (interior) = 6 >= 5 and keeps client_ip on request_facts.
         real_client.calls.clear()
         req_edge = _make_req(
-            start_time="2026-12-01T01:00:30Z",
-            end_time="2026-12-01T01:02:00Z",
-            baseline_start_time="2026-12-01T00:30:00Z",
-            baseline_end_time="2026-12-01T00:31:00Z",
+            start_time=f"{day}T01:00:30Z",
+            end_time=f"{day}T01:02:00Z",
+            baseline_start_time=f"{day}T00:30:00Z",
+            baseline_end_time=f"{day}T00:31:00Z",
             dimensions=["status", "url", "client_ip"],
         )
         res_edge = bubbleup(svc_real, req_edge, DummyContext(), req_edge.start_time, req_edge.end_time)
@@ -344,10 +346,10 @@ def test_bubbleup_routes_unfiltered_non_pii_dims_to_rollups_chdb() -> None:
         # Filtered request stays strictly on request_facts.
         raw_client.calls.clear()
         req_flt = _make_req(
-            start_time="2026-12-01T01:00:00Z",
-            end_time="2026-12-01T01:02:00Z",
-            baseline_start_time="2026-12-01T00:30:00Z",
-            baseline_end_time="2026-12-01T00:31:00Z",
+            start_time=f"{day}T01:00:00Z",
+            end_time=f"{day}T01:02:00Z",
+            baseline_start_time=f"{day}T00:30:00Z",
+            baseline_end_time=f"{day}T00:31:00Z",
             dimensions=["status"],
             filters={"pop": {"mode": "include", "values": ["EWR"]}},
         )
