@@ -1,4 +1,7 @@
 // @vitest-environment node
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { parquetWriteBuffer } from "hyparquet-writer";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { handleCloudAnalyticalRequest, resetCloudMetadataCache } from "./adapter";
 import { notifyDashboardCatalogChange } from "./dashboard/client";
@@ -306,7 +309,37 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
     expect(fetches).toBe(1);
   });
 
-  it("prefetches dataset=rum&view=raw once on the main thread and forwards it to rollupAnswer for defer_resources=1", async () => {
+  it("skips unconditional dataset=rum&view=raw prefetch and forwards no rawManifest for defer_resources=1", async () => {
+    const rollupAnswer = await import("./rollup-answer");
+    const rollupSpy = vi.spyOn(rollupAnswer, "answerFromRollup").mockResolvedValue({
+      no_data: false,
+      beacon_count: 5,
+      worst_pages: [],
+      errors: [],
+      slowest_urls: [],
+      slowest_networks: [],
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      throw new Error(`Unexpected fetch before rollup worker: ${String(input)}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      const res = await handleCloudAnalyticalRequest(
+        new Request(
+          "http://localhost/api/services/svc-1/rum/analytics?start_time=2027-01-15T08:00:00.000Z&end_time=2027-01-15T09:00:00.000Z&defer_resources=1",
+        ),
+      );
+      expect(res?.status).toBe(200);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(rollupSpy).toHaveBeenCalledTimes(1);
+      expect(rollupSpy.mock.calls[0]?.[4]).toBeUndefined();
+    } finally {
+      rollupSpy.mockRestore();
+    }
+  });
+
+  it("keeps prefetching dataset=rum&view=raw when defer_resources=0 or resources_only=1", async () => {
     const rollupAnswer = await import("./rollup-answer");
     const rollupSpy = vi.spyOn(rollupAnswer, "answerFromRollup").mockResolvedValue({
       no_data: false,
@@ -322,20 +355,157 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
     vi.stubGlobal("fetch", fetchMock);
 
     try {
-      const res = await handleCloudAnalyticalRequest(
+      const deferredFalseRes = await handleCloudAnalyticalRequest(
         new Request(
-          "http://localhost/api/services/svc-1/rum/analytics?start_time=2027-01-15T08:00:00.000Z&end_time=2027-01-15T09:00:00.000Z&defer_resources=1",
+          "http://localhost/api/services/svc-1/rum/analytics?start_time=2027-01-15T08:00:00.000Z&end_time=2027-01-15T09:00:00.000Z&defer_resources=0",
         ),
       );
-      expect(res?.status).toBe(200);
+      expect(deferredFalseRes?.status).toBe(200);
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(String(fetchMock.mock.calls[0]?.[0])).toContain("dataset=rum&view=raw");
       expect(rollupSpy).toHaveBeenCalledTimes(1);
       expect(rollupSpy.mock.calls[0]?.[4]).toEqual({
         rawManifest: { files: [], complete: true },
       });
+
+      clearManifestCache();
+      resetRangeLoaderCache();
+      fetchMock.mockClear();
+      rollupSpy.mockClear();
+
+      const resourcesOnlyRes = await handleCloudAnalyticalRequest(
+        new Request(
+          "http://localhost/api/services/svc-1/rum/analytics?start_time=2027-01-15T08:00:00.000Z&end_time=2027-01-15T09:00:00.000Z&defer_resources=1&resources_only=1",
+        ),
+      );
+      expect(resourcesOnlyRes?.status).toBe(200);
+      expect(await resourcesOnlyRes!.json()).toEqual({ slowest_urls: [], slowest_networks: [] });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toContain("dataset=rum&view=raw");
+      expect(rollupSpy).not.toHaveBeenCalled();
     } finally {
       rollupSpy.mockRestore();
     }
+  });
+
+  it("skips dataset=rum&view=raw for defer_resources=1 when bundles cover the range and fetches raw coverage for uncovered gaps", async () => {
+    const summaryFile = readFileSync(path.join(__dirname, "__fixtures__/rum-rows/summary.parquet"));
+    const summaryBytes = summaryFile.buffer.slice(
+      summaryFile.byteOffset,
+      summaryFile.byteOffset + summaryFile.byteLength,
+    ) as ArrayBuffer;
+    const hourStart = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const hourEnd = hourStart + 3_600_000;
+    const gapEnd = hourEnd + 480_000;
+    const gapVitalsBytes = parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(hourEnd + 60_000)] },
+        { name: "metric_name", type: "STRING", data: ["LCP"] },
+        { name: "metric_value", type: "DOUBLE", data: [1900] },
+        { name: "pathname", type: "STRING", data: ["/gap"] },
+        { name: "req_id", type: "STRING", data: ["gap-view"] },
+      ],
+    });
+    const hourBundle = {
+      key: `processed/rum/summary/year=2027/month=01/day=15/hour=08/hour_bundle=${hourStart / 1000}-${hourEnd / 1000}-v1.parquet`,
+      start: new Date(hourStart).toISOString(),
+      end: new Date(hourEnd).toISOString(),
+      kind: "hour",
+      size: summaryBytes.byteLength,
+      rows: 1,
+      etag: '"rum-hb-defer"',
+    };
+    const gapVitals = {
+      key: `processed/rum/client_vitals/year=2027/month=01/day=15/hour=09/window=${hourEnd / 1000}-${gapEnd / 1000}-gap-n1.parquet`,
+      start: new Date(hourEnd).toISOString(),
+      end: new Date(gapEnd).toISOString(),
+      size: gapVitalsBytes.byteLength,
+      rows: 1,
+      etag: '"rum-gap-1"',
+    };
+    const payloads = new Map<string, { bytes: ArrayBuffer; etag: string }>([
+      [hourBundle.key, { bytes: summaryBytes, etag: hourBundle.etag }],
+      [gapVitals.key, { bytes: gapVitalsBytes, etag: gapVitals.etag }],
+    ]);
+    const views: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url,
+          "http://localhost",
+        );
+        if (url.pathname === "/api/files" && url.searchParams.get("dataset") === "rum") {
+          const view = url.searchParams.get("view") ?? "";
+          views.push(view);
+          return Response.json({
+            files: view === "summary" ? [hourBundle] : [gapVitals],
+            next_cursor: null,
+            complete: true,
+          });
+        }
+        if (url.pathname === "/api/file" || url.pathname.startsWith("/fos/")) {
+          const key = url.pathname.startsWith("/fos/")
+            ? decodeURIComponent(url.pathname.slice("/fos/".length))
+            : (url.searchParams.get("key") ?? "");
+          const entry = payloads.get(key);
+          if (!entry) return new Response("missing", { status: 404 });
+          const { bytes, etag } = entry;
+          const rangeHeader =
+            (input instanceof Request ? input.headers.get("range") : null) ??
+            new Headers(init?.headers).get("range");
+          const match = rangeHeader?.match(/^bytes=(\d+)-(\d+)$/);
+          if (match) {
+            const start = Number(match[1]);
+            const end = Number(match[2]) + 1;
+            return new Response(bytes.slice(start, end), {
+              status: 206,
+              headers: {
+                etag,
+                "content-range": `bytes ${start}-${end - 1}/${bytes.byteLength}`,
+              },
+            });
+          }
+          return new Response(bytes.slice(0), { status: 200, headers: { etag } });
+        }
+        throw new Error(`Unexpected fetch: ${url.pathname}${url.search}`);
+      }),
+    );
+
+    const coveredRes = await handleCloudAnalyticalRequest(
+      new Request(
+        `http://localhost/api/services/svc-1/rum/analytics?start_time=${encodeURIComponent(new Date(hourStart).toISOString())}&end_time=${encodeURIComponent(new Date(hourEnd).toISOString())}&defer_resources=1`,
+      ),
+    );
+    expect(coveredRes?.status).toBe(200);
+    expect(await coveredRes!.json()).toMatchObject({
+      beacon_count: 5,
+      pageview_count: 4,
+      interaction_count: 2,
+      error_count: 2,
+    });
+    expect(views).toEqual(["summary"]);
+
+    clearManifestCache();
+    resetRangeLoaderCache();
+    views.length = 0;
+
+    const gapRes = await handleCloudAnalyticalRequest(
+      new Request(
+        `http://localhost/api/services/svc-1/rum/analytics?start_time=${encodeURIComponent(new Date(hourStart).toISOString())}&end_time=${encodeURIComponent(new Date(gapEnd).toISOString())}&defer_resources=1`,
+      ),
+    );
+    expect(gapRes?.status).toBe(200);
+    expect(await gapRes!.json()).toMatchObject({
+      beacon_count: 6,
+      pageview_count: 5,
+      interaction_count: 2,
+      error_count: 2,
+    });
+    expect(views).toEqual(["summary", "raw"]);
   });
 });

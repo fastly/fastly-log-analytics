@@ -12,7 +12,7 @@ The public Ingress uses a credential-stripping proxy when this option is on.
 
 The chart deploys the unified Fastly Log Analytics stack on Kubernetes:
 - **Backend** (`replicas: 1`) — FastAPI serving tier reading analytical queries from ClickHouse and operational metadata from PostgreSQL 16.
-- **Worker** (`workers.replicaCount`, default `1`) — Stateless ingest worker (`python -m backend.high_scale.worker`). Each pod requests 500m CPU / 1 GiB and is limited to 1 CPU / 2 GiB. Defaults: `HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=10`.
+- **Worker** (`workers.replicaCount`, default `1`) — Stateless ingest worker (`python -m backend.high_scale.worker`). Each pod requests 500m CPU / 1 GiB and is limited to 1 CPU / 2 GiB. Defaults: `HIGH_SCALE_WORKER_THREADS=1`, `HIGH_SCALE_MAX_BATCH_BYTES=6291456`, `HIGH_SCALE_MAX_BATCH_OBJECTS=50`.
 - **Frontend** (`replicaCount`, default `1`) — Next.js App Router dashboard.
 
 ## Prerequisites
