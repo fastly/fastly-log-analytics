@@ -958,31 +958,72 @@ def _fetch_raw_gap_dims(
         where=where,
         use_mat=use_mat,
     )
-    branches: list[str] = []
+    dim_specs: list[tuple[str, str, str]] = []
+    extra_selects: list[str] = []
+    where_parts: list[str] = []
     if "ot" in wanted_dims:
-        branches.append(
-            "SELECT 'ot' AS dimension, ot AS value, toFloat64(sum(sample_w)) AS request_count, "
-            "toFloat64(0) AS bs_true_cnt, toFloat64(0) AS br_sum, toFloat64(0) AS br_cnt "
-            "FROM _gap_ev WHERE ot != '' GROUP BY ot"
-        )
+        dim_specs.append(("ot", "ot", "ot != ''"))
+        where_parts.append("ot != ''")
     if "st" in wanted_dims:
-        branches.append(
-            "SELECT 'st' AS dimension, st AS value, toFloat64(sum(sample_w)) AS request_count, "
-            "toFloat64(0) AS bs_true_cnt, toFloat64(0) AS br_sum, toFloat64(0) AS br_cnt "
-            "FROM _gap_ev WHERE st != '' GROUP BY st"
-        )
+        dim_specs.append(("st", "st", "st != ''"))
+        where_parts.append("st != ''")
     if "ladder" in wanted_dims:
         tier_expr = "toString(multiIf(br < 1000, 1, br < 2500, 2, br < 5000, 3, br < 10000, 4, 5))"
-        branches.append(
-            "SELECT 'ladder' AS dimension, "
-            f"if({_VIDEO}, {tier_expr}, concat('all:', {tier_expr})) AS value, "
-            "toFloat64(sum(sample_w)) AS request_count, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
-            "toFloat64(sum(br * sample_w)) AS br_sum, toFloat64(sum(sample_w)) AS br_cnt "
-            f"FROM _gap_ev WHERE (({_VIDEO}) OR ot = '') AND br IS NOT NULL AND br > 0 GROUP BY value"
+        ladder_expr = (
+            f"if((({_VIDEO}) OR ot = '') AND br IS NOT NULL AND br > 0, "
+            f"if({_VIDEO}, {tier_expr}, concat('all:', {tier_expr})), '') AS ladder_val"
         )
-    if not branches:
+        extra_selects.append(ladder_expr)
+        dim_specs.append(("ladder", "ladder_val", "ladder_val != ''"))
+        where_parts.append(f"((({_VIDEO}) OR ot = '') AND br IS NOT NULL AND br > 0)")
+    if not dim_specs:
         return []
-    sql = f"/* cmcd_rollup:gap_dims */ WITH _gap_ev AS ({events_sql}) {' UNION ALL '.join(branches)}"
+    if len(dim_specs) == 1:
+        dim_name, key_col, key_cond = dim_specs[0]
+        if dim_name == "ladder":
+            sql = (
+                "/* cmcd_rollup:gap_dims */ "
+                "SELECT 'ladder' AS dimension, ladder_val AS value, "
+                "toFloat64(sum(sample_w)) AS request_count, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
+                "toFloat64(ifNull(sum(br * sample_w), 0.0)) AS br_sum, toFloat64(sum(sample_w)) AS br_cnt "
+                f"FROM (SELECT sample_w, bs, br, {extra_selects[0]} FROM ({events_sql}) WHERE {key_cond}) "
+                "GROUP BY ladder_val"
+            )
+        else:
+            sql = (
+                "/* cmcd_rollup:gap_dims */ "
+                f"SELECT '{dim_name}' AS dimension, {key_col} AS value, "
+                "toFloat64(sum(sample_w)) AS request_count, "
+                "toFloat64(0) AS bs_true_cnt, toFloat64(0) AS br_sum, toFloat64(0) AS br_cnt "
+                f"FROM ({events_sql}) WHERE {key_cond} GROUP BY {key_col}"
+            )
+        return list(service.client.execute(sql, params))
+    has_ladder = "ladder" in wanted_dims
+    dim_arms = ", ".join(f"grouping({col}) = 0, '{dname}'" for dname, col, _ in dim_specs[:-1])
+    val_arms = ", ".join(f"grouping({col}) = 0, {col}" for _, col, _ in dim_specs[:-1])
+    last_dim, last_col, _ = dim_specs[-1]
+    gsets = ", ".join(f"({col})" for _, col, _ in dim_specs)
+    having_any = " OR ".join(f"(grouping({col}) = 0 AND {cond})" for _, col, cond in dim_specs)
+    inner_extra = f", {', '.join(extra_selects)}" if extra_selects else ""
+    bs_expr = "toFloat64(if(grouping(ladder_val) = 0, sumIf(sample_w, bs = 1), 0))" if has_ladder else "toFloat64(0)"
+    br_sum_expr = (
+        "toFloat64(if(grouping(ladder_val) = 0, ifNull(sumIf(br * sample_w, ladder_val != ''), 0.0), 0.0))"
+        if has_ladder
+        else "toFloat64(0)"
+    )
+    br_cnt_expr = "toFloat64(if(grouping(ladder_val) = 0, sum(sample_w), 0))" if has_ladder else "toFloat64(0)"
+    order_arms = ", ".join(f"dimension = '{dname}', {idx}" for idx, (dname, _, _) in enumerate(dim_specs[:-1]))
+    sql = (
+        "/* cmcd_rollup:gap_dims */ "
+        f"SELECT multiIf({dim_arms}, '{last_dim}') AS dimension, "
+        f"multiIf({val_arms}, {last_col}) AS value, "
+        "toFloat64(sum(sample_w)) AS request_count, "
+        f"{bs_expr} AS bs_true_cnt, {br_sum_expr} AS br_sum, {br_cnt_expr} AS br_cnt "
+        f"FROM (SELECT {', '.join(cols)}{inner_extra} FROM ({events_sql}) WHERE {' OR '.join(where_parts)}) "
+        f"GROUP BY GROUPING SETS ({gsets}) "
+        f"HAVING {having_any} "
+        f"ORDER BY multiIf({order_arms}, {len(dim_specs) - 1}), value"
+    )
     return list(service.client.execute(sql, params))
 
 

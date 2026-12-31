@@ -890,12 +890,13 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
             assert re.search(rf"\b{col}\b", bd_sql), col
         for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
             assert re.search(rf"\b{col}\b", bd_sql) is None, col
-        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
-        assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in bd_sql
+        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
+        assert "ARRAY JOIN arrayFilter(" in bd_sql
         assert (
-            f"sumMap(if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
-            "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)'))) AS _mh" in bd_sql
+            f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+            "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)')) AS _mh" in bd_sql
         )
+        assert "sumMapIf(_mh, _tag.1 = 'country') AS _mh" in bd_sql
         assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
 
         CmcdAggregatesResponse.model_validate(roll_res)
@@ -1040,12 +1041,13 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
             assert re.search(rf"\b{col}\b", bd_sql), col
         for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
             assert re.search(rf"\b{col}\b", bd_sql) is None, col
-        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 3
-        assert "GROUP BY GROUPING SETS ((cid, sid_h), (asn, sid_h))" in bd_sql
+        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
+        assert "ARRAY JOIN arrayFilter(" in bd_sql
         assert (
-            f"sumMap(if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
-            "w_mtp_hist_all, CAST(mtp_hist_all, 'Map(UInt16, Float64)'))) AS _mh" in bd_sql
+            f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+            "w_mtp_hist_all, CAST(mtp_hist_all, 'Map(UInt16, Float64)')) AS _mh" in bd_sql
         )
+        assert "sumMapIf(_mh, _tag.1 = 'country') AS _mh" in bd_sql
         assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
@@ -2651,3 +2653,246 @@ def test_cmcd_rollup_span_pred_preserves_milliseconds() -> None:
     assert "2026-12-25 13:00:15.500" in pred
     assert "2026-12-25 13:00:15.750" in pred
     assert hs_cmcd_rollup._span_bucket_ranges(((lo, hi),), 60, lo, hi) == ((lo, hi),)
+
+
+@pytest.mark.parametrize("has_video_filter", [True, False])
+def test_session_breakdowns_fused_single_scan_parity_vs_union_all(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, has_video_filter: bool
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+    base = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=3)
+    wires = [
+        _cmcd_wire(
+            base + timedelta(seconds=5),
+            sid="s1",
+            cid="c1",
+            asn=64501,
+            country="US",
+            sf="d",
+            st="v",
+            ot="v" if has_video_filter else "",
+            br="2000",
+            bl="5000",
+            mtp="8000",
+            bs="true",
+        ),
+        _cmcd_wire(
+            base + timedelta(minutes=1, seconds=5),
+            sid="s1",
+            cid="c1",
+            asn=64502,
+            country="CA",
+            sf="h",
+            st="l",
+            ot="a" if has_video_filter else "",
+            br="4000",
+            bl="3000",
+            mtp="6000",
+            bs="false",
+        ),
+        _cmcd_wire(
+            base + timedelta(seconds=10),
+            sid="s2",
+            cid="c2",
+            asn=64501,
+            country="US",
+            sf="d",
+            st="v",
+            ot="v" if has_video_filter else "",
+            br="3000",
+            bl="7000",
+            mtp="10000",
+            bs="false",
+        ),
+        _cmcd_wire(
+            base + timedelta(minutes=1, seconds=10),
+            sid="s2",
+            cid="c3",
+            asn=64503,
+            country="DE",
+            sf="s",
+            st="v",
+            ot="v" if has_video_filter else "",
+            br="1500",
+            bl="2000",
+            mtp="4000",
+            bs="false",
+        ),
+        _cmcd_wire(
+            base + timedelta(minutes=2, seconds=5),
+            sid="s3",
+            cid="",
+            asn=0,
+            country="",
+            sf="o",
+            st="l",
+            ot="v" if has_video_filter else "",
+            br="1000",
+            bl="1000",
+            mtp="2000",
+            bs="false",
+        ),
+        _cmcd_wire(
+            base + timedelta(minutes=2, seconds=15),
+            sid="s4",
+            cid="c1",
+            asn=64501,
+            country="US",
+            sf="d",
+            st="v",
+            ot="v" if has_video_filter else "",
+            br="2500",
+            bl="4000",
+            mtp="9000",
+            bs="false",
+        ),
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-fused-sb", wires)
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=2)
+        sections = {
+            "top_content",
+            "rebuffer_by_asn",
+            "rebuffer_by_country",
+            "streaming_format_dist",
+            "stream_type_dist",
+        }
+        got = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), sections, False)
+        bd_sql, bd_params = next((sql, p) for sql, p in client.calls if "cmcd_rollup:session_breakdowns" in sql)
+        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
+        assert "sumMapIf(_mh, _tag.1 = 'country') AS _mh" in bd_sql
+
+        # Compare directly against the legacy 3-branch UNION ALL query in chDB.
+        if has_video_filter:
+            br_s, br_c, br_a = "br_sum_v", "br_cnt_v", "avg_br"
+            bl_s, bl_c, bl_a = "bl_sum_v", "bl_cnt_v", "avg_bl"
+            mtp_c, mtp_a, req_a = "mtp_hist_v", "median_mtp", "mtp_reqs"
+        else:
+            br_s, br_c, br_a = "br_sum_all", "br_cnt_all", "avg_br_all"
+            bl_s, bl_c, bl_a = "bl_sum_all", "bl_cnt_all", "avg_bl_all"
+            mtp_c, mtp_a, req_a = "mtp_hist_all", "median_mtp_all", "mtp_reqs_all"
+        where = hs_cmcd_rollup._rollup_where("cmcd_session_minute")
+        null_f = "CAST(NULL, 'Nullable(Float64)')"
+        g_bs = hs_cmcd_rollup._cmcd_gated_col("bs_true_cnt")
+        g_brs = hs_cmcd_rollup._cmcd_gated_col(br_s, is_float=True)
+        g_brc = hs_cmcd_rollup._cmcd_gated_col(br_c)
+        g_bls = hs_cmcd_rollup._cmcd_gated_col(bl_s, is_float=True)
+        g_blc = hs_cmcd_rollup._cmcd_gated_col(bl_c)
+        g_mh = hs_cmcd_rollup._cmcd_gated_hist(mtp_c)
+        params = dict(bd_params)
+        ref_sql = (
+            f"SELECT kind, k, session_count, rebuffer_rate, {br_a}, {bl_a}, {mtp_a} FROM ("
+            "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
+            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+            f"toNullable(sum({br_s}) / nullIf(sum({br_c}), 0)) AS {br_a}, "
+            f"toNullable(sum({bl_s}) / nullIf(sum({bl_c}), 0)) AS {bl_a}, {null_f} AS {mtp_a} "
+            f"FROM (SELECT cid, sid_h, max({g_bs}) > 0 AS had_reb, sum({g_brs}) AS {br_s}, sum({g_brc}) AS {br_c}, "
+            f"sum({g_bls}) AS {bl_s}, sum({g_blc}) AS {bl_c} FROM {CMCD_SESSION_MINUTE_TABLE} "
+            f"WHERE {where} AND cid != '' GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {{top_n:UInt32}}) "
+            "UNION ALL "
+            f"SELECT kind, k, session_count, rebuffer_rate, {br_a}, {bl_a}, {mtp_a} FROM ("
+            "SELECT 'asn' AS kind, toString(asn) AS k, toUInt64(count()) AS session_count, "
+            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+            f"toNullable(sum({br_s}) / nullIf(sum({br_c}), 0)) AS {br_a}, "
+            f"toNullable(sum({bl_s}) / nullIf(sum({bl_c}), 0)) AS {bl_a}, {null_f} AS {mtp_a} "
+            f"FROM (SELECT asn, sid_h, max({g_bs}) > 0 AS had_reb, sum({g_brs}) AS {br_s}, sum({g_brc}) AS {br_c}, "
+            f"sum({g_bls}) AS {bl_s}, sum({g_blc}) AS {bl_c} FROM {CMCD_SESSION_MINUTE_TABLE} "
+            f"WHERE {where} AND asn > 0 GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, k ASC LIMIT {{top_n:UInt32}}) "
+            "UNION ALL "
+            f"SELECT kind, k, session_count, rebuffer_rate, {br_a}, {bl_a}, {mtp_a} FROM ("
+            "SELECT 'country' AS kind, country AS k, toUInt64(count()) AS session_count, "
+            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+            f"{null_f} AS {br_a}, {null_f} AS {bl_a}, "
+            f"toNullable(sumIf({mtp_a} * {req_a}, {req_a} > 0 AND isFinite({mtp_a})) / "
+            f"nullIf(sumIf({req_a}, {req_a} > 0 AND isFinite({mtp_a})), 0)) AS {mtp_a} "
+            f"FROM (SELECT country, sid_h, had_reb, {hs_cmcd_rollup._exact_hist_median_sql('_mh')} AS {mtp_a}, "
+            f"arraySum(mapValues(_mh)) AS {req_a} FROM (SELECT country, sid_h, max({g_bs}) > 0 AS had_reb, "
+            f"sumMap({g_mh}) AS _mh FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {where} AND country != '' "
+            "GROUP BY country, sid_h)) GROUP BY country ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}) "
+            "UNION ALL "
+            f"SELECT 'sf' AS kind, sf AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
+            f"{null_f}, {null_f}, {null_f}, {null_f} FROM {CMCD_SESSION_MINUTE_TABLE} "
+            f"WHERE {where} AND sf != '' GROUP BY sf "
+            "UNION ALL "
+            f"SELECT 'st' AS kind, st AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
+            f"{null_f}, {null_f}, {null_f}, {null_f} FROM {CMCD_SESSION_MINUTE_TABLE} "
+            f"WHERE {where} AND st != '' GROUP BY st"
+        )
+        got_rows = client.execute(bd_sql, params)
+        ref_rows = client.execute(ref_sql, params)
+
+        def _norm(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+            return sorted(
+                (r["kind"], r["k"], int(r["session_count"]), r["rebuffer_rate"], r[br_a], r[bl_a], r[mtp_a])
+                for r in rows
+            )
+
+        assert _norm(got_rows) == _norm(ref_rows)
+        # sf has 4 distinct values ('d','h','s','o') and must not be truncated by top_n=2.
+        assert {r["streaming_format"] for r in got["streaming_format_dist"]} == {"d", "h", "s", "o"}
+        assert len(got["top_content"]) == 2
+        assert len(got["rebuffer_by_country"]) == 2
+        assert len(got["rebuffer_by_asn"]) == 2
+
+
+def test_fetch_raw_gap_dims_grouping_sets_parity(tmp_path: Path) -> None:
+    base = datetime(2026, 12, 28, 11, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    wires = [
+        _cmcd_wire(base + timedelta(seconds=5), sid="g1", ot="v", st="v", br="500", bs="true"),
+        _cmcd_wire(base + timedelta(seconds=10), sid="g1", ot="v", st="v", br="1500", bs="false"),
+        _cmcd_wire(base + timedelta(seconds=15), sid="g2", ot="a", st="l", br="4000", bs="false"),
+        _cmcd_wire(base + timedelta(seconds=20), sid="g3", ot="", st="v", br="8000", bs="true"),
+        _cmcd_wire(base + timedelta(seconds=25), sid="g4", ot="", st="", br="12000", bs="false"),
+        _cmcd_wire(base + timedelta(seconds=30), sid="g5", ot="v", st="l", br="0", bs="false"),
+        _cmcd_wire(base + timedelta(seconds=35), sid="g6", ot="v", st="v", br="", bs="false"),
+    ]
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "m-gap-dims", wires, emit_domains=("cmcd",))
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60)
+        got_all = hs_cmcd._fetch_raw_gap_dims(
+            svc, req, ((base, end),), live_ch=False, dim_names=["'ot'", "'st'", "'ladder'"]
+        )
+        all_sql = client.calls[-1][0]
+        assert "GROUP BY GROUPING SETS" in all_sql
+        assert "UNION ALL" not in all_sql
+        assert "_gap_ev" not in all_sql
+
+        # Reference: query each dimension individually and union.
+        ref_all: list[dict[str, Any]] = []
+        for dim in ("'ot'", "'st'", "'ladder'"):
+            ref_all.extend(hs_cmcd._fetch_raw_gap_dims(svc, req, ((base, end),), live_ch=False, dim_names=[dim]))
+
+        def _row_key(r: dict[str, Any]) -> tuple[Any, ...]:
+            return (
+                r["dimension"],
+                r["value"],
+                float(r["request_count"]),
+                float(r["bs_true_cnt"]),
+                float(r["br_sum"]),
+                float(r["br_cnt"]),
+            )
+
+        assert sorted(_row_key(r) for r in got_all) == sorted(_row_key(r) for r in ref_all)
+        assert {r["dimension"] for r in got_all} == {"ot", "st", "ladder"}
+        for r in got_all:
+            for num_col in ("request_count", "bs_true_cnt", "br_sum", "br_cnt"):
+                assert isinstance(r[num_col], (int, float)) and not isinstance(r[num_col], bool)
+        all_params = client.calls[-4][1]
+        meta_types = {
+            col["name"]: col["type"]
+            for col in json.loads(str(db.query(_substitute_params(all_sql, all_params), "JSON")))["meta"]
+        }
+        assert meta_types == {
+            "dimension": "String",
+            "value": "String",
+            "request_count": "Float64",
+            "bs_true_cnt": "Float64",
+            "br_sum": "Float64",
+            "br_cnt": "Float64",
+        }

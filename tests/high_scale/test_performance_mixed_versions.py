@@ -965,14 +965,17 @@ def test_performance_top_dims_inlines_low_count_legacy_and_edge_spans(tmp_path: 
         )
     finally:
         db_direct.close()
+    cand_sql = next(s for s in c_direct.calls if "perf:top_dims_candidates" in s)
     top_dims_sql = next(s for s in c_direct.calls if "perf:top_dims */" in s)
+    assert "leg AS (" in cand_sql
+    assert "FULL OUTER JOIN leg USING (dimension)" in cand_sql
     assert "PREWHERE service_id={service_id:String}" in top_dims_sql
     assert "dimension IN (" in top_dims_sql
     assert "eligible AS (" not in top_dims_sql
-    assert "leg AS (" in top_dims_sql
+    assert "leg AS (" not in top_dims_sql
     assert "HAVING req_count >" in top_dims_sql
-    assert "FULL OUTER JOIN leg USING (dimension)" in top_dims_sql
-    assert "minMap(" in top_dims_sql
+    assert "FULL OUTER JOIN leg" not in top_dims_sql
+    assert "minMap(" not in top_dims_sql
     assert "minMapIf(" not in top_dims_sql
 
 
@@ -1221,9 +1224,13 @@ def test_performance_top_dims_skips_leg_cte_after_clean_precheck_with_parity(tmp
             sort_column="p95_ms",
             include_legacy=False,
         )
+        with_cand_sql = next(s for s in c_with.calls if "perf:top_dims_candidates" in s)
         with_sql = next(s for s in c_with.calls if "perf:top_dims */" in s)
+        without_cand_sql = next(s for s in c_without.calls if "perf:top_dims_candidates" in s)
         without_sql = next(s for s in c_without.calls if "perf:top_dims */" in s)
-        assert "leg AS (" in with_sql and "FULL OUTER JOIN leg USING (dimension)" in with_sql
+        assert "leg AS (" in with_cand_sql and "FULL OUTER JOIN leg USING (dimension)" in with_cand_sql
+        assert "leg AS (" not in with_sql and "FULL OUTER JOIN leg" not in with_sql
+        assert "leg AS (" not in without_cand_sql and "FULL OUTER JOIN leg" not in without_cand_sql
         assert "leg AS (" not in without_sql and "FULL OUTER JOIN leg" not in without_sql
         keep = ("dimension", "value", "req_count", "avg_ms", "p50_ms", "p95_ms", "p99_ms")
         for dim in ("url", "asn"):
@@ -1240,7 +1247,120 @@ def test_performance_top_dims_skips_leg_cte_after_clean_precheck_with_parity(tmp
             make_ch_test_service(c_open, "svc-clean", b""), req, None, None, sections={"top_urls", "top_asns"}
         )
         assert not any("perf:legacy_precheck" in s for s in c_open.calls)
+        open_cand_sql = next(s for s in c_open.calls if "perf:top_dims_candidates" in s)
         open_sql = next(s for s in c_open.calls if "perf:top_dims */" in s)
-        assert "leg AS (" in open_sql and "FULL OUTER JOIN leg USING (dimension)" in open_sql
+        assert "leg AS (" in open_cand_sql and "FULL OUTER JOIN leg USING (dimension)" in open_cand_sql
+        assert "leg AS (" not in open_sql and "FULL OUTER JOIN leg" not in open_sql
     finally:
         db.close()
+
+
+def test_top_dims_legacy_reuse_single_dim_and_edge_outlier_bounds(tmp_path: Path) -> None:
+    from backend.high_scale.performance import _effective_proj_bounds, _performance_sources
+
+    _perf_memo.cache.clear()
+    base = datetime(2027, 1, 2, 10, 0, tzinfo=UTC)
+    m_leg = base + timedelta(minutes=1)
+    end = base + timedelta(minutes=3)
+    rows: list[dict[str, Any]] = []
+    # URL dimension has ONLY a legacy minute row below min_requests (zero eligible rows); ASN has eligible v3 rows.
+    for i in range(3):
+        rows.append(_event(m_leg + timedelta(seconds=i), "/legacy-only", asn=64501, elapsed=20_000.0))
+    for i in range(12):
+        rows.append(_event(base + timedelta(seconds=i), "/v3-url", asn=64502, elapsed=10_000.0))
+    db_leg = _init_db(tmp_path / "leg-single")
+    try:
+        _seed_dataset(db_leg, "svc-leg-dim", rows, legacy_dim_minutes={(m_leg, "url")})
+        # Remove v3 url row from performance_minute_dimensions so url has legacy_rows > 0 and 0 eligible rows.
+        db_leg.query("DELETE FROM performance_minute_dimensions WHERE dimension = 'url' AND semantic_version >= 3")
+        client = _RecordingClient(db_leg, real_ch=True)
+        svc = make_ch_test_service(client, "svc-leg-dim", b"")
+        grouped = _projection_percentile_batch(
+            svc,
+            dimensions=["url", "asn"],
+            start_time=base.isoformat(),
+            end_time=end.isoformat(),
+            sort_column="p95_ms",
+            include_legacy=True,
+        )
+        cand_sql = next(s for s in client.calls if "perf:top_dims_candidates" in s)
+        q2_sql = next(s for s in client.calls if "perf:top_dims */" in s)
+        assert "leg AS (" in cand_sql
+        assert "leg AS (" not in q2_sql
+        assert len(grouped["url"]) == 1
+        assert grouped["url"][0]["value"] == ""
+        assert int(grouped["url"][0]["legacy_rows"]) > 0
+        assert [r["value"] for r in grouped["asn"]] == ["64502"]
+    finally:
+        db_leg.close()
+
+    # Edge outlier test: 25 low-latency URLs + 1 huge edge outlier on an edge minute must prune tighter than max_us.
+    e_start = base + timedelta(seconds=30)
+    e_end = base + timedelta(minutes=2, seconds=30)
+    edge_rows: list[dict[str, Any]] = []
+    for u in range(25):
+        url = f"/u/{u:02d}"
+        base_us = (10.0 + u * 5.0) * 1000.0
+        for i in range(12):
+            edge_rows.append(
+                _event(
+                    base + timedelta(minutes=1, seconds=i),
+                    url,
+                    asn=64500 + u,
+                    elapsed=base_us,
+                )
+            )
+        edge_rows.append(_event(base + timedelta(seconds=45), url, asn=64500 + u, elapsed=base_us))
+    # 20 fast edge events + 1 huge outlier on /u/00: max_us is 50s, while edge p50/p95 stay at 10ms.
+    for _ in range(19):
+        edge_rows.append(_event(base + timedelta(seconds=45), "/u/00", asn=64500, elapsed=10_000.0))
+    edge_rows.append(_event(base + timedelta(seconds=46), "/u/00", asn=64500, elapsed=50_000_000.0))
+    db_edge = _init_db(tmp_path / "edge-bounds")
+    try:
+        _seed_dataset(
+            db_edge,
+            "svc-edge",
+            edge_rows,
+            skip_projection_minutes={base, base + timedelta(minutes=2)},
+        )
+        client_e = _RecordingClient(db_edge, real_ch=True)
+        svc_e = make_ch_test_service(client_e, "svc-edge", b"")
+        _, edges = _performance_sources("svc-edge", e_start.isoformat(), e_end.isoformat(), {})
+        assert edges is not None
+        eff_start, eff_end = _effective_proj_bounds(e_start.isoformat(), e_end.isoformat(), edges)
+        for sort_col in ("p50_ms", "p95_ms", "p99_ms"):
+            client_e.calls.clear()
+            got = _projection_percentile_batch(
+                svc_e,
+                dimensions=["url", "asn"],
+                start_time=eff_start,
+                end_time=eff_end,
+                sort_column=sort_col,
+                edges=edges,
+                include_legacy=False,
+            )
+            q1_sql = next(s for s in client_e.calls if "perf:top_dims_candidates" in s)
+            assert "_hist_bounds" in q1_sql
+            assert "edge_q_slot" in q1_sql
+            q1_rows = client_e.execute(
+                q1_sql,
+                {
+                    "service_id": "svc-edge",
+                    "start": base + timedelta(minutes=1),
+                    "end": base + timedelta(minutes=2),
+                    "dim_0": "url",
+                    "dim_1": "asn",
+                    "limit": 20,
+                    **edges.params,
+                },
+            )
+            u00 = next(r for r in q1_rows if r["dimension"] == "url" and r["value"] == "/u/00")
+            assert float(u00["max_us"]) >= 49_000_000.0
+            assert len(got["url"]) == 20
+            if sort_col in ("p50_ms", "p95_ms"):
+                assert float(u00["max_row_ub_us"]) < 1_000_000.0
+                assert "/u/00" not in [r["value"] for r in got["url"]]
+            else:
+                assert got["url"][0]["value"] == "/u/00"
+    finally:
+        db_edge.close()

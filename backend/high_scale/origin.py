@@ -2251,26 +2251,74 @@ def _covered_dimension(rows: list[dict[str, Any]], dimension: str) -> list[dict[
     return rows
 
 
+def _dimension_eligible_source(
+    where: str,
+    gated_dims: list[str],
+    *,
+    hourly_plan: _OriginHourlyPlan | None = None,
+) -> str:
+    gated_in = ", ".join(f"'{d}'" for d in gated_dims)
+    minute_select = (
+        "src.dimension AS dimension, src.value AS value, "
+        f"{_gated_col_expr('requests', ORIGIN_SEMANTIC_VERSION, alias='requests')}"
+    )
+    dim_filter = f"src.capture_v1 != 0 AND src.dimension IN ({gated_in})"
+    if hourly_plan is None:
+        return f"SELECT {minute_select} FROM origin_minute_dimensions AS src WHERE {where} AND {dim_filter}"
+    hourly_select = "dimension, value, requests"
+    hourly_prewhere = f"service_id={{service_id:String}} AND {_origin_hourly_bounds_sql(hourly_plan.clean_pairs)}"
+    return _origin_dim_union_sql(
+        hourly_plan,
+        hourly_select=hourly_select,
+        minute_select=minute_select,
+        hourly_prewhere=hourly_prewhere,
+        minute_where=where,
+        extra_hourly_where=f"capture_v1 != 0 AND dimension IN ({gated_in})",
+        extra_minute_where=dim_filter,
+    )
+
+
 def _dimension_source(
     where: str,
     dimensions: str,
     *,
     hourly_plan: _OriginHourlyPlan | None = None,
     include_legacy_cols: bool = True,
+    eligible_cte: str | None = None,
+    eligible_dims: list[str] | None = None,
+    preserve_legacy_rows: bool = False,
 ) -> str:
     # Older minutes have no sentinel. Fold their rows into one before filtering or applying thresholds.
     legacy_min_col = "semantic_version, " if include_legacy_cols else ""
+    elig_cond_m = ""
+    elig_cond_h = ""
+    sk_keep_m = "capture_v1 != 0 AND src.dimension != 'status'"
+    if eligible_cte and eligible_dims:
+        gated_in = ", ".join(f"'{d}'" for d in eligible_dims)
+        base_keep_m = (
+            f"(src.capture_v1 = 0 OR src.dimension NOT IN ({gated_in}) OR (src.dimension, src.value) IN {eligible_cte})"
+        )
+        base_keep_h = f"(capture_v1 = 0 OR dimension NOT IN ({gated_in}) OR (dimension, value) IN {eligible_cte})"
+        elig_cond_h = f" AND {base_keep_h}"
+        if preserve_legacy_rows:
+            elig_cond_m = f" AND ({base_keep_m} OR src.semantic_version < {{origin_semantic_version:UInt8}})"
+            sk_keep_m = (
+                f"src.capture_v1 != 0 AND src.dimension != 'status' "
+                f"AND (src.dimension NOT IN ({gated_in}) OR (src.dimension, src.value) IN {eligible_cte})"
+            )
+        else:
+            elig_cond_m = f" AND {base_keep_m}"
     minute_select = (
         "bucket_start, if(capture_v1 = 0, '_capture', src.dimension) AS dimension, "
         "if(capture_v1 = 0, '', src.value) AS value, capture_v1, "
         f"{legacy_min_col}"
         f"{_gated_col_expr('requests', ORIGIN_SEMANTIC_VERSION, alias='requests')}, "
         f"{_gated_col_expr('origin_5xx', ORIGIN_SEMANTIC_VERSION, alias='origin_5xx')}, "
-        "if(capture_v1 = 0 OR src.dimension = 'status', CAST([], 'Array(Float64)'), src.latency_sk_v) AS latency_sk_v, "
-        "if(capture_v1 = 0 OR src.dimension = 'status', CAST([], 'Array(Float64)'), "
-        f"{_gated_sk_wf_expr('src.latency', ORIGIN_SEMANTIC_VERSION)}) AS latency_sk_wf"
+        f"if({sk_keep_m}, src.latency_sk_v, CAST([], 'Array(Float64)')) AS latency_sk_v, "
+        f"if({sk_keep_m}, {_gated_sk_wf_expr('src.latency', ORIGIN_SEMANTIC_VERSION)}, "
+        "CAST([], 'Array(Float64)')) AS latency_sk_wf"
     )
-    dim_filter = f"(src.dimension IN ({dimensions}, '_capture') OR src.capture_v1 = 0)"
+    dim_filter = f"(src.dimension IN ({dimensions}, '_capture') OR src.capture_v1 = 0){elig_cond_m}"
     if hourly_plan is None:
         return (
             f"(SELECT {minute_select} FROM origin_minute_dimensions AS src "
@@ -2287,7 +2335,7 @@ def _dimension_source(
         minute_select=minute_select,
         hourly_prewhere=hourly_prewhere,
         minute_where=where,
-        extra_hourly_where=f"dimension IN ({dimensions}, '_capture')",
+        extra_hourly_where=f"dimension IN ({dimensions}, '_capture'){elig_cond_h}",
         extra_minute_where=dim_filter,
     )
     return f"({union_sql}) AS origin_minute_dimensions"
@@ -2301,12 +2349,16 @@ def _hybrid_dim_source(
     dimensions: list[str],
     *,
     hourly_plan: _OriginHourlyPlan | None = None,
+    eligible_cte: str | None = None,
+    eligible_dims: list[str] | None = None,
 ) -> str:
     proj_inner = _dimension_source(
         _hybrid_proj_where(proj_where, epoch_pairs),
         dim_placeholders,
         hourly_plan=hourly_plan,
         include_legacy_cols=False,
+        eligible_cte=eligible_cte,
+        eligible_dims=eligible_dims,
     )
     proj_leg = (
         "SELECT dimension, value, capture_v1, requests, origin_5xx, "
@@ -2332,6 +2384,10 @@ def _hybrid_dim_source(
     having_clauses.append(
         "(" + " AND ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 1" for dim in dimensions) + " AND count() > 0)"
     )
+    facts_having = " OR ".join(having_clauses)
+    if eligible_cte and eligible_dims:
+        gated_in = ", ".join(f"'{d}'" for d in eligible_dims)
+        facts_having = f"({facts_having}) AND (out_dim NOT IN ({gated_in}) OR (out_dim, out_val) IN {eligible_cte})"
     facts_leg = (
         "SELECT out_dim AS dimension, out_val AS value, out_capture AS capture_v1, "
         "if(out_dim = '_capture', toFloat64(0), out_requests) AS requests, "
@@ -2357,7 +2413,7 @@ def _hybrid_dim_source(
         ")"
         ") "
         f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
-        f"HAVING {' OR '.join(having_clauses)}"
+        f"HAVING {facts_having}"
         ")"
     )
     return f"({proj_leg} UNION ALL {facts_leg}) AS origin_minute_dimensions"
@@ -2447,14 +2503,62 @@ def _dimensions_batch_rows(
         "requests DESC, value ASC "
         f"LIMIT {limit_val} BY dimension"
     )
+    gated_dims = [dim for dim in dimensions if dim in ("url", "oip")]
+    eligible_having = " OR ".join(
+        "(dimension = 'url' AND sum(requests) >= {min_requests:UInt64})"
+        if dim == "url"
+        else "(dimension = 'oip' AND sum(requests) >= 10)"
+        for dim in gated_dims
+    )
+    eligible_cte_name = "eligible" if gated_dims else None
     if hybrid is not None:
         hybrid_facts, epoch_pairs = hybrid
         params.update(hybrid_facts.params)
+        ctes = [f"CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds"]
+        if gated_dims:
+            proj_elig = _dimension_eligible_source(
+                _hybrid_proj_where(where, epoch_pairs), gated_dims, hourly_plan=hourly_plan
+            )
+            f_key_projs = [f"{_FACTS_DIM_SPECS[dim][1]} AS {_FACTS_DIM_SPECS[dim][0]}" for dim in gated_dims]
+            f_gsets = [f"({_FACTS_DIM_SPECS[dim][0]})" for dim in gated_dims]
+            f_dim_arms = ", ".join(f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, '{dim}'" for dim in gated_dims[:-1])
+            f_val_arms = ", ".join(
+                f"grouping({_FACTS_DIM_SPECS[dim][0]}) = 0, {_FACTS_DIM_SPECS[dim][0]}" for dim in gated_dims[:-1]
+            )
+            last_f_dim = gated_dims[-1]
+            last_f_col = _FACTS_DIM_SPECS[last_f_dim][0]
+            f_havings = " OR ".join(
+                f"(grouping({_FACTS_DIM_SPECS[dim][0]}) = 0 AND {_FACTS_DIM_SPECS[dim][0]} != '')" for dim in gated_dims
+            )
+            dim_expr = f"multiIf({f_dim_arms}, '{last_f_dim}')" if f_dim_arms else f"'{last_f_dim}'"
+            val_expr = f"multiIf({f_val_arms}, {last_f_col})" if f_val_arms else last_f_col
+            facts_elig = (
+                f"SELECT {dim_expr} AS dimension, {val_expr} AS value, sum(_sample_weight) AS requests "
+                f"FROM (SELECT _sample_weight, {', '.join(f_key_projs)} FROM {hybrid_facts.base}) "
+                f"GROUP BY GROUPING SETS ({', '.join(f_gsets)}) HAVING {f_havings}"
+                if len(gated_dims) > 1
+                else (
+                    f"SELECT '{last_f_dim}' AS dimension, {last_f_col} AS value, sum(_sample_weight) AS requests "
+                    f"FROM (SELECT _sample_weight, {f_key_projs[0]} FROM {hybrid_facts.base}) "
+                    f"WHERE {last_f_col} != '' GROUP BY {last_f_col}"
+                )
+            )
+            ctes.append(
+                f"eligible AS (SELECT dimension, value FROM ({proj_elig} UNION ALL {facts_elig}) "
+                f"GROUP BY dimension, value HAVING {eligible_having})"
+            )
         source = _hybrid_dim_source(
-            where, dim_placeholders, hybrid_facts, epoch_pairs, dimensions, hourly_plan=hourly_plan
+            where,
+            dim_placeholders,
+            hybrid_facts,
+            epoch_pairs,
+            dimensions,
+            hourly_plan=hourly_plan,
+            eligible_cte=eligible_cte_name,
+            eligible_dims=gated_dims or None,
         )
         sql = (
-            f"/* origin:dimensions_batch */ WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+            f"/* origin:dimensions_batch */ WITH {', '.join(ctes)} "
             "SELECT dimension, value, "
             "groupBitAnd(capture_v1) OVER () AS captured, requests, origin_5xx, latency_q, latency_n "
             "FROM ("
@@ -2476,15 +2580,25 @@ def _dimensions_batch_rows(
         )
     else:
         skip_legacy = pre_dims_windows is not None and not pre_dims_windows
+        elig_with = ""
+        if gated_dims:
+            elig_src = _dimension_eligible_source(where, gated_dims, hourly_plan=hourly_plan)
+            elig_with = (
+                f"WITH eligible AS (SELECT dimension, value FROM ({elig_src}) "
+                f"GROUP BY dimension, value HAVING {eligible_having}) "
+            )
         source = _dimension_source(
             where,
             dim_placeholders,
             hourly_plan=hourly_plan,
             include_legacy_cols=not skip_legacy,
+            eligible_cte=eligible_cte_name,
+            eligible_dims=gated_dims or None,
+            preserve_legacy_rows=not skip_legacy,
         )
         if skip_legacy:
             sql = (
-                "/* origin:dimensions_batch */ "
+                f"/* origin:dimensions_batch */ {elig_with}"
                 "SELECT dimension, value, "
                 "groupBitAnd(grp_captured) OVER () AS captured, "
                 "toUInt64(0) AS legacy_rows, "
@@ -2513,7 +2627,7 @@ def _dimensions_batch_rows(
             params["origin_semantic_version"] = _ORIGIN_MIN_SUPPORTED_SEMANTIC_VERSION
             leg_cond = "semantic_version < {origin_semantic_version:UInt8}"
             sql = (
-                "/* origin:dimensions_batch */ "
+                f"/* origin:dimensions_batch */ {elig_with}"
                 "SELECT dimension, value, "
                 "groupBitAnd(grp_captured) OVER () AS captured, "
                 "sum(grp_legacy_rows) OVER () AS legacy_rows, "

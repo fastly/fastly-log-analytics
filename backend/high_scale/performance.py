@@ -65,6 +65,7 @@ from backend.high_scale.origin import (
     _sample_weight_expr,
     _sk_slot_expr,
     _sk_slot_keys_to_f64_keys_expr,
+    _sk_slot_to_mid_expr,
     _utc_minute_bound,
     _valid_utc_range,
     _watermark_epoch,
@@ -2206,10 +2207,21 @@ def _projection_percentile_batch(
         _top_dims_proj_bound_sqls(q_spec)
     )
     if q_spec is not None:
-        row_ub_edge = ", toNullable(max_us) AS row_ub_us"
-        row_lb_edge = ", toNullable(min_us) AS row_lb_us"
+        _, q_val, _ = q_spec
+        edge_q_slot_expr = (
+            f"arrayMap((_tot, _cs) -> arrayFirst((_p, _c) -> _c >= {q_val} * _tot, lat_m.1, _cs), "
+            "[arraySum(lat_m.2)], [arrayCumSum(lat_m.2)])[1]"
+        )
+        edge_lat_m_agg = f", sumMap([{_sk_slot_expr('assumeNotNull(us)')}], [_sample_weight]) AS lat_m"
+        edge_q_mid_select = f", {edge_q_slot_expr} AS edge_q_slot, arraySum(lat_m.2) AS edge_w"
+        edge_q_mid_expr = _sk_slot_to_mid_expr("edge_q_slot")
+        row_ub_edge = f", toNullable(greatest({edge_q_mid_expr}, min_us)) AS row_ub_us"
+        row_lb_edge = (
+            f", toNullable(if({q_val} * edge_w <= 1.0, least({edge_q_mid_expr}, min_us), "
+            f"least({edge_q_mid_expr}, max_us))) AS row_lb_us"
+        )
     else:
-        row_ub_edge = row_lb_edge = ""
+        edge_lat_m_agg = edge_q_mid_select = row_ub_edge = row_lb_edge = ""
 
     missing_bounds_expr = (
         f"toUInt64(latency_count > 0 AND (latency_min_us IS NULL OR latency_max_us IS NULL OR ({sum_expr}) IS NULL "
@@ -2267,19 +2279,26 @@ def _projection_percentile_batch(
             f"{_sample_weight_expr(table)} AS _sample_weight, {_elapsed_us_expr(table)} AS us "
             f"FROM {table} WHERE {edges.where}"
         )
+        edge_leg_q1_inner = (
+            f"  SELECT multiIf({edge_dim_arms}, '') AS out_dim, multiIf({edge_val_arms}, '') AS out_val, "
+            "  sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, min(us) AS min_us, max(us) AS max_us"
+            f"{edge_lat_m_agg} "
+            f"  FROM ({edge_inner}) "
+            "  WHERE us IS NOT NULL AND isFinite(us) "
+            f"  GROUP BY GROUPING SETS ({', '.join(edge_gsets)}) "
+            "  HAVING out_dim != '' AND out_val != ''"
+        )
+        edge_leg_q1_mid = (
+            f"SELECT out_dim, out_val, cnt, sum_us, min_us, max_us{edge_q_mid_select} FROM ({edge_leg_q1_inner})"
+            if edge_q_mid_select
+            else edge_leg_q1_inner
+        )
         edge_leg_q1 = (
             "SELECT out_dim AS dimension, out_val AS value, cnt AS g_lat_cnt, "
             "toNullable(sum_us) AS g_lat_sum, toUInt64(0) AS is_v2, toUInt64(0) AS is_weighted, "
             "toNullable(min_us) AS latency_min_us, "
             f"toNullable(max_us) AS latency_max_us, toUInt64(0) AS missing_bounds{row_ub_edge}{row_lb_edge} "
-            "FROM ("
-            f"  SELECT multiIf({edge_dim_arms}, '') AS out_dim, multiIf({edge_val_arms}, '') AS out_val, "
-            "  sum(_sample_weight) AS cnt, sum(us * _sample_weight) AS sum_us, min(us) AS min_us, max(us) AS max_us "
-            f"  FROM ({edge_inner}) "
-            "  WHERE us IS NOT NULL AND isFinite(us) "
-            f"  GROUP BY GROUPING SETS ({', '.join(edge_gsets)}) "
-            "  HAVING out_dim != '' AND out_val != ''"
-            ")"
+            f"FROM ({edge_leg_q1_mid})"
         )
         stage_q1_source = f"({stage_proj_q1} UNION ALL {edge_leg_q1})"
     else:
@@ -2306,22 +2325,19 @@ def _projection_percentile_batch(
             "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
             "FROM ranked FULL OUTER JOIN leg USING (dimension)"
         )
-        q2_final = (
-            "SELECT dimension, ranked.value AS value, ranked.req_count AS req_count, "
-            "ranked.avg_ms AS avg_ms, ranked.p50_ms AS p50_ms, ranked.p95_ms AS p95_ms, ranked.p99_ms AS p99_ms, "
-            "leg.legacy_rows AS legacy_rows, leg.legacy_lo_map AS legacy_lo_map, leg.legacy_hi_map AS legacy_hi_map "
-            "FROM ranked FULL OUTER JOIN leg USING (dimension) "
-        )
     else:
         leg_cte = ""
         q1_final = (
             "SELECT dimension, value, req_count, sum_us, min_us, max_us, v2_rows, weighted_rows, "
             f"missing_bounds{bound_cols} FROM ranked"
         )
-        q2_final = "SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms FROM ranked "
+    q2_final = "SELECT dimension, value, req_count, avg_ms, p50_ms, p95_ms, p99_ms FROM ranked "
 
+    q1_bounds_cte = (
+        f"CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, " if (edges and q_spec is not None) else ""
+    )
     q1_sql = (
-        f"/* perf:top_dims_candidates */ WITH {leg_cte}"
+        f"/* perf:top_dims_candidates */ WITH {q1_bounds_cte}{leg_cte}"
         "ranked AS ("
         "  SELECT dimension, value, "
         "  sum(g_lat_cnt) AS req_count, "
@@ -2337,13 +2353,23 @@ def _projection_percentile_batch(
         f"{q1_final}"
     )
     cand_rows = service.client.execute(q1_sql, params)
+    legacy_by_dim: dict[str, dict[str, Any]] = {}
+    if effective_include_legacy:
+        for row in cand_rows:
+            dim = str(row.get("dimension") or "")
+            if dim in dimensions and dim not in legacy_by_dim and int(row.get("legacy_rows") or 0) > 0:
+                legacy_by_dim[dim] = {
+                    "legacy_rows": row.get("legacy_rows"),
+                    "legacy_lo_map": row.get("legacy_lo_map"),
+                    "legacy_hi_map": row.get("legacy_hi_map"),
+                }
     kept_by_dim, pruned_thresholds, has_eligible = _select_top_dims_candidates(cand_rows, dimensions, sort_column)
     if not has_eligible:
         grouped_empty: dict[str, list[dict[str, Any]]] = {d: [] for d in dimensions}
         if effective_include_legacy:
-            for row in cand_rows:
-                dim = str(row.get("dimension") or "")
-                if dim in grouped_empty and int(row.get("legacy_rows") or 0) > 0:
+            for dim in dimensions:
+                leg_info = legacy_by_dim.get(dim)
+                if leg_info is not None:
                     grouped_empty[dim].append(
                         {
                             "dimension": dim,
@@ -2353,9 +2379,7 @@ def _projection_percentile_batch(
                             "p50_ms": None,
                             "p95_ms": None,
                             "p99_ms": None,
-                            "legacy_rows": row.get("legacy_rows"),
-                            "legacy_lo_map": row.get("legacy_lo_map"),
-                            "legacy_hi_map": row.get("legacy_hi_map"),
+                            **leg_info,
                         }
                     )
         return grouped_empty
@@ -2461,7 +2485,7 @@ def _projection_percentile_batch(
             stage_source = f"({stage_proj} UNION ALL {edge_leg})"
         else:
             stage_source = f"({stage_proj})"
-        with_prefix = f"WITH {bounds_cte}{leg_cte}" if (bounds_cte or leg_cte) else "WITH "
+        with_prefix = f"WITH {bounds_cte}" if bounds_cte else "WITH "
         sql = (
             f"/* perf:top_dims */ {with_prefix}"
             "ranked AS ("
@@ -2526,6 +2550,27 @@ def _projection_percentile_batch(
             full_grouped = _run_stage2(dimensions, None)
             for d in retry_dims:
                 grouped[d] = full_grouped[d]
+    if effective_include_legacy:
+        for dim in dimensions:
+            leg_info = legacy_by_dim.get(dim)
+            if leg_info is None:
+                continue
+            if grouped[dim]:
+                for row in grouped[dim]:
+                    row.update(leg_info)
+            else:
+                grouped[dim].append(
+                    {
+                        "dimension": dim,
+                        "value": "",
+                        "req_count": 0,
+                        "avg_ms": None,
+                        "p50_ms": None,
+                        "p95_ms": None,
+                        "p99_ms": None,
+                        **leg_info,
+                    }
+                )
     return grouped
 
 
