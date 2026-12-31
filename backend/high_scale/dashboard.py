@@ -601,7 +601,17 @@ def _query_all_source_extents(
     header_tables = _header_tables()
     tables = header_tables if include_rum else {"request": header_tables["request"]}
     sources = [_ExtentSource(domain, table, domain) for domain, table in tables.items()]
-    return _source_extents(client, source_id, sources, tag="hs_dashboard:header_metrics:all")
+    if hasattr(client, "responses"):
+        return _source_extents(client, source_id, sources, tag="hs_dashboard:header_metrics:all")
+    flight_key = (
+        f"hs_header_extents:{client_cache_token(client)}:{source_id}:"
+        f"{int(include_rum)}:{','.join(f'{d}={t}' for d, t in sorted(tables.items()))}"
+    )
+    extents, _ = coalesce(
+        flight_key,
+        lambda: _source_extents(client, source_id, sources, tag="hs_dashboard:header_metrics:all"),
+    )
+    return dict(extents)
 
 
 def _compute_header_metrics(service: HighScaleService, *, use_pool: bool) -> dict[str, Any]:
@@ -759,10 +769,18 @@ def header_metrics(service: HighScaleService) -> dict[str, Any]:
             ).start()
         return copy.deepcopy(stale)
 
-    result = _compute_header_metrics(service, use_pool=use_cache)
-    if use_cache:
-        _header_metrics_cache.set(cache_key, copy.deepcopy(result))
-    return result
+    if not use_cache:
+        return _compute_header_metrics(service, use_pool=False)
+
+    def _compute_and_store() -> dict[str, Any]:
+        if (inner := _header_metrics_cache.get(cache_key)) is not None:
+            return copy.deepcopy(inner)
+        fresh = _compute_header_metrics(service, use_pool=True)
+        _header_metrics_cache.set(cache_key, copy.deepcopy(fresh))
+        return fresh
+
+    result, is_leader = coalesce(f"hs_header_metrics:{cache_key}", _compute_and_store)
+    return result if is_leader else copy.deepcopy(result)
 
 
 def _aggregate(
@@ -2175,12 +2193,7 @@ def _query_client_ip_aggregate(
                 raise
             return None
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        tot_fut = pool.submit(contextvars.copy_context().run, client.execute, tot_sql, params)
-        pass1_fut = pool.submit(contextvars.copy_context().run, _run_pass1)
-        totals = list(tot_fut.result())
-        pass1_rows = pass1_fut.result()
-
+    totals = list(client.execute(tot_sql, params))
     if not totals or totals[0].get("total_count") is None:
         return _aggregate_response(
             service_id=service_id,
@@ -2200,6 +2213,14 @@ def _query_client_ip_aggregate(
             watermark=watermark,
         )
     request_count = max(0, int(round(total_count_f))) if math.isfinite(total_count_f) and total_count_f >= 0 else 0
+    max_possible_threshold = total_count_f / row_limit if math.isfinite(total_count_f) and total_count_f > 0 else 0.0
+    can_pigeonhole = (
+        math.isfinite(total_count_f)
+        and total_count_f > 0
+        and n_slices > 0
+        and seed * n_slices < max_possible_threshold * (1.0 + 1e-9) + 1e-6
+    )
+    pass1_rows = _run_pass1() if can_pigeonhole else None
     top_values = (
         _client_ip_pigeonhole_top_values(
             client,

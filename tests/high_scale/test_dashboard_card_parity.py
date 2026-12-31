@@ -2190,12 +2190,14 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
         assert all("GROUPING SETS" not in q for q in seen_sql)
         assert all("PREWHERE service_id=" in q and "dimension='client_ip'" in q for q in seen_sql)
         assert any("uniqExact((bucket_start, batch_id)) AS n_slices" in q for q in seen_sql)
+        assert not any("ph_seed" in q for q in seen_sql)
+        assert len(seen_sql) == 2
         # Exact total includes 3.3.3.3 (4) even with limit=2, and excludes pending batch (99).
         assert out["ip"].request_count == 25
         assert out["ip"].top_values == (("1.1.1.1", 12), ("2.2.2.2", 9))
         assert out["url"].top_values == (("/home", 25),)
 
-        # 2. Empty service returns 0 total and empty top_values cleanly without a fallback scan.
+        # 2. Empty service returns 0 total and empty top_values cleanly without pass1 or fallback scans.
         seen_sql.clear()
         empty_resp = hs_dashboard._query_client_ip_aggregate(
             _ChdbRealLikeClient(),
@@ -2207,7 +2209,7 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
         )
         assert empty_resp.request_count == 0
         assert empty_resp.top_values == ()
-        assert len(seen_sql) == 2
+        assert len(seen_sql) == 1
 
         # 3. Heavy hitters trigger exact 2-pass pigeonhole on request_aggregates_v2 (tail IPs excluded from Pass 2).
         b_heavy = str(UUID(int=203))
@@ -2397,3 +2399,136 @@ def test_every_row_extent_uses_order_by_limit_without_system_parts(analyzer: int
         assert hs_dashboard._parse_extent_row(by_part_e["all"]) == (0, None, None)
     finally:
         session.close()
+
+
+def test_header_metrics_single_flight_coalescing_zero_staleness(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._header_metrics_cache.clear()
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.is_rum_enabled", lambda _cfg: False)
+    entered = threading.Event()
+    release = threading.Event()
+    barrier = threading.Barrier(2, timeout=2.0)
+    call_count = 0
+    call_lock = threading.Lock()
+    current_rows = 100
+
+    class _CoalesceClient:
+        def execute(self, sql: str, _params=None):
+            nonlocal call_count
+            if "hs_dashboard:header_metrics:all" in sql:
+                with call_lock:
+                    call_count += 1
+                    n = call_count
+                if n == 1:
+                    entered.set()
+                    release.wait(timeout=2.0)
+                return [
+                    {
+                        "domain": "request",
+                        "part": "all",
+                        "total_rows": current_rows,
+                        "earliest_log_at": datetime(2026, 12, 20, 1, 0, tzinfo=UTC),
+                        "latest_log_at": datetime(2026, 12, 20, 2, 0, tzinfo=UTC),
+                    }
+                ]
+            return []
+
+    client = _CoalesceClient()
+    ext_a: dict[str, Any] = {}
+    ext_b: dict[str, Any] = {}
+
+    def _run_extent(target: dict[str, Any]) -> None:
+        barrier.wait()
+        target.update(hs_dashboard._query_all_source_extents(client, "svc-hm-sf", include_rum=False))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fa = pool.submit(_run_extent, ext_a)
+        fb = pool.submit(_run_extent, ext_b)
+        assert entered.wait(timeout=2.0)
+        release.set()
+        fa.result(timeout=3.0)
+        fb.result(timeout=3.0)
+
+    assert call_count == 1
+    assert ext_a["request"][0] == 100
+    assert ext_b["request"][0] == 100
+
+    # Zero staleness: after the in-flight query finishes, the next call hits ClickHouse fresh.
+    current_rows = 105
+    ext_c = hs_dashboard._query_all_source_extents(client, "svc-hm-sf", include_rum=False)
+    assert call_count == 2
+    assert ext_c["request"][0] == 105
+
+    # Cold header_metrics also coalesces concurrent callers without reusing an earlier result once cache is cleared.
+    call_count = 0
+    current_rows = 200
+    entered.clear()
+    release.clear()
+    hs_dashboard._header_metrics_cache.clear()
+    svc = HighScaleService(service_id="svc-hm-sf", client=client, cursor_secret=b"s", request_watermark=None)
+
+    def _run_hm() -> dict[str, Any]:
+        barrier.wait()
+        return hs_dashboard.header_metrics(svc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ha = pool.submit(_run_hm)
+        hb = pool.submit(_run_hm)
+        assert entered.wait(timeout=2.0)
+        release.set()
+        res_a = ha.result(timeout=3.0)
+        res_b = hb.result(timeout=3.0)
+
+    assert call_count == 1
+    assert res_a["local_rows"] == 200
+    assert res_b["local_rows"] == 200
+    assert res_a is not res_b
+    hs_dashboard._header_metrics_cache.clear()
+    current_rows = 207
+    assert hs_dashboard.header_metrics(svc)["local_rows"] == 207
+    assert call_count == 2
+
+
+def test_query_client_ip_aggregate_skips_pass1_when_seed_times_slices_exceeds_bound() -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+
+    seen_sql: list[str] = []
+
+    class _MockIPClient:
+        def execute(self, sql: str, _params=None):
+            seen_sql.append(sql)
+            if "uniqExact((bucket_start, batch_id)) AS n_slices" in sql:
+                # seed=100, n_slices=10 -> seed * n_slices = 1000 >= total/limit = 5000/10 = 500
+                return [{"total_count": 5000.0, "n_slices": 10}]
+            if "ph_seed" in sql:
+                raise AssertionError("pass1_sql must be skipped when seed * n_slices exceeds total/limit")
+            return [{"value": "198.51.100.1", "aggregate_count": 400.0}]
+
+    wm_ip = ServingWatermark(
+        service_id="svc-ip-skip",
+        domain="request",
+        owner_epoch=1,
+        coverage_start=datetime(2026, 12, 20, tzinfo=UTC),
+        coverage_end=datetime(2026, 12, 21, tzinfo=UTC),
+        last_accepted_cursor=None,
+        last_archived_event_id=None,
+        last_visible_event_id=None,
+        exact=True,
+    )
+    resp = hs_dashboard._query_client_ip_aggregate(
+        _MockIPClient(),
+        service_id="svc-ip-skip",
+        start=datetime(2026, 12, 20, 0, 0, tzinfo=UTC),
+        end=datetime(2026, 12, 20, 1, 0, tzinfo=UTC),
+        watermark=wm_ip,
+        limit=10,
+    )
+    assert resp.request_count == 5000
+    assert resp.top_values == (("198.51.100.1", 400),)
+    assert len(seen_sql) == 2
+    assert not any("ph_seed" in q for q in seen_sql)

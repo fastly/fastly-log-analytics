@@ -104,10 +104,11 @@ def test_shielding_analysis_30d_probe_falls_back_to_exact_before_caching_false(
     assert res1.has_data is False
     assert res1.rows == []
     assert res1.edge_only is None
-    assert len(client.calls) == 3
-    assert "/* hs_network:window_rows */" in client.calls[0][0]
-    probe_sql = client.calls[1][0]
-    exact_probe_sql = client.calls[2][0]
+    assert len(client.calls) == 4
+    assert "/* hs_network:window_rows_plan */" in client.calls[0][0]
+    assert "/* hs_network:window_rows */" in client.calls[1][0]
+    probe_sql = client.calls[2][0]
+    exact_probe_sql = client.calls[3][0]
     assert "LIMIT 201" in probe_sql
     assert "event_timestamp >= toDateTime(" in probe_sql
     windows = _RANGE_RE.findall(probe_sql)
@@ -124,7 +125,7 @@ def test_shielding_analysis_30d_probe_falls_back_to_exact_before_caching_false(
     assert res2.has_data is False
     assert res2.rows == []
     assert res2.edge_only is None
-    assert len(client.calls) == 3
+    assert len(client.calls) == 4
 
 
 def test_shielding_analysis_30d_sparse_rows_missed_by_sample_still_join(
@@ -168,13 +169,14 @@ def test_shielding_analysis_30d_sparse_rows_missed_by_sample_still_join(
     res = hs_network._shielding_analysis(svc, start_30d, end, None)
     assert res.has_data is True
     assert [(r.edge_pop, r.shield_pop, r.requests) for r in res.rows] == [("SJC", "IAD", 2)]
-    assert len(client.calls) == 4
-    assert "/* hs_network:window_rows */" in client.calls[0][0]
-    assert "event_timestamp >= toDateTime(" in client.calls[1][0]
-    assert "LIMIT 201" in client.calls[1][0]
-    assert "event_timestamp >= toDateTime(" not in client.calls[2][0]
-    assert "LIMIT 10001" in client.calls[2][0]
-    join_sql, join_params = client.calls[3][0], client.calls[3][1]
+    assert len(client.calls) == 5
+    assert "/* hs_network:window_rows_plan */" in client.calls[0][0]
+    assert "/* hs_network:window_rows */" in client.calls[1][0]
+    assert "event_timestamp >= toDateTime(" in client.calls[2][0]
+    assert "LIMIT 201" in client.calls[2][0]
+    assert "event_timestamp >= toDateTime(" not in client.calls[3][0]
+    assert "LIMIT 10001" in client.calls[3][0]
+    join_sql, join_params = client.calls[4][0], client.calls[4][1]
     assert "cityHash64" not in join_sql
     assert "shield_prid_0" in join_sql
     assert join_params["shield_prid_0"] == "req-edge-1"
@@ -764,7 +766,7 @@ def test_get_pop_health_coalesces_concurrent_cold_requests() -> None:
 
     def _pop_handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         nonlocal execute_calls, window_rows_calls
-        if "/* network:v2_coverage */" in sql:
+        if "/* network:v2_coverage */" in sql or "/* hs_network:window_rows_plan */" in sql:
             return []
         if "/* hs_network:window_rows */" in sql:
             with call_lock:
@@ -817,7 +819,11 @@ def test_get_pop_health_coalesces_concurrent_cold_requests() -> None:
 
     assert window_rows_calls == 1
     assert execute_calls == 1
-    non_cov_calls = [c for c in client.calls if "/* network:v2_coverage */" not in c[0]]
+    non_cov_calls = [
+        c
+        for c in client.calls
+        if "/* network:v2_coverage */" not in c[0] and "/* hs_network:window_rows_plan */" not in c[0]
+    ]
     assert len(non_cov_calls) == 2
     assert res_a.data[0].pop == "SJC"
     assert res_b.data[0].pop == "SJC"

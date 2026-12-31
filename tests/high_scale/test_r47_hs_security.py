@@ -264,13 +264,13 @@ def test_v2_tls_ips_native_ipv6_and_split_grouping_sets_parity(
             include_unenriched_vb=True,
         )
         folded_sql = client.calls[-1][0]
-        gset_part, ip_part = folded_sql.split("UNION ALL", 1)
-        assert "GROUP BY GROUPING SETS" in gset_part
-        assert "(_ip_k)" not in gset_part
-        assert "IPv6NumToString" not in gset_part
-        assert "replaceRegexpOne" not in gset_part
-        assert "GROUP BY _ip_k ORDER BY v1 DESC LIMIT 10" in ip_part
-        assert "replaceRegexpOne(ifNull(IPv6NumToString(_ip_k)" in ip_part
+        assert "UNION ALL" not in folded_sql
+        assert "GROUP BY GROUPING SETS" in folded_sql
+        assert "(_ip_k)" in folded_sql
+        outer_part, inner_part = folded_sql.split("FROM (", 1)
+        assert "IPv6NumToString" not in inner_part
+        assert "replaceRegexpOne" not in inner_part
+        assert "replaceRegexpOne(ifNull(IPv6NumToString(_ip_k)" in outer_part
 
         unfolded = hs_security._sec_combined_tls_ips(
             svc,
@@ -419,10 +419,12 @@ def test_v2_bot_efficiency_native_ipv6_and_gated_regex_parity(
         assert "IPv6NumToString" not in bot_sql
         assert "replaceRegexpOne" not in bot_sql
         if real_ch:
-            assert "UNION ALL" in bot_sql
-            assert "if(has_ref_ua, extract(lower(ua)," in bot_sql
-            assert "if(has_ref, extract(lower(referer)," in bot_sql
-            assert "uniqCombined64(client_ip)" in bot_sql
+            assert "UNION ALL" not in bot_sql
+            assert "GROUP BY GROUPING SETS ((ua), (ref_stem))" in bot_sql
+            assert "isNotNull(client_ip) AS has_ip" in bot_sql
+            assert "if(is_ref_cand AND has_ref_ua, extract(lower(ua)," in bot_sql
+            assert "if(is_ref_cand AND has_ref, extract(lower(referer)," in bot_sql
+            assert "uniqCombined64If(ip, ref_stem != '')" in bot_sql
 
         rendered_actual = _bind_params(bot_sql, bot_params)
         actual_rows = json.loads(
@@ -645,3 +647,36 @@ def test_v2_wellknown_bots_pins_hourly_plan_and_formats_ip_outer_only(
         assert "IPv6NumToString" not in fb_inner.group(1)
         assert "GROUP BY ua, _ip_k" in fb_inner.group(1)
         assert res_fb == res_rollup
+
+
+def test_top_bots_pins_hourly_rollup_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = datetime(2026, 12, 20, 0, 0, tzinfo=UTC)
+    end = start + timedelta(hours=4)
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _PlanClient:
+        _http = SimpleNamespace(_transport=object())
+        enable_hourly_rollups = True
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None, **_kw: Any) -> list[dict[str, Any]]:
+            p = dict(params or {})
+            calls.append((sql, p))
+            if "/* hs_security:top_bots_ua_plan */" in sql:
+                return [
+                    {"hour_ts": int((start + timedelta(hours=h)).timestamp()), "max_generation": 1} for h in range(4)
+                ]
+            if "/* hs_security:top_bots_ua */" in sql:
+                return [{"ua": "Googlebot/2.1", "cnt": 42}]
+            return []
+
+    monkeypatch.setattr(hs_security, "_ngwaf_summary", lambda *_a, **_kw: [])
+    svc = _service(_PlanClient())
+    scope = hs_security._scope(svc, SimpleNamespace(filters={}), start.isoformat(), end.isoformat())
+    out = hs_security._top_bots(svc, scope, 10)
+    assert any("/* hs_security:top_bots_ua_plan */" in sql for sql, _ in calls)
+    ua_sql = next(sql for sql, _ in calls if "/* hs_security:top_bots_ua */" in sql)
+    assert "request_aggregates_1h_v2" in ua_sql
+    assert "request_aggregates_1h_v2_marker" not in ua_sql
+    assert "request_aggregates_1h_v2_dirty" not in ua_sql
+    assert "generation = toUInt64(1)" in ua_sql
+    assert out["bots"]

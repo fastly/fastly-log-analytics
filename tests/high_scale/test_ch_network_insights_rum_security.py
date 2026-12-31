@@ -113,20 +113,21 @@ def test_shield_active_cache_caches_false_without_probe_sampling_and_scopes_shor
     res_30d = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d.has_data is False
     assert res_30d.edge_only is None
-    assert len(short_client.calls) == 6
-    assert "/* hs_network:window_rows */" in short_client.calls[3][0]
-    assert "event_timestamp >= toDateTime(" in short_client.calls[4][0]
-    assert "event_timestamp >= toDateTime(" not in short_client.calls[5][0]
+    assert len(short_client.calls) == 7
+    assert "/* hs_network:window_rows_plan */" in short_client.calls[3][0]
+    assert "/* hs_network:window_rows */" in short_client.calls[4][0]
+    assert "event_timestamp >= toDateTime(" in short_client.calls[5][0]
+    assert "event_timestamp >= toDateTime(" not in short_client.calls[6][0]
 
     res_30d_2 = hs_network._shielding_analysis(short_svc, start_30d, end, None)
     assert res_30d_2.has_data is False
     assert res_30d_2.edge_only is None
-    assert len(short_client.calls) == 6
+    assert len(short_client.calls) == 7
 
     hs_network._invalidate_network_caches(short_svc.service_id)
     assert len(hs_network._SHIELD_ACTIVE_CACHE) == 0
     hs_network._shielding_analysis(short_svc, start_30d, end, None)
-    assert len(short_client.calls) == 9
+    assert len(short_client.calls) == 10
 
 
 def test_standalone_network_quality_and_transport_share_pop_caches_with_pop_health(
@@ -357,7 +358,9 @@ def test_network_bundle_shares_rollup_and_fact_and_stays_under_8_queries(monkeyp
     data_calls = [
         s
         for s, _, _ in client.calls
-        if "/* hs_network:window_rows */" not in s and "/* network:v2_coverage */" not in s
+        if "/* hs_network:window_rows */" not in s
+        and "/* hs_network:window_rows_plan */" not in s
+        and "/* network:v2_coverage */" not in s
     ]
     assert len(win_row_calls) <= 1
     assert all("request_aggregates_1h_v2" in s for s in win_row_calls)

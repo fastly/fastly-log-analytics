@@ -233,7 +233,11 @@ def test_security_rollup_routing_and_gating(monkeypatch: pytest.MonkeyPatch) -> 
             sections={"fingerprint_coverage", "req_size_dist", "ipv6_adoption", "proxy_dist", "conn_reuse_dist"},
         )
         win_row_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" in sql]
-        fact_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" not in sql]
+        fact_calls = [
+            sql
+            for sql, _ in client.calls
+            if "/* hs_network:window_rows */" not in sql and "/* hs_network:window_rows_plan */" not in sql
+        ]
         assert len(win_row_calls) <= 1
         assert len(fact_calls) == 1
         ov_sql = fact_calls[0]
@@ -770,7 +774,7 @@ def test_security_agg_rollup_pinned_plan_inline_and_cte_chdb_parity(
     monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "")
     monkeypatch.delenv("HIGH_SCALE_AGG_V2_READ", raising=False)
 
-    start = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+    start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=5)
     dirty_hour = start + timedelta(hours=clean_hours)
     h_end = dirty_hour + timedelta(hours=1)
     end = h_end + timedelta(minutes=15)

@@ -936,7 +936,7 @@ def test_network_quality_mean_rtt_country_labels_and_hash_scatter(monkeypatch: p
     assert "UNION ALL" not in sc_sql
     assert "multiIf(" in sc_sql and "LIMIT 125 BY _sl" in sc_sql and "event_timestamp >= toDateTime(" in sc_sql
     assert resp.by_country[0].label == "United States" and resp.by_country[0].value == "US"
-    assert len(client.calls) == 5
+    assert len([s for s, _ in client.calls if "/* hs_network:window_rows_plan */" not in s]) == 5
 
 
 @pytest.mark.no_postgres
@@ -981,7 +981,16 @@ def test_network_page_query_consolidation_counts(monkeypatch: pytest.MonkeyPatch
     resp = network_health(
         svc, NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=30), start_s, end_s
     )
-    assert len(health_client.calls) == 8
+    assert (
+        len(
+            [
+                s
+                for s, _ in health_client.calls
+                if "/* hs_network:window_rows_plan */" not in s and "/* hs_network:top_asns_plan */" not in s
+            ]
+        )
+        == 8
+    )
     lat_calls = [sql for sql, _ in health_client.matching("AS lat")]
     assert len(lat_calls) == 3
     assert "line_ordinal % 10 = 0" in lat_calls[1]
@@ -1119,7 +1128,7 @@ def test_network_health_map_only_uses_fast_prewhere_path(monkeypatch: pytest.Mon
         sections=["buckets", "cities", "map_buckets"],
     )
     resp = network_health(svc, req, start_s, end_s)
-    assert len(client.calls) == 3
+    assert len([s for s, _ in client.calls if "/* hs_network:window_rows_plan */" not in s]) == 3
     ((map_sql, _),) = client.matching("AS lat")
     assert "PREWHERE" in map_sql
     assert "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants" in map_sql

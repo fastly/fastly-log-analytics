@@ -208,6 +208,7 @@ def test_network_bundle_shares_top_asns_between_quality_and_health(monkeypatch: 
     assert not any(
         "FROM request_aggregates" in sql
         and "/* hs_network:window_rows */" not in sql
+        and "/* hs_network:window_rows_plan */" not in sql
         and "/* network:v2_coverage */" not in sql
         and "/* hs_network:active_minutes */" not in sql
         for sql, _ in client.calls
@@ -324,7 +325,7 @@ def test_network_quality_filtered_runs_all_five_queries_concurrently(
     barrier = threading.Barrier(5, timeout=2.0)
 
     def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        if "/* hs_network:window_rows */" in sql:
+        if "/* hs_network:window_rows */" in sql or "/* hs_network:window_rows_plan */" in sql:
             return []
         barrier.wait()
         if "AS cache_state" in sql:
@@ -346,7 +347,11 @@ def test_network_quality_filtered_runs_all_five_queries_concurrently(
     )
     assert resp.available is True
     window_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" in sql]
-    data_calls = [sql for sql, _ in client.calls if "/* hs_network:window_rows */" not in sql]
+    data_calls = [
+        sql
+        for sql, _ in client.calls
+        if "/* hs_network:window_rows */" not in sql and "/* hs_network:window_rows_plan */" not in sql
+    ]
     assert len(window_calls) == 1
     assert len(data_calls) == 5
 
