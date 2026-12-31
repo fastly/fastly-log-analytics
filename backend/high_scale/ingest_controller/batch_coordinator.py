@@ -1626,6 +1626,7 @@ class HighScaleIngestController:
         emit_session_rollup = want_session_rollup and can_use_derived_rb and native_abi_version() >= 9
         want_weighted_rollups = _weighted_rollups_write_enabled()
         emit_weighted_rollups = want_weighted_rollups and native_abi_version() >= 10
+        omit_v1 = emit_v2 and not effective_request_facts_v1_write_enabled() and native_abi_version() >= 13
         if want_weighted_rollups and not emit_weighted_rollups:
             logger.warning(
                 "high-scale weighted rollup writes require ABI v10; skipping weighted rollup emit",
@@ -1690,6 +1691,7 @@ class HighScaleIngestController:
                 emit_session_rollup=emit_session_rollup,
                 emit_weighted_rollups=emit_weighted_rollups,
                 emit_cmcd_cols=emit_cmcd_cols,
+                omit_v1=omit_v1,
             )
             used_derived_rb = finalized is not None
         elif emit_value or emit_cmcd_rollup:
@@ -1724,6 +1726,7 @@ class HighScaleIngestController:
                     emit_session_rollup=emit_session_rollup,
                     emit_weighted_rollups=emit_weighted_rollups,
                     emit_cmcd_cols=emit_cmcd_cols,
+                    omit_v1=omit_v1,
                 )
                 used_derived_rb = finalized is not None
             elif not require_derived_rb:
@@ -1737,6 +1740,7 @@ class HighScaleIngestController:
                     emit_projections=True,
                     emit_assets_rollup=emit_assets,
                     emit_weighted_rollups=emit_weighted_rollups,
+                    omit_v1=omit_v1,
                 )
         if (
             finalized is None
@@ -1746,6 +1750,7 @@ class HighScaleIngestController:
             or (not used_derived_rb and finalized.projections is None)
             or finalized.row_count != expected_rows
             or (emit_v2 and sum(n for _, n in finalized.rb_zstd_chunks_v2) != expected_rows)
+            or (omit_v1 and bool(finalized.rb_zstd_chunks))
         ):
             if emit_value or emit_cmcd_rollup or emit_session_rollup or emit_weighted_rollups:
                 logger.warning(

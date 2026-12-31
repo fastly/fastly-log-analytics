@@ -1219,6 +1219,7 @@ pub(crate) const FINALIZE_FLAG_EMIT_CMCD_ROLLUP: u32 = 1 << 6;
 pub(crate) const FINALIZE_FLAG_EMIT_SESSION_ROLLUP: u32 = 1 << 7;
 pub(crate) const FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS: u32 = 1 << 8;
 pub(crate) const FINALIZE_FLAG_EMIT_CMCD_COLS: u32 = 1 << 9;
+pub(crate) const FINALIZE_FLAG_OMIT_V1: u32 = 1 << 10;
 const ALL_FINALIZE_FLAGS_V6: u32 =
     FINALIZE_FLAG_EMIT_V2 | FINALIZE_FLAG_EMIT_PROJECTIONS | FINALIZE_FLAG_EMIT_ASSETS_ROLLUP;
 const ALL_FINALIZE_FLAGS_V7: u32 =
@@ -1228,6 +1229,7 @@ const ALL_FINALIZE_FLAGS_V8: u32 =
 const ALL_FINALIZE_FLAGS_V9: u32 = ALL_FINALIZE_FLAGS_V8 | FINALIZE_FLAG_EMIT_SESSION_ROLLUP;
 const ALL_FINALIZE_FLAGS_V10: u32 = ALL_FINALIZE_FLAGS_V9 | FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS;
 const ALL_FINALIZE_FLAGS_V12: u32 = ALL_FINALIZE_FLAGS_V10 | FINALIZE_FLAG_EMIT_CMCD_COLS;
+const ALL_FINALIZE_FLAGS_V13: u32 = ALL_FINALIZE_FLAGS_V12 | FINALIZE_FLAG_OMIT_V1;
 
 impl HsFastHandle {
     /// Matches ClickHouse `toUInt8(multiSearchAnyCaseInsensitive(url, needles))` using ASCII folding.
@@ -1275,7 +1277,7 @@ impl HsFastHandle {
 
 #[no_mangle]
 pub extern "C" fn hs_fast_version() -> u32 {
-    12
+    13
 }
 
 /// Frees a buffer previously returned by `hs_fast_encode_request_facts_v3`.
@@ -2287,6 +2289,98 @@ pub unsafe extern "C" fn hs_fast_finalize_request_batch_v12(
     }
 }
 
+/// Phase C/D step 2 (ABI v13): allows omitting v1 `request_facts` RowBinary+zstd chunks (`bit 10`)
+/// when `emit_v2` (`bit 0`) is set, keeping `"chunks":[]` in meta JSON.
+///
+/// Envelope: `[meta_len: u32 LE][meta_json][v2_zstd_0..][derived_zstd_0..]`.
+///
+/// # Safety
+/// `handle` and `prepared` must be live pointers, `source_indices_ptr` must be valid for
+/// `source_indices_len` entries, `batch_uuid_16` must point to 16 bytes, `ngwaf_map_ptr` and
+/// `derived_batch_uuids_ptr` may be null if their lengths are 0, and `out_ptr`/`out_len` must be writable.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn hs_fast_finalize_request_batch_v13(
+    handle: *const HsFastHandle,
+    prepared: *const HsFastPreparedBatch,
+    source_indices_ptr: *const usize,
+    source_indices_len: usize,
+    batch_uuid_16: *const u8,
+    ngwaf_map_ptr: *const u8,
+    ngwaf_map_len: usize,
+    derived_batch_uuids_ptr: *const u8,
+    derived_batch_uuids_len: usize,
+    max_chunk_bytes: usize,
+    flags: u32,
+    out_ptr: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    let emit_v2 = (flags & FINALIZE_FLAG_EMIT_V2) != 0;
+    let emit_projections = (flags & FINALIZE_FLAG_EMIT_PROJECTIONS) != 0;
+    let emit_derived_rb = (flags & FINALIZE_FLAG_EMIT_DERIVED_RB) != 0;
+    let omit_proj_json = (flags & FINALIZE_FLAG_OMIT_PROJECTIONS_JSON) != 0;
+    let emit_value_rollup = (flags & FINALIZE_FLAG_EMIT_VALUE_ROLLUP) != 0;
+    let emit_cmcd_rollup = (flags & FINALIZE_FLAG_EMIT_CMCD_ROLLUP) != 0;
+    let emit_session_rollup = (flags & FINALIZE_FLAG_EMIT_SESSION_ROLLUP) != 0;
+    let emit_weighted_rollups = (flags & FINALIZE_FLAG_EMIT_WEIGHTED_ROLLUPS) != 0;
+    let emit_cmcd_cols = (flags & FINALIZE_FLAG_EMIT_CMCD_COLS) != 0;
+    let omit_v1 = (flags & FINALIZE_FLAG_OMIT_V1) != 0;
+    if handle.is_null()
+        || prepared.is_null()
+        || source_indices_ptr.is_null()
+        || source_indices_len == 0
+        || batch_uuid_16.is_null()
+        || (ngwaf_map_ptr.is_null() && ngwaf_map_len > 0)
+        || (derived_batch_uuids_ptr.is_null() && derived_batch_uuids_len > 0)
+        || (flags & !ALL_FINALIZE_FLAGS_V13) != 0
+        || (emit_derived_rb && !emit_projections)
+        || (omit_proj_json && !emit_derived_rb)
+        || ((emit_value_rollup || emit_cmcd_rollup || emit_session_rollup || emit_cmcd_cols)
+            && !emit_derived_rb)
+        || (emit_weighted_rollups && !emit_projections)
+        || (omit_v1 && !emit_v2)
+        || out_ptr.is_null()
+        || out_len.is_null()
+    {
+        return 1;
+    }
+    *out_ptr = std::ptr::null_mut();
+    *out_len = 0;
+
+    let source_indices = slice::from_raw_parts(source_indices_ptr, source_indices_len);
+    let uuid_slice = slice::from_raw_parts(batch_uuid_16, 16);
+    let batch_uuid_raw: [u8; 16] = uuid_slice.try_into().unwrap();
+    let ngwaf_bytes = if ngwaf_map_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ngwaf_map_ptr, ngwaf_map_len)
+    };
+    let derived_bytes = if derived_batch_uuids_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(derived_batch_uuids_ptr, derived_batch_uuids_len)
+    };
+    match phase_b::finalize_request_batch(
+        &*handle,
+        &*prepared,
+        source_indices,
+        &batch_uuid_raw,
+        ngwaf_bytes,
+        derived_bytes,
+        max_chunk_bytes,
+        flags,
+        true,
+        true,
+        emit_cmcd_cols,
+    ) {
+        Ok(envelope) => {
+            write_owned_buf(envelope, out_ptr, out_len);
+            0
+        }
+        Err(_) => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2350,8 +2444,221 @@ mod tests {
     }
 
     #[test]
-    fn hs_fast_abi_version_is_12() {
-        assert_eq!(hs_fast_version(), 12);
+    fn hs_fast_abi_version_is_13() {
+        assert_eq!(hs_fast_version(), 13);
+    }
+
+    #[test]
+    fn finalize_v13_omit_v1_parity_and_guards() {
+        let mut cfg_val: serde_json::Value = serde_json::from_slice(&sample_config_json()).unwrap();
+        cfg_val["core_keys"] =
+            serde_json::json!(["timestamp", "url", "custom_fields", "cmcd", "raw_json"]);
+        cfg_val["promoted_v2_types"] = serde_json::json!([1, 1, 1, 1, 1, 1]);
+        let handle = build_handle(&serde_json::to_vec(&cfg_val).unwrap()).unwrap();
+        let raw = concat!(
+            r#"{"timestamp":"2026-12-30T10:00:00Z","url":"/a","status":200,"zebra":"1","alpha":"2","cmcd":{"su":"1","br":"500"}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-30T10:00:01Z","url":"/b","status":201,"beta":"3","cmcd_ot":"v"}"#,
+            "\n"
+        );
+        let meta = [("k0".to_owned(), "v0".to_owned(), 0usize, raw.len())];
+        let Ok(prepared) =
+            phase_b::prepare_request_batch(&handle, raw.as_bytes(), &meta, 0, "svc", "t1")
+        else {
+            panic!("prepare_request_batch failed");
+        };
+        let uuid = [7u8; 16];
+        let indices = [0usize];
+
+        let unpack = |env: &[u8]| -> (serde_json::Value, Vec<u8>) {
+            let meta_len = u32::from_le_bytes(env[..4].try_into().unwrap()) as usize;
+            let meta_json: serde_json::Value =
+                serde_json::from_slice(&env[4..4 + meta_len]).unwrap();
+            let mut off = 4 + meta_len;
+            for c in meta_json["chunks"].as_array().unwrap() {
+                off += c["zstd_len"].as_u64().unwrap() as usize;
+            }
+            let mut v2_raw = Vec::new();
+            for c in meta_json["chunks_v2"].as_array().unwrap() {
+                let zlen = c["zstd_len"].as_u64().unwrap() as usize;
+                v2_raw.extend_from_slice(&zstd::decode_all(&env[off..off + zlen]).unwrap());
+                off += zlen;
+            }
+            assert_eq!(off, env.len());
+            (meta_json, v2_raw)
+        };
+
+        let mut out_ptr: *mut u8 = std::ptr::null_mut();
+        let mut out_len: usize = 0;
+        unsafe {
+            assert_eq!(
+                hs_fast_finalize_request_batch_v12(
+                    &handle,
+                    &prepared,
+                    indices.as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    FINALIZE_FLAG_EMIT_V2 | FINALIZE_FLAG_OMIT_V1,
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                1
+            );
+            assert_eq!(
+                hs_fast_finalize_request_batch_v13(
+                    &handle,
+                    &prepared,
+                    indices.as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    FINALIZE_FLAG_OMIT_V1,
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                1
+            );
+            assert_eq!(
+                hs_fast_finalize_request_batch_v13(
+                    &handle,
+                    &prepared,
+                    indices.as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    FINALIZE_FLAG_EMIT_V2 | (1 << 11),
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                1
+            );
+            assert_eq!(
+                hs_fast_finalize_request_batch_v13(
+                    &handle,
+                    &prepared,
+                    indices.as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    FINALIZE_FLAG_EMIT_V2,
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                0
+            );
+            let env_both = slice::from_raw_parts(out_ptr, out_len).to_vec();
+            hs_fast_free(out_ptr, out_len);
+            assert_eq!(
+                hs_fast_finalize_request_batch_v13(
+                    &handle,
+                    &prepared,
+                    indices.as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    FINALIZE_FLAG_EMIT_V2 | FINALIZE_FLAG_OMIT_V1,
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                0
+            );
+            let env_v2 = slice::from_raw_parts(out_ptr, out_len).to_vec();
+            hs_fast_free(out_ptr, out_len);
+
+            let (meta_both, v2_both) = unpack(&env_both);
+            let (meta_v2, v2_only) = unpack(&env_v2);
+            assert!(!meta_both["chunks"].as_array().unwrap().is_empty());
+            assert_eq!(meta_v2["chunks"], serde_json::json!([]));
+            assert_eq!(meta_v2["chunks_v2"], meta_both["chunks_v2"]);
+            assert_eq!(meta_v2["digest"], meta_both["digest"]);
+            assert_eq!(meta_v2["row_count"], meta_both["row_count"]);
+            assert_eq!(meta_v2["min_ts_ms"], meta_both["min_ts_ms"]);
+            assert_eq!(meta_v2["max_ts_ms"], meta_both["max_ts_ms"]);
+            assert_eq!(v2_only, v2_both);
+        }
+
+        let bad_cmcd = r#"{"timestamp":"2026-12-30T10:00:00Z","url":"/bad","cmcd":{"br":123}}"#;
+        let bad_meta = [("k0".to_owned(), "v0".to_owned(), 0usize, bad_cmcd.len())];
+        let Ok(bad_prep) =
+            phase_b::prepare_request_batch(&handle, bad_cmcd.as_bytes(), &bad_meta, 0, "svc", "t1")
+        else {
+            panic!("prepare_request_batch failed for bad_cmcd");
+        };
+        unsafe {
+            assert_eq!(
+                hs_fast_finalize_request_batch_v13(
+                    &handle,
+                    &bad_prep,
+                    indices.as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    FINALIZE_FLAG_EMIT_V2,
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                2
+            );
+            assert_eq!(
+                hs_fast_finalize_request_batch_v13(
+                    &handle,
+                    &bad_prep,
+                    indices.as_ptr(),
+                    1,
+                    uuid.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    FINALIZE_FLAG_EMIT_V2 | FINALIZE_FLAG_OMIT_V1,
+                    &mut out_ptr,
+                    &mut out_len,
+                ),
+                2
+            );
+        }
+        assert_eq!(
+            phase_b::finalize_request_batch(
+                &handle,
+                &prepared,
+                &indices,
+                &uuid,
+                &[],
+                &[],
+                0,
+                FINALIZE_FLAG_OMIT_V1,
+                true,
+                true,
+                false,
+            ),
+            Err("omit_v1_requires_emit_v2")
+        );
     }
 
     #[test]

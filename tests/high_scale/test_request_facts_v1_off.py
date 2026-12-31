@@ -446,3 +446,171 @@ def test_publication_reaper_freezes_request_facts_only_in_v2_only(monkeypatch: p
     calls.clear()
     assert checker.batch("svc-1", {"request": {_B1}}) == frozenset({_B1})  # type: ignore[attr-defined]
     assert [s for s in calls if "`request_facts`" in s] == []
+
+
+@pytest.mark.parametrize(
+    ("abi_version", "v1_off", "emit_v2", "expected_omit_v1"),
+    [
+        (13, True, True, True),
+        (12, True, True, False),
+        (13, False, True, False),
+        (13, True, False, False),
+    ],
+)
+def test_finalize_native_request_batch_omit_v1_gating(
+    monkeypatch: pytest.MonkeyPatch,
+    abi_version: int,
+    v1_off: bool,
+    emit_v2: bool,
+    expected_omit_v1: bool,
+) -> None:
+    from backend.high_scale.ingest_controller import batch_coordinator as bc
+
+    if v1_off:
+        _enable_v2_only(monkeypatch)
+    else:
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V1_WRITE", "true")
+    monkeypatch.setattr(bc, "native_abi_version", lambda: abi_version)
+    monkeypatch.setattr(bc, "assets_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "value_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "cmcd_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "session_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "_weighted_rollups_write_enabled", lambda: False)
+
+    seen_omit_v1: list[bool] = []
+
+    def _fake_finalize(*_args: object, **kwargs: object) -> object:
+        seen_omit_v1.append(bool(kwargs["omit_v1"]))
+        return SimpleNamespace(
+            rb_zstd_chunks=() if kwargs["omit_v1"] else ((b"v1", 1),),
+            rb_zstd_chunks_v2=((b"v2", 1),) if kwargs["emit_v2"] else (),
+            digest="sha256:ok",
+            row_count=1,
+            min_ts=_NOW,
+            max_ts=_NOW,
+            projections=object(),
+            cmcd_events=[],
+            derived_rb={},
+        )
+
+    monkeypatch.setattr(bc, "finalize_request_batch", _fake_finalize)
+    coord = object.__new__(HighScaleIngestController)
+    res = coord._finalize_native_request_batch(
+        service_id="svc-1",
+        domain="request",
+        publication_id="pub-1",
+        batch_uuid=_B1,
+        owner_epoch=1,
+        prepared=object(),  # type: ignore[arg-type]
+        source_indices=(0,),
+        expected_rows=1,
+        ngwaf_bots={},
+        max_chunk_bytes=1024,
+        emit_v2=emit_v2,
+        can_use_derived_rb=True,
+    )
+    assert res is not None
+    assert seen_omit_v1 == [expected_omit_v1]
+
+
+def test_finalize_native_request_batch_passes_omit_v1_to_all_calls_and_rejects_v1_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.high_scale.ingest_controller import batch_coordinator as bc
+
+    _enable_v2_only(monkeypatch)
+    monkeypatch.setattr(bc, "native_abi_version", lambda: 13)
+    monkeypatch.setattr(bc, "assets_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "value_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "cmcd_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "session_rollup_write_enabled", lambda: False)
+    monkeypatch.setattr(bc, "_weighted_rollups_write_enabled", lambda: False)
+
+    seen_calls: list[tuple[bool, bool, bool]] = []
+
+    def _always_none(*_args: object, **kwargs: object) -> None:
+        seen_calls.append(
+            (
+                bool(kwargs["omit_v1"]),
+                bool(kwargs.get("derived_batch_uuids") is not None),
+                bool(kwargs.get("omit_projections_json", False)),
+            )
+        )
+        return None
+
+    monkeypatch.setattr(bc, "finalize_request_batch", _always_none)
+    coord = object.__new__(HighScaleIngestController)
+    assert (
+        coord._finalize_native_request_batch(
+            service_id="svc-1",
+            domain="request",
+            publication_id="pub-1",
+            batch_uuid=_B1,
+            owner_epoch=1,
+            prepared=object(),  # type: ignore[arg-type]
+            source_indices=(0,),
+            expected_rows=1,
+            ngwaf_bots={},
+            max_chunk_bytes=1024,
+            emit_v2=True,
+            can_use_derived_rb=True,
+            require_derived_rb=True,
+        )
+        is None
+    )
+    assert seen_calls == [(True, True, True), (True, True, False)]
+
+    seen_calls.clear()
+    assert (
+        coord._finalize_native_request_batch(
+            service_id="svc-1",
+            domain="request",
+            publication_id="pub-1",
+            batch_uuid=_B1,
+            owner_epoch=1,
+            prepared=object(),  # type: ignore[arg-type]
+            source_indices=(0,),
+            expected_rows=1,
+            ngwaf_bots={},
+            max_chunk_bytes=1024,
+            emit_v2=True,
+            can_use_derived_rb=False,
+            require_derived_rb=False,
+        )
+        is None
+    )
+    assert seen_calls == [(True, False, False)]
+
+    # Rejects non-empty v1 chunks when omit_v1=True.
+    monkeypatch.setattr(
+        bc,
+        "finalize_request_batch",
+        lambda *_a, **_kw: SimpleNamespace(
+            rb_zstd_chunks=((b"unexpected-v1", 1),),
+            rb_zstd_chunks_v2=((b"v2", 1),),
+            digest="sha256:bad",
+            row_count=1,
+            min_ts=_NOW,
+            max_ts=_NOW,
+            projections=object(),
+            cmcd_events=[],
+            derived_rb={},
+        ),
+    )
+    assert (
+        coord._finalize_native_request_batch(
+            service_id="svc-1",
+            domain="request",
+            publication_id="pub-1",
+            batch_uuid=_B1,
+            owner_epoch=1,
+            prepared=object(),  # type: ignore[arg-type]
+            source_indices=(0,),
+            expected_rows=1,
+            ngwaf_bots={},
+            max_chunk_bytes=1024,
+            emit_v2=True,
+            can_use_derived_rb=True,
+        )
+        is None
+    )
