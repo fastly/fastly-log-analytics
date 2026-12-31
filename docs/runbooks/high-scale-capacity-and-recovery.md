@@ -133,14 +133,14 @@ One High-Scale install handles up to **55,000 requests per second**, on:
 
 | Component | Replicas | CPU / memory each |
 |---|---:|---|
-| Ingest worker | 20 | 2 / 3 GiB |
+| Ingest worker | 42 | 2 / 4 GiB |
 | ClickHouse | 1 | 8 / 24 GiB |
-| PostgreSQL | 1 | 4 / 6 GiB |
-| Backend | 1 | 4 / 12 GiB |
+| PostgreSQL | 1 | 7 / 18 GiB |
+| Backend | 1 | 7 / 20 GiB |
 
 Below 1,000 requests per second a request shows up in the app after about 25 seconds.
 
-The workers and ClickHouse limit it together, so add to both when you need more. ClickHouse uses most of its CPU and memory at this rate. Capacity doesn't grow in a straight line with the number of workers. Check ClickHouse headroom and page speed as you go, and count PostgreSQL connections across every replica: 20 workers with `METADATA_PG_POOL_MAX=6` can use 120 before the backend takes any.
+The workers and ClickHouse limit it together, so add to both when you need more. ClickHouse uses most of its CPU and memory at this rate. Capacity doesn't grow in a straight line with the number of workers. Check ClickHouse headroom and page speed as you go, and count PostgreSQL connections across every replica: 42 workers with `METADATA_PG_POOL_MAX=6` can use 252 before the backend takes any.
 
 Try your own traffic, history and number of users before you plan around the top of the range.
 
