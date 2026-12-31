@@ -50,6 +50,10 @@ pub(super) const SUB_BUNDLE_MIN: usize = 32;
 /// reaches this compressed size (and more than `SUB_CHUNK` windows remain), so passes stop
 /// re-encoding a large accumulator per 1–2 files.
 pub(super) const TREE_FOLD_SWITCH_PARTIAL_BYTES: u64 = 512 * 1024;
+/// Stop growing an open tree-foldable hour's linear `partial=` and switch to quarter-hour
+/// `sub_bundle=` slices once the partial reaches this compressed size (or splits across multiple
+/// `PARTIAL_PART_LIMIT` objects).
+pub(super) const OPEN_SUB_SWITCH_PARTIAL_BYTES: u64 = 1024 * 1024;
 pub(super) const SUB_CHUNK: usize = 16;
 /// Closed request days at or above this many hour bundles fold as a balanced tree of nodes,
 /// each over up to `DAY_SUB_CHUNK` hour bundles or nodes (a day has at most 24 hour bundles).

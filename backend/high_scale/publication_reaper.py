@@ -72,7 +72,7 @@ PublicationRef = tuple[str, str, str]
 PublicationReceipts = Callable[[str, AbstractSet[PublicationRef]], Mapping[PublicationRef, Mapping[str, Any]]]
 
 _MAX_DUPLICATE_ORPHAN_ROWS = 100_000
-_MAX_RETIRED_RECEIPTS_PER_SWEEP = 100
+_MAX_RETIRED_RECEIPTS_PER_SWEEP = 500
 _MIN_RETIRE_PENDING_AGE_S = 60.0
 _NIL_EVENT_ID = "00000000-0000-0000-0000-000000000000"
 

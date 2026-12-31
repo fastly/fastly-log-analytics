@@ -182,7 +182,7 @@ class _BatchFakeClient:
     def queries(self) -> dict[str, tuple[str, dict[str, Any]]]:
         out: dict[str, tuple[str, dict[str, Any]]] = {}
         for sql, params in self.calls:
-            if "/* hs_network:window_rows */" in sql:
+            if "/* hs_network:window_rows */" in sql or "/* hs_network:window_rows_plan */" in sql:
                 continue
             name = re.search(r"/\* insight:(\w+) \*/", sql).group(1)  # type: ignore[union-attr]
             out[name] = (sql, params)

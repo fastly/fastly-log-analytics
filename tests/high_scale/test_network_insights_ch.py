@@ -810,6 +810,8 @@ def test_shielding_analysis_per_hour_windows_and_null_hop_us_chdb(monkeypatch: p
         db.query(f"INSERT INTO request_facts VALUES {', '.join(rows_sql)}")
 
         def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if "/* hs_network:window_rows_plan */" in sql:
+                return []
             if "/* hs_network:window_rows */" in sql:
                 return [{"total_rows": len(rows_sql)}]
             out = str(db.query(_bind(sql, params), "JSONEachRow"))
