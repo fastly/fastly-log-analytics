@@ -1007,9 +1007,9 @@ def update_status(service_id: str, status: dict):
     mutate_config(service_id, _apply)
 
 
-def get_status(service_id: str) -> dict:
+def get_status(service_id: str, *, config: dict | None = None) -> dict:
     """Return the 'status' section of a service config."""
-    cfg = load_config(service_id)
+    cfg = load_config(service_id) if config is None else config
     if not cfg:
         return {}
     return cfg.get("status", {})
@@ -1386,22 +1386,49 @@ SCORER_RATE_FIELDS: tuple[str, ...] = (
 )
 
 
+_usage_logging_config_cache: tuple[tuple[str, int, int, int, int], dict] | None = None
+_usage_logging_config_lock = threading.Lock()
+
+
 def load_usage_logging_config() -> dict:
     """Return the global usage logging config, creating defaults if missing."""
+    global _usage_logging_config_cache
     _ensure_dirs()
-    if _USAGE_LOGGING_CONFIG_PATH.exists():
-        try:
-            return _UsageLoggingConfigModel.model_validate_json(_USAGE_LOGGING_CONFIG_PATH.read_bytes()).model_dump()
-        except Exception:
-            pass
-    return dict(_USAGE_LOGGING_DEFAULTS)
+    path = _USAGE_LOGGING_CONFIG_PATH
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        with _usage_logging_config_lock:
+            _usage_logging_config_cache = None
+        return dict(_USAGE_LOGGING_DEFAULTS)
+    stat_key = (str(path), st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+    with _usage_logging_config_lock:
+        if _usage_logging_config_cache is not None and _usage_logging_config_cache[0] == stat_key:
+            return dict(_usage_logging_config_cache[1])
+    try:
+        raw = path.read_bytes()
+        parsed = _UsageLoggingConfigModel.model_validate_json(raw).model_dump()
+    except Exception:
+        return dict(_USAGE_LOGGING_DEFAULTS)
+    try:
+        st_after = path.stat()
+    except FileNotFoundError:
+        return dict(parsed)
+    after_key = (str(path), st_after.st_ino, st_after.st_mtime_ns, st_after.st_ctime_ns, st_after.st_size)
+    if after_key == stat_key:
+        with _usage_logging_config_lock:
+            _usage_logging_config_cache = (stat_key, parsed)
+    return dict(parsed)
 
 
 def save_usage_logging_config(cfg: dict):
     """Persist the global usage logging config atomically. See
     :func:`_atomic_write_json`."""
+    global _usage_logging_config_cache
     _ensure_dirs()
     _atomic_write_json(_USAGE_LOGGING_CONFIG_PATH, cfg)
+    with _usage_logging_config_lock:
+        _usage_logging_config_cache = None
 
 
 def is_usage_logging_enabled() -> bool:
@@ -1420,10 +1447,12 @@ from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry  # noqa:
 class _ConfigScalarCaches:
     @staticmethod
     def clear() -> None:
-        global _cache_invalidation_gen, _cdn_service_id_map, _table_snapshot
+        global _cache_invalidation_gen, _cdn_service_id_map, _table_snapshot, _usage_logging_config_cache
         with _config_cache_lock:
             _cache_invalidation_gen += 1
             _table_snapshot = None
+        with _usage_logging_config_lock:
+            _usage_logging_config_cache = None
         _cdn_service_id_map = None
         _invalidate_service_ids_cache()
 

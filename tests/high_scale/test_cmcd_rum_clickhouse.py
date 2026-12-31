@@ -880,13 +880,12 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             },
         )
 
-    assert len(client.calls) == 5
+    assert len(client.calls) == 4
     markers = {re.search(r"/\* (\w+) \*/", sql).group(1) for sql, _, _ in client.calls}  # type: ignore[union-attr]
     assert markers == {
         "rum_analytics_sample_rate_probe",
         "rum_analytics_counts_trends_pages",
         "rum_analytics_exceptions",
-        "rum_analytics_slowest_rids",
         "rum_analytics_slowest",
     }
 
@@ -900,15 +899,15 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
             pre_txt = pre_match.group(2)
             assert "lower(country) IN ({flt_0_0:String})" in pre_txt
             assert "pathname IN" not in pre_txt
-        if "rum_analytics_slowest_rids" in sql:
-            assert "metric_name = 'ttlb'" in sql
-            assert "groupUniqArray(501)(req_id) AS sample_rids" in sql
-            assert "minOrNull(event_timestamp) AS min_ttlb_ts" in sql
-            assert "maxOrNull(event_timestamp) AS max_ttlb_ts" in sql
-        elif "rum_analytics_slowest" in sql:
+        if "rum_analytics_slowest" in sql:
             assert "metric_name = 'ttlb'" in sql
             assert "sample_rate" not in sql
-            assert "FROM request_facts PREWHERE" not in sql
+            assert "ttlb_rows AS MATERIALIZED" in sql
+            assert sql.count("FROM rum_vitals_facts") == 1
+            assert "SETTINGS enable_materialized_cte = 1" in sql
+            assert "SELECT req_id FROM ttlb_rows WHERE req_id != ''" in sql
+            assert "req_edge_min_bound:DateTime64(3, 'UTC')" in sql
+            assert "req_edge_max_bound:DateTime64(3, 'UTC')" in sql
             assert "ARRAY JOIN [('url'," in sql
         elif "rum_analytics_exceptions" not in sql and "rum_analytics_sample_rate_probe" not in sql:
             assert "metric_name != 'ttlb'" in sql
@@ -921,6 +920,7 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
     assert ctp_sql.count("FROM rum_vitals_facts") == 1
     assert ctp_sql.count("FROM rum_error_facts") == 1
     assert "vitals_base AS MATERIALIZED" in ctp_sql
+    assert ctp_sql.count("lower(metric_name) AS metric_name_l") == 1
     assert "SETTINGS enable_materialized_cte = 1" in ctp_sql
     assert "sample_rate" not in ctp_sql
     assert "uniqCombined64(" in ctp_sql and "maxMapIf(" not in ctp_sql

@@ -355,6 +355,43 @@ def test_usage_logging_get_and_patch(client, tmp_path, monkeypatch):
     assert r_part.status_code == 200 and r_part.json()["enabled"] is True and r_part.json()["retention_days"] == 30
 
 
+@pytest.mark.no_postgres
+def test_load_usage_logging_config_caches_by_stat_and_invalidates(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "usage_logging.json"
+    monkeypatch.setattr(config, "SYSTEM_DATA_DIR", tmp_path)
+    monkeypatch.setattr(config, "_USAGE_LOGGING_CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    config._ConfigScalarCaches.clear()
+
+    config.save_usage_logging_config({"enabled": True, "retention_days": 45, "class_a_rate_per_1k": 0.05})
+    reads = 0
+    real_read_bytes = type(cfg_path).read_bytes
+
+    def _counting_read_bytes(self):
+        nonlocal reads
+        if self == cfg_path:
+            reads += 1
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(type(cfg_path), "read_bytes", _counting_read_bytes)
+
+    first = config.load_usage_logging_config()
+    assert first["retention_days"] == 45 and reads == 1
+    first["retention_days"] = 999  # mutating returned dict must not poison cache
+    second = config.load_usage_logging_config()
+    assert second["retention_days"] == 45 and reads == 1
+
+    # Atomic replace (new inode/content) invalidates immediately even on coarse mtime ticks.
+    config.save_usage_logging_config({"enabled": False, "retention_days": 75, "class_a_rate_per_1k": 0.09})
+    third = config.load_usage_logging_config()
+    assert third["enabled"] is False and third["retention_days"] == 75 and reads == 2
+
+    # Deleting the file falls back to defaults immediately.
+    cfg_path.unlink()
+    fourth = config.load_usage_logging_config()
+    assert fourth == config._USAGE_LOGGING_DEFAULTS
+
+
 def test_usage_log_endpoint_pagination_and_validation(client):
     fake_rows = [
         {
