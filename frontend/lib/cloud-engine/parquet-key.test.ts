@@ -59,7 +59,7 @@ describe("parquet-key utilities", () => {
     expect(parseCompactTimestamp("20261399T999999Z")).toBeNull();
   });
 
-  it("parses window, summary, hour_bundle, and day_bundle partition windows", () => {
+  it("parses window, summary, hour_bundle, sub_bundle, and day_bundle partition windows", () => {
     expect(
       parseParquetPartitionWindow(
         "svc/requests/year=2026/month=10/day=29/hour=12/window=1793275200-1793275260-r-n1.parquet",
@@ -78,6 +78,19 @@ describe("parquet-key utilities", () => {
       Date.parse("2026-10-29T12:00:00Z"),
       Date.parse("2026-10-29T13:00:00Z"),
     ]);
+    expect(
+      parseParquetPartitionWindow(
+        "svc/processed/summary_bundle/request/year=2026/month=10/day=29/sub_bundle=12-15-c3-n9-h01.parquet",
+      ),
+    ).toEqual([
+      Date.parse("2026-10-29T12:15:00Z"),
+      Date.parse("2026-10-29T12:30:00Z"),
+    ]);
+    expect(
+      parseParquetPartitionWindow(
+        "svc/processed/summary_bundle/request/year=2026/month=10/day=29/sub_bundle=12-20-c3-n9-h01.parquet",
+      ),
+    ).toBeNull();
     expect(
       parseParquetPartitionWindow(
         "svc/processed/summary_bundle/request/year=2026/month=10/day=29/day_bundle=c1-n1-h01.parquet",

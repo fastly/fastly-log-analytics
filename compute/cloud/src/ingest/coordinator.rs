@@ -66,7 +66,7 @@ pub const LEASE_S: u64 = 70;
 /// Lease a resumed plan takes when every shard already has a result: the commit happens in
 /// this execution, so a tick that dies here only needs to keep the next tick out briefly.
 pub const COMMIT_LEASE_S: u64 = 20;
-pub const SHARD_MAX_ZSTD_BYTES: u64 = 512 * 1024;
+pub const SHARD_MAX_ZSTD_BYTES: u64 = 1024 * 1024;
 /// No worker is dispatched once the tick has run this long.
 pub const DISPATCH_BY: Duration = Duration::from_secs(10);
 /// Workers that have not answered this long after tick start are given up on for this tick.

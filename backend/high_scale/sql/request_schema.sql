@@ -178,12 +178,12 @@ CREATE TABLE IF NOT EXISTS request_aggregates_v2
     service_id LowCardinality(String),
     bucket_start DateTime('UTC') CODEC(Delta, ZSTD(1)),
     dimension LowCardinality(String),
-    value String CODEC(ZSTD(1)),
+    value String,
     request_count UInt64,
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
     w_request_count Float64 DEFAULT 0,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates_v2', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

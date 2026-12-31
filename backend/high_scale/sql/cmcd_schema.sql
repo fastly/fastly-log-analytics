@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS cmcd_projection_facts
     _cmcd_bs Nullable(UInt8) DEFAULT NULL,
     _cmcd_su Nullable(UInt8) DEFAULT NULL,
     _cmcd_has_event UInt8 DEFAULT 0,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.001) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/cmcd_projection_facts', '{replica}')
 PARTITION BY toYYYYMMDD(event_timestamp)

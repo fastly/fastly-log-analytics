@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS network_minute_dimensions
     rtt_cong_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
     rtt_var_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
     throughput_sk_wf Array(Float64) DEFAULT [] CODEC(ZSTD(1)),
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/network_minute_dimensions', '{replica}')
 PARTITION BY toYYYYMMDD(bucket_start)

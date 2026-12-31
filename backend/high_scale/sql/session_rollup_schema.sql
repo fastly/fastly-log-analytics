@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS session_gap_buckets
     service_id LowCardinality(String),
     gap_bucket DateTime('UTC') CODEC(Delta, ZSTD(1)),
     has_ip UInt8,
-    client_ip IPv6 CODEC(ZSTD(1)),
+    client_ip IPv6,
     ja4 String CODEC(ZSTD(1)),
     batch_id UUID,
     publication_state Enum8('pending' = 1, 'visible' = 2),
@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS session_gap_buckets
     b_max_ms SimpleAggregateFunction(max, Int64),
     b_reqs SimpleAggregateFunction(sum, UInt64),
     w_b_reqs SimpleAggregateFunction(sum, Float64) DEFAULT 0,
-    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1
+    INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 4
 )
 ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/session_gap_buckets', '{replica}')
 PARTITION BY toYYYYMMDD(gap_bucket)

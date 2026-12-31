@@ -602,7 +602,7 @@ def test_clickhouse_visible_receipts_inlines_only_validated_uuids() -> None:
     sql, params = client.execute.call_args.args
     assert (
         f"'{good}'" in sql
-        and "PREWHERE batch_id IN (" in sql
+        and "PREWHERE service_id={service_id:String} AND batch_id IN (" in sql
         and "GROUP BY batch_id HAVING argMax(publication_state, manifest_version) = 'visible'" in sql
         and "FINAL" not in sql
         and params == {"service_id": "svc"}
@@ -4662,5 +4662,236 @@ def test_receipt_retirer_emits_retired_only_for_never_visible_zero_row_pg_retire
             )
             == {}
         )
+    finally:
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_fetch_visible_receipt_rows_uses_service_id_in_prewhere() -> None:
+    chdb = pytest.importorskip("chdb.session")
+    sid = "svc-vis-prewhere"
+    u_vis = publication_batch_uuid(sid, "request", "1", "b-vis")
+    u_other_svc = publication_batch_uuid("svc-other", "request", "1", "b-vis")
+    u_pend = publication_batch_uuid(sid, "request", "1", "b-pend")
+    session = chdb.Session()
+    try:
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), generation String, "
+            "batch_digest String, expected_rows UInt64, visible_rows UInt64, quorum_acked UInt8, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{u_vis}', '{sid}', 'request', '1', 'd1', 4, 4, 1, 'visible', 1, '2026-12-01 00:00:00.000'),"
+            f"('{u_other_svc}', 'svc-other', 'request', '1', 'd2', 9, 9, 1, 'visible', 1, '2026-12-01 00:00:00.000'),"
+            f"('{u_pend}', '{sid}', 'request', '1', 'd3', 4, 0, 0, 'pending', 1, '2026-12-01 00:00:00.000')"
+        )
+        seen_sql: list[str] = []
+        base = _ChdbPromoterClient(session)
+
+        class _RecordingClient:
+            def execute(self, sql: str, params=None):
+                seen_sql.append(sql)
+                return base.execute(sql, params)
+
+        vis = publication_reaper.clickhouse_visible_receipts(_RecordingClient())
+        assert vis(sid, frozenset({u_vis, u_pend})) == {u_vis}
+        assert vis.with_rows(sid, frozenset({u_vis, u_pend})) == {u_vis: 4}  # type: ignore[attr-defined]
+        assert len(seen_sql) == 2
+        assert all("PREWHERE service_id={service_id:String} AND batch_id IN (" in sql for sql in seen_sql)
+    finally:
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_retire_receipts_fair_per_domain_cursor_and_known_fresh_refs() -> None:
+    chdb = pytest.importorskip("chdb.session")
+    sid = "svc-retire-fair"
+    old_ts = "2026-12-01 00:00:00.000"
+    session = chdb.Session()
+    try:
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), generation String, "
+            "batch_digest String, expected_rows UInt64, visible_rows UInt64, quorum_acked UInt8, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        assets_uids = sorted(publication_batch_uuid(sid, "assets_dims", "1", f"a-{i:03d}") for i in range(60))
+        req_uids = sorted(publication_batch_uuid(sid, "request", "1", f"r-{i:03d}") for i in range(3))
+        val_uids = sorted(publication_batch_uuid(sid, "value_summary", "1", f"v-{i:03d}") for i in range(2))
+        values = (
+            [f"('{u}', '{sid}', 'assets_dims', '1', 'da', 1, 0, 0, 'pending', 1, '{old_ts}')" for u in assets_uids]
+            + [f"('{u}', '{sid}', 'request', '1', 'dr', 1, 0, 0, 'pending', 1, '{old_ts}')" for u in req_uids]
+            + [f"('{u}', '{sid}', 'value_summary', '1', 'dv', 1, 0, 0, 'pending', 1, '{old_ts}')" for u in val_uids]
+        )
+        session.query("INSERT INTO high_scale_batch_publications VALUES " + ", ".join(values))
+
+        executed_sql: list[str] = []
+        base = _ChdbPromoterClient(session)
+
+        class _TrackingClient:
+            def execute(self, sql: str, params=None):
+                executed_sql.append(sql)
+                return base.execute(sql, params)
+
+            def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> int:
+                return base.insert_rows(table, columns, rows)
+
+        client = _TrackingClient()
+        retirer = publication_reaper.clickhouse_batch_receipt_retirer(client)
+
+        # Even with 60 pending assets_dims rows, request and value_summary are never starved.
+        page, _ = retirer.list_pending_receipts(sid, min_age_seconds=300.0, limit=500)
+        by_dom: dict[str, int] = {}
+        for row in page:
+            by_dom[row["domain"]] = by_dom.get(row["domain"], 0) + 1
+        assert by_dom == {"assets_dims": 50, "request": 3, "value_summary": 2}
+
+        # Partial zero-row evaluation (only 1 of 60 assets_dims checked) must NOT advance cursor past unchecked rows.
+        pg_retired = {
+            "assets_dims": frozenset(assets_uids),
+            "request": frozenset(req_uids),
+            "value_summary": frozenset(val_uids),
+        }
+        control = MagicMock()
+        control.retired_publication_batch_uuids.side_effect = lambda _s, dom, since: pg_retired.get(dom, frozenset())  # noqa: ARG005
+        # Pick fresh_ref as request[0], which is on the pending page, so known_receipts skips the extra SELECT.
+        fresh_bid = "b-fresh-req"
+        fresh_uid = req_uids[0]
+        control.publication_manifest_states.return_value = {fresh_bid: {"status": "superseded"}}
+
+        allow_only_first_asset = True
+
+        def _zero_single(service_id: str, domain: str, batch_uuid: str) -> bool:  # noqa: ARG001
+            return True
+
+        def _zero_batch(
+            service_id: str,  # noqa: ARG001
+            by_domain: dict[str, set[str]],
+            *,
+            max_chunks: int | None = None,  # noqa: ARG001
+            checked_out: set[str] | None = None,
+        ) -> frozenset[str]:
+            dom, uids = next(iter(by_domain.items()))
+            ordered = sorted(uids)
+            if dom == "assets_dims" and allow_only_first_asset:
+                checked = set(ordered[:1])
+            else:
+                checked = set(ordered)
+            if checked_out is not None:
+                checked_out.update(checked)
+            return frozenset(checked)
+
+        _zero_batch._supports_max_chunks = True  # type: ignore[attr-defined]
+        _zero_batch._supports_checked_out = True  # type: ignore[attr-defined]
+        _zero_single.batch = _zero_batch  # type: ignore[attr-defined]
+
+        reaper = PublicationReaper(
+            control=control,
+            visible_receipts=_no_receipts,
+            zero_rows_checker=_zero_single,
+            receipt_retirer=retirer,
+        )
+
+        # Monkeypatch publication_batch_uuid lookup for fresh_bid only by inserting directly with matching bid.
+        # Use fresh_bid whose deterministic UUID is not in req_uids, plus verify known_receipts reuse via spy.
+        seen_known: list[tuple[list[tuple[str, str, str]], dict | None]] = []
+        orig_retire = retirer.retire_receipts
+
+        def _spy_retire(service_id: str, refs, *, known_receipts=None):
+            seen_known.append((list(refs), dict(known_receipts) if known_receipts is not None else None))
+            return orig_retire(service_id, refs, known_receipts=known_receipts)
+
+        retirer.retire_receipts = _spy_retire  # type: ignore[method-assign]
+        executed_sql.clear()
+        with pytest.MonkeyPatch.context() as mp:
+            orig_uuid = publication_reaper.publication_batch_uuid
+            mp.setattr(
+                publication_reaper,
+                "publication_batch_uuid",
+                lambda s, d, g, b: fresh_uid if b == fresh_bid else orig_uuid(s, d, g, b),
+            )
+            counts_1 = reaper._retire_ch_receipts(
+                sid,
+                newly_retired_zero_row=[(fresh_bid, "request", "1")],
+                grace_seconds=300.0,
+            )
+
+        assert counts_1 == {"assets_dims": 1, "request": 3, "value_summary": 2}
+        # fresh_refs received known_receipts containing fresh_uid so zero redundant SELECT GROUP BY ran.
+        assert seen_known[0][0] == [("request", "1", fresh_uid)]
+        assert seen_known[0][1] is not None and ("request", "1", fresh_uid) in seen_known[0][1]
+        assert sum("GROUP BY domain, generation, batch_id" in sql for sql in executed_sql) == 1
+        # Cursor for assets_dims stopped at assets_uids[0] (NOT assets_uids[49]).
+        assert reaper._retire_domain_cursors[sid]["assets_dims"] == ("1", assets_uids[0])
+        assert "request" not in reaper._retire_domain_cursors[sid]
+        assert "value_summary" not in reaper._retire_domain_cursors[sid]
+
+        # Next sweep checks remaining 59 assets_dims (first 50 -> indices 1..50, then 51..59) without dropping any!
+        allow_only_first_asset = False
+        counts_2 = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
+        assert counts_2 == {"assets_dims": 50}
+        assert reaper._retire_domain_cursors[sid]["assets_dims"] == ("1", assets_uids[50])
+
+        counts_3 = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
+        assert counts_3 == {"assets_dims": 9}
+        assert "assets_dims" not in reaper._retire_domain_cursors[sid]
+    finally:
+        session.close()
+
+
+@pytest.mark.no_postgres
+def test_retire_receipts_rotates_domains_and_stops_cursor_on_budget_exhaustion(monkeypatch: pytest.MonkeyPatch) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    sid = "svc-retire-budget"
+    old_ts = "2026-12-01 00:00:00.000"
+    monkeypatch.setattr(publication_reaper, "_MAX_RETIRED_RECEIPTS_PER_SWEEP", 3)
+    session = chdb.Session()
+    try:
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), generation String, "
+            "batch_digest String, expected_rows UInt64, visible_rows UInt64, quorum_acked UInt8, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        assets_uids = sorted(publication_batch_uuid(sid, "assets_dims", "1", f"a-{i}") for i in range(4))
+        req_uids = sorted(publication_batch_uuid(sid, "request", "1", f"r-{i}") for i in range(4))
+        values = [
+            f"('{u}', '{sid}', 'assets_dims', '1', 'da', 1, 0, 0, 'pending', 1, '{old_ts}')" for u in assets_uids
+        ] + [f"('{u}', '{sid}', 'request', '1', 'dr', 1, 0, 0, 'pending', 1, '{old_ts}')" for u in req_uids]
+        session.query("INSERT INTO high_scale_batch_publications VALUES " + ", ".join(values))
+
+        client = _ChdbPromoterClient(session)
+        retirer = publication_reaper.clickhouse_batch_receipt_retirer(client)
+        control = MagicMock()
+        pg_retired = {"assets_dims": frozenset(assets_uids), "request": frozenset(req_uids)}
+        control.retired_publication_batch_uuids.side_effect = lambda _s, dom, since: pg_retired.get(dom, frozenset())  # noqa: ARG005
+
+        def _all_empty(_s: str, _d: str, _u: str) -> bool:
+            return True
+
+        reaper = PublicationReaper(
+            control=control,
+            visible_receipts=_no_receipts,
+            zero_rows_checker=_all_empty,
+            receipt_retirer=retirer,
+        )
+        # Sweep 1 retires all 3 assets_dims allowed by budget=3; request is untouched and next turn starts at request.
+        c1 = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
+        assert c1 == {"assets_dims": 3}
+        assert "request" not in reaper._retire_domain_cursors[sid]
+        # Sweep 2 rotates to request first (does NOT starve behind assets_dims[3]).
+        c2 = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
+        assert c2 == {"request": 3}
+        # Sweep 3 finishes both domains.
+        c3 = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
+        assert c3 == {"assets_dims": 1, "request": 1}
     finally:
         session.close()

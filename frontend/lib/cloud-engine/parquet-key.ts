@@ -142,7 +142,8 @@ export function parseCompactTimestamp(compact: string): number | null {
 /**
  * Extracts `[startMs, endMs]` from a request/summary/bundle Parquet object key
  * (`window=START-END-...parquet`, `compact=START-END-...parquet`, `summary=START-END-...parquet`,
- * `hour_bundle=HH-...parquet`, or `day_bundle=...parquet`). Returns `null` on malformed/unrecognized keys.
+ * `hour_bundle=HH-...parquet`, `open_bundle=HH-END-...parquet`, `sub_bundle=HH-MM-...parquet`,
+ * or `day_bundle=...parquet`). Returns `null` on malformed/unrecognized keys.
  */
 export function parseParquetPartitionWindow(
   key: string,
@@ -187,6 +188,19 @@ export function parseParquetPartitionWindow(
       endMs >= startMs
       ? [startMs, endMs]
       : null;
+  }
+  const subBundle = key.match(
+    /\/year=(\d{4})\/month=(\d{2})\/day=(\d{2})\/sub_bundle=(\d{2})-(00|15|30|45)-[^/]+\.parquet$/,
+  );
+  if (subBundle) {
+    const startMs = Date.UTC(
+      Number(subBundle[1]),
+      Number(subBundle[2]) - 1,
+      Number(subBundle[3]),
+      Number(subBundle[4]),
+      Number(subBundle[5]),
+    );
+    return Number.isFinite(startMs) ? [startMs, startMs + 900_000] : null;
   }
   const dayBundle = key.match(
     /\/year=(\d{4})\/month=(\d{2})\/day=(\d{2})\/day_bundle=[^/]+\.parquet$/,

@@ -459,3 +459,267 @@ def test_r39_batch_url_cache_and_geo_city_only_sql_and_chdb_parity(
         }
         rows = _run_chdb(db, geo_city_sql, params, analyzer=analyzer, join_use_nulls=join_use_nulls)
         assert {(str(r["country"]), str(r["city"]), int(float(r["w_cnt"]))) for r in rows} == {("CA", "Toronto", 6)}
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "weighted"])
+def test_r61_window_url_img_guard_and_tail_latency_prefilter_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int, weighted: bool
+) -> None:
+    chs = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    # Place rows in the first sampled 5-min PK window when weighted so stride=20 retains all rows.
+    hit_ts = (
+        batches._pk_range_windows(batches.to_utc_epoch_s(w_start), batches.to_utc_epoch_s(now), 20)[0][0] + 10
+        if weighted
+        else batches.to_utc_epoch_s(w_start) + 900
+    )
+    ts_str = datetime.fromtimestamp(hit_ts, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.000")
+    active = {"tail_latency", "cache_ttl_mismatch", "image_optimization_opportunities", "origin_retries"}
+
+    with chs.Session(path=str(tmp_path / f"r61_wu_{int(use_v2)}_{analyzer}_{int(weighted)}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        _seed_pubs(db)
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "url String, custom_fields Map(String, String), `_cf_elapsed` Nullable(UInt64), "
+                "`_cf_status` Nullable(UInt16), `_cf_ttl` Nullable(Float64), `_cf_hits` Nullable(UInt32), "
+                "`_cf_age` Nullable(Float64), `_cf_resp_bytes` Nullable(UInt64), `_cf_oretries` Nullable(UInt8), "
+                "`_cf_ua` String, `_cf_sample_prob` Nullable(Float64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), url String, custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        vals: list[str] = []
+
+        def _add(
+            url: str,
+            elapsed: str | None = None,
+            *,
+            status: int = 200,
+            ttl: float | None = None,
+            hits: int | None = None,
+            age: float | None = None,
+            rb: int = 0,
+            oret: int = 0,
+            ua: str = "Desktop",
+        ) -> None:
+            cf_items = [f"'status', '{status}'", f"'resp_bytes', '{rb}'", f"'oretries', '{oret}'", f"'ua', '{ua}'"]
+            if elapsed is not None:
+                cf_items.append(f"'elapsed', '{elapsed}'")
+            if ttl is not None:
+                cf_items.append(f"'ttl', '{ttl}'")
+            if hits is not None:
+                cf_items.append(f"'hits', '{hits}'")
+            if age is not None:
+                cf_items.append(f"'age', '{age}'")
+            cf = f"map({', '.join(cf_items)})"
+            if use_v2:
+                el_v2 = elapsed if elapsed is not None and elapsed.isdigit() else "NULL"
+                vals.append(
+                    f"('{_SVC}', '{ts_str}', '{_BID}', '{url}', {cf}, {el_v2}, {status}, "
+                    f"{'NULL' if ttl is None else ttl}, {'NULL' if hits is None else hits}, "
+                    f"{'NULL' if age is None else age}, {rb}, {oret}, '{ua}', NULL)"
+                )
+            else:
+                vals.append(f"('{_SVC}', '{ts_str}', '{_BID}', 'visible', '{url}', {cf})")
+
+        # 19 valid elapsed hits with extreme ratio: dropped unweighted, kept when weighted (19*20 >= 20).
+        for i in range(19):
+            _add("/tl_19", "1000" if i < 17 else "50000")
+        # 20 valid elapsed hits with extreme ratio: kept in both modes.
+        for i in range(20):
+            _add("/tl_20", "1000" if i < 18 else "50000")
+        # 19 valid elapsed hits + 12 malformed (v1) or NULL (v2) + 12 ttl rows: TTL kept, tail_latency dropped unweighted.
+        for i in range(19):
+            _add("/tl_19_plus_ttl", "1000" if i < 17 else "50000")
+        for _ in range(12):
+            _add("/tl_19_plus_ttl", "abc", ttl=300.0, hits=0, age=10.0)
+        # Image guard: raw jpg kept; auto=webp excluded; non-image excluded.
+        for _ in range(6):
+            _add("/hero.jpg", rb=150_000, ua="iPhone")
+            _add("/hero.jpg?auto=webp", rb=150_000, ua="iPhone")
+            _add("/page", rb=150_000, ua="iPhone")
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        params = {"service_id": _SVC, "window_start": w_start, "window_end": now}
+        sql, _ = batches._build_window_url(
+            active,
+            present=set(),
+            rollup_span=None,
+            filter_clause="",
+            window_start=w_start,
+            window_end=now,
+            row_sample_stride=20 if weighted else 1,
+        )
+        assert (
+            "if(multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']), NOT multiSearchAnyCaseInsensitive("
+            in sql
+        )
+        assert "tl_urls AS (" in sql
+        assert "quantilesTDigestIf(0.50, 0.99)(elapsed, _tl_qual)" in sql
+        rows = _run_chdb(
+            db, rewrite_materialized_cf(sql, params, use_cf=use_v2, table=table), params, analyzer=analyzer
+        )
+        by_url = {str(r["url"]): r for r in rows}
+        assert "/hero.jpg" in by_url
+        assert "/hero.jpg?auto=webp" not in by_url
+        assert "/page" not in by_url
+        assert "/tl_20" in by_url
+        assert "/tl_19_plus_ttl" in by_url
+        if weighted:
+            assert "/tl_19" in by_url
+            assert float(by_url["/tl_19"]["tl_total"]) == 380.0
+            assert float(by_url["/tl_19_plus_ttl"]["tl_total"]) == 380.0
+        else:
+            assert "/tl_19" not in by_url
+            assert float(by_url["/tl_19_plus_ttl"]["tl_total"]) == 0.0
+            assert float(by_url["/tl_19_plus_ttl"]["ttl_cnt"]) == 12.0
+        extracted = batches._extract_window_url(rows, active, window_hours=1.0, baseline_hours=1.0)
+        tl_urls_out = {row[0] for row in extracted["tail_latency"]}
+        if weighted:
+            assert tl_urls_out == {"/tl_19", "/tl_20", "/tl_19_plus_ttl"}
+        else:
+            assert tl_urls_out == {"/tl_20"}
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize(
+    "lat_dims",
+    [
+        ("pop_latency_regression",),
+        ("pop_latency_regression", "region_latency", "city_latency_regressions"),
+    ],
+    ids=["single_dim", "multi_dim"],
+)
+def test_r61_fused_lat_url_no_array_join_and_url_prefilter_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int, lat_dims: tuple[str, ...]
+) -> None:
+    chs = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    lat_active = set(lat_dims)
+    url_active = {"latency_regression"}
+
+    with chs.Session(path=str(tmp_path / f"r61_lu_{int(use_v2)}_{analyzer}_{len(lat_dims)}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        _seed_pubs(db)
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "url String, country LowCardinality(String), custom_fields Map(String, String), "
+                "`_cf_pop` LowCardinality(String), `_cf_server_region` LowCardinality(String), "
+                "`_cf_city` LowCardinality(String), `_cf_region` LowCardinality(String), "
+                "`_cf_elapsed` Nullable(UInt64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), url String, country LowCardinality(String), "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        vals: list[str] = []
+
+        def _add(url: str, elapsed: int, pop: str = "IAD", sreg: str = "us-east", city: str = "Ashburn") -> None:
+            cf = f"map('pop', '{pop}', 'server_region', '{sreg}', 'city', '{city}', 'region', 'VA', 'elapsed', '{elapsed}')"
+            if use_v2:
+                vals.append(
+                    f"('{_SVC}', '2026-12-30 11:30:00.000', '{_BID}', '{url}', 'US', {cf}, "
+                    f"'{pop}', '{sreg}', '{city}', 'VA', {elapsed})"
+                )
+            else:
+                vals.append(f"('{_SVC}', '2026-12-30 11:30:00.000', '{_BID}', 'visible', '{url}', 'US', {cf})")
+
+        for _ in range(4):
+            _add("/url_4_slow", 500_000)
+        for _ in range(20):
+            _add("/url_20_fast", 199_999)
+        for _ in range(19):
+            _add("/url_20_spike", 1_000)
+        _add("/url_20_spike", 1_000_000)
+        for _ in range(4):
+            _add("/url_5_slow", 100)
+        _add("/url_5_slow", 210_000)
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        params = {"service_id": _SVC, "window_start": w_start, "window_end": now}
+        fused_sql = batches._build_latency_and_url_perf_candidates_fused(
+            lat_active, url_active, filter_clause="", window_hours=1.0, window_start=w_start, window_end=now
+        )
+        assert "ARRAY JOIN" not in fused_sql
+        assert "max(elapsed) >= 200000" in fused_sql
+        assert "SELECT if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q," in fused_sql
+
+        lat_sql, _ = batches._build_latency_dim_window(
+            lat_active, filter_clause="", window_hours=1.0, window_start=w_start, window_end=now
+        )
+        url_sql = batches._build_url_perf_candidates(
+            url_active,
+            present={"url", "elapsed"},
+            rollup_span=None,
+            filter_clause="",
+            window_hours=1.0,
+            window_start=w_start,
+            window_end=now,
+        )
+        lat_exp = sorted(
+            _run_chdb(
+                db, rewrite_materialized_cf(lat_sql, params, use_cf=use_v2, table=table), params, analyzer=analyzer
+            ),
+            key=lambda r: (
+                int(r["g_pop"]),
+                int(r["g_reg"]),
+                int(r["g_city"]),
+                str(r["pop"]),
+                str(r["server_region"]),
+                str(r["city"]),
+            ),
+        )
+        url_exp = sorted(
+            _run_chdb(
+                db, rewrite_materialized_cf(url_sql, params, use_cf=use_v2, table=table), params, analyzer=analyzer
+            ),
+            key=lambda r: str(r["k"]),
+        )
+        fused_rows = _run_chdb(
+            db, rewrite_materialized_cf(fused_sql, params, use_cf=use_v2, table=table), params, analyzer=analyzer
+        )
+        fused_lat = sorted(
+            (json.loads(r["_r"]) for r in fused_rows if r["_q"] == "batch_latency_dim_window"),
+            key=lambda r: (
+                int(r["g_pop"]),
+                int(r["g_reg"]),
+                int(r["g_city"]),
+                str(r["pop"]),
+                str(r["server_region"]),
+                str(r["city"]),
+            ),
+        )
+        fused_url = sorted(
+            (json.loads(r["_r"]) for r in fused_rows if r["_q"] == "batch_url_perf_candidates"),
+            key=lambda r: str(r["k"]),
+        )
+        assert [r["k"] for r in fused_url] == ["/url_5_slow"]
+        assert [r["k"] for r in url_exp] == ["/url_5_slow"]
+        assert fused_url[0] == pytest.approx(url_exp[0], rel=1e-9, abs=1e-9)
+        assert len(fused_lat) == len(lat_exp)
+        for gr, er in zip(fused_lat, lat_exp, strict=True):
+            assert gr == pytest.approx(er, rel=1e-9, abs=1e-9)

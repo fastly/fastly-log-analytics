@@ -11,7 +11,7 @@ import pytest
 from scripts import check_security_invariants as gate
 
 # Keep subprocess `pytest --collect-only` calls serialized on one xdist worker so parallel workers do not starve CPU.
-pytestmark = [pytest.mark.xdist_group("security_invariants_gate"), pytest.mark.timeout(120)]
+pytestmark = [pytest.mark.xdist_group("security_invariants_gate"), pytest.mark.timeout(120), pytest.mark.no_postgres]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = REPO_ROOT / "scripts" / "security_invariants.json"
@@ -22,19 +22,35 @@ def _load_real_manifest() -> dict:
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
-def _minimal_manifest(*, family: str, section: str, node_id: str) -> dict:
-    real = _load_real_manifest()["invariants"]
+def _write_stub_repo_and_manifest(
+    tmp_path: Path,
+    *,
+    family: str,
+    section: str,
+    rel_file: str,
+    real_test: str,
+    bad_test: str,
+) -> tuple[Path, Path]:
+    stub_root = tmp_path / "stub_repo"
+    test_file = stub_root / rel_file
+    test_file.parent.mkdir(parents=True, exist_ok=True)
+    test_file.write_text(f"def {real_test}():\n    pass\n", encoding="utf-8")
+
+    rust_rel = "compute/cloud/src/stub.rs"
+    rust_file = stub_root / rust_rel
+    rust_file.parent.mkdir(parents=True, exist_ok=True)
     invariants: dict[str, dict] = {}
-    for name, entry in real.items():
+    rust_lines: list[str] = []
+    for name in sorted(gate._REQUIRED_FAMILIES):
         if name == family:
-            invariants[name] = {section: [node_id]}
-        elif entry.get("rust"):
-            invariants[name] = {"rust": [entry["rust"][0]]}
+            invariants[name] = {section: [f"{rel_file}::{bad_test}"]}
         else:
-            # Keep non-mutated families valid via a tiny single-file pytest entry only if no rust entry exists.
-            first_key = "pytest" if entry.get("pytest") else "e2e_security"
-            invariants[name] = {first_key: [entry[first_key][0]]}
-    return {"version": 1, "invariants": invariants}
+            fn_name = f"stub_{name}"
+            rust_lines.append(f"#[test]\nfn {fn_name}() {{}}\n")
+            invariants[name] = {"rust": [{"file": rust_rel, "test": fn_name}]}
+    rust_file.write_text("\n".join(rust_lines), encoding="utf-8")
+    manifest = _write_manifest(tmp_path, {"version": 1, "invariants": invariants})
+    return stub_root, manifest
 
 
 def _write_manifest(tmp_path: Path, data: dict) -> Path:
@@ -82,25 +98,33 @@ def test_gate_fails_closed_on_missing_or_substring_pytest_node_id(tmp_path: Path
     )
     assert any(bad_id in err for err in errors), errors
 
-    minimal_manifest = _write_manifest(
+    stub_root, minimal_manifest = _write_stub_repo_and_manifest(
         tmp_path,
-        _minimal_manifest(family="url_scrub_redaction", section="pytest", node_id=bad_id),
+        family="url_scrub_redaction",
+        section="pytest",
+        rel_file="tests/core/test_vcl_traceparent_pii.py",
+        real_test="test_pii_scrub_redacts_query",
+        bad_test="test_pii_scrub",
     )
-    res = _run_cli(minimal_manifest)
+    res = _run_cli(minimal_manifest, root=stub_root)
     assert res.returncode == 1
-    assert bad_id in res.stderr
+    assert f"missing pytest invariant node ID: {bad_id}" in res.stderr
 
 
 def test_gate_fails_closed_on_missing_e2e_security_node_id(tmp_path: Path) -> None:
     bad_id = "tests/e2e_security/test_tier1_authorized_contracts.py::test_f1_mtls_renamed"
-    minimal_manifest = _write_manifest(
+    stub_root, minimal_manifest = _write_stub_repo_and_manifest(
         tmp_path,
-        _minimal_manifest(family="mtls_admin_gateway", section="e2e_security", node_id=bad_id),
+        family="mtls_admin_gateway",
+        section="e2e_security",
+        rel_file="tests/e2e_security/test_tier1_authorized_contracts.py",
+        real_test="test_f1_mtls_contract",
+        bad_test="test_f1_mtls_renamed",
     )
 
-    res = _run_cli(minimal_manifest)
+    res = _run_cli(minimal_manifest, root=stub_root)
     assert res.returncode == 1
-    assert bad_id in res.stderr
+    assert f"missing e2e_security invariant node ID: {bad_id}" in res.stderr
 
 
 def test_gate_fails_closed_on_missing_or_non_test_rust_function(tmp_path: Path) -> None:

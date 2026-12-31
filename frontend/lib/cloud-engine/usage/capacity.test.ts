@@ -22,7 +22,7 @@ describe("ingestCapacity", () => {
     );
     expect(ingestShape(oneSeg, 1, 1).segments).toBe(1);
     expect(ingestShape(oneSeg + 1, 1, 1).segments).toBe(2);
-    expect(ingestShape(128 * 1024, 1, 1).objectsPerShard).toBe(4);
+    expect(ingestShape(128 * 1024, 1, 1).objectsPerShard).toBe(8);
     expect(ingestShape(2_013_265, 1, 1).segments).toBe(2);
     expect(ingestShape(24 * 1024 * 1024, 1, 1).segments).toBe(20);
   });
@@ -51,18 +51,18 @@ describe("ingestCapacity", () => {
     expect(defaults.throughputRps).toBeGreaterThan(defaults.averageRps * 5);
   });
 
-  it("needs relayed fan-out for 8k requests a second but overloads at 100k", () => {
-    const inputs = atRps(8_000);
+  it("needs relayed fan-out for 16k requests a second but overloads at 100k", () => {
+    const inputs = atRps(16_000);
     const direct = ingestCapacity(inputs, { relay: 0, cpuMsPer1kLines: CPU });
     const relayed = ingestCapacity(inputs, {
       relay: INGEST_LIMITS.maxRelayShards,
       cpuMsPer1kLines: CPU,
     });
     expect(direct.status).toBe("over");
-    expect(direct.throughputRps).toBeLessThan(8_000);
+    expect(direct.throughputRps).toBeLessThan(16_000);
     expect(relayed.status).not.toBe("over");
     expect(relayed.status).not.toBe("unsupported");
-    expect(relayed.throughputRps).toBeGreaterThan(8_000);
+    expect(relayed.throughputRps).toBeGreaterThan(16_000);
     expect(relayed.throughputRps).toBeLessThan(100_000);
     expect(relayed.segmentsPerObject).toBe(1);
     expect(relayed.shardsPerTick).toBe(31);
@@ -70,7 +70,7 @@ describe("ingestCapacity", () => {
 
   it("dispatches no more shards a tick than a plan within the KV read limit holds", () => {
     expect(planShards(1)).toBe(31);
-    expect(planShards(22)).toBeLessThan(planShards(1));
+    expect(planShards(INGEST_LIMITS.shardObjects)).toBeLessThan(planShards(1));
     const capacity = ingestCapacity(atRps(100_000, { logPeriodS: 300 }), {
       relay: INGEST_LIMITS.maxRelayShards,
       cpuMsPer1kLines: CPU,

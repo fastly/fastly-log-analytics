@@ -702,7 +702,12 @@ function isOpenBundleKey(file: ManifestFile): boolean {
 }
 
 function isHourBundleKey(file: ManifestFile): boolean {
-  return !isOpenBundleKey(file) && (file.kind === "hour" || file.key.includes("/hour_bundle="));
+  return (
+    !isOpenBundleKey(file) &&
+    (file.kind === "hour" ||
+      file.key.includes("/hour_bundle=") ||
+      file.key.includes("/sub_bundle="))
+  );
 }
 
 function containedInAny(win: WindowedFile, containers: readonly WindowedFile[]): boolean {

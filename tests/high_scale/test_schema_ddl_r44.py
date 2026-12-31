@@ -219,10 +219,13 @@ def test_r44_all_four_sql_files_execute_in_chdb() -> None:
             assert indices[table]["idx_mat_cf_edge_sid"] == ("bloom_filter(0.01)", 4)
             assert indices[table]["idx_mat_cf_trace_id"] == ("bloom_filter(0.01)", 4)
             assert indices[table]["idx_client_ip"] == ("bloom_filter(0.01)", 4)
-            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+        assert indices["request_facts"]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+        assert indices["request_facts_v2"]["idx_batch_id"] == ("bloom_filter(0.01)", 4)
 
-        for table in ("request_aggregates_v2", "rum_vitals_facts", "rum_error_facts", "network_minute_dimensions"):
+        for table in ("rum_vitals_facts", "rum_error_facts"):
             assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 1)
+        for table in ("request_aggregates_v2", "network_minute_dimensions"):
+            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 4)
 
         rf_codecs = _codecs_for_table(db, db_name, "request_facts")
         assert rf_codecs["event_timestamp"] == "CODEC(DoubleDelta, ZSTD(1))"
@@ -231,8 +234,10 @@ def test_r44_all_four_sql_files_execute_in_chdb() -> None:
         assert "publication_state" in rf_codecs
 
         rf_v2_codecs = _codecs_for_table(db, db_name, "request_facts_v2")
-        for col in ("custom_fields", "source_object_key", "source_object_version", "batch_id"):
-            assert rf_v2_codecs[col] == "CODEC(ZSTD(1))", col
+        assert rf_v2_codecs["custom_fields"] == "CODEC(ZSTD(1))"
+        assert rf_v2_codecs["url"] == "CODEC(ZSTD(1))"
+        for col in ("source_object_key", "source_object_version", "batch_id"):
+            assert rf_v2_codecs[col] == "", col
 
         net_codecs = _codecs_for_table(db, db_name, "network_minute_dimensions")
         assert tuple(net_codecs) == EXPECTED_NETWORK_COLUMNS
@@ -661,3 +666,78 @@ def test_stale_publication_state_index_dropped_idempotently_and_warns_on_failure
     assert any(
         "Failed to drop stale idx_publication_state index from rum_error_facts: drop boom" in m for m in warnings
     )
+
+
+def test_r61_hot_tables_codecs_and_batch_id_granularity_in_chdb() -> None:
+    files = (
+        "request_facts_v2_schema.sql",
+        "cmcd_schema.sql",
+        "cmcd_rollup_schema.sql",
+        "request_schema.sql",
+        "session_rollup_schema.sql",
+        "network_schema.sql",
+    )
+    hot_tables = (
+        "request_facts_v2",
+        "cmcd_projection_facts",
+        "cmcd_session_minute",
+        "request_aggregates_v2",
+        "session_gap_buckets",
+        "network_minute_dimensions",
+    )
+    with _isolated_chdb() as (db, db_name):
+        for filename in files:
+            for stmt in _statements(filename):
+                db.query(stmt)
+
+        indices = _indices_by_table(db, db_name)
+        for table in hot_tables:
+            assert indices[table]["idx_batch_id"] == ("bloom_filter(0.01)", 4), table
+        assert indices["request_facts_v2"]["idx_capture_v1"] == ("minmax", 1)
+
+        v2_codecs = _codecs_for_table(db, db_name, "request_facts_v2")
+        assert v2_codecs["event_timestamp"] == "CODEC(DoubleDelta, ZSTD(1))"
+        assert v2_codecs["ingest_timestamp"] == "CODEC(DoubleDelta, ZSTD(1))"
+        assert v2_codecs["line_ordinal"] == "CODEC(Delta(8), ZSTD(1))"
+        for col in ("url", "custom_fields", "_cf_cid", "_cf_digest", "_cf_edge_sid", "_cf_rid", "_cf_waf_sig"):
+            assert v2_codecs[col] == "CODEC(ZSTD(1))", col
+        for col in (
+            "event_id",
+            "batch_id",
+            "source_object_key",
+            "source_object_version",
+            "client_ip",
+            "url_is_probe",
+            "capture_v1",
+            "_cf__fla_encoding_captured_v1",
+            "_cf__fla_insight_capture_v1",
+            "_cf_status",
+            "_cf_bytes",
+            "_cf_ttfb",
+            "_cf_is_bot",
+            "_cf_edge_score_exec_us",
+            "_cf_ja3",
+            "_cf_ja4",
+            "_cf_referer",
+            "_cf_tls_ciphers_sha",
+            "_cf_ua",
+        ):
+            assert v2_codecs[col] == "", col
+
+        req_v2_codecs = _codecs_for_table(db, db_name, "request_aggregates_v2")
+        assert req_v2_codecs["bucket_start"] == "CODEC(Delta(4), ZSTD(1))"
+        assert req_v2_codecs["value"] == ""
+
+        sess_codecs = _codecs_for_table(db, db_name, "session_gap_buckets")
+        assert sess_codecs["gap_bucket"] == "CODEC(Delta(4), ZSTD(1))"
+        assert sess_codecs["client_ip"] == ""
+        assert sess_codecs["ja4"] == "CODEC(ZSTD(1))"
+
+        cmcd_sess_codecs = _codecs_for_table(db, db_name, "cmcd_session_minute")
+        assert cmcd_sess_codecs["mtp_hist_v"] == "CODEC(ZSTD(1))"
+        assert cmcd_sess_codecs["w_mtp_hist_all"] == "CODEC(ZSTD(1))"
+
+        net_codecs = _codecs_for_table(db, db_name, "network_minute_dimensions")
+        assert net_codecs["requests"] == ""
+        assert net_codecs["tcp_rtt_sk_v"] == "CODEC(ZSTD(1))"
+        assert net_codecs["tcp_rtt_sk_wf"] == "CODEC(ZSTD(1))"

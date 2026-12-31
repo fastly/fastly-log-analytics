@@ -149,7 +149,7 @@ def test_schema_and_migration_probe_needles_match_new_probes() -> None:
     assert not (cf_begin < col_match.start() < cf_end)
 
     col_def = col_match.group(1)
-    assert col_def == "UInt8 DEFAULT 0 CODEC(ZSTD(1))"
+    assert col_def == "UInt8 DEFAULT 0"
     assert _extract_probe_needles(mig.URL_IS_PROBE_EXPR_SQL) == NEW_PROBES
     assert mig.URL_IS_PROBE_ADD_COLUMN_SQL == (
         "ALTER TABLE request_facts_v2 ADD COLUMN IF NOT EXISTS url_is_probe UInt8 DEFAULT 0 CODEC(ZSTD(1))"

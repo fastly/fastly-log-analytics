@@ -53,7 +53,13 @@ const roundCmcdMs = (ms: number) => Math.max(0, Math.round(ms * 10) / 10);
 function cmcdBundleKind(file: ManifestFile): RollupBundleKind {
   if (file.kind === "day" || file.key.includes("/day_bundle=")) return "day";
   if (file.key.includes("/open_bundle=")) return "open";
-  if (file.kind === "hour" || file.key.includes("/hour_bundle=")) return "hour";
+  if (
+    file.kind === "hour" ||
+    file.key.includes("/hour_bundle=") ||
+    file.key.includes("/sub_bundle=")
+  ) {
+    return "hour";
+  }
   return "summary";
 }
 

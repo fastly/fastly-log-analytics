@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Histogram } from "./dashboard/histogram";
 import { Hll } from "./dashboard/hll";
 import { fetchLanes } from "./fetch-lanes";
-import { queryRumWireFromRollup, type RumRollupSource } from "./rum-rollup";
+import { queryRumWireFromRollup, selectRumSummaryFiles, type RumRollupSource } from "./rum-rollup";
 import { DuckDBAnalyticalEngine, getDuckDBEngine } from "./dashboard/test-fixtures";
 import { redactQueryRowsForPii } from "./query";
 import { cloudRumAnalytics, cloudRumLiveEvents, cloudRumRequestLog, cloudRumUsage, cloudRumWaterfall, queryRumResourceTimings } from "./rum-wire";
@@ -1586,5 +1586,26 @@ describe("Feature F23 — RUM & Web Vitals cloud-engine", () => {
     expect((wire as { estimation_reasons?: string[] }).estimation_reasons).toContain(
       "inverse-probability estimates from sampled RUM sessions",
     );
+  });
+
+  it("selects sub_bundle files and deduplicates covered window summaries even without kind", () => {
+    const T_H8 = Date.UTC(2027, 0, 15, 8, 0, 0);
+    const T_H9 = Date.UTC(2027, 0, 15, 9, 0, 0);
+    const T_Q0 = T_H8;
+    const T_Q1 = T_H8 + 15 * 60_000;
+    const T_Q2 = T_H8 + 30 * 60_000;
+    const subKey = "processed/summary_bundle/rum/year=2027/month=01/day=15/sub_bundle=08-00-c3-n9-h0123456789abcdef.parquet";
+    const coveredWinKey = `processed/rum/summary/year=2027/month=01/day=15/hour=08/summary=${T_Q0 / 1000}-${(T_Q0 + 300_000) / 1000}-p0s0-n3.parquet`;
+    const uncoveredWinKey = `processed/rum/summary/year=2027/month=01/day=15/hour=08/summary=${T_Q1 / 1000}-${T_Q2 / 1000}-p0s0-n4.parquet`;
+    const selected = selectRumSummaryFiles(
+      [
+        { key: subKey, start: "", end: "", size: 100, rows: 9 },
+        { key: coveredWinKey, start: new Date(T_Q0).toISOString(), end: new Date(T_Q0 + 300_000).toISOString(), size: 40, rows: 3 },
+        { key: uncoveredWinKey, start: new Date(T_Q1).toISOString(), end: new Date(T_Q2).toISOString(), size: 50, rows: 4 },
+      ],
+      T_H8,
+      T_H9,
+    );
+    expect(selected?.map((entry) => entry.file.key)).toEqual([subKey, uncoveredWinKey]);
   });
 });

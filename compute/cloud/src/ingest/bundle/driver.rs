@@ -623,6 +623,31 @@ fn has_multipart_partial(best_key: &str, partials: &[String]) -> bool {
     partials.iter().any(|k| is_part_key(best_key, k))
 }
 
+fn matching_linear_partial_count(layout: &str, names: &[&str], key: &str) -> Option<usize> {
+    let name = parse_name(key)?;
+    (name.kind == NameKind::Partial
+        && name.count > 0
+        && name.count <= names.len()
+        && partial_fp(layout, names[..name.count].iter().copied()) == name.fp)
+        .then_some(name.count)
+}
+
+fn best_linear_partial<'a>(
+    layout: &str,
+    names: &[&str],
+    partials: &'a [String],
+) -> Option<(usize, &'a str)> {
+    partials
+        .iter()
+        .filter_map(|key| {
+            Some((
+                matching_linear_partial_count(layout, names, key)?,
+                key.as_str(),
+            ))
+        })
+        .max()
+}
+
 fn should_switch_to_tree(
     unit: Unit,
     sources_len: usize,
@@ -1997,12 +2022,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .partials
             .iter()
             .filter_map(|key| {
-                let name = parse_name(key)?;
-                (name.kind == NameKind::Partial
-                    && name.count > 0
-                    && name.count <= names.len()
-                    && partial_fp(&layout, names[..name.count].iter().copied()) == name.fp)
-                    .then(|| (name.count, key.clone()))
+                Some((
+                    matching_linear_partial_count(&layout, &names, key)?,
+                    key.clone(),
+                ))
             })
             .collect();
         candidates.sort_unstable_by(|a, b| b.cmp(a));
@@ -2080,19 +2103,21 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         // splits across multiple objects (>= PARTIAL_PART_LIMIT), or already exhausted vCPU on
         // decode; open_hour_with_check switches to quarter-hour sub_bundles, and closing the hour
         // switches to tree-fold.
-        if A::supports_tree_fold()
-            && job.final_key.is_none()
-            && open.is_some()
-            && best_partial_key.is_some_and(|key| {
-                has_multipart_partial(key, &job.partials)
-                    || linear_partial_bytes(key, partial_sizes) >= OPEN_SUB_SWITCH_PARTIAL_BYTES
-                    || open
-                        .as_ref()
-                        .and_then(|o| o.state.open_capped.get(&job.start))
-                        .is_some_and(|capped| capped == key)
-            })
-        {
-            return Ok(Step::Done);
+        if A::supports_tree_fold() && job.final_key.is_none() {
+            if let (Some(key), Some(Open { state, .. })) = (best_partial_key, open.as_mut()) {
+                let size_capped = has_multipart_partial(key, &job.partials)
+                    || linear_partial_bytes(key, partial_sizes) >= OPEN_SUB_SWITCH_PARTIAL_BYTES;
+                let state_capped = state
+                    .open_capped
+                    .get(&job.start)
+                    .is_some_and(|capped| capped == key);
+                if size_capped || state_capped {
+                    if size_capped && !state_capped {
+                        state.open_capped.insert(job.start, key.to_owned());
+                    }
+                    return Ok(Step::Done);
+                }
+            }
         }
         // An open hour grows incrementally: the partial and the snapshot both cover the settled
         // prefix, so each turn folds only the windows settled since, and a window still being
@@ -3803,14 +3828,21 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let is_sub_eligible = A::supports_tree_fold() || is_small;
         let sub_windows_snapshot = is_sub_eligible.then(|| windows.clone());
         let sub_folder_base = folder.clone();
-        let open_capped = A::supports_tree_fold()
-            && (state.open_capped.contains_key(&hour)
-                || partials.iter().any(|k| {
-                    parse_name(k).is_some_and(|n| n.kind == NameKind::Partial)
-                        && (has_multipart_partial(k, &partials)
-                            || linear_partial_bytes(k, &partial_sizes)
-                                >= OPEN_SUB_SWITCH_PARTIAL_BYTES)
-                }));
+        let open_best_partial_key = if A::supports_tree_fold() {
+            let mut names: Vec<&str> = windows.iter().map(|k| file_name(k)).collect();
+            names.sort_unstable();
+            best_linear_partial(&A::layout(), &names, &partials).map(|(_, key)| key.to_owned())
+        } else {
+            None
+        };
+        let open_capped = open_best_partial_key.as_deref().is_some_and(|key| {
+            has_multipart_partial(key, &partials)
+                || linear_partial_bytes(key, &partial_sizes) >= OPEN_SUB_SWITCH_PARTIAL_BYTES
+                || state
+                    .open_capped
+                    .get(&hour)
+                    .is_some_and(|capped| capped == key)
+        });
         let step = self.build_with_sizes_inner::<A>(
             Job {
                 sources: windows,
@@ -3837,7 +3869,14 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             None,
         )?;
         let build_pending = matches!(step, Step::Pending);
-        let can_build_sub = (is_small || open_capped || state.open_capped.contains_key(&hour))
+        let open_capped_after = open_capped
+            || open_best_partial_key.as_deref().is_some_and(|key| {
+                state
+                    .open_capped
+                    .get(&hour)
+                    .is_some_and(|capped| capped == key)
+            });
+        let can_build_sub = (is_small || open_capped_after)
             && (!build_pending
                 || (self.report.stopped.is_none()
                     && !self.stop()
@@ -15256,7 +15295,7 @@ mod tests {
         };
         let mut ctx = make_ctx(&store, 1, catalog.clone());
 
-        // Partial at OPEN_SUB_SWITCH_PARTIAL_BYTES (1 MiB, below PARTIAL_PART_LIMIT) stops
+        // Partial at OPEN_SUB_SWITCH_PARTIAL_BYTES (512 KiB, below PARTIAL_PART_LIMIT) stops
         // linear growth and publishes `sub_bundle=08-00-` without decoding the linear partial.
         let p_names: Vec<&str> = q0[..6].iter().map(|k| file_name(k)).collect();
         let p_fp = partial_fp(&SmallSubFold::layout(), p_names);
@@ -15270,7 +15309,10 @@ mod tests {
         );
         let mut open_partials = BTreeMap::from([(
             HOUR,
-            vec![CachedPartial::new(p_key, OPEN_SUB_SWITCH_PARTIAL_BYTES)],
+            vec![CachedPartial::new(
+                p_key.clone(),
+                OPEN_SUB_SWITCH_PARTIAL_BYTES,
+            )],
         )]);
 
         let step = ctx
@@ -15288,6 +15330,7 @@ mod tests {
         assert_eq!(pub_q0.start, HOUR);
         assert_eq!(pub_q0.end, HOUR + QUARTER_S);
         assert_eq!(pub_q0.windows, q0.iter().cloned().collect::<BTreeSet<_>>());
+        assert_eq!(state.open_capped.get(&HOUR), Some(&p_key));
         assert_eq!(
             state.sub_bundles.get(&HOUR).map(String::as_str),
             Some(pub_q0.file.key.as_str())
@@ -15368,6 +15411,79 @@ mod tests {
         // 1 resumed partial + 2 remaining windows.
         assert_eq!(ctx.report.sources, 3);
         assert!(!rt.objects.borrow().contains_key(&q1_partial));
+    }
+
+    #[test]
+    fn stale_oversized_partial_does_not_trigger_sub_bundles_while_folding_linearly() {
+        let svc = test_service();
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let q0: Vec<String> = (0..15).map(win_key).collect();
+        let rt = GateRt::new(64);
+        for key in &q0 {
+            rt.objects.borrow_mut().insert(key.clone(), b"w".to_vec());
+        }
+        let stale_fp = format!(
+            "{WINDOWS}{}partial=c6-n6-hdeadbeefdeadbeef.parquet",
+            hour_dir(HOUR)
+        );
+        let stale_overflow = format!(
+            "{WINDOWS}{}partial=c99-n99-h0000000000000000.parquet",
+            hour_dir(HOUR)
+        );
+        rt.objects.borrow_mut().insert(
+            stale_fp.clone(),
+            vec![0u8; OPEN_SUB_SWITCH_PARTIAL_BYTES as usize],
+        );
+        rt.objects.borrow_mut().insert(
+            stale_overflow.clone(),
+            vec![0u8; OPEN_SUB_SWITCH_PARTIAL_BYTES as usize],
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                HOUR,
+                completed_inventory(q0.iter().cloned().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut open_partials = BTreeMap::from([(
+            HOUR,
+            vec![
+                CachedPartial::new(stale_fp, OPEN_SUB_SWITCH_PARTIAL_BYTES),
+                CachedPartial::new(stale_overflow, OPEN_SUB_SWITCH_PARTIAL_BYTES),
+            ],
+        )]);
+        let mut ctx = make_ctx(&store, 1, catalog);
+
+        let step = ctx
+            .open_hour_with_check::<SmallSubFold>(
+                &mut state,
+                HOUR,
+                HOUR + QUARTER_S,
+                None,
+                Some(&mut open_partials),
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert!(state.open_capped.is_empty());
+        assert!(state.sub_bundles.is_empty());
+        let pub_open = ctx.publication.take().expect("open_bundle publication");
+        assert!(
+            pub_open.file.key.contains("open_bundle="),
+            "expected linear open_bundle, got {}",
+            pub_open.file.key
+        );
     }
 
     #[test]

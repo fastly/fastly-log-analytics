@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
@@ -1965,7 +1965,7 @@ def test_source_extents_uses_array_param_and_reuses_client_empty_stale_cache() -
                 return [
                     {"domain": "request", "batch_id": bid, "latest_version": 1, "is_stale": 1} for bid in stale_bids
                 ]
-            if "UNION ALL" in sql:
+            if "'all' AS part" in sql:
                 return [
                     {
                         "domain": "request",
@@ -2532,3 +2532,244 @@ def test_query_client_ip_aggregate_skips_pass1_when_seed_times_slices_exceeds_bo
     assert resp.top_values == (("198.51.100.1", 400),)
     assert len(seen_sql) == 2
     assert not any("ph_seed" in q for q in seen_sql)
+
+
+@pytest.mark.no_postgres
+def test_source_extents_caches_closed_partitions_and_invalidates_on_sig_and_delete_gen() -> None:
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    from backend.core.clickhouse.client import bump_batch_delete_generation
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._partition_row_counts.clear()
+    hs_dashboard._stale_unpublished_extents.clear()
+    today = datetime.now(UTC).strftime("%Y%m%d")
+    closed_a = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y%m%d")
+    closed_b = (datetime.now(UTC) - timedelta(days=1)).strftime("%Y%m%d")
+    active_bid = str(UUID(int=202))
+    sigs: dict[str, tuple[int, int, int, int]] = {
+        closed_a: (1, 100, 1000, 111),
+        closed_b: (1, 200, 2000, 222),
+        today: (1, 50, 3000, 333),
+    }
+    raw_counts: dict[str, dict[str, int]] = {
+        "svc-a": {closed_a: 60, closed_b: 80, today: 15},
+        "svc-b": {closed_a: 40, closed_b: 120, today: 35},
+    }
+    non_vis: list[dict[str, Any]] = []
+    unpub_count = 0
+    parts_error = False
+    bad_partition = False
+    calls: list[str] = []
+
+    class _PartitionAwareClient:
+        _http = SimpleNamespace(_transport=object())
+        _pub_fence_stale_s = 300
+
+        def execute(self, sql: str, params=None):
+            calls.append(sql)
+            if "FROM high_scale_batch_publications" in sql:
+                return list(non_vis)
+            if "FROM system.parts" in sql:
+                if parts_error:
+                    raise RuntimeError("system.parts denied")
+                if bad_partition:
+                    return [
+                        {
+                            "table": "request_facts_v2",
+                            "partition": "tuple()",
+                            "part_count": 1,
+                            "total_part_rows": 1,
+                            "max_mod": 1,
+                            "parts_sig": 1,
+                        }
+                    ]
+                return [
+                    {
+                        "table": "request_facts_v2",
+                        "partition": p,
+                        "part_count": pc,
+                        "total_part_rows": tr,
+                        "max_mod": mm,
+                        "parts_sig": ps,
+                    }
+                    for p, (pc, tr, mm, ps) in sigs.items()
+                ]
+            if ":parts_count:request" in sql:
+                sid = str((params or {}).get("service_id") or "")
+                return [
+                    {"partition_id": p, "total_rows": cnt}
+                    for p, cnt in raw_counts.get(sid, {}).items()
+                    if f"'{p}'" in sql
+                ]
+            if "'all' AS part" in sql:
+                sid = str((params or {}).get("service_id") or "")
+                total_match = re.search(r"toUInt64\((\d+)\) AS total_rows", sql)
+                all_total = int(total_match.group(1)) if total_match else sum(raw_counts.get(sid, {}).values())
+                out = [
+                    {
+                        "domain": "request",
+                        "part": "all",
+                        "total_rows": all_total,
+                        "earliest_log_at": "2026-12-28T01:00:00+00:00",
+                        "latest_log_at": "2026-12-30T12:00:00+00:00",
+                    }
+                ]
+                if "'unpublished' AS part" in sql:
+                    out.append({"domain": "request", "part": "unpublished", "total_rows": unpub_count})
+                return out
+            return []
+
+    client = _PartitionAwareClient()
+    src = [hs_dashboard._ExtentSource("request", "request_facts_v2", "request")]
+
+    # Cold call scans both closed partitions and today.
+    r1 = hs_dashboard._source_extents(client, "svc-a", src, tag="t_pc1")
+    assert r1["request"][0] == 155
+    pc_sql1 = [s for s in calls if ":parts_count:request" in s]
+    assert len(pc_sql1) == 1
+    assert closed_a in pc_sql1[0] and closed_b in pc_sql1[0] and today in pc_sql1[0]
+
+    # Warm call scans ONLY today's open partition.
+    calls.clear()
+    raw_counts["svc-a"][today] = 22
+    r2 = hs_dashboard._source_extents(client, "svc-a", src, tag="t_pc2")
+    assert r2["request"][0] == 162
+    pc_sql2 = [s for s in calls if ":parts_count:request" in s]
+    assert len(pc_sql2) == 1
+    assert closed_a not in pc_sql2[0] and closed_b not in pc_sql2[0] and today in pc_sql2[0]
+
+    # Multi-tenant isolation: svc-b does not reuse svc-a's cached counts.
+    calls.clear()
+    rb = hs_dashboard._source_extents(client, "svc-b", src, tag="t_pcb")
+    assert rb["request"][0] == 195
+
+    # Active non-visible batch is still subtracted live from cached raw total.
+    calls.clear()
+    non_vis.append({"domain": "request", "batch_id": active_bid, "latest_version": 1, "is_stale": 0})
+    unpub_count = 12
+    r_nv = hs_dashboard._source_extents(client, "svc-a", src, tag="t_pcnv")
+    assert r_nv["request"][0] == 150
+    non_vis.clear()
+    unpub_count = 0
+
+    # Part-set signature change on closed_a invalidates ONLY closed_a.
+    sigs[closed_a] = (2, 105, 1050, 999)
+    raw_counts["svc-a"][closed_a] = 65
+    calls.clear()
+    r3 = hs_dashboard._source_extents(client, "svc-a", src, tag="t_pc3")
+    assert r3["request"][0] == 167
+    pc_sql3 = [s for s in calls if ":parts_count:request" in s]
+    assert closed_a in pc_sql3[0] and closed_b not in pc_sql3[0] and today in pc_sql3[0]
+
+    # delete_gen bump invalidates all closed partitions.
+    bump_batch_delete_generation()
+    calls.clear()
+    hs_dashboard._source_extents(client, "svc-a", src, tag="t_pc4")
+    pc_sql4 = [s for s in calls if ":parts_count:request" in s]
+    assert closed_a in pc_sql4[0] and closed_b in pc_sql4[0] and today in pc_sql4[0]
+
+    # Zero-row tenant skips UNION ALL extent scan completely.
+    raw_counts["svc-empty"] = {}
+    calls.clear()
+    re_res = hs_dashboard._source_extents(client, "svc-empty", src, tag="t_pce")
+    assert re_res["request"] == (0, None, None)
+    assert not any("'all' AS part" in s for s in calls)
+
+    # Non-YYYYMMDD partition or system.parts error falls back to _every_row_extent.
+    bad_partition = True
+    calls.clear()
+    r_bad = hs_dashboard._source_extents(client, "svc-a", src, tag="t_pcbad")
+    assert r_bad["request"][0] == 167
+    assert any("(SELECT count() FROM request_facts_v2" in s for s in calls)
+    bad_partition = False
+    parts_error = True
+    calls.clear()
+    r_err = hs_dashboard._source_extents(client, "svc-a", src, tag="t_pcerr")
+    assert r_err["request"][0] == 167
+    assert any("(SELECT count() FROM request_facts_v2" in s for s in calls)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_source_extents_partition_cache_chdb_parity(analyzer: int) -> None:
+    import json
+    from types import SimpleNamespace
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.core.clickhouse.params import _parameter
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._partition_row_counts.clear()
+    d_old1 = (datetime.now(UTC) - timedelta(days=3)).strftime("%Y-%m-%d")
+    d_old2 = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m-%d")
+    d_today = datetime.now(UTC).strftime("%Y-%m-%d")
+    p_old1 = d_old1.replace("-", "")
+    p_old2 = d_old2.replace("-", "")
+    p_today = d_today.replace("-", "")
+
+    session = chdb.Session()
+    try:
+        session.query(f"SET session_timezone='UTC', enable_analyzer={analyzer}")
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, manifest_version UInt64, "
+            "publication_state String, updated_at DateTime('UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        session.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), batch_id UUID"
+            ") ENGINE = MergeTree PARTITION BY toYYYYMMDD(event_timestamp) "
+            "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        bid = "00000000-0000-0000-0000-000000000301"
+        session.query(
+            f"INSERT INTO request_facts_v2 VALUES "
+            f"('svc-a', '{d_old1} 05:00:00.000', '{bid}'), "
+            f"('svc-a', '{d_old1} 06:00:00.000', '{bid}'), "
+            f"('svc-a', '{d_old2} 07:00:00.000', '{bid}'), "
+            f"('svc-a', '{d_today} 01:00:00.000', '{bid}'), "
+            f"('svc-b', '{d_old1} 08:00:00.000', '{bid}')"
+        )
+        executed: list[str] = []
+
+        class _ChdbClient:
+            _http = SimpleNamespace(_transport=object())
+            _pub_fence_stale_s = 300
+
+            def execute(self, sql: str, params=None):
+                executed.append(sql)
+                encoded = {k: _parameter(v) for k, v in (params or {}).items()}
+                raw = str(session.query(sql, "JSON", params=encoded))
+                return json.loads(raw)["data"] if raw.strip() else []
+
+        client = _ChdbClient()
+        src = [hs_dashboard._ExtentSource("request", "request_facts_v2", "request")]
+        first = hs_dashboard._source_extents(client, "svc-a", src, tag="chdb_pc1")
+        assert first["request"][0] == 4
+        assert first["request"][1] == f"{d_old1}T05:00:00+00:00"
+        assert first["request"][2] == f"{d_today}T01:00:00+00:00"
+        pc1 = [s for s in executed if ":parts_count:request" in s]
+        assert p_old1 in pc1[0] and p_old2 in pc1[0] and p_today in pc1[0]
+
+        executed.clear()
+        second = hs_dashboard._source_extents(client, "svc-a", src, tag="chdb_pc2")
+        assert second == first
+        pc2 = [s for s in executed if ":parts_count:request" in s]
+        assert p_old1 not in pc2[0] and p_old2 not in pc2[0] and p_today in pc2[0]
+
+        # Late row arriving in closed partition p_old1 changes system.parts signature and invalidates cache.
+        session.query(f"INSERT INTO request_facts_v2 VALUES ('svc-a', '{d_old1} 09:00:00.000', '{bid}')")
+        executed.clear()
+        third = hs_dashboard._source_extents(client, "svc-a", src, tag="chdb_pc3")
+        assert third["request"][0] == 5
+        pc3 = [s for s in executed if ":parts_count:request" in s]
+        assert p_old1 in pc3[0] and p_old2 not in pc3[0] and p_today in pc3[0]
+
+        # Multi-tenant accuracy for svc-b.
+        rb = hs_dashboard._source_extents(client, "svc-b", src, tag="chdb_pcb")
+        assert rb["request"][0] == 1
+    finally:
+        session.close()

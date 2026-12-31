@@ -221,7 +221,7 @@ fn persistently_budget_stopping_single_segment_shard_is_held_on_replan_and_other
 #[test]
 fn default_segment_bytes_pre_segments_above_default_estimated_and_allows_higher_override() {
     assert_eq!(ingest::coordinator::DEFAULT_SEGMENT_BYTES, 6144 * 1024);
-    assert_eq!(ingest::coordinator::SHARD_MAX_ZSTD_BYTES, 512 * 1024);
+    assert_eq!(ingest::coordinator::SHARD_MAX_ZSTD_BYTES, 1024 * 1024);
     assert_eq!(ingest::coordinator::MAX_OBJECT_SEGMENTS, 30);
     assert_eq!(ingest::worker::MAX_SEGMENT_BYTES, 24 * 1024 * 1024);
 
