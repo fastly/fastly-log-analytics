@@ -1426,8 +1426,8 @@ def _extract_url_cache(
 
 
 _IMG_COND = (
-    f"{COLUMNS['status']} = 200 AND multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']) "
-    "AND NOT multiSearchAnyCaseInsensitive(url, ['auto=webp', 'format=auto', 'format=webp', 'format=avif'])"
+    f"{COLUMNS['status']} = 200 AND if(multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']), "
+    "NOT multiSearchAnyCaseInsensitive(url, ['auto=webp', 'format=auto', 'format=webp', 'format=avif']), 0)"
 )
 _TTL_COND = "ttl > 0 AND hits IS NOT NULL AND age IS NOT NULL"
 
@@ -1445,8 +1445,9 @@ def _build_window_url(
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
     img_cond = (
-        f"{_column_expr('status', table)} = 200 AND multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']) "
-        "AND NOT multiSearchAnyCaseInsensitive(url, ['auto=webp', 'format=auto', 'format=webp', 'format=avif'])"
+        f"{_column_expr('status', table)} = 200 "
+        "AND if(multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']), "
+        "NOT multiSearchAnyCaseInsensitive(url, ['auto=webp', 'format=auto', 'format=webp', 'format=avif']), 0)"
         if is_v2
         else _IMG_COND
     )
@@ -1538,12 +1539,35 @@ def _build_window_url(
     sel = ["url"]
     having: list[str] = []
     keep_preds: list[str] = []
+    other_keep_preds: list[str] = []
+    tl_cte = ""
     if "tail_latency" in active:
         keep_preds.append("elapsed IS NOT NULL")
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+        tl_elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
+        tl_sample = build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        tl_where_parts = (
+            ([batch_fence] if batch_fence else [])
+            + ([f"({filter_clause})"] if filter_clause else [])
+            + ([] if is_v2 else [f"{COLUMNS['elapsed']} IS NOT NULL"])
+        )
+        tl_where = f"WHERE {' AND '.join(tl_where_parts)} " if tl_where_parts else ""
+        tl_qual_cnt = f"sum(toFloat64({w_stride}) * ({_sample_weight_sql(table)}))" if weighted else "count()"
+        tl_cte = (
+            f", tl_urls AS (SELECT url FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{tl_sample} AND {tl_elapsed_non_empty} "
+            f"{tl_where}GROUP BY url HAVING {tl_qual_cnt} >= 20)"
+        )
         tl_cnt_expr = "sumIf(n, elapsed IS NOT NULL)" if weighted else "countIf(elapsed IS NOT NULL)"
         sel.extend(
             [
-                "quantilesTDigestIf(0.50, 0.99)(elapsed, elapsed IS NOT NULL) AS _tl_q",
+                "quantilesTDigestIf(0.50, 0.99)(elapsed, _tl_qual) AS _tl_q",
                 "round(_tl_q[2] / 1000.0, 0) AS tl_p99",
                 "round(_tl_q[1] / 1000.0, 0) AS tl_p50",
                 "round(_tl_q[2] / nullIf(_tl_q[1], 0), 1) AS tl_ratio",
@@ -1553,6 +1577,7 @@ def _build_window_url(
         having.append("(tl_total >= 20 AND tl_ratio > 5)")
     if "cache_ttl_mismatch" in active:
         keep_preds.append(f"({_TTL_COND})")
+        other_keep_preds.append(f"({_TTL_COND})")
         if weighted:
             ttl_den = f"nullIf(sumIf(n, {_TTL_COND}), 0)"
             sel.extend(
@@ -1579,6 +1604,7 @@ def _build_window_url(
         having.append("(ttl_cnt >= 10 AND ttl_hits_raw < 2 AND ttl_avg_raw > 60)")
     if "image_optimization_opportunities" in active:
         keep_preds.append("_is_img")
+        other_keep_preds.append("_is_img")
         if weighted:
             sel.extend(
                 [
@@ -1600,6 +1626,7 @@ def _build_window_url(
         having.append("(img_bytes > 1024 * 512)")
     if "origin_retries" in active:
         keep_preds.append("oretries > 0")
+        other_keep_preds.append("oretries > 0")
         if weighted:
             sel.extend(
                 [
@@ -1618,6 +1645,16 @@ def _build_window_url(
             )
         having.append("(ret_cnt >= 5)")
     keep_where = f"WHERE {' OR '.join(keep_preds)} " if keep_preds else ""
+    if tl_cte:
+        base_cols = [alias for alias, _ in proj] + (["n"] if weighted else [])
+        outer_where = " OR ".join(["_tl_qual", *other_keep_preds])
+        return (
+            f"{cte}{tl_cte} SELECT {', '.join(sel)} "
+            f"FROM (SELECT {', '.join(base_cols)}, "
+            "(elapsed IS NOT NULL AND url IN (SELECT url FROM tl_urls)) AS _tl_qual "
+            f"FROM base {keep_where}) WHERE {outer_where} GROUP BY url HAVING {' OR '.join(having)}",
+            source,
+        )
     return f"{cte} SELECT {', '.join(sel)} FROM base {keep_where}GROUP BY url HAVING {' OR '.join(having)}", source
 
 
@@ -1993,43 +2030,121 @@ def _build_latency_and_url_perf_candidates_fused(
         window_start=window_start,
         window_end=window_end,
     )
-    where_parts = (
+    common_where_parts = (
         ([batch_fence] if batch_fence else [])
         + ([f"({filter_clause})"] if filter_clause else [])
         + ["elapsed IS NOT NULL"]
     )
-    inner_cols = [f"{elapsed_expr} AS elapsed"]
-    dim_tuples: list[str] = []
+    dim_cols = [f"{elapsed_expr} AS elapsed"]
+    lc_guards: list[str] = []
+    sets: list[str] = []
+    dim_arms: list[str] = []
+    k1_arms: list[str] = []
+    having_branches: list[str] = []
+    dims: list[str] = []
     if has_pop:
-        inner_cols.append(f"{COLUMNS['pop']} AS pop")
-        dim_tuples.append("(toUInt8(0), pop, '', '', '')")
+        dims.append("pop")
+        dim_cols.append(f"{COLUMNS['pop']} AS pop")
+        lc_guards.append(f"{COLUMNS['pop']} != ''")
+        sets.append("(pop)")
+        dim_arms.append("grouping(pop) = 0, toUInt8(0)")
+        k1_arms.append("grouping(pop) = 0, toString(pop)")
+        having_branches.append("grouping(pop) = 0, pop != '' AND w_total >= 20")
     if has_reg:
-        inner_cols.append(f"{COLUMNS['server_region']} AS server_region")
-        dim_tuples.append("(toUInt8(1), server_region, '', '', '')")
+        dims.append("reg")
+        dim_cols.append(f"{COLUMNS['server_region']} AS server_region")
+        lc_guards.append(f"{COLUMNS['server_region']} != ''")
+        sets.append("(server_region)")
+        dim_arms.append("grouping(server_region) = 0, toUInt8(1)")
+        k1_arms.append("grouping(server_region) = 0, toString(server_region)")
+        having_branches.append("grouping(server_region) = 0, server_region != '' AND w_total >= 20")
     if has_city:
-        inner_cols.extend(
+        dims.append("city")
+        dim_cols.extend(
             [
                 f"{COLUMNS['city']} AS city",
                 f"{COLUMNS['region']} AS region_raw",
                 f"{COLUMNS['country']} AS country_raw",
             ]
         )
-        dim_tuples.append("(toUInt8(2), city, region_raw, country_raw, '')")
-    inner_cols.append(f"{COLUMNS['url']} AS url")
-    dim_tuples.append("(toUInt8(3), '', '', '', url)")
-    url_having = (
-        "(dim = 3 AND k_url != '' AND w_total >= 5 AND u_p95 >= 200.0)"
-        if has_url
-        else "(dim = 3 AND k_url != '' AND w_total >= 5)"
+        lc_guards.append(f"{COLUMNS['city']} != ''")
+        sets.append("(city, region_raw, country_raw)")
+        dim_arms.append("grouping(city) = 0, toUInt8(2)")
+        k1_arms.append("grouping(city) = 0, toString(city)")
+        having_branches.append("grouping(city) = 0, city != '' AND w_total >= 10")
+    base_prewhere = (
+        f"{pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample}"
     )
-    having_parts = []
-    if has_pop:
-        having_parts.append("(dim = 0 AND k1 != '' AND w_total >= 20)")
-    if has_reg:
-        having_parts.append("(dim = 1 AND k1 != '' AND w_total >= 20)")
-    if has_city:
-        having_parts.append("(dim = 2 AND k1 != '' AND w_total >= 10)")
-    having_parts.append(url_having)
+    branches: list[str] = []
+    if dims:
+        lc_guard_sql = lc_guards[0] if len(lc_guards) == 1 else f"({' OR '.join(lc_guards)})"
+        lc_from = (
+            f"FROM (SELECT {', '.join(dim_cols)} FROM {table} "
+            f"PREWHERE {base_prewhere} AND {lc_guard_sql} AND {elapsed_non_empty} "
+            f"WHERE {' AND '.join(common_where_parts)})"
+        )
+        if len(dims) > 1:
+            k2_expr = "if(grouping(city) = 0, toString(region_raw), '')" if has_city else "''"
+            k3_expr = "if(grouping(city) = 0, toString(country_raw), '')" if has_city else "''"
+            branches.append(
+                f"SELECT multiIf({', '.join(dim_arms)}, toUInt8(2)) AS dim, "
+                f"multiIf({', '.join(k1_arms)}, '') AS k1, "
+                f"{k2_expr} AS k2, {k3_expr} AS k3, '' AS k_url, "
+                "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
+                "toFloat64(0) AS u_p95, "
+                f"count(){w_scale} AS w_total "
+                f"{lc_from} "
+                f"GROUP BY GROUPING SETS ({', '.join(sets)}) "
+                f"HAVING multiIf({', '.join(having_branches)}, 0) "
+                f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1} BY dim"
+            )
+        elif dims == ["pop"]:
+            branches.append(
+                "SELECT toUInt8(0) AS dim, toString(pop) AS k1, '' AS k2, '' AS k3, '' AS k_url, "
+                "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
+                "toFloat64(0) AS u_p95, "
+                f"count(){w_scale} AS w_total "
+                f"{lc_from} WHERE pop != '' GROUP BY pop HAVING w_total >= 20 "
+                f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1}"
+            )
+        elif dims == ["reg"]:
+            branches.append(
+                "SELECT toUInt8(1) AS dim, toString(server_region) AS k1, '' AS k2, '' AS k3, '' AS k_url, "
+                "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
+                "toFloat64(0) AS u_p95, "
+                f"count(){w_scale} AS w_total "
+                f"{lc_from} WHERE server_region != '' GROUP BY server_region HAVING w_total >= 20 "
+                f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1}"
+            )
+        else:
+            branches.append(
+                "SELECT toUInt8(2) AS dim, toString(city) AS k1, toString(region_raw) AS k2, "
+                "toString(country_raw) AS k3, '' AS k_url, "
+                "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
+                "toFloat64(0) AS u_p95, "
+                f"count(){w_scale} AS w_total "
+                f"{lc_from} WHERE city != '' GROUP BY city, region_raw, country_raw HAVING w_total >= 10 "
+                f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1}"
+            )
+    url_where_parts = [*common_where_parts, "url != ''"]
+    url_scan = (
+        f"SELECT {COLUMNS['url']} AS url, {elapsed_expr} AS elapsed FROM {table} "
+        f"PREWHERE {base_prewhere} AND {elapsed_non_empty} "
+        f"WHERE {' AND '.join(url_where_parts)}"
+    )
+    url_prefilter_having = f"count(){w_scale} >= 5 AND max(elapsed) >= 200000" if has_url else f"count(){w_scale} >= 5"
+    url_having = "w_total >= 5 AND u_p95 >= 200.0" if has_url else "w_total >= 5"
+    branches.append(
+        "SELECT toUInt8(3) AS dim, '' AS k1, '' AS k2, '' AS k3, url AS k_url, "
+        "toFloat64(0) AS l_p95, "
+        "quantileTDigest(0.95)(assumeNotNull(elapsed)) / 1000.0 AS u_p95, "
+        f"count(){w_scale} AS w_total "
+        f"FROM ({url_scan}) "
+        f"WHERE url IN (SELECT url FROM ({url_scan}) GROUP BY url HAVING {url_prefilter_having}) "
+        f"GROUP BY url HAVING {url_having} "
+        f"LIMIT {_URL_PERF_CANDIDATE_LIMIT + 1}"
+    )
     return (
         "SELECT if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q, "
         "if(dim = 3, "
@@ -2040,19 +2155,7 @@ def _build_latency_and_url_perf_candidates_fused(
         "if(dim = 2, k1, '') AS city, k2 AS region, k3 AS country, "
         "l_p95 AS w_p95, w_total AS w_total)"
         ") AS _r "
-        "FROM ("
-        "SELECT _t.1 AS dim, _t.2 AS k1, _t.3 AS k2, _t.4 AS k3, _t.5 AS k_url, "
-        "quantileIf(0.95)(assumeNotNull(elapsed), _t.1 != 3) / 1000.0 AS l_p95, "
-        "quantileTDigestIf(0.95)(assumeNotNull(elapsed), _t.1 = 3) / 1000.0 AS u_p95, "
-        f"count(){w_scale} AS w_total "
-        f"FROM (SELECT {', '.join(inner_cols)} FROM {table} "
-        f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} AND {elapsed_non_empty} "
-        f"WHERE {' AND '.join(where_parts)}) "
-        f"ARRAY JOIN [{', '.join(dim_tuples)}] AS _t "
-        "GROUP BY dim, k1, k2, k3, k_url "
-        f"HAVING {' OR '.join(having_parts)} "
-        f"LIMIT {max(_LATENCY_DIM_CANDIDATE_LIMIT, _URL_PERF_CANDIDATE_LIMIT) + 1} BY dim)"
+        f"FROM ({' UNION ALL '.join(branches)})"
     )
 
 
@@ -2422,6 +2525,11 @@ def _build_url_perf_candidates(
         window_end=window_end,
         table=table,
     )
+    prefilter_having = (
+        f"countIf({elapsed_expr} IS NOT NULL){w_scale} >= 5 AND max({elapsed_expr}) >= 200000"
+        if "latency_regression" in active
+        else f"countIf({elapsed_expr} IS NOT NULL){w_scale} >= 5"
+    )
     having_parts: list[str] = []
     if "latency_regression" in active:
         having_parts.append(
@@ -2433,6 +2541,7 @@ def _build_url_perf_candidates(
         f"/* insight:batch_url_perf_candidates */ SELECT url AS k, "
         f"{_P95}({elapsed_expr}, {elapsed_non_empty}) / 1000.0 AS l_w_p95, "
         f"countIf({elapsed_non_empty}){w_scale} AS l_w_total {url_win_from} "
+        f"AND url IN (SELECT url {url_win_from} GROUP BY url HAVING {prefilter_having}) "
         f"GROUP BY url HAVING {' OR '.join(having_parts)} "
         f"LIMIT {_URL_PERF_CANDIDATE_LIMIT + 1}"
     )

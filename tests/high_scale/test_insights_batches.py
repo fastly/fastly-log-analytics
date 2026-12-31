@@ -2084,8 +2084,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
 
         win_sql = dense_q["batch_window_url"][0]
         win_wins = _RANGE_RE_INS.findall(win_sql)
-        assert win_wins
-        assert sum(int(b) - int(a) for a, b in win_wins) == 180
+        assert len(win_wins) == 2 and len(set(win_wins)) == 1
+        assert int(win_wins[0][1]) - int(win_wins[0][0]) == 180
         assert "toFloat64(20)" in win_sql
         assert "sumIf(n, elapsed IS NOT NULL) AS tl_total" in win_sql
         assert "sumIf(n, ttl > 0 AND hits IS NOT NULL AND age IS NOT NULL) AS ttl_cnt" in win_sql
@@ -2474,8 +2474,9 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_sql = dense_q["batch_latency_dim_window"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 1
+        assert len(lat_wins) == 3 and len(set(lat_wins)) == 1
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
+        assert "ARRAY JOIN" not in lat_sql
         assert "IN (SELECT custom_fields['city']" not in lat_sql
         assert "count() * 20 AS w_total" in lat_sql
         assert "ottfb" not in lat_sql

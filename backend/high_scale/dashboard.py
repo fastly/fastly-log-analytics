@@ -252,6 +252,127 @@ CacheRegistry.register("high_scale.dashboard._stale_unpublished_extents", _stale
 # Striped single-flight locks prevent concurrent cold-cache callers from duplicating full-table stale scans.
 _stale_unpublished_locks = tuple(threading.Lock() for _ in range(64))
 
+_YYYYMMDD_RE = re.compile(r"^\d{8}$")
+# Keys are (client_token, table, partition, service_id, delete_gen); values are (part_set_sig, raw_row_count).
+_partition_row_counts: BoundedTTLCache[tuple[int, str, str, str, int], tuple[str, int]] = BoundedTTLCache(
+    maxsize=16384, ttl_seconds=86400.0
+)
+CacheRegistry.register("high_scale.dashboard._partition_row_counts", _partition_row_counts)
+_partition_count_locks = tuple(threading.Lock() for _ in range(64))
+
+
+def _fetch_partition_signatures(client: Any, tables: Sequence[str], *, tag: str) -> dict[str, dict[str, str]]:
+    unique_tables = sorted(set(tables))
+    if not unique_tables:
+        return {}
+    tbl_params = {f"pt_{i}": tbl for i, tbl in enumerate(unique_tables)}
+    tbl_in = ", ".join(f"{{{k}:String}}" for k in tbl_params)
+    try:
+        rows = (
+            client.execute(
+                f"/* {tag}:parts */ "
+                "SELECT table, partition, count() AS part_count, sum(rows) AS total_part_rows, "
+                "toUInt64(max(toUnixTimestamp(modification_time))) AS max_mod, "
+                "groupBitXor(cityHash64(name, rows, toUnixTimestamp(modification_time))) AS parts_sig "
+                "FROM system.parts "
+                f"WHERE database = currentDatabase() AND table IN ({tbl_in}) AND active = 1 "
+                "GROUP BY table, partition",
+                tbl_params,
+            )
+            or []
+        )
+    except Exception:
+        return {}
+    by_table: dict[str, dict[str, str]] = {}
+    invalid_tables: set[str] = set()
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        tbl = str(row.get("table") or "")
+        part = str(row.get("partition") or "")
+        if not tbl or tbl in invalid_tables:
+            continue
+        if not _YYYYMMDD_RE.fullmatch(part):
+            invalid_tables.add(tbl)
+            by_table.pop(tbl, None)
+            continue
+        sig = (
+            f"{int(row.get('part_count') or 0)}:{int(row.get('total_part_rows') or 0)}:"
+            f"{int(row.get('max_mod') or 0)}:{int(row.get('parts_sig') or 0)}"
+        )
+        by_table.setdefault(tbl, {})[part] = sig
+    return by_table
+
+
+def _partitioned_total_rows(
+    client: Any,
+    source_id: str,
+    src: _ExtentSource,
+    part_sigs: Mapping[str, str],
+    *,
+    today_utc: str,
+    tag: str,
+) -> int:
+    token = client_cache_token(client)
+    delete_gen = batch_delete_generation()
+    closed_parts = sorted(p for p in part_sigs if p < today_utc)
+    open_parts = sorted(p for p in part_sigs if p >= today_utc)
+    total = 0
+    uncached_closed: list[str] = []
+    for part in closed_parts:
+        hit = _partition_row_counts.get((token, src.table, part, source_id, delete_gen))
+        if hit is not None and hit[0] == part_sigs[part]:
+            total += hit[1]
+        else:
+            uncached_closed.append(part)
+    if uncached_closed or open_parts:
+        lock_key = (token, source_id, src.table, delete_gen)
+        with _partition_count_locks[hash(lock_key) % len(_partition_count_locks)]:
+            still_closed: list[str] = []
+            for part in uncached_closed:
+                hit = _partition_row_counts.get((token, src.table, part, source_id, delete_gen))
+                if hit is not None and hit[0] == part_sigs[part]:
+                    total += hit[1]
+                else:
+                    still_closed.append(part)
+            to_scan = sorted([*still_closed, *open_parts])
+            if to_scan:
+                part_in = ", ".join(f"'{p}'" for p in to_scan)
+                rows = (
+                    client.execute(
+                        f"/* {tag}:parts_count:{src.label} */ "
+                        "SELECT _partition_id AS partition_id, count() AS total_rows "
+                        f"FROM {src.table} "
+                        f"WHERE service_id={{service_id:String}} AND _partition_id IN ({part_in}) "
+                        "GROUP BY _partition_id",
+                        {"service_id": source_id},
+                    )
+                    or []
+                )
+                counts: dict[str, int] = {
+                    str(r.get("partition_id") or ""): int(r.get("total_rows") or 0)
+                    for r in rows
+                    if isinstance(r, Mapping)
+                }
+                for part in still_closed:
+                    cnt = counts.get(part, 0)
+                    _partition_row_counts[(token, src.table, part, source_id, delete_gen)] = (part_sigs[part], cnt)
+                    total += cnt
+                for part in open_parts:
+                    total += counts.get(part, 0)
+    return total
+
+
+def _cached_row_extent(src: _ExtentSource, total_rows: int) -> str:
+    in_order_asc = event_time_order("ASC") if src.ts_col == "event_timestamp" else f"{src.ts_col} ASC"
+    in_order_desc = event_time_order("DESC") if src.ts_col == "event_timestamp" else f"{src.ts_col} DESC"
+    own = f"FROM {src.table} WHERE service_id={{service_id:String}}"
+    return (
+        f"toUInt64({int(total_rows)}) AS total_rows, "
+        f"(SELECT {src.ts_col} {own} ORDER BY {in_order_asc} LIMIT 1) AS earliest_log_at, "
+        f"(SELECT {src.ts_col} {own} ORDER BY {in_order_desc} LIMIT 1) AS latest_log_at"
+    )
+
 
 def _fetch_non_visible_batches(
     client: Any, source_id: str, domains: Sequence[str]
@@ -314,6 +435,13 @@ def _source_extents_with_cached_stale(
     delete_gen = batch_delete_generation()
     cached_hidden: dict[str, list[tuple[int, str | None, str | None]]] = {}
     uncached_stale_by_label: dict[str, tuple[_ExtentSource, list[tuple[str, int]]]] = {}
+    part_sigs_by_table = _fetch_partition_signatures(
+        client,
+        [src.table for src in sources if src.ts_col == "event_timestamp"],
+        tag=tag,
+    )
+    today_utc = datetime.now(UTC).strftime("%Y%m%d")
+    zero_labels: set[str] = set()
     for idx, src in enumerate(sources):
         params[f"domain_{idx}"] = src.domain
         cols = (
@@ -322,7 +450,15 @@ def _source_extents_with_cached_stale(
         )
         has_pub_state = src.table != REQUEST_FACTS_V2_TABLE
         pub_vis = "publication_state = 'visible' AND " if has_pub_state else ""
-        selects.append(f"SELECT '{src.label}' AS domain, 'all' AS part, {_every_row_extent(src)}")
+        if src.ts_col == "event_timestamp" and (table_sigs := part_sigs_by_table.get(src.table)):
+            part_total = _partitioned_total_rows(client, source_id, src, table_sigs, today_utc=today_utc, tag=tag)
+            if part_total <= 0:
+                cached_hidden[src.label] = []
+                zero_labels.add(src.label)
+                continue
+            selects.append(f"SELECT '{src.label}' AS domain, 'all' AS part, {_cached_row_extent(src, part_total)}")
+        else:
+            selects.append(f"SELECT '{src.label}' AS domain, 'all' AS part, {_every_row_extent(src)}")
         if has_pub_state:
             selects.append(
                 f"SELECT '{src.label}' AS domain, 'pending' AS part, {cols} AND publication_state != 'visible'"
@@ -361,12 +497,14 @@ def _source_extents_with_cached_stale(
             else:
                 active_pred = unpublished_batch_fence_sql(f"domain_{idx}")
             selects.append(f"SELECT '{src.label}' AS domain, 'unpublished' AS part, {cols} AND {pub_vis}{active_pred}")
-    rows = client.execute(f"/* {tag} */ " + " UNION ALL ".join(selects), params)
+    rows = client.execute(f"/* {tag} */ " + " UNION ALL ".join(selects), params) if selects else []
     by_part = {
         (str(row.get("domain")), str(row.get("part"))): row
         for row in rows
         if isinstance(row, Mapping) and row.get("domain")
     }
+    for label in zero_labels:
+        by_part[(label, "all")] = {"domain": label, "part": "all", "total_rows": 0}
     for label, (src, stale_entries) in uncached_stale_by_label.items():
         has_pub_state = src.table != REQUEST_FACTS_V2_TABLE
         pub_vis = "publication_state = 'visible' AND " if has_pub_state else ""
