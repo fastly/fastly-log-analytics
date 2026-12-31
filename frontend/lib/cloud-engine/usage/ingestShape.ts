@@ -37,8 +37,8 @@ export const INGEST_LIMITS = {
  * `coordinator.rs` `result_reserve` / `pending_bytes`. Key and prefix lengths are typical values.
  */
 export const PLAN_RESERVE = {
-  /** `worker.rs` `WORKER_CALLS` less `WORKER_SECRET_READS`, the manifest PUT and one spare. */
-  windowCalls: 32 - 3 - 2,
+  /** `worker.rs` `WORKER_CALLS` less `WORKER_SECRET_READS` (0), the manifest PUT and one spare. */
+  windowCalls: 32 - 0 - 2,
   /** `mod.rs` `MAX_WINDOWS_PER_OBJECT`. */
   objectWindows: 12,
   outputJsonBytes: 320,

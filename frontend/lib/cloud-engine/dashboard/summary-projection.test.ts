@@ -2317,4 +2317,25 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
       ]),
     });
   });
+
+  it("passes top-level file.footer_len without summary_index as knownFooterLen to avoid a blind tail probe", async () => {
+    const bundle = buildBundle(JSON.stringify({ v: 1, f: ["!sampling:unsampled_v2", "country"] }));
+    const footerLen = new DataView(bundle).getUint32(bundle.byteLength - 8, true);
+    const tailStart = bundle.byteLength - footerLen - 8;
+    expect(tailStart).toBeGreaterThan(0);
+    expect(footerLen + 8).toBeLessThan(FOOTER_PROBE_BYTES);
+
+    const source = fakeSource(bundle);
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r63-top-level-footer-len"',
+      footer_len: footerLen,
+    };
+    const read = await readSummaryProjection(source, file, spec);
+    expect(read.whole).toBe(false);
+    expect(source.net.ranges.filter(([, end]) => end === bundle.byteLength)).toEqual([
+      [tailStart, bundle.byteLength],
+    ]);
+  });
 });
