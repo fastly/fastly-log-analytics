@@ -223,12 +223,15 @@ fn hour_folder(key: &str) -> Option<&str> {
         .map(|_| folder)
 }
 
-fn is_fos_usage_day_folder(key: &str) -> bool {
+fn is_phase2_day_folder(key: &str) -> bool {
     if hour_folder(key).is_some() {
         return false;
     }
     let folder = day_folder(key);
-    folder.starts_with("processed/ops/fos_usage/") || folder.contains("/processed/ops/fos_usage/")
+    folder.starts_with("processed/ops/fos_usage/")
+        || folder.contains("/processed/ops/fos_usage/")
+        || folder.starts_with("processed/ops/cron_runs/")
+        || folder.contains("/processed/ops/cron_runs/")
 }
 
 struct Valid {
@@ -324,8 +327,8 @@ fn analyze(objects: &[Object]) -> Analysis {
                 return Vec::new();
             };
             let own_hour = hour_folder(&merged.file.key);
-            let is_fos_day = is_fos_usage_day_folder(&merged.file.key);
-            if own_hour.is_none() && !is_fos_day {
+            let is_phase2_day = is_phase2_day_folder(&merged.file.key);
+            if own_hour.is_none() && !is_phase2_day {
                 return Vec::new();
             }
             let own_day = day_folder(&merged.file.key);
@@ -338,7 +341,7 @@ fn analyze(objects: &[Object]) -> Analysis {
                         && tags.contains(key)
                         && match own_hour {
                             Some(hour) => hour_folder(key) == Some(hour),
-                            None => is_fos_usage_day_folder(key) && day_folder(key) == own_day,
+                            None => is_phase2_day_folder(key) && day_folder(key) == own_day,
                         }
                 })
                 .cloned()
@@ -500,28 +503,40 @@ fn save_checked(runtime: &impl Runtime, checked: &BTreeMap<String, i64>) {
 
 fn open_day_min_sources(kind: LogKind) -> usize {
     match kind {
-        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::CronRuns | LogKind::IngestFiles => {
-            FOS_USAGE_OPEN_DAY_MIN_SOURCES
-        }
-        _ => CHUNK_SOURCES,
+        LogKind::CronTicks => CHUNK_SOURCES,
+        LogKind::FosUsage
+        | LogKind::ApiTelemetry
+        | LogKind::CronRuns
+        | LogKind::IngestFiles
+        | LogKind::AdminAudit
+        | LogKind::PlatformErrors
+        | LogKind::StorageInventory => FOS_USAGE_OPEN_DAY_MIN_SOURCES,
     }
 }
 
 fn open_day_min_bytes(kind: LogKind) -> u64 {
     match kind {
-        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::CronRuns | LogKind::IngestFiles => {
-            FOS_USAGE_OPEN_DAY_MIN_BYTES
-        }
-        _ => MAX_CHUNK_BYTES,
+        LogKind::CronTicks => MAX_CHUNK_BYTES,
+        LogKind::FosUsage
+        | LogKind::ApiTelemetry
+        | LogKind::CronRuns
+        | LogKind::IngestFiles
+        | LogKind::AdminAudit
+        | LogKind::PlatformErrors
+        | LogKind::StorageInventory => FOS_USAGE_OPEN_DAY_MIN_BYTES,
     }
 }
 
 fn open_day_min_rows(kind: LogKind) -> u64 {
     match kind {
-        LogKind::FosUsage | LogKind::ApiTelemetry | LogKind::CronRuns | LogKind::IngestFiles => {
-            FOS_USAGE_OPEN_DAY_MIN_ROWS
-        }
-        _ => MAX_CHUNK_ROWS,
+        LogKind::CronTicks => MAX_CHUNK_ROWS,
+        LogKind::FosUsage
+        | LogKind::ApiTelemetry
+        | LogKind::CronRuns
+        | LogKind::IngestFiles
+        | LogKind::AdminAudit
+        | LogKind::PlatformErrors
+        | LogKind::StorageInventory => FOS_USAGE_OPEN_DAY_MIN_ROWS,
     }
 }
 
@@ -889,7 +904,7 @@ fn compact_day<R: Runtime>(
         kind.as_str(),
         day_folder_of(day)
     );
-    let phase2_enabled = !is_open_day && kind == LogKind::FosUsage;
+    let phase2_enabled = !is_open_day && matches!(kind, LogKind::FosUsage | LogKind::CronRuns);
     let mut unverified = BTreeSet::new();
     let mut cached_objects: Option<Vec<crate::ingest::storage::Object>> = None;
     let mut cached_queue: Option<Queue> = None;
@@ -1655,6 +1670,9 @@ pub(in crate::telemetry) mod tests {
             LogKind::ApiTelemetry,
             LogKind::CronRuns,
             LogKind::IngestFiles,
+            LogKind::AdminAudit,
+            LogKind::PlatformErrors,
+            LogKind::StorageInventory,
         ];
         for kind in lower_open_day {
             assert_eq!(open_day_min_sources(kind), 6, "{kind:?}");
@@ -1691,10 +1709,10 @@ pub(in crate::telemetry) mod tests {
         for kind in lower_open_day {
             assert!(!below_open_day_threshold(kind, &six_old, now), "{kind:?}");
         }
-        assert!(below_open_day_threshold(LogKind::AdminAudit, &six_old, now));
+        assert!(below_open_day_threshold(LogKind::CronTicks, &six_old, now));
         let twenty_four_old: Vec<Window> = (0..24).map(|i| window(old_min + i, 10, 10)).collect();
         assert!(!below_open_day_threshold(
-            LogKind::AdminAudit,
+            LogKind::CronTicks,
             &twenty_four_old,
             now
         ));
@@ -1714,11 +1732,7 @@ pub(in crate::telemetry) mod tests {
             );
             assert!(!below_open_day_threshold(kind, &at_bytes, now), "{kind:?}");
         }
-        assert!(below_open_day_threshold(
-            LogKind::AdminAudit,
-            &at_bytes,
-            now
-        ));
+        assert!(below_open_day_threshold(LogKind::CronTicks, &at_bytes, now));
 
         let below_rows = vec![window(old_min, 10, 999), window(old_min + 1, 10, 1_000)];
         let at_rows = vec![window(old_min, 10, 1_000), window(old_min + 1, 10, 1_000)];
@@ -1726,7 +1740,7 @@ pub(in crate::telemetry) mod tests {
             assert!(below_open_day_threshold(kind, &below_rows, now), "{kind:?}");
             assert!(!below_open_day_threshold(kind, &at_rows, now), "{kind:?}");
         }
-        assert!(below_open_day_threshold(LogKind::AdminAudit, &at_rows, now));
+        assert!(below_open_day_threshold(LogKind::CronTicks, &at_rows, now));
 
         let many: Vec<Window> = (0..55).map(|i| window(i, 10, 10)).collect();
         assert_eq!(next_chunk(LogKind::FosUsage, &many, 55).len(), 24);
@@ -3190,6 +3204,21 @@ pub(in crate::telemetry) mod tests {
             (key, len)
         }
 
+        fn put_cron_compact(
+            rt: &OpenDayRt,
+            day_prefix: &str,
+            a: u64,
+            b: u64,
+            sources: &[String],
+            rows: &[Value],
+        ) -> (String, usize) {
+            let key = compact_key(day_prefix, a, b, sources, rows.len() as u64);
+            let bytes = schema::to_parquet(LogKind::CronRuns, rows).unwrap();
+            let len = bytes.len();
+            rt.bucket.borrow_mut().insert(key.clone(), bytes);
+            (key, len)
+        }
+
         fn put_api_compact(
             rt: &OpenDayRt,
             day_prefix: &str,
@@ -3222,20 +3251,32 @@ pub(in crate::telemetry) mod tests {
             let scoped_day = "acct/processed/ops/fos_usage/year=2027/month=01/day=15/";
             let other_day = "processed/ops/fos_usage/year=2027/month=01/day=16/";
             let fos_hour = format!("{day}hour=00/");
+            let cron_day = "processed/ops/cron_runs/year=2027/month=01/day=15/";
+            let scoped_cron_day = "acct/processed/ops/cron_runs/year=2027/month=01/day=15/";
+            let cron_hour = format!("{cron_day}hour=00/");
             let api_day = "processed/ops/api_telemetry/year=2027/month=01/day=15/";
-            assert!(is_fos_usage_day_folder(&format!(
+            assert!(is_phase2_day_folder(&format!(
                 "{day}compact=1-2-c1-n1.parquet"
             )));
-            assert!(is_fos_usage_day_folder(&format!(
+            assert!(is_phase2_day_folder(&format!(
                 "{scoped_day}compact=1-2-c1-n1.parquet"
             )));
-            assert!(!is_fos_usage_day_folder(&format!(
+            assert!(is_phase2_day_folder(&format!(
+                "{cron_day}compact=1-2-c1-n1.parquet"
+            )));
+            assert!(is_phase2_day_folder(&format!(
+                "{scoped_cron_day}compact=1-2-c1-n1.parquet"
+            )));
+            assert!(!is_phase2_day_folder(&format!(
                 "{fos_hour}compact=1-2-c1-n1.parquet"
             )));
-            assert!(!is_fos_usage_day_folder(&format!(
+            assert!(!is_phase2_day_folder(&format!(
+                "{cron_hour}compact=1-2-c1-n1.parquet"
+            )));
+            assert!(!is_phase2_day_folder(&format!(
                 "{api_day}compact=1-2-c1-n1.parquet"
             )));
-            assert!(!is_fos_usage_day_folder(
+            assert!(!is_phase2_day_folder(
                 "r/year=2027/month=01/day=15/compact=1-2-c1-n1.parquet"
             ));
 
@@ -4167,6 +4208,131 @@ pub(in crate::telemetry) mod tests {
             assert!(rt_open.inner.bucket.borrow().contains_key(&o1));
             assert!(rt_open.inner.bucket.borrow().contains_key(&o2));
             assert!(rt_open.inner.bucket.borrow().contains_key(&o3));
+
+            // Open cron_runs day with two compacts (and one replacing the other) skips Phase 2 and Tier 2.
+            let cron_open_prefix = format!("processed/ops/cron_runs/{}", day_folder_of(today));
+            let rt_cron_open = StepBRt::new(now);
+            let mut done = serde_json::Map::new();
+            let mut checked = serde_json::Map::new();
+            for k in LogKind::ALL {
+                done.insert(k.as_str().into(), json!(today - 1));
+                for d in (today - 2)..today {
+                    checked.insert(format!("{}:{}", k.as_str(), day_label(d)), json!(now));
+                }
+                let at = if k == LogKind::CronRuns {
+                    now - OPEN_DAY_INTERVAL_S as u64
+                } else {
+                    now
+                };
+                checked.insert(format!("{}:{}", k.as_str(), day_label(today)), json!(at));
+            }
+            rt_cron_open.inner.kv.borrow_mut().insert(
+                STATE_KEY.into(),
+                (1, json!({"done": done, "checked": checked})),
+            );
+            let cron_row = |ts: i64, id: &str| {
+                json!({
+                    "timestamp": ts,
+                    "event_id": id,
+                    "service_id": "svc",
+                    "severity": "info",
+                    "cron_kind": "ingest",
+                    "outcome": "ok"
+                })
+            };
+            let (co1, _) = put_cron_compact(
+                &rt_cron_open.inner,
+                &cron_open_prefix,
+                100,
+                101,
+                &["window=100-101-a-n1.parquet".into()],
+                &[cron_row(today * DAY_S * 1000, "co-1")],
+            );
+            let (co2, _) = put_cron_compact(
+                &rt_cron_open.inner,
+                &cron_open_prefix,
+                102,
+                103,
+                &["window=102-103-b-n1.parquet".into()],
+                &[cron_row(today * DAY_S * 1000 + 1, "co-2")],
+            );
+            let (co3, _) = put_cron_compact(
+                &rt_cron_open.inner,
+                &cron_open_prefix,
+                100,
+                103,
+                std::slice::from_ref(&co1),
+                &[cron_row(today * DAY_S * 1000, "co-1")],
+            );
+            let store_cron_open = fake_store(&rt_cron_open, &svc);
+            let rep_cron_open = log_compact(
+                &store_cron_open,
+                "ck",
+                &OperationalLogSettings::default(),
+                3,
+            )
+            .unwrap();
+            assert!(
+                rep_cron_open.errors.is_empty(),
+                "{:?}",
+                rep_cron_open.errors
+            );
+            assert_eq!(rep_cron_open.chunks, 0);
+            assert_eq!(rep_cron_open.deleted, 0);
+            assert_eq!(rt_cron_open.queue_reads.get(), 0);
+            assert!(rt_cron_open.inner.bucket.borrow().contains_key(&co1));
+            assert!(rt_cron_open.inner.bucket.borrow().contains_key(&co2));
+            assert!(rt_cron_open.inner.bucket.borrow().contains_key(&co3));
+        }
+
+        #[test]
+        fn cron_runs_closed_day_merges_compacts_in_phase2() {
+            let today = 20_000i64;
+            let day = today - 1;
+            let now = (today * DAY_S + 8 * 3600) as u64;
+            let base_min = (day * DAY_S) as u64 / 60;
+            let prefix = format!("processed/ops/cron_runs/{}", day_folder_of(day));
+            let svc = test_service();
+            let cron_row = |ts: i64, id: &str| {
+                json!({
+                    "timestamp": ts,
+                    "event_id": id,
+                    "service_id": "svc",
+                    "severity": "info",
+                    "cron_kind": "ingest",
+                    "outcome": "ok"
+                })
+            };
+
+            let rt = StepBRt::new(now);
+            seed_closed_kind_state(&rt.inner, LogKind::CronRuns, today, day, now);
+            let (c1, _) = put_cron_compact(
+                &rt.inner,
+                &prefix,
+                100,
+                120,
+                &["window=100-101-a-n1.parquet".into()],
+                &[cron_row((base_min * 60_000) as i64, "cr-1")],
+            );
+            let (c2, _) = put_cron_compact(
+                &rt.inner,
+                &prefix,
+                121,
+                140,
+                &["window=121-122-b-n1.parquet".into()],
+                &[cron_row(((base_min + 1) * 60_000) as i64, "cr-2")],
+            );
+            let store = fake_store(&rt, &svc);
+            let rep = log_compact(&store, "ck", &OperationalLogSettings::default(), 3).unwrap();
+            assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+            assert_eq!(
+                (rep.chunks, rep.sources, rep.rows, rep.deleted),
+                (1, 2, 2, 2)
+            );
+            let remaining: Vec<String> = rt.inner.bucket.borrow().keys().cloned().collect();
+            assert_eq!(remaining.len(), 1);
+            assert!(names_source(&remaining[0], &c1));
+            assert!(names_source(&remaining[0], &c2));
         }
 
         #[test]
