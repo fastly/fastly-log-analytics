@@ -1075,22 +1075,31 @@ def impossible_distance(
     columns: tuple[str, ...] = ("ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", fingerprint_column)
     if edge_only:
         columns += ("edge",)
-    sql = f""" , with_pops AS (SELECT {fingerprint_column} AS fp, ip, pop, lat, lon,
+    sql = f""" , grouped AS (SELECT {fingerprint_column} AS fp, pop, lat, lon, tcp_rtt,
+               count() AS _grp_w, any(ip) AS _ip, any(country) AS _country, any(city) AS _city
+        FROM base
+        GROUP BY fp, pop, lat, lon, tcp_rtt),
+    with_pops AS (SELECT fp, _ip AS ip, pop, lat, lon,
                transform(pop, [{keys_sql}], [{lats_sql}], 999.0) AS pop_lat,
                transform(pop, [{keys_sql}], [{lons_sql}], 999.0) AS pop_lon,
-               tcp_rtt, country, city,
+               tcp_rtt, _country AS country, _city AS city,
                round((tcp_rtt / 2.0 / 1e6) * 200000 * 2, 1) AS max_km,
-               _sample_weight
-        FROM base
+               _grp_w
+        FROM grouped
         WHERE pop_lat <= 90.0),
+    candidates AS (SELECT fp, ip, pop, lat, lon, pop_lat, pop_lon, tcp_rtt, country, city, max_km, _grp_w,
+               pow(sin(radians(lat - pop_lat) / 2), 2)
+                   + cos(radians(lat)) * cos(radians(pop_lat)) * pow(sin(radians(lon - pop_lon) / 2), 2) AS _h,
+               greatest(max_km - 0.05, 0.0) / 6371.0 AS _min_rad
+        FROM with_pops
+        WHERE _min_rad < pi() AND _h > pow(sin(_min_rad / 2.0), 2)),
     flagged AS (SELECT fp, ip, pop, round(lat, 3) AS client_lat, round(lon, 3) AS client_lon,
                pop_lat, pop_lon, tcp_rtt, country, city,
-               round(2 * 6371 * asin(sqrt(pow(sin(radians(lat - pop_lat) / 2), 2)
-                   + cos(radians(lat)) * cos(radians(pop_lat)) * pow(sin(radians(lon - pop_lon) / 2), 2))), 1) AS distance_km,
+               round(2 * 6371 * asin(sqrt(_h)), 1) AS distance_km,
                max_km,
-               _sample_weight
-        FROM with_pops)
-    SELECT fp, count()__W_SCALE__ AS hits, max(distance_km - max_km) AS worst_excess_km, max(distance_km) AS max_dist_km,
+               _grp_w
+        FROM candidates)
+    SELECT fp, sum(_grp_w)__W_SCALE__ AS hits, max(distance_km - max_km) AS worst_excess_km, max(distance_km) AS max_dist_km,
            min(max_km) AS min_allowed_km, any(pop) AS pop, any(ip) AS sample_ip, any(client_lat), any(client_lon),
            any(pop_lat), any(pop_lon), any(tcp_rtt), any(country), any(city)
     FROM flagged WHERE distance_km > max_km GROUP BY fp HAVING hits >= 2 ORDER BY worst_excess_km DESC LIMIT 15 """
@@ -2097,13 +2106,15 @@ def _base_sql(
                 f" WHERE ({prewhere_sql})"
             )
         elif insight_id == "vary_fragmentation":
+            pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
             vary_col = _column_expr("resp_vary", target)
+            fence_where = f"{batch_fence} AND " if batch_fence else ""
             # Single Aho-Corasick pass avoids OR overhead in PREWHERE; WHERE enforces exact '*' equality.
             from_clause = (
-                f"FROM {target} PREWHERE multiSearchAnyCaseInsensitive({vary_col}, ['*', 'cookie', 'user-agent']) "
-                f"WHERE {scope} AND event_timestamp >= {lower} "
+                f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
-                f"AND ({prewhere_sql}){row_filter}"
+                f"AND multiSearchAnyCaseInsensitive({vary_col}, ['*', 'cookie', 'user-agent']) "
+                f"WHERE {fence_where}({prewhere_sql}){row_filter}"
             )
         else:
             from_clause = (

@@ -2058,7 +2058,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         _seed(exact_client, "svc-ins-row-exact-1h", total_rows=28_800_000, earliest=start_24h, latest=end)
         exact_q = _run_window(exact_client, "svc-ins-row-exact-1h", window_hours=1.0)
         assert "toDateTime(" not in exact_q["impossible_distance"][0]
-        assert "sum(_sample_weight) AS hits" in exact_q["impossible_distance"][0]
+        assert "sum(_sample_weight) AS _grp_w" in exact_q["impossible_distance"][0]
+        assert "sum(_grp_w) AS hits" in exact_q["impossible_distance"][0]
         assert "toDateTime(" not in exact_q["batch_window_url"][0]
         assert "countIf(_is_img)" in exact_q["batch_window_url"][0]
         assert "GROUP BY GROUPING SETS ((ip), (ja4))" in exact_q["batch_beaconing"][0]
@@ -2069,7 +2070,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         _seed(exact_24h_client, "svc-ins-row-exact-24h", total_rows=1_000_000, earliest=start_24h, latest=end)
         exact_24h_q = _run_window(exact_24h_client, "svc-ins-row-exact-24h", window_hours=24.0)
         assert "toDateTime(" not in exact_24h_q["impossible_distance"][0]
-        assert "sum(_sample_weight) AS hits" in exact_24h_q["impossible_distance"][0]
+        assert "sum(_sample_weight) AS _grp_w" in exact_24h_q["impossible_distance"][0]
+        assert "sum(_grp_w) AS hits" in exact_24h_q["impossible_distance"][0]
 
         # (b) 21M est rows in 1h escalates to stride=20
         dense_client = _RealBatchFakeClient()
@@ -2080,7 +2082,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         imp_wins = _RANGE_RE_INS.findall(imp_sql)
         assert imp_wins
         assert sum(int(b) - int(a) for a, b in imp_wins) == 180
-        assert "sum(_sample_weight) * 20 AS hits" in imp_sql
+        assert "sum(_sample_weight) AS _grp_w" in imp_sql
+        assert "sum(_grp_w) * 20 AS hits" in imp_sql
 
         win_sql = dense_q["batch_window_url"][0]
         win_wins = _RANGE_RE_INS.findall(win_sql)
@@ -2098,12 +2101,14 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "line_ordinal %" not in bcn_sql
         assert "cityHash64(client_ip) % 20 = 0" in bcn_sql
         assert "cityHash64(custom_fields['ja4']) % 20 = 0" in bcn_sql
-        assert "ARRAY JOIN arrayFilter(x -> x.2 != ''" in bcn_sql
+        assert "ARRAY JOIN" not in bcn_sql
+        assert "GROUP BY GROUPING SETS ((m_ip), (m_fp))" in bcn_sql
 
         # (c) Cache miss falls back cleanly to existing behavior
         miss_1h_q = _run_window(_RealBatchFakeClient(), "svc-ins-row-miss-1h", window_hours=1.0)
         assert "toDateTime(" not in miss_1h_q["impossible_distance"][0]
-        assert "sum(_sample_weight) AS hits" in miss_1h_q["impossible_distance"][0]
+        assert "sum(_sample_weight) AS _grp_w" in miss_1h_q["impossible_distance"][0]
+        assert "sum(_grp_w) AS hits" in miss_1h_q["impossible_distance"][0]
         assert "toDateTime(" not in miss_1h_q["batch_window_url"][0]
         assert "countIf(_is_img)" in miss_1h_q["batch_window_url"][0]
         assert "GROUP BY GROUPING SETS ((ip), (ja4))" in miss_1h_q["batch_beaconing"][0]
@@ -2111,7 +2116,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         miss_24h_q = _run_window(_RealBatchFakeClient(), "svc-ins-row-miss-24h", window_hours=24.0)
         miss_24h_wins = _RANGE_RE_INS.findall(miss_24h_q["impossible_distance"][0])
         assert miss_24h_wins
-        assert "sum(_sample_weight) * 4 AS hits" in miss_24h_q["impossible_distance"][0]
+        assert "sum(_sample_weight) AS _grp_w" in miss_24h_q["impossible_distance"][0]
+        assert "sum(_grp_w) * 4 AS hits" in miss_24h_q["impossible_distance"][0]
 
         # Direct _base_sql check for weight_counts=False vs weight_counts=True
         imp_unweighted = sql_queries._base_sql(
@@ -2124,7 +2130,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
             constant_sample_weight=True,
             row_sample_stride=20,
         )
-        assert "count() * 20 AS hits" in imp_unweighted
+        assert "count() AS _grp_w" in imp_unweighted
+        assert "sum(_grp_w) * 20 AS hits" in imp_unweighted
     finally:
         hs_dashboard._header_metrics_cache._cache.clear()
 
@@ -3531,7 +3538,8 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     assert "cityHash64(client_ip) % 20 = 0) OR (" in bcn_pre
     assert "cand AS (" not in bcn_sql
     assert bcn_sql.count("FROM base") == 1
-    assert "ARRAY JOIN arrayFilter(x -> x.2 != ''" in bcn_sql
+    assert "ARRAY JOIN" not in bcn_sql
+    assert "GROUP BY GROUPING SETS ((m_ip), (m_fp))" in bcn_sql
 
     # batch_window_url guards empty/zero numeric fields and gates resp_bytes/ua behind _IMG_COND.
     win_sql, _ = _build_window_url(
@@ -6517,3 +6525,299 @@ def test_r29_ip_outlier_baseline_split_fence_and_prewhere_ips_chdb_parity(
         assert rows[0]["ip"] == "10.0.0.1"
         assert int(rows[0]["rs_b_total"]) == 2 and int(rows[0]["rs_b_hi"]) == 1
         assert int(rows[0]["ca_b_total"]) == 2 and int(rows[0]["ca_b_hi"]) == 1
+
+
+@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize("analyzer", [0, 1])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_r63_beaconing_grouping_sets_and_bot_tokens_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    use_v2: bool,
+    analyzer: int,
+    stride: int,
+) -> None:
+    import json
+
+    from chdb.session import Session
+
+    from backend.repositories.insights.shaping import BOT_UA_REGEX, BOT_UA_TOKENS
+    from tests.high_scale._ch_test_helpers import EmbeddedInsightClient
+
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    w_start = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+
+    b_sql, src = batches._build_beaconing(
+        {"repeated_patterns", "repeated_patterns_fp"},
+        present={"ip", "ua", "ja4"},
+        rollup_span=None,
+        filter_clause="",
+        row_sample_stride=stride,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    assert src == "fact"
+    assert "ARRAY JOIN" not in b_sql
+    assert "bot_ua_regex" not in b_sql
+    assert "multiSearchAnyCaseInsensitive(ua," in b_sql
+    assert b_sql.count("cand_p AS (") == 1
+    expected_group = "GROUP BY GROUPING SETS ((m_ip), (m_fp))" if stride > 1 else "GROUP BY GROUPING SETS ((ip), (ja4))"
+    assert expected_group in b_sql
+    meta_body = b_sql.split("meta AS (", 1)[1]
+    assert meta_body.index("cand_p") < meta_body.index("multiSearchAnyCaseInsensitive(ua,")
+
+    with Session() as db:
+        db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{b_vis}', 'visible', 1), "
+            f"('svc1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), client_ip Nullable(IPv6), "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), client_ip String, "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+
+        helper = EmbeddedInsightClient(db)
+
+        def _pick(prefix: str, want_zero: bool, *, is_ip: bool) -> str:
+            for i in range(1, 500):
+                val = f"{prefix}{i}" if not is_ip else f"{prefix}.{i}"
+                m = int(helper.execute(f"SELECT toUInt64(cityHash64('{val}') % {stride}) AS m", {})[0]["m"])
+                if (m == 0) == want_zero:
+                    return val
+            raise AssertionError(f"no hash match for {prefix}")
+
+        ip_keep = _pick("203.0.113", True, is_ip=True)
+        ip_other = _pick("198.51.100", False, is_ip=True) if stride > 1 else "198.51.100.1"
+        fp_keep = _pick("fp_keep_", True, is_ip=False)
+        fp_drop = _pick("fp_drop_", False, is_ip=False) if stride > 1 else "fp_drop_0"
+        bot_ip = _pick("192.0.2", True, is_ip=True)
+
+        def _row(sec: int, ip: str, ua: str, fp: str, bid: str = b_vis, state: str = "visible") -> str:
+            ts = (w_start + timedelta(seconds=sec)).strftime("%Y-%m-%d %H:%M:%S.000")
+            ip_sql = f"toIPv6('::ffff:{ip}')" if (use_v2 and ip) else ("NULL" if use_v2 else f"'{ip}'")
+            return f"('svc1', '{ts}', '{bid}', '{state}', {ip_sql}, map('ua', '{ua}', 'ja4', '{fp}'))"
+
+        vals: list[str] = []
+        # 15 human beacon hits for ip_keep with non-candidate fp_drop.
+        for i in range(15):
+            vals.append(_row(i * 10, ip_keep, "CustomAgent/1.0", fp_drop))
+        # 15 human beacon hits for fp_keep rotating across ip_other + empty IP.
+        for i in range(15):
+            rot_ip = ip_other if i % 2 == 0 else ""
+            vals.append(_row(i * 10 + 1, rot_ip, "CustomAgent/2.0", fp_keep))
+        # 15 hits with mixed-case bot UA (must be filtered by minimal BOT_UA_TOKENS).
+        for i in range(15):
+            vals.append(_row(i * 10 + 2, bot_ip, "MyGoogleBot/2.1", "fp_bot"))
+        # 2 hits where fp equals literal ip_keep string (must not cross-leak into g_ip=1).
+        for i in range(2):
+            vals.append(_row(500 + i * 10, ip_other, "CustomAgent/3.0", ip_keep))
+        # Pending batch noise must stay invisible.
+        for i in range(15):
+            vals.append(_row(i * 10 + 3, "198.18.0.1", "CustomAgent/4.0", "fp_pend", bid=b_pend, state="pending"))
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        bound = {
+            "service_id": "svc1",
+            "window_start": f"{w_start.timestamp():.3f}",
+            "window_end": f"{w_end.timestamp():.3f}",
+        }
+        res = json.loads(str(db.query(b_sql, "JSON", params=bound)))["data"]
+        got = {
+            (int(r["g_ip"]), r["entity"]): (int(r["n_events"]), int(r["diversity"]), float(r["avg_interval"]))
+            for r in res
+        }
+        expected = {
+            (0, ip_keep): (15, 1, 10.0),
+            (1, fp_keep): (15, 2, 10.0),
+        }
+        if stride == 1:
+            expected[(1, fp_drop)] = (15, 1, 10.0)
+        assert got == expected
+
+        samples = [
+            "",
+            "Mozilla/5.0",
+            "CustomAgent/1.0",
+            *BOT_UA_TOKENS,
+            *(t.upper() for t in BOT_UA_TOKENS),
+            *(f"prefix-{t.title()}/1.0" for t in BOT_UA_TOKENS),
+            "SpiderMonkey/91",
+            "robot-check",
+            "AppMonitor/3.0",
+            "re-slurp",
+        ]
+        for s in samples:
+            lit = s.replace("'", "''")
+            cmp_row = json.loads(
+                str(
+                    db.query(
+                        f"SELECT match('{lit}', {{bot_ua_regex:String}}) AS rx, "
+                        f"multiSearchAnyCaseInsensitive('{lit}', {batches._BOT_UA_NEEDLES_SQL}) AS ms",
+                        "JSON",
+                        params={"bot_ua_regex": BOT_UA_REGEX},
+                    )
+                )
+            )["data"][0]
+            assert int(cmp_row["rx"]) == int(cmp_row["ms"]), (s, cmp_row)
+
+
+@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_r63_impossible_distance_preagg_and_gate_chdb_parity(
+    use_v2: bool,
+    analyzer: int,
+) -> None:
+    import json
+
+    from chdb.session import Session
+
+    from backend.high_scale.insights.sql_queries import impossible_distance
+
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    w_start = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    pops = {"SJC": (37.36, -121.93)}
+    det = impossible_distance(pops, "ja4", edge_only=True)
+    new_sql = sql_queries._base_sql(
+        det,
+        "impossible_distance",
+        use_cf=use_v2,
+        window_hours=1.0,
+        window_start=w_start,
+        window_end=w_end,
+        weight_counts=True,
+        table=table,
+    )
+    assert "GROUP BY fp, pop, lat, lon, tcp_rtt" in new_sql
+    assert "_min_rad < pi() AND _h > pow(sin(_min_rad / 2.0), 2)" in new_sql
+
+    lat_expr = "toFloat64(`_cf_lat`)" if use_v2 else "toFloat64OrNull(custom_fields['lat'])"
+    lon_expr = "toFloat64(`_cf_lon`)" if use_v2 else "toFloat64OrNull(custom_fields['lon'])"
+    rtt_expr = "toFloat64(`_cf_tcp_rtt`)" if use_v2 else "toFloat64OrNull(custom_fields['tcp_rtt'])"
+    ip_expr = "replaceRegexpOne(ifNull(IPv6NumToString(client_ip), ''), '^::ffff:', '')" if use_v2 else "client_ip"
+    ref_sql = (
+        "WITH base AS ("
+        f"SELECT custom_fields['ja4'] AS fp, custom_fields['pop'] AS pop, "
+        f"{lat_expr} AS lat, {lon_expr} AS lon, {rtt_expr} AS tcp_rtt, {ip_expr} AS ip, "
+        "country AS country, custom_fields['city'] AS city "
+        f"FROM {table} WHERE service_id={{service_id:String}} AND publication_state='visible' "
+        "AND event_timestamp >= {window_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)} "
+        "AND tcp_rtt > 0 AND tcp_rtt <= 100100 AND fp != '' AND pop = 'SJC'), "
+        "d AS (SELECT fp, ip, pop, round(lat, 3) AS client_lat, round(lon, 3) AS client_lon, "
+        "37.36 AS pop_lat, -121.93 AS pop_lon, tcp_rtt, country, city, "
+        "round((tcp_rtt / 2.0 / 1e6) * 200000 * 2, 1) AS max_km, "
+        "round(2 * 6371 * asin(sqrt(pow(sin(radians(lat - 37.36) / 2), 2) "
+        "+ cos(radians(lat)) * cos(radians(37.36)) * pow(sin(radians(lon - (-121.93)) / 2), 2))), 1) AS distance_km "
+        "FROM base) "
+        "SELECT fp, count() AS hits, max(distance_km - max_km) AS worst_excess_km, max(distance_km) AS max_dist_km, "
+        "min(max_km) AS min_allowed_km, any(pop) AS pop, any(ip) AS sample_ip, any(client_lat), any(client_lon), "
+        "any(pop_lat), any(pop_lon), any(tcp_rtt), any(country), any(city) "
+        "FROM d WHERE distance_km > max_km GROUP BY fp HAVING hits >= 2 ORDER BY worst_excess_km DESC LIMIT 15"
+    )
+
+    with Session() as db:
+        db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{b_vis}', 'visible', 1)")
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), client_ip Nullable(IPv6), "
+                "country LowCardinality(String), "
+                "custom_fields Map(String, String), `_cf_edge` Nullable(UInt8), "
+                "`_cf_tcp_rtt` Nullable(Float64), `_cf_lat` Nullable(Float64), `_cf_lon` Nullable(Float64), "
+                "`_cf_sample_prob` Nullable(Float64), `_cf_ja4` String, `_cf_pop` LowCardinality(String), "
+                "`_cf_city` String"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), client_ip String, "
+                "country LowCardinality(String), custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+
+        def _imp_row(sec: int, fp: str, lat: float, lon: float, rtt: float) -> str:
+            ts = (w_start + timedelta(seconds=sec)).strftime("%Y-%m-%d %H:%M:%S.000")
+            if use_v2:
+                return (
+                    f"('svc1', '{ts}', '{b_vis}', 'visible', toIPv6('::ffff:203.0.113.5'), 'GB', "
+                    f"map('ja4', '{fp}', 'pop', 'SJC', 'lat', '{lat}', 'lon', '{lon}', 'tcp_rtt', '{rtt}', "
+                    f"'city', 'London', 'edge', '1'), 1, {rtt}, {lat}, {lon}, NULL, '{fp}', 'SJC', 'London')"
+                )
+            return (
+                f"('svc1', '{ts}', '{b_vis}', 'visible', '203.0.113.5', 'GB', "
+                f"map('ja4', '{fp}', 'pop', 'SJC', 'lat', '{lat}', 'lon', '{lon}', 'tcp_rtt', '{rtt}', "
+                f"'city', 'London', 'edge', '1'))"
+            )
+
+        cases = [
+            ("fp_same", 37.36, -121.93, 1.0),
+            ("fp_far", 51.5, -0.1, 7500.0),
+            ("fp_b_below", 46.3532, -121.93, 4999.0),
+            ("fp_b_eq", 46.3532, -121.93, 5000.0),
+            ("fp_b_above", 46.3532, -121.93, 5001.0),
+            ("fp_antipode_ok", -37.36, 58.07, 100100.0),
+            ("fp_antipode_flag", -37.36, 58.07, 100075.0),
+            ("fp_multi", 51.5, -0.1, 1000.0),
+        ]
+        vals = []
+        sec = 0
+        for fp, lat, lon, rtt in cases:
+            reps = 3 if fp == "fp_multi" else 2
+            for _ in range(reps):
+                vals.append(_imp_row(sec, fp, lat, lon, rtt))
+                sec += 1
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        bound = {
+            "service_id": "svc1",
+            "window_start": f"{w_start.timestamp():.3f}",
+            "window_end": f"{w_end.timestamp():.3f}",
+        }
+        got_rows = json.loads(str(db.query(new_sql, "JSON", params=bound)))["data"]
+        ref_rows = json.loads(str(db.query(ref_sql, "JSON", params=bound)))["data"]
+
+        def _norm(rs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return sorted(
+                [{**r, "hits": float(r["hits"])} for r in rs],
+                key=lambda r: (float(r["worst_excess_km"]), r["fp"]),
+                reverse=True,
+            )
+
+        assert _norm(got_rows) == _norm(ref_rows)
+        assert {r["fp"] for r in got_rows} >= {"fp_far", "fp_multi", "fp_antipode_flag"}
+        assert "fp_same" not in {r["fp"] for r in got_rows}
+        assert "fp_antipode_ok" not in {r["fp"] for r in got_rows}
