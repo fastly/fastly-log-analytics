@@ -33,7 +33,7 @@ fn exact_i64_col(batch: &RecordBatch, name: &str) -> Option<Int64Array> {
     })))
 }
 
-fn window(offset: i64, custom: bool) -> Vec<u8> {
+pub(super) fn window(offset: i64, custom: bool) -> Vec<u8> {
     let base = 1_800_000_000 + offset;
     let mut plain = Vec::new();
     for i in 0..3 {
@@ -69,7 +69,11 @@ fn tenant_total(bytes: Vec<u8>) -> Option<f64> {
         .map(|f| f.total)
 }
 
-fn shield_window(offset: i64, legs: &[(bool, &str, &str, i64)], sampled: bool) -> Vec<u8> {
+pub(super) fn shield_window(
+    offset: i64,
+    legs: &[(bool, &str, &str, i64)],
+    sampled: bool,
+) -> Vec<u8> {
     let start = 1_800_000_000 + offset;
     let mut bits = [0_u8; 32];
     bits[31] = 128;
@@ -5466,6 +5470,32 @@ fn chunked_sink_caps_chunk_len_and_capacity_at_limit() {
     assert_eq!(objects[1].len(), limit);
     assert_eq!(objects[2].len(), limit);
     assert_eq!(objects[3].len(), 123 + PACKED_HEAD);
+
+    let lazy_limit = 100_000;
+    let mut lazy = ChunkedSink::new(lazy_limit).unwrap();
+    lazy.write_all(&[0x33_u8; 1024]).unwrap();
+    let small = lazy.finish(1024).unwrap();
+    assert_eq!(small.len(), 1);
+    assert!(
+        small[0].capacity() <= 64 * 1024,
+        "cap {}",
+        small[0].capacity()
+    );
+    assert!(small[0].capacity() < lazy_limit);
+
+    let mut grow = ChunkedSink::new(lazy_limit).unwrap();
+    let large_payload = vec![0x77_u8; lazy_limit + 70_000];
+    grow.write_all(&large_payload).unwrap();
+    let grown = grow.finish(large_payload.len()).unwrap();
+    assert_eq!(grown.len(), 2);
+    for (idx, chunk) in grown.iter().enumerate() {
+        assert!(chunk.len() <= lazy_limit, "chunk {idx} len {}", chunk.len());
+        assert!(
+            chunk.capacity() <= lazy_limit,
+            "chunk {idx} capacity {}",
+            chunk.capacity()
+        );
+    }
 }
 
 #[test]
@@ -9297,6 +9327,7 @@ fn counting_zstd_writer_batches_primitives_across_buffer_boundary() {
 
     let objects = writer.finish_split().unwrap();
     assert_eq!(objects.len(), 1);
-    assert_eq!(objects[0].capacity(), PARTIAL_PART_LIMIT);
+    assert!(objects[0].capacity() <= PARTIAL_PART_LIMIT);
+    assert!(objects[0].capacity() < PARTIAL_PART_LIMIT);
     assert_eq!(unpack_partial(&objects).unwrap(), expected);
 }

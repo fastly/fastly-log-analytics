@@ -185,6 +185,8 @@ impl PartialSink for Vec<u8> {
     }
 }
 
+const CHUNKED_SINK_INIT_CAP: usize = 64 * 1024;
+
 pub(super) struct ChunkedSink {
     limit: usize,
     objects: Vec<Vec<u8>>,
@@ -196,7 +198,7 @@ impl ChunkedSink {
         if limit <= PACKED_HEAD {
             return Err("partial_encode_failed".into());
         }
-        let mut current = Vec::with_capacity(limit);
+        let mut current = Vec::with_capacity(CHUNKED_SINK_INIT_CAP.min(limit));
         current.resize(PACKED_HEAD, 0);
         Ok(Self {
             limit,
@@ -219,12 +221,26 @@ impl std::io::Write for ChunkedSink {
         let total = buf.len();
         while !buf.is_empty() {
             if self.current.len() == self.limit {
-                let full = std::mem::replace(&mut self.current, Vec::with_capacity(self.limit));
+                let full = std::mem::replace(
+                    &mut self.current,
+                    Vec::with_capacity(CHUNKED_SINK_INIT_CAP.min(self.limit)),
+                );
                 self.objects.push(full);
             }
             let avail = self.limit - self.current.len();
             let take = buf.len().min(avail);
+            let needed = self.current.len() + take;
+            if needed > self.current.capacity() {
+                let next_cap = self
+                    .current
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(needed)
+                    .min(self.limit);
+                self.current.reserve_exact(next_cap - self.current.len());
+            }
             debug_assert!(self.current.len() + take <= self.current.capacity());
+            debug_assert!(self.current.capacity() <= self.limit);
             self.current.extend_from_slice(&buf[..take]);
             buf = &buf[take..];
         }

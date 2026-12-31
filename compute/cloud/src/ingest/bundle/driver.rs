@@ -623,6 +623,64 @@ fn has_multipart_partial(best_key: &str, partials: &[String]) -> bool {
     partials.iter().any(|k| is_part_key(best_key, k))
 }
 
+fn retained_sub_heads(partials: &[String]) -> Vec<&str> {
+    partials
+        .iter()
+        .filter(|p| parse_sub_name(p).is_some())
+        .map(String::as_str)
+        .collect()
+}
+
+fn is_retained_sub_key(key: &str, heads: &[&str]) -> bool {
+    parse_sub_name(key).is_some() || heads.iter().any(|head| is_part_key(head, key))
+}
+
+fn match_existing_sub(
+    existing: &BTreeMap<(u8, usize), (SubName, String)>,
+    nodes: &[(usize, usize, u64, String)],
+    level: u8,
+    idx: usize,
+) -> Option<(SubName, String, usize)> {
+    let start = nodes[idx].0;
+    let (sub, key) = existing.get(&(level, start))?;
+    let mut end = idx;
+    let mut acc_count = 0usize;
+    let mut acc_rows = 0u64;
+    while end < nodes.len() && acc_count < sub.count {
+        acc_count += nodes[end].1;
+        acc_rows = acc_rows.saturating_add(nodes[end].2);
+        end += 1;
+    }
+    (acc_count == sub.count && acc_rows == sub.rows).then(|| (*sub, key.clone(), end))
+}
+
+struct RetainQuarter<'a> {
+    hour: i64,
+    hour_folder: String,
+    q_offset: usize,
+    q_len: usize,
+    open_partials: Option<&'a mut BTreeMap<i64, Vec<CachedPartial>>>,
+}
+
+struct SubRetain<'a> {
+    open_partials: Option<&'a mut BTreeMap<i64, Vec<CachedPartial>>>,
+    hour_retained_partials: &'a [String],
+}
+
+fn record_retained_partials(
+    open_partials: Option<&mut BTreeMap<i64, Vec<CachedPartial>>>,
+    hour: i64,
+    written: Vec<(String, u64)>,
+) {
+    if let Some(entries) = open_partials.and_then(|map| map.get_mut(&hour)) {
+        for (key, size) in written {
+            if !entries.iter().any(|e| e.key == key) {
+                entries.push(CachedPartial::new(key, size));
+            }
+        }
+    }
+}
+
 fn matching_linear_partial_count(layout: &str, names: &[&str], key: &str) -> Option<usize> {
     let name = parse_name(key)?;
     (name.kind == NameKind::Partial
@@ -1291,6 +1349,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         mut day_capped: Option<&mut BTreeMap<i64, String>>,
         rebuilding: bool,
         edge_changed: Option<&mut bool>,
+        mut retain: Option<&mut RetainQuarter<'_>>,
     ) -> Result<Step, String> {
         let cache_partials =
             unit == Unit::Day && self.catalog.version == crate::ingest::catalog::VERSION;
@@ -1385,20 +1444,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let mut all_covered = true;
             while pos < nodes.len() {
                 let start = nodes[pos].0;
-                if let Some((sub, key)) = existing.get(&(level, start)) {
-                    let mut end = pos;
-                    let mut acc_count = 0usize;
-                    let mut acc_rows = 0u64;
-                    while end < nodes.len() && acc_count < sub.count {
-                        acc_count += nodes[end].1;
-                        acc_rows = acc_rows.saturating_add(nodes[end].2);
-                        end += 1;
-                    }
-                    if acc_count == sub.count && acc_rows == sub.rows {
-                        covered_nodes.push((start, sub.count, sub.rows, key.clone()));
-                        pos = end;
-                        continue;
-                    }
+                if let Some((sub, key, end)) = match_existing_sub(&existing, &nodes, level, pos) {
+                    covered_nodes.push((start, sub.count, sub.rows, key));
+                    pos = end;
+                    continue;
                 }
                 all_covered = false;
                 break;
@@ -1411,10 +1460,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let tail = &nodes[pos..];
             let start = tail[0].0;
             let can_finish = pos == 0 && tail.len() <= sub_chunk;
-            let mut acc = if start == 0 {
-                A::fresh(unit)
-            } else {
+            let node_starts_after = start > 0 || retain.as_deref().is_some_and(|r| r.q_offset > 0);
+            let mut acc = if node_starts_after {
                 A::fresh_after(unit)
+            } else {
+                A::fresh(unit)
             };
             let mut folded_nodes = 0usize;
             let mut folded_count = 0usize;
@@ -1433,6 +1483,12 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let prior_spent =
                 wrote_any || entered_with_prior_work || self.reserve >= STAGE_CALL_RESERVE;
             while folded_nodes < tail.len() && folded_nodes < sub_chunk {
+                if level == 0
+                    && folded_nodes > 0
+                    && match_existing_sub(&existing, &nodes, level, pos + folded_nodes).is_some()
+                {
+                    break;
+                }
                 let (_, c, rows, ref key) = tail[folded_nodes];
                 let node_calls = if level > 0 {
                     let extra_parts =
@@ -1788,6 +1844,21 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 return Ok(Step::Pending);
             }
             if whole && (folded_nodes == 1 || room) {
+                let mut acc = Some(acc);
+                if let Some(retain_ctx) = retain.as_deref_mut() {
+                    if !self.retain_quarter_partial(
+                        &mut acc,
+                        retain_ctx,
+                        layout,
+                        names,
+                        folded_rows,
+                        !all_sub_keys.is_empty(),
+                        failed_partials.as_deref(),
+                    )? {
+                        return Ok(Step::Pending);
+                    }
+                }
+                let mut acc = acc.ok_or("bundle_acc_missing")?;
                 let is_sub_final = parse_name(final_key).is_some_and(|n| n.kind == NameKind::Sub);
                 if !is_sub_final {
                     let changed = self.join_hours(&mut acc, start_s, unit, true, rebuilding)?;
@@ -1862,6 +1933,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         unit.label()
                     )
                 });
+                self.report.more_pending = true;
+                return Ok(Step::Pending);
+            }
+            if !self.room(1) {
+                self.report.stopped.get_or_insert("call_budget");
                 self.report.more_pending = true;
                 return Ok(Step::Pending);
             }
@@ -1961,6 +2037,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             None,
             false,
             None,
+            None,
         )
     }
 
@@ -1987,6 +2064,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             stall_state,
             rebuilding,
             edge_changed,
+            None,
         )
     }
 
@@ -2003,6 +2081,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         mut stall_state: Option<StallState<'_>>,
         rebuilding: bool,
         mut edge_changed: Option<&mut bool>,
+        mut retain: Option<&mut RetainQuarter<'_>>,
     ) -> Result<Step, String> {
         let mut sources = job.sources;
         sources.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
@@ -2089,6 +2168,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     day_capped,
                     rebuilding,
                     edge_changed.as_deref_mut(),
+                    retain.as_deref_mut(),
                 )?;
                 if matches!(step, Step::Done) {
                     if let Some(s) = stall_state.as_mut() {
@@ -2163,7 +2243,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             self.report.more_pending = true;
             return Ok(Step::Pending);
         }
-        let mut acc = A::fresh(job.unit);
+        let mut acc = if retain.as_deref().is_some_and(|r| r.q_offset > 0) {
+            A::fresh_after(job.unit)
+        } else {
+            A::fresh(job.unit)
+        };
         let mut done = 0;
         let mut extra = 0;
         let mut resumed_key: Option<String> = None;
@@ -2474,7 +2558,8 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let day_write_stop =
             job.unit == Unit::Day && post_loop_vcpu.is_some_and(|v| v >= DAY_WRITE_VCPU_STOP_MS);
         let write_stop = wall_stop || post_loop_vcpu.is_some_and(|v| v >= FINAL_WRITE_VCPU_STOP_MS);
-        let defer_final = check_final_write && (write_stop || day_write_stop || heap_defer);
+        let defer_final =
+            check_final_write && retain.is_none() && (write_stop || day_write_stop || heap_defer);
         if defer_final && self.report.stopped.is_none() {
             self.report.stopped = Some(if heap_defer {
                 "heap"
@@ -2503,6 +2588,19 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .filter(|_| done == sources.len() && !defer_final)
         {
             Some(final_key) => {
+                if let Some(retain_ctx) = retain {
+                    if !self.retain_quarter_partial(
+                        &mut acc,
+                        retain_ctx,
+                        &layout,
+                        &names,
+                        rows,
+                        !partials.is_empty(),
+                        failed_partials.as_deref(),
+                    )? {
+                        return Ok(Step::Pending);
+                    }
+                }
                 let mut acc = acc.take().ok_or("bundle_acc_missing")?;
                 let is_sub_final = parse_name(final_key).is_some_and(|n| n.kind == NameKind::Sub);
                 if !is_sub_final {
@@ -2718,10 +2816,27 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             } else {
                 self.store.put_verified(&key, body)?;
             }
-            let stale: Vec<String> = partials
-                .into_iter()
-                .filter(|p| *p != key && !part_keys.contains(p))
-                .collect();
+            let retained_heads: Vec<String> = if open_from.is_some() {
+                retained_sub_heads(&partials)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let retained_head_refs: Vec<&str> = retained_heads.iter().map(String::as_str).collect();
+            let mut kept_sub: Vec<String> = Vec::new();
+            let mut stale: Vec<String> = Vec::new();
+            for p in partials {
+                if p == key || part_keys.contains(&p) {
+                    continue;
+                }
+                if open_from.is_some() && is_retained_sub_key(&p, &retained_head_refs) {
+                    kept_sub.push(p);
+                } else {
+                    stale.push(p);
+                }
+            }
             let deleted = if !stale.is_empty() && self.room(1) {
                 self.delete_stale(&stale)
             } else {
@@ -2730,17 +2845,21 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if wrote_partial && cache_partials && !partials_vanished {
                 if let Some(map) = cached_partials {
                     let mut next_partials = Vec::with_capacity(
-                        part_keys.len() + 1 + stale.len().saturating_sub(deleted.len()),
+                        part_keys.len()
+                            + 1
+                            + kept_sub.len()
+                            + stale.len().saturating_sub(deleted.len()),
                     );
                     for (part_key, size) in part_keys.into_iter().zip(written_part_sizes) {
                         next_partials.push(CachedPartial::new(part_key, size));
                     }
                     next_partials.push(CachedPartial::new(key, head_size));
-                    for k in stale {
-                        if !deleted.contains(&k) {
-                            let size = partial_sizes.get(&k).copied();
-                            next_partials.push(CachedPartial { key: k, size });
-                        }
+                    for k in kept_sub
+                        .into_iter()
+                        .chain(stale.into_iter().filter(|k| !deleted.contains(k)))
+                    {
+                        let size = partial_sizes.get(&k).copied();
+                        next_partials.push(CachedPartial { key: k, size });
                     }
                     map.insert(job.start, next_partials);
                 }
@@ -3041,6 +3160,133 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         self.invalidate_next_hour_shield(state, hour);
     }
 
+    fn put_retained_partial(
+        &mut self,
+        retained_key: &str,
+        objects: &mut Vec<Vec<u8>>,
+    ) -> Result<Vec<(String, u64)>, String> {
+        self.report.bytes_written += objects.iter().map(|o| o.len() as u64).sum::<u64>();
+        let written_part_sizes: Vec<u64> = objects.iter().skip(1).map(|o| o.len() as u64).collect();
+        let part_keys = self.put_parts(retained_key, objects)?;
+        let body = objects.pop().ok_or("bundle_body_missing")?;
+        let head_size = body.len() as u64;
+        self.store.put_verified(retained_key, body)?;
+        let mut written: Vec<(String, u64)> =
+            part_keys.into_iter().zip(written_part_sizes).collect();
+        written.push((retained_key.to_owned(), head_size));
+        Ok(written)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retain_quarter_partial<A: Fold>(
+        &mut self,
+        acc: &mut Option<A>,
+        retain: &mut RetainQuarter<'_>,
+        layout: &str,
+        names: &[&str],
+        rows: u64,
+        has_stale: bool,
+        failed_partials: Option<&BTreeMap<String, u8>>,
+    ) -> Result<bool, String> {
+        let starts_after = retain.q_offset > 0;
+        if !acc
+            .as_ref()
+            .ok_or("bundle_acc_missing")?
+            .starts_after_matches(starts_after)
+        {
+            return Ok(true);
+        }
+        let fp = partial_fp(layout, names.iter().copied());
+        let retained_key = sub_bundle_key(
+            &retain.hour_folder,
+            0,
+            retain.q_offset,
+            retain.q_len,
+            rows,
+            fp,
+        );
+        if failed_partials
+            .and_then(|failures| failures.get(&retained_key))
+            .is_some_and(|&count| count >= 2)
+        {
+            return Ok(true);
+        }
+        let min_combined_room = if has_stale { 4 } else { 3 };
+        let can_combine = !self.open_combined_write_stop()
+            && !self.final_memory_stop()
+            && self.room(min_combined_room);
+        let record_stop = |ctx: &mut Self| {
+            if ctx.report.stopped.is_none() {
+                ctx.report.stopped = Some(if ctx.final_memory_stop() {
+                    "heap"
+                } else if ctx.store.runtime.admin_elapsed(ctx.store.started) >= WALL_STOP {
+                    "wall_time"
+                } else if ctx.open_combined_write_stop() {
+                    "vcpu"
+                } else {
+                    "call_budget"
+                });
+            }
+            ctx.report.more_pending = true;
+        };
+        if !can_combine {
+            if !self.room(1) {
+                self.report.stopped.get_or_insert("call_budget");
+                self.report.more_pending = true;
+                return Ok(false);
+            }
+            if self.has_prior_work() && (self.memory_stop() || self.vcpu() >= PAIRING_VCPU_STOP_MS)
+            {
+                acc.take();
+                record_stop(self);
+                return Ok(false);
+            }
+            let write_started_raw = self.store.runtime.vcpu_ms();
+            let mut objects = acc
+                .take()
+                .ok_or("bundle_acc_missing")?
+                .encode_packed_owned(PARTIAL_PART_LIMIT)?;
+            self.report.write_ms += self
+                .store
+                .runtime
+                .vcpu_ms()
+                .saturating_sub(write_started_raw);
+            if !self.room(objects.len() as u32) {
+                self.report.stopped.get_or_insert("call_budget");
+                self.report.more_pending = true;
+                return Ok(false);
+            }
+            let written = self.put_retained_partial(&retained_key, &mut objects)?;
+            record_retained_partials(retain.open_partials.as_deref_mut(), retain.hour, written);
+            self.report.partials += 1;
+            record_stop(self);
+            return Ok(false);
+        }
+        let write_started_raw = self.store.runtime.vcpu_ms();
+        let mut objects = acc
+            .as_ref()
+            .ok_or("bundle_acc_missing")?
+            .encode_packed_ref(PARTIAL_PART_LIMIT)?;
+        self.report.write_ms += self
+            .store
+            .runtime
+            .vcpu_ms()
+            .saturating_sub(write_started_raw);
+        if !self.room(objects.len() as u32) {
+            self.report.stopped.get_or_insert("call_budget");
+            self.report.more_pending = true;
+            return Ok(false);
+        }
+        let written = self.put_retained_partial(&retained_key, &mut objects)?;
+        record_retained_partials(retain.open_partials.as_deref_mut(), retain.hour, written);
+        self.report.partials += 1;
+        if self.open_combined_write_stop() || self.final_memory_stop() || !self.room(1) {
+            record_stop(self);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     /// Best-effort build of one missing or stale 15-minute reader-facing `sub_bundle=` for `hour`.
     /// Leaves `last.bin` untouched and stages catalog publication in `self.publication`.
     #[allow(clippy::too_many_arguments)]
@@ -3053,23 +3299,27 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         source_sizes: &BTreeMap<String, u64>,
         settled_limit: Option<i64>,
         prefetched_sub_partials: Option<&BTreeMap<String, Vec<(String, u64)>>>,
+        mut retain: Option<SubRetain<'_>>,
     ) -> Result<Step, String> {
         if (!A::supports_tree_fold() && !self.is_small_dataset()) || self.publication.is_some() {
             return Ok(Step::Done);
         }
+        let mut sorted_windows: Vec<&str> = windows.iter().map(String::as_str).collect();
+        sorted_windows.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+        let layout = A::layout();
         for q_idx in 0..4i64 {
             let q_start = hour + q_idx * QUARTER_S;
             let q_end = q_start + QUARTER_S;
             if settled_limit.is_some_and(|settled| q_end > settled) {
                 continue;
             }
-            let q_windows: Vec<String> = windows
+            let q_windows: Vec<String> = sorted_windows
                 .iter()
                 .filter(|k| {
                     crate::ingest::catalog::file_bounds(k)
                         .is_some_and(|(a, b)| a >= q_start && b <= q_end)
                 })
-                .cloned()
+                .map(|&k| k.to_owned())
                 .collect();
             if q_windows.len() < SUB_MIN_WINDOWS {
                 continue;
@@ -3083,6 +3333,20 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             if self.stop() || self.memory_stop() || !self.room(6) {
                 return Ok(Step::Pending);
             }
+            let q_offset = if retain.is_some() && A::supports_tree_fold() {
+                sorted_windows
+                    .iter()
+                    .position(|&k| k == q_windows[0].as_str())
+                    .filter(|&offset| {
+                        offset + q_windows.len() <= sorted_windows.len()
+                            && sorted_windows[offset..offset + q_windows.len()]
+                                .iter()
+                                .zip(&q_windows)
+                                .all(|(&a, b)| a == b.as_str())
+                    })
+            } else {
+                None
+            };
             let sub_folder = format!("{folder}subq-{q_idx}/");
             let (partials, partial_sizes) = if let Some(map) = prefetched_sub_partials {
                 let mut ps = Vec::new();
@@ -3128,30 +3392,169 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     summary_index: None,
                 }
             });
-            let step = self.build_with_sizes_inner::<A>(
-                Job {
-                    sources: q_windows,
-                    partials,
-                    final_key: Some(&sub_key),
-                    folder: sub_folder,
-                    start: q_start,
-                    unit: Unit::Hour,
-                    coverage,
-                },
-                None,
-                &partial_sizes,
-                source_sizes,
-                None,
-                false,
-                Some(&mut state.failed_partials),
-                Some(StallState {
-                    partial_stalls: &mut state.partial_stalls,
-                    tree_forced: &mut state.tree_forced,
-                    day_capped: None,
-                }),
-                false,
-                None,
-            )?;
+            let mut finished_from_retained = false;
+            if let (Some(offset), Some(retain_ref)) = (q_offset, retain.as_mut()) {
+                let q_rows: u64 = q_windows.iter().map(|k| name_rows(k)).sum();
+                let q_fp = partial_fp(&layout, q_windows.iter().map(|k| file_name(k)));
+                let retained_key = sub_bundle_key(folder, 0, offset, q_windows.len(), q_rows, q_fp);
+                if retain_ref
+                    .hour_retained_partials
+                    .iter()
+                    .any(|k| k == &retained_key)
+                {
+                    match self.read_partial::<A>(
+                        &retained_key,
+                        Unit::Hour,
+                        self.has_prior_work(),
+                    )? {
+                        None => {
+                            self.report.more_pending = true;
+                            return Ok(Step::Pending);
+                        }
+                        Some(Ok((acc, _))) => {
+                            self.report.sources += 1;
+                            if (self.has_prior_work()
+                                && (self.vcpu() >= TREE_FINISH_VCPU_STOP_MS
+                                    || self.final_memory_stop()))
+                                || !self.room(1)
+                            {
+                                if self.report.stopped.is_none() {
+                                    self.report.stopped = Some(if !self.room(1) {
+                                        "call_budget"
+                                    } else if self.final_memory_stop() {
+                                        "heap"
+                                    } else {
+                                        "vcpu"
+                                    });
+                                }
+                                self.report.more_pending = true;
+                                return Ok(Step::Pending);
+                            }
+                            self.report.unit = Some(Unit::Hour.label());
+                            let write_started_raw = self.store.runtime.vcpu_ms();
+                            let body = acc.finish(q_start, Unit::Hour)?;
+                            self.report.write_ms += self
+                                .store
+                                .runtime
+                                .vcpu_ms()
+                                .saturating_sub(write_started_raw);
+                            self.report.bytes_written += body.len() as u64;
+                            if let Some(mut coverage) = coverage.clone() {
+                                let summary_index = super::merge::extract_summary_index(&body);
+                                let footer_len =
+                                    crate::ingest::file_metadata::parquet_footer_len(&body);
+                                let hash = compute_common::crypto::sha256_hex(&body);
+                                let relative = sub_key
+                                    .strip_prefix(&self.bundles)
+                                    .ok_or("catalog_bundle_key_invalid")?;
+                                let canonical = format!("{}sha256={hash}/{relative}", self.bundles);
+                                let bytes = body.len() as u64;
+                                let md5 = self.store.put_verified(&canonical, body)?;
+                                coverage.file = crate::ingest::worker::Output {
+                                    key: canonical,
+                                    rows: q_rows,
+                                    bytes,
+                                    md5,
+                                    metadata: None,
+                                    footer_len,
+                                };
+                                coverage.summary_index = summary_index;
+                                self.publication = Some(coverage);
+                            } else {
+                                self.store.put(&sub_key, body)?;
+                            }
+                            if !partials.is_empty() && self.room(1) {
+                                self.delete_stale(&partials);
+                            }
+                            finished_from_retained = true;
+                        }
+                        Some(Err(error)) => {
+                            if is_partial_unreadable(&error) {
+                                let gone: Vec<String> = retain_ref
+                                    .hour_retained_partials
+                                    .iter()
+                                    .filter(|k| {
+                                        *k == &retained_key || is_part_key(&retained_key, k)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let deleted = if !gone.is_empty() && self.room(1) {
+                                    self.delete_stale(&gone)
+                                } else {
+                                    Vec::new()
+                                };
+                                if let Some(entries) = retain_ref
+                                    .open_partials
+                                    .as_deref_mut()
+                                    .and_then(|map| map.get_mut(&hour))
+                                {
+                                    entries.retain(|entry| !deleted.contains(&entry.key));
+                                }
+                                let count = state
+                                    .failed_partials
+                                    .entry(retained_key.clone())
+                                    .or_insert(0);
+                                *count = count.saturating_add(1);
+                                self.report.discarded += 1;
+                            } else if error == "partial_vanished" {
+                                if let Some(entries) = retain_ref
+                                    .open_partials
+                                    .as_deref_mut()
+                                    .and_then(|map| map.get_mut(&hour))
+                                {
+                                    entries.retain(|entry| {
+                                        entry.key != retained_key
+                                            && !is_part_key(&retained_key, &entry.key)
+                                    });
+                                }
+                            } else {
+                                self.report
+                                    .errors
+                                    .push(format!("{error}:{}", file_name(&retained_key)));
+                            }
+                        }
+                    }
+                }
+            }
+            let step = if finished_from_retained {
+                Step::Done
+            } else {
+                let mut retain_ctx =
+                    q_offset
+                        .zip(retain.as_mut())
+                        .map(|(offset, retain_ref)| RetainQuarter {
+                            hour,
+                            hour_folder: folder.to_owned(),
+                            q_offset: offset,
+                            q_len: q_windows.len(),
+                            open_partials: retain_ref.open_partials.as_deref_mut(),
+                        });
+                self.build_with_sizes_inner::<A>(
+                    Job {
+                        sources: q_windows,
+                        partials,
+                        final_key: Some(&sub_key),
+                        folder: sub_folder,
+                        start: q_start,
+                        unit: Unit::Hour,
+                        coverage,
+                    },
+                    None,
+                    &partial_sizes,
+                    source_sizes,
+                    None,
+                    false,
+                    Some(&mut state.failed_partials),
+                    Some(StallState {
+                        partial_stalls: &mut state.partial_stalls,
+                        tree_forced: &mut state.tree_forced,
+                        day_capped: None,
+                    }),
+                    false,
+                    None,
+                    retain_ctx.as_mut(),
+                )?
+            };
             if let Step::Done = step {
                 if let Some(pub_cov) = self.publication.as_ref() {
                     let old = state.sub_bundles.insert(q_start, pub_cov.file.key.clone());
@@ -3428,6 +3831,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             &listing.source_sizes,
             None,
             Some(&listing.sub_partials),
+            None,
         )?;
         if matches!(step, Step::Done) {
             state.sub_checked_hours.insert(hour);
@@ -3569,6 +3973,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     &source_sizes,
                     None,
                     prefetched_sub_partials.as_ref(),
+                    None,
                 )?;
                 if matches!(sub_step, Step::Done) {
                     state.sub_checked_hours.insert(hour);
@@ -3652,6 +4057,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     &source_sizes,
                     None,
                     prefetched_sub_partials.as_ref(),
+                    None,
                 )?;
                 if matches!(sub_step, Step::Done) {
                     state.sub_checked_hours.insert(hour);
@@ -3843,6 +4249,16 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     .get(&hour)
                     .is_some_and(|capped| capped == key)
         });
+        let hour_retained_partials: Vec<String> = if A::supports_tree_fold() {
+            let heads = retained_sub_heads(&partials);
+            partials
+                .iter()
+                .filter(|k| is_retained_sub_key(k, &heads))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let step = self.build_with_sizes_inner::<A>(
             Job {
                 sources: windows,
@@ -3861,11 +4277,12 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             }),
             &partial_sizes,
             &source_sizes,
-            open_partials,
+            open_partials.as_deref_mut(),
             cached_partials,
             None,
             None,
             false,
+            None,
             None,
         )?;
         let build_pending = matches!(step, Step::Pending);
@@ -3885,6 +4302,10 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     && self.room(6)));
         let step = if can_build_sub {
             if let Some(all_windows) = sub_windows_snapshot {
+                let retain = A::supports_tree_fold().then_some(SubRetain {
+                    open_partials,
+                    hour_retained_partials: &hour_retained_partials,
+                });
                 let sub_step = self.maybe_build_sub_bundle::<A>(
                     state,
                     hour,
@@ -3893,6 +4314,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     &source_sizes,
                     Some(settled),
                     prefetched_sub_partials.as_ref(),
+                    retain,
                 )?;
                 if build_pending {
                     Step::Pending
@@ -4160,6 +4582,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 day_capped: Some(&mut state.day_capped),
             }),
             false,
+            None,
             None,
         ) {
             Ok(step) => step,
@@ -7027,11 +7450,11 @@ mod tests {
         .unwrap()
     }
 
-    fn make_ctx<'s, 'a>(
-        store: &'s Store<'a, GateRt>,
+    fn make_ctx<'s, 'a, R: Runtime>(
+        store: &'s Store<'a, R>,
         reserve: u32,
         catalog: Head,
-    ) -> Ctx<'s, 'a, GateRt> {
+    ) -> Ctx<'s, 'a, R> {
         Ctx {
             store,
             cdn_key: "cdn",
@@ -13042,6 +13465,7 @@ mod tests {
                     None,
                     false,
                     None,
+                    None,
                 )
                 .unwrap();
             let cdn_gets = rt.cdn_gets.borrow().clone();
@@ -13927,11 +14351,17 @@ mod tests {
             .publication
             .as_ref()
             .is_some_and(|p| p.file.key.contains("sub_bundle=08-00-")));
+        assert_eq!(ctx.report.partials, 1);
+        assert!(open_partials
+            .get(&HOUR)
+            .unwrap()
+            .iter()
+            .any(|entry| entry.key.contains("partial=sub-L0-s0-c12-")));
         assert!(!rt
             .objects
             .borrow()
             .keys()
-            .any(|k| k == &cached[0].key && ctx.report.partials > 0));
+            .any(|k| k.contains("partial=c12-")));
 
         // Turn 3: legacy sizeless cached entry triggers a single hour-level re-LIST to recover
         // sizes and avoids re-encoding the oversized linear partial while keeping `sub_bundle=`
@@ -17414,6 +17844,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             )
             .unwrap();
         assert!(matches!(step_pair, Step::Pending));
@@ -17463,6 +17894,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
             )
             .unwrap();
@@ -17526,6 +17958,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
             )
             .unwrap();
@@ -17883,6 +18316,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
             )
             .unwrap();
         assert!(matches!(step1, Step::Pending));
@@ -17921,6 +18355,7 @@ mod tests {
                 Some(&mut partial_stalls),
                 None,
                 false,
+                None,
                 None,
             )
             .unwrap();
@@ -18290,6 +18725,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
             )
             .unwrap();
@@ -18814,6 +19250,7 @@ mod tests {
                     Some(&mut day_capped),
                     false,
                     None,
+                    None,
                 )
                 .unwrap();
             assert!(matches!(step, Step::Pending));
@@ -18822,5 +19259,940 @@ mod tests {
         assert!(day_capped.is_empty());
         assert!(rt.inner.objects.borrow().contains_key(&n0));
         assert!(rt.inner.objects.borrow().contains_key(&n1));
+    }
+
+    struct OptionARt {
+        inner: GateRt,
+        cdn_gets: RefCell<Vec<String>>,
+        linear_high_water: Cell<Option<u64>>,
+        drop_remaining_to_on_get: Cell<Option<(usize, u32)>>,
+        now_s: u64,
+    }
+
+    impl OptionARt {
+        fn new(now_s: u64, remaining: u32) -> Self {
+            Self {
+                inner: GateRt::new(remaining),
+                cdn_gets: RefCell::new(Vec::new()),
+                linear_high_water: Cell::new(None),
+                drop_remaining_to_on_get: Cell::new(None),
+                now_s,
+            }
+        }
+    }
+
+    impl SetupStores for OptionARt {
+        fn config_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.config_present(k)
+        }
+        fn secret_present(&self, k: &str) -> Result<bool, String> {
+            self.inner.secret_present(k)
+        }
+        fn state_linked(&self) -> Result<bool, String> {
+            self.inner.state_linked()
+        }
+    }
+
+    impl Runtime for OptionARt {
+        fn config(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.config(k)
+        }
+        fn secret(&self, k: &str) -> Result<Option<String>, String> {
+            self.inner.secret(k)
+        }
+        fn random(&self) -> Result<[u8; 32], String> {
+            self.inner.random()
+        }
+        fn now(&self) -> u64 {
+            self.now_s
+        }
+        fn checks(&self, live: bool) -> Result<serde_json::Value, String> {
+            self.inner.checks(live)
+        }
+        fn versions(&self) -> Result<serde_json::Value, String> {
+            self.inner.versions()
+        }
+        fn compute_service_id(&self) -> Option<String> {
+            None
+        }
+        fn compute_service_version(&self) -> Option<String> {
+            None
+        }
+        fn vcpu_ms(&self) -> u64 {
+            self.inner.vcpu_ms()
+        }
+        fn heap_mib(&self) -> Option<u32> {
+            Some(32)
+        }
+        fn linear_memory_high_water_bytes(&self) -> Option<u64> {
+            self.linear_high_water.get()
+        }
+        fn admin_remaining_calls(&self) -> u32 {
+            self.inner.admin_remaining_calls()
+        }
+        fn admin_get(&self, key: &str) -> Result<Option<crate::admin::Record>, String> {
+            self.inner.admin_get(key)
+        }
+        fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+            self.inner.admin_fos(request)
+        }
+        fn admin_fos_etag(
+            &self,
+            request: FosRequest<'_>,
+        ) -> Result<(FosResponse, Option<String>), String> {
+            self.inner.admin_fos_etag(request)
+        }
+        fn admin_cdn_get(
+            &self,
+            bucket: &str,
+            key: &str,
+            range: &str,
+            limit: usize,
+            timeout: std::time::Duration,
+        ) -> Result<FosResponse, String> {
+            let trimmed = key.trim_start_matches('/').to_owned();
+            self.cdn_gets.borrow_mut().push(trimmed);
+            let get_idx = self.cdn_gets.borrow().len();
+            let resp = self
+                .inner
+                .admin_cdn_get(bucket, key, range, limit, timeout)?;
+            if let Some((target_idx, new_rem)) = self.drop_remaining_to_on_get.get() {
+                if get_idx == target_idx {
+                    self.inner.remaining.set(new_rem);
+                }
+            }
+            Ok(resp)
+        }
+    }
+
+    fn opt_a_win_key(folder: &str, start: i64, end: i64, tag: &str) -> String {
+        format!("{folder}summary={start}-{end}-{tag}-n1.parquet")
+    }
+
+    fn opt_a_one_shot(objects: &BTreeMap<String, Vec<u8>>, keys: &[String], hour: i64) -> Vec<u8> {
+        let mut sorted = keys.to_vec();
+        sorted.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+        let mut acc = Acc::fresh(Unit::Hour);
+        for key in &sorted {
+            acc.fold_source(objects[key].clone()).unwrap();
+            acc.prune_state();
+        }
+        acc.finish(hour, Unit::Hour).unwrap()
+    }
+
+    #[test]
+    fn option_a_retained_quarters_preserve_shield_proof_and_skip_raw_gets_on_hour_close() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let folder = format!("{WINDOWS}{}", hour_dir(hour));
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let rt = OptionARt::new((hour + HOUR_S + 600) as u64, 256);
+        let mut windows = Vec::new();
+        // 4 quarters x 4 windows each, with shield pairs across every quarter boundary plus
+        // intra-quarter pairs (9 pairs total).
+        type Leg<'a> = (bool, &'a str, &'a str, i64);
+        for q in 0..4i64 {
+            let q_base = q * 900;
+            let specs: [(i64, Vec<Leg<'_>>); 4] = match q {
+                0 => [
+                    (q_base, vec![(true, "CHI", "q0_in", 100_000)]),
+                    (
+                        q_base + 60,
+                        vec![
+                            (false, "IAD", "q0_in", 70_000),
+                            (false, "IAD", "q0_in2", 65_000),
+                        ],
+                    ),
+                    (q_base + 120, vec![(true, "CHI", "q0_in2", 100_000)]),
+                    (q_base + 840, vec![(true, "DFW", "q0_q1", 110_000)]),
+                ],
+                1 => [
+                    (q_base, vec![(false, "EWR", "q0_q1", 80_000)]),
+                    (q_base + 60, vec![(true, "CHI", "q1_in", 105_000)]),
+                    (q_base + 120, vec![(false, "IAD", "q1_in", 75_000)]),
+                    (q_base + 840, vec![(true, "SJC", "q1_q2", 115_000)]),
+                ],
+                2 => [
+                    (q_base, vec![(false, "LAX", "q1_q2", 85_000)]),
+                    (q_base + 60, vec![(true, "CHI", "q2_in", 102_000)]),
+                    (q_base + 120, vec![(false, "IAD", "q2_in", 72_000)]),
+                    (q_base + 840, vec![(true, "ORD", "q2_q3", 120_000)]),
+                ],
+                _ => [
+                    (q_base, vec![(false, "BOS", "q2_q3", 90_000)]),
+                    (q_base + 60, vec![(true, "CHI", "q3_in", 108_000)]),
+                    (
+                        q_base + 120,
+                        vec![
+                            (false, "IAD", "q3_in", 78_000),
+                            (true, "CHI", "q3_in2", 101_000),
+                        ],
+                    ),
+                    (q_base + 180, vec![(false, "IAD", "q3_in2", 71_000)]),
+                ],
+            };
+            for (i, (off, legs)) in specs.into_iter().enumerate() {
+                let body = super::super::tests::shield_window(off, &legs, false);
+                let key = opt_a_win_key(&folder, hour + off, hour + off + 60, &format!("w{q}_{i}"));
+                rt.inner.objects.borrow_mut().insert(key.clone(), body);
+                windows.push(key);
+            }
+        }
+        windows.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+        let cap_names: Vec<&str> = windows[..3].iter().map(|k| file_name(k)).collect();
+        let cap_fp = partial_fp(&Acc::layout(), cap_names);
+        let cap_linear = format!("{folder}partial=c3-n3-h{cap_fp:016x}.parquet");
+        rt.inner.objects.borrow_mut().insert(
+            cap_linear.clone(),
+            vec![0u8; OPEN_SUB_SWITCH_PARTIAL_BYTES as usize],
+        );
+
+        let expected = opt_a_one_shot(&rt.inner.objects.borrow(), &windows, hour);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                hour,
+                completed_inventory(windows.iter().cloned().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut open_partials = BTreeMap::from([(
+            hour,
+            vec![CachedPartial::new(
+                cap_linear.clone(),
+                OPEN_SUB_SWITCH_PARTIAL_BYTES,
+            )],
+        )]);
+        for q in 0..4 {
+            rt.inner.remaining.set(256);
+            let mut ctx = make_ctx(&store, 1, catalog.clone());
+            let step = ctx
+                .open_hour_with_check::<Acc>(
+                    &mut state,
+                    hour,
+                    hour + HOUR_S,
+                    None,
+                    Some(&mut open_partials),
+                )
+                .unwrap();
+            assert!(matches!(step, Step::Pending));
+            assert!(
+                ctx.publication
+                    .as_ref()
+                    .is_some_and(|p| p.file.key.contains(&format!("sub_bundle={:02}-", 8))),
+                "quarter {q} publication: {:?}",
+                ctx.publication.as_ref().map(|p| &p.file.key)
+            );
+        }
+        let retained_keys: Vec<String> = rt
+            .inner
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.contains("partial=sub-L0-"))
+            .cloned()
+            .collect();
+        assert_eq!(retained_keys.len(), 4, "{retained_keys:?}");
+        for expected_prefix in [
+            "partial=sub-L0-s0-c4-",
+            "partial=sub-L0-s4-c4-",
+            "partial=sub-L0-s8-c4-",
+            "partial=sub-L0-s12-c4-",
+        ] {
+            assert!(
+                retained_keys.iter().any(|k| k.contains(expected_prefix)),
+                "missing {expected_prefix} in {retained_keys:?}"
+            );
+            assert!(
+                open_partials[&hour]
+                    .iter()
+                    .any(|e| e.key.contains(expected_prefix)),
+                "open_partials missing {expected_prefix}: {:?}",
+                open_partials[&hour]
+            );
+        }
+
+        // Closing the hour reuses all 4 retained sub-L0 nodes with zero raw window GETs.
+        rt.cdn_gets.borrow_mut().clear();
+        rt.inner.remaining.set(256);
+        let day = hour.div_euclid(DAY_S) * DAY_S;
+        state.inventory = Some(completed_inventory(windows.iter().cloned().collect(), true));
+        let mut ctx_close = make_ctx(&store, 1, catalog);
+        ctx_close.present.insert(day, BTreeSet::from([hour]));
+        let step_close = ctx_close
+            .hour::<Acc>(&mut state, hour, Some(&mut open_partials))
+            .unwrap();
+        assert!(matches!(step_close, Step::Pending));
+        let pub_hour = ctx_close.publication.expect("hour_bundle publication");
+        let raw_gets: Vec<String> = rt
+            .cdn_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.contains("/summary="))
+            .cloned()
+            .collect();
+        assert!(
+            raw_gets.is_empty(),
+            "unexpected raw window GETs: {raw_gets:?}"
+        );
+        let actual = rt.inner.objects.borrow()[&pub_hour.file.key].clone();
+        assert_eq!(
+            actual, expected,
+            "hour_bundle bytes must match one-shot fold"
+        );
+        let mut decoded = super::super::merge::Acc::new(Unit::Day);
+        decoded.fold(actual, 1).unwrap();
+        let routes = &decoded.groups[super::super::merge::group_index("shield_routes").unwrap()];
+        assert_eq!(routes["route"].total, 9.0);
+        assert!(routes.contains_key(super::super::SHIELD_ROUTE_PROOF));
+        assert!(
+            !rt.inner
+                .objects
+                .borrow()
+                .keys()
+                .any(|k| k.contains("partial=sub-L0-") || k == &cap_linear),
+            "retained sub-L0 and capped linear partial must be deleted on hour completion"
+        );
+    }
+
+    #[test]
+    fn option_a_non_contiguous_straddler_skips_retention_and_build_tree_stops_before_next_node() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let folder = format!("{WINDOWS}{}", hour_dir(hour));
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let rt = OptionARt::new((hour + HOUR_S + 600) as u64, 256);
+        let mut windows = Vec::new();
+        // Q0 has 4 in-quarter windows plus a straddler [840, 960) sorting BEFORE [870, 900).
+        let q0_specs = [
+            (0, 60, "q0_0"),
+            (60, 120, "q0_1"),
+            (120, 180, "q0_2"),
+            (840, 960, "straddler"),
+            (870, 900, "q0_3"),
+        ];
+        for (a, b, tag) in q0_specs {
+            let key = opt_a_win_key(&folder, hour + a, hour + b, tag);
+            rt.inner
+                .objects
+                .borrow_mut()
+                .insert(key.clone(), super::super::tests::window(a, false));
+            windows.push(key);
+        }
+        for q in 1..4i64 {
+            for i in 0..4i64 {
+                let a = q * 900 + i * 60;
+                let key = opt_a_win_key(&folder, hour + a, hour + a + 60, &format!("q{q}_{i}"));
+                rt.inner
+                    .objects
+                    .borrow_mut()
+                    .insert(key.clone(), super::super::tests::window(a, false));
+                windows.push(key);
+            }
+        }
+        windows.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+        let cap_names: Vec<&str> = windows[..3].iter().map(|k| file_name(k)).collect();
+        let cap_fp = partial_fp(&Acc::layout(), cap_names);
+        let cap_linear = format!("{folder}partial=c3-n3-h{cap_fp:016x}.parquet");
+        rt.inner.objects.borrow_mut().insert(
+            cap_linear.clone(),
+            vec![0u8; OPEN_SUB_SWITCH_PARTIAL_BYTES as usize],
+        );
+
+        let expected = opt_a_one_shot(&rt.inner.objects.borrow(), &windows, hour);
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                hour,
+                completed_inventory(windows.iter().cloned().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut open_partials = BTreeMap::from([(
+            hour,
+            vec![CachedPartial::new(
+                cap_linear.clone(),
+                OPEN_SUB_SWITCH_PARTIAL_BYTES,
+            )],
+        )]);
+        for _ in 0..4 {
+            rt.inner.remaining.set(256);
+            let mut ctx = make_ctx(&store, 1, catalog.clone());
+            let step = ctx
+                .open_hour_with_check::<Acc>(
+                    &mut state,
+                    hour,
+                    hour + HOUR_S,
+                    None,
+                    Some(&mut open_partials),
+                )
+                .unwrap();
+            assert!(matches!(step, Step::Pending));
+        }
+        let retained_keys: Vec<String> = rt
+            .inner
+            .objects
+            .borrow()
+            .keys()
+            .filter(|k| k.contains("partial=sub-L0-"))
+            .cloned()
+            .collect();
+        assert!(
+            !retained_keys
+                .iter()
+                .any(|k| k.contains("partial=sub-L0-s0-")),
+            "non-contiguous Q0 must skip retention: {retained_keys:?}"
+        );
+        for expected_prefix in [
+            "partial=sub-L0-s5-c4-",
+            "partial=sub-L0-s9-c4-",
+            "partial=sub-L0-s13-c4-",
+        ] {
+            assert!(
+                retained_keys.iter().any(|k| k.contains(expected_prefix)),
+                "missing {expected_prefix} in {retained_keys:?}"
+            );
+        }
+
+        // Closing the hour folds Q0 + straddler (indices 0..5), stops before s5, and skips all
+        // raw GETs for Q1..Q3 (indices 5..17).
+        rt.inner.objects.borrow_mut().remove(&cap_linear);
+        rt.cdn_gets.borrow_mut().clear();
+        rt.inner.remaining.set(256);
+        let day = hour.div_euclid(DAY_S) * DAY_S;
+        state.inventory = Some(completed_inventory(windows.iter().cloned().collect(), true));
+        let mut ctx_close = make_ctx(&store, 1, catalog);
+        ctx_close.present.insert(day, BTreeSet::from([hour]));
+        let step_close = ctx_close
+            .hour::<Acc>(&mut state, hour, Some(&mut open_partials))
+            .unwrap();
+        assert!(matches!(step_close, Step::Pending));
+        let pub_hour = ctx_close.publication.unwrap_or_else(|| {
+            panic!(
+                "hour_bundle publication missing; report={:?}",
+                ctx_close.report
+            )
+        });
+        let raw_gets: BTreeSet<String> = rt
+            .cdn_gets
+            .borrow()
+            .iter()
+            .filter(|k| k.contains("/summary="))
+            .cloned()
+            .collect();
+        let expected_raw: BTreeSet<String> = windows[..5].iter().cloned().collect();
+        assert_eq!(raw_gets, expected_raw);
+        assert_eq!(rt.inner.objects.borrow()[&pub_hour.file.key], expected);
+    }
+
+    #[test]
+    fn option_a_late_window_in_q0_invalidates_fp_and_deletes_stale_retained_nodes() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let folder = format!("{WINDOWS}{}", hour_dir(hour));
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let rt = OptionARt::new((hour + HOUR_S + 600) as u64, 256);
+        let mut windows = Vec::new();
+        for q in 0..4i64 {
+            for i in 0..4i64 {
+                let a = q * 900 + i * 60;
+                let key = opt_a_win_key(&folder, hour + a, hour + a + 60, &format!("q{q}_{i}"));
+                rt.inner
+                    .objects
+                    .borrow_mut()
+                    .insert(key.clone(), super::super::tests::window(a, false));
+                windows.push(key);
+            }
+        }
+        windows.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+        let cap_names: Vec<&str> = windows[..3].iter().map(|k| file_name(k)).collect();
+        let cap_fp = partial_fp(&Acc::layout(), cap_names);
+        let cap_linear = format!("{folder}partial=c3-n3-h{cap_fp:016x}.parquet");
+        rt.inner.objects.borrow_mut().insert(
+            cap_linear.clone(),
+            vec![0u8; OPEN_SUB_SWITCH_PARTIAL_BYTES as usize],
+        );
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                hour,
+                completed_inventory(windows.iter().cloned().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut open_partials = BTreeMap::from([(
+            hour,
+            vec![CachedPartial::new(
+                cap_linear,
+                OPEN_SUB_SWITCH_PARTIAL_BYTES,
+            )],
+        )]);
+        for _ in 0..4 {
+            rt.inner.remaining.set(256);
+            let mut ctx = make_ctx(&store, 1, catalog.clone());
+            let _ = ctx
+                .open_hour_with_check::<Acc>(
+                    &mut state,
+                    hour,
+                    hour + HOUR_S,
+                    None,
+                    Some(&mut open_partials),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            rt.inner
+                .objects
+                .borrow()
+                .keys()
+                .filter(|k| k.contains("partial=sub-L0-"))
+                .count(),
+            4
+        );
+
+        // Late window inside Q0 shifts indices and invalidates retained sub-L0 fingerprints.
+        let late = opt_a_win_key(&folder, hour + 30, hour + 90, "late");
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(late.clone(), super::super::tests::window(30, false));
+        windows.push(late);
+        windows.sort_unstable_by(|a, b| file_name(a).cmp(file_name(b)));
+        let expected = opt_a_one_shot(&rt.inner.objects.borrow(), &windows, hour);
+
+        let day = hour.div_euclid(DAY_S) * DAY_S;
+        state.inventory = Some(completed_inventory(windows.iter().cloned().collect(), true));
+        // 17 windows > MAX_SOURCES (16) and invalidated sub-L0 nodes fall back to linear fold:
+        // pass 1 folds 16 windows and deletes all 4 stale sub-L0 nodes; pass 2 finishes hour_bundle=.
+        let mut pub_hour = None;
+        for turn in 0..2 {
+            rt.inner.remaining.set(256);
+            let mut ctx_close = make_ctx(&store, 1, catalog.clone());
+            ctx_close.present.insert(day, BTreeSet::from([hour]));
+            let step_close = ctx_close
+                .hour::<Acc>(&mut state, hour, Some(&mut open_partials))
+                .unwrap();
+            assert!(matches!(step_close, Step::Pending), "turn {turn}");
+            assert!(
+                !rt.inner
+                    .objects
+                    .borrow()
+                    .keys()
+                    .any(|k| k.contains("partial=sub-L0-")),
+                "stale retained sub-L0 nodes must be deleted on turn {turn}"
+            );
+            if let Some(p) = ctx_close.publication {
+                pub_hour = Some(p);
+                break;
+            }
+        }
+        let pub_hour = pub_hour.expect("hour_bundle publication");
+        assert_eq!(rt.inner.objects.borrow()[&pub_hour.file.key], expected);
+    }
+
+    #[test]
+    fn open_hour_linear_write_preserves_retained_sub_and_continuation_parts() {
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let folder = format!("{WINDOWS}{}", hour_dir(hour));
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let rt = OptionARt::new((hour + HOUR_S) as u64, 256);
+        let windows: Vec<String> = (0..6i64)
+            .map(|i| {
+                let key = opt_a_win_key(
+                    &folder,
+                    hour + i * 60,
+                    hour + (i + 1) * 60,
+                    &format!("w{i}"),
+                );
+                rt.inner
+                    .objects
+                    .borrow_mut()
+                    .insert(key.clone(), b"w".to_vec());
+                key
+            })
+            .collect();
+        let old_fp = partial_fp(
+            &SmallSubFold::layout(),
+            windows[..2].iter().map(|k| file_name(k)),
+        );
+        let old_linear = format!("{folder}partial=c2-n2-h{old_fp:016x}.parquet");
+        let sub_fp = partial_fp(
+            &SmallSubFold::layout(),
+            windows[..3].iter().map(|k| file_name(k)),
+        );
+        let sub_head = sub_bundle_key(&folder, 0, 0, 3, 3, sub_fp);
+        let sub_part = packed_part_key(&sub_head, Some(0xabcd_ef01_2345_6789), 1);
+        let mut old_acc = SmallSubFold::fresh(Unit::Hour);
+        old_acc.fold_source(b"w".to_vec()).unwrap();
+        old_acc.fold_source(b"w".to_vec()).unwrap();
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(old_linear.clone(), old_acc.encode().unwrap());
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(sub_head.clone(), b"retained-head".to_vec());
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(sub_part.clone(), b"retained-part".to_vec());
+
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state = State {
+            open_inventories: BTreeMap::from([(
+                hour,
+                completed_inventory(windows.into_iter().collect(), false),
+            )]),
+            ..Default::default()
+        };
+        let mut open_partials = BTreeMap::from([(
+            hour,
+            vec![
+                CachedPartial::new(old_linear.clone(), 16),
+                CachedPartial::new(sub_head.clone(), 13),
+                CachedPartial::new(sub_part.clone(), 13),
+            ],
+        )]);
+        let mut ctx = make_ctx(&store, 1, catalog);
+        let step = ctx
+            .open_hour_with_check::<SmallSubFold>(
+                &mut state,
+                hour,
+                hour + HOUR_S,
+                None,
+                Some(&mut open_partials),
+            )
+            .unwrap();
+        assert!(matches!(step, Step::Pending));
+        assert!(!rt.inner.objects.borrow().contains_key(&old_linear));
+        assert!(rt.inner.objects.borrow().contains_key(&sub_head));
+        assert!(rt.inner.objects.borrow().contains_key(&sub_part));
+        let cached_keys: BTreeSet<String> =
+            open_partials[&hour].iter().map(|e| e.key.clone()).collect();
+        assert!(cached_keys.contains(&sub_head), "{cached_keys:?}");
+        assert!(cached_keys.contains(&sub_part), "{cached_keys:?}");
+        assert!(
+            cached_keys.iter().any(|k| k.contains("partial=c6-")),
+            "{cached_keys:?}"
+        );
+    }
+
+    #[test]
+    fn option_a_encode_defers_to_owned_on_combined_stops_and_build_tree_checks_room_before_encode()
+    {
+        thread_local! {
+            static REF_ENCODES: Cell<u32> = const { Cell::new(0) };
+            static OWNED_ENCODES: Cell<u32> = const { Cell::new(0) };
+        }
+        struct CountingRetainFold(usize);
+        impl Fold for CountingRetainFold {
+            fn fresh(_: Unit) -> Self {
+                Self(0)
+            }
+            fn supports_tree_fold() -> bool {
+                true
+            }
+            fn fold_source(&mut self, _: Vec<u8>) -> Result<(), String> {
+                self.0 += 1;
+                Ok(())
+            }
+            fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
+                let other = Self::decode_packed(objects, Unit::Hour)?;
+                self.0 += other.0;
+                Ok(())
+            }
+            fn prune_state(&mut self) {}
+            fn encode(&self) -> Result<Vec<u8>, String> {
+                let mut raw = PARTIAL_MAGIC.to_vec();
+                raw.extend_from_slice(&(self.0 as u64).to_le_bytes());
+                Ok(raw)
+            }
+            fn decode(raw: &[u8], _: Unit) -> Result<Self, String> {
+                let body = raw
+                    .strip_prefix(PARTIAL_MAGIC.as_slice())
+                    .ok_or("partial_unreadable")?;
+                let bytes: [u8; 8] = body.try_into().map_err(|_| "partial_unreadable")?;
+                Ok(Self(u64::from_le_bytes(bytes) as usize))
+            }
+            fn encode_packed_ref(&self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+                REF_ENCODES.with(|c| c.set(c.get() + 1));
+                super::super::partial_io::pack_partial_owned(self.encode()?, limit)
+            }
+            fn encode_packed_owned(self, limit: usize) -> Result<Vec<Vec<u8>>, String> {
+                OWNED_ENCODES.with(|c| c.set(c.get() + 1));
+                super::super::partial_io::pack_partial_owned(self.encode()?, limit)
+            }
+            fn finish(self, _: i64, _: Unit) -> Result<Vec<u8>, String> {
+                Ok(format!("done:{}", self.0).into_bytes())
+            }
+            fn layout() -> String {
+                "counting-retain".into()
+            }
+        }
+
+        let svc = test_service();
+        let hour = 1_800_000_000i64;
+        let folder = format!("{WINDOWS}{}", hour_dir(hour));
+        let catalog = Head {
+            version: VERSION,
+            generation: 5,
+            ..Default::default()
+        };
+        let setup_quarter = |rt: &OptionARt| -> (Vec<String>, String) {
+            let ws: Vec<String> = (0..3i64)
+                .map(|i| {
+                    let key = opt_a_win_key(
+                        &folder,
+                        hour + i * 60,
+                        hour + (i + 1) * 60,
+                        &format!("c{i}"),
+                    );
+                    rt.inner
+                        .objects
+                        .borrow_mut()
+                        .insert(key.clone(), b"w".to_vec());
+                    key
+                })
+                .collect();
+            let cap_fp = partial_fp(
+                &CountingRetainFold::layout(),
+                ws[..3].iter().map(|k| file_name(k)),
+            );
+            let cap = format!("{folder}partial=c3-n3-h{cap_fp:016x}.parquet");
+            rt.inner.objects.borrow_mut().insert(
+                cap.clone(),
+                vec![0u8; OPEN_SUB_SWITCH_PARTIAL_BYTES as usize],
+            );
+            (ws, cap)
+        };
+
+        // Case A: open_combined_write_stop() chooses encode_packed_owned and defers sub_bundle=.
+        REF_ENCODES.with(|c| c.set(0));
+        OWNED_ENCODES.with(|c| c.set(0));
+        let rt_vcpu = OptionARt::new((hour + HOUR_S) as u64, 64);
+        let (ws, cap) = setup_quarter(&rt_vcpu);
+        rt_vcpu.inner.vcpu.set(OPEN_COMBINED_WRITE_VCPU_STOP_MS);
+        let store_vcpu = Store {
+            runtime: &rt_vcpu,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state_vcpu = State {
+            open_inventories: BTreeMap::from([(
+                hour,
+                completed_inventory(ws.iter().cloned().collect(), false),
+            )]),
+            open_capped: BTreeMap::from([(hour, cap.clone())]),
+            ..Default::default()
+        };
+        let mut open_partials_vcpu = BTreeMap::from([(
+            hour,
+            vec![CachedPartial::new(cap, OPEN_SUB_SWITCH_PARTIAL_BYTES)],
+        )]);
+        let mut ctx_vcpu = make_ctx(&store_vcpu, 1, catalog.clone());
+        let step_vcpu = ctx_vcpu
+            .open_hour_with_check::<CountingRetainFold>(
+                &mut state_vcpu,
+                hour,
+                hour + QUARTER_S,
+                None,
+                Some(&mut open_partials_vcpu),
+            )
+            .unwrap();
+        assert!(matches!(step_vcpu, Step::Pending));
+        assert!(ctx_vcpu.publication.is_none());
+        assert_eq!(OWNED_ENCODES.with(Cell::get), 1);
+        assert_eq!(REF_ENCODES.with(Cell::get), 0);
+        assert!(open_partials_vcpu[&hour]
+            .iter()
+            .any(|e| e.key.contains("partial=sub-L0-s0-c3-")));
+
+        // Next turn finishes sub_bundle= by reading retained sub-L0 with zero raw window GETs.
+        rt_vcpu.inner.vcpu.set(0);
+        rt_vcpu.inner.remaining.set(64);
+        rt_vcpu.cdn_gets.borrow_mut().clear();
+        let mut ctx_vcpu2 = make_ctx(&store_vcpu, 1, catalog.clone());
+        let step_vcpu2 = ctx_vcpu2
+            .open_hour_with_check::<CountingRetainFold>(
+                &mut state_vcpu,
+                hour,
+                hour + QUARTER_S,
+                None,
+                Some(&mut open_partials_vcpu),
+            )
+            .unwrap();
+        assert!(matches!(step_vcpu2, Step::Pending));
+        assert!(ctx_vcpu2
+            .publication
+            .as_ref()
+            .is_some_and(|p| p.file.key.contains("sub_bundle=08-00-")));
+        assert!(!rt_vcpu
+            .cdn_gets
+            .borrow()
+            .iter()
+            .any(|k| k.contains("/summary=")));
+        assert_eq!(OWNED_ENCODES.with(Cell::get), 1);
+        assert_eq!(REF_ENCODES.with(Cell::get), 0);
+
+        // Case B: final_memory_stop() chooses encode_packed_owned and defers sub_bundle=.
+        REF_ENCODES.with(|c| c.set(0));
+        OWNED_ENCODES.with(|c| c.set(0));
+        let rt_mem = OptionARt::new((hour + HOUR_S) as u64, 64);
+        let (ws_mem, cap_mem) = setup_quarter(&rt_mem);
+        rt_mem
+            .linear_high_water
+            .set(Some(FINAL_LINEAR_MEMORY_STOP_BYTES));
+        let store_mem = Store {
+            runtime: &rt_mem,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut state_mem = State {
+            open_inventories: BTreeMap::from([(
+                hour,
+                completed_inventory(ws_mem.into_iter().collect(), false),
+            )]),
+            open_capped: BTreeMap::from([(hour, cap_mem.clone())]),
+            ..Default::default()
+        };
+        let mut open_partials_mem = BTreeMap::from([(
+            hour,
+            vec![CachedPartial::new(cap_mem, OPEN_SUB_SWITCH_PARTIAL_BYTES)],
+        )]);
+        let mut ctx_mem = make_ctx(&store_mem, 1, catalog);
+        let step_mem = ctx_mem
+            .open_hour_with_check::<CountingRetainFold>(
+                &mut state_mem,
+                hour,
+                hour + QUARTER_S,
+                None,
+                Some(&mut open_partials_mem),
+            )
+            .unwrap();
+        assert!(matches!(step_mem, Step::Pending));
+        assert!(ctx_mem.publication.is_none());
+        assert_eq!(OWNED_ENCODES.with(Cell::get), 1);
+        assert_eq!(REF_ENCODES.with(Cell::get), 0);
+        assert!(open_partials_mem[&hour]
+            .iter()
+            .any(|e| e.key.contains("partial=sub-L0-s0-c3-")));
+
+        // Case C: build_tree checks room(1) before encode_packed_owned to avoid wasted compression.
+        REF_ENCODES.with(|c| c.set(0));
+        OWNED_ENCODES.with(|c| c.set(0));
+        let rt_budget = OptionARt::new((hour + HOUR_S) as u64, 16);
+        let tree_ws: Vec<String> = (0..32i64)
+            .map(|i| {
+                let key = opt_a_win_key(
+                    &folder,
+                    hour + i * 60,
+                    hour + (i + 1) * 60,
+                    &format!("t{i:02}"),
+                );
+                rt_budget
+                    .inner
+                    .objects
+                    .borrow_mut()
+                    .insert(key.clone(), b"w".to_vec());
+                key
+            })
+            .collect();
+        let tree_names: Vec<&str> = tree_ws.iter().map(|k| file_name(k)).collect();
+        let tree_final = hour_bundle_key(BUNDLES, hour, &tree_ws);
+        rt_budget.drop_remaining_to_on_get.set(Some((1, 1)));
+        let store_budget = Store {
+            runtime: &rt_budget,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx_budget = make_ctx(&store_budget, 1, Head::default());
+        let step_budget = ctx_budget
+            .build_tree::<CountingRetainFold>(
+                Unit::Hour,
+                &tree_final,
+                &folder,
+                hour,
+                Vec::new(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                None,
+                &tree_ws,
+                &tree_names,
+                &CountingRetainFold::layout(),
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(step_budget, Step::Pending));
+        assert_eq!(ctx_budget.report.stopped, Some("call_budget"));
+        assert_eq!(OWNED_ENCODES.with(Cell::get), 0);
+        assert_eq!(REF_ENCODES.with(Cell::get), 0);
+        assert!(!rt_budget
+            .inner
+            .objects
+            .borrow()
+            .keys()
+            .any(|k| k.contains("partial=sub-L0-")));
     }
 }

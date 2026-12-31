@@ -3659,6 +3659,11 @@ pub(super) trait Fold: Sized {
     fn fresh_after(unit: Unit) -> Self {
         Self::fresh(unit)
     }
+    /// Whether this accumulator matches the `starts_after` position required to retain a
+    /// tree-fold node for reuse in the enclosing hour bundle.
+    fn starts_after_matches(&self, _starts_after: bool) -> bool {
+        true
+    }
     /// Merges the packed partial of the sources after this state's, for [`Self::supports_tree_fold`].
     fn absorb_packed(&mut self, _objects: Vec<Vec<u8>>) -> Result<(), String> {
         Err("partial_unreadable".into())
@@ -3719,6 +3724,11 @@ impl Fold for Acc {
             *join = ShieldJoin::following();
         }
         acc
+    }
+    fn starts_after_matches(&self, starts_after: bool) -> bool {
+        self.shield_join
+            .as_ref()
+            .is_none_or(|join| join.follows == starts_after)
     }
     fn absorb_packed(&mut self, objects: Vec<Vec<u8>>) -> Result<(), String> {
         Acc::absorb_packed(self, objects)
