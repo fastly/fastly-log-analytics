@@ -680,3 +680,341 @@ def test_top_bots_pins_hourly_rollup_plan(monkeypatch: pytest.MonkeyPatch) -> No
     assert "request_aggregates_1h_v2_dirty" not in ua_sql
     assert "generation = toUInt64(1)" in ua_sql
     assert out["bots"]
+
+
+def test_v1_v2_security_ngwaf_and_waf_columns_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """All 6 hot paths read typed _cf_* columns directly on v2 and match v1 custom_fields parity."""
+    vis_req = str(UUID(int=301))
+    vis_sec = str(UUID(int=302))
+
+    v1_ddl = (
+        "CREATE TABLE request_facts ("
+        "service_id LowCardinality(String), "
+        "event_timestamp DateTime64(3, 'UTC'), "
+        "line_ordinal UInt64, "
+        "client_ip String, "
+        "country LowCardinality(String) DEFAULT 'US', "
+        "batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), "
+        "custom_fields Map(String, String) DEFAULT map()"
+        ") ENGINE = MergeTree ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    v2_ddl = (
+        "CREATE TABLE request_facts_v2 ("
+        "service_id LowCardinality(String), "
+        "event_timestamp DateTime64(3, 'UTC'), "
+        "line_ordinal UInt64, "
+        "client_ip Nullable(IPv6), "
+        "country LowCardinality(String) DEFAULT 'US', "
+        "batch_id UUID, "
+        "custom_fields Map(String, String) DEFAULT map(), "
+        "`_cf_req_header_bytes` Nullable(UInt32), "
+        "`_cf_conn_requests` Nullable(UInt32), "
+        "`_cf_tls_ciphers_sha` LowCardinality(String) DEFAULT '', "
+        "`_cf_ngwaf_bot` LowCardinality(String) DEFAULT '', "
+        "`_cf_ngwaf_bot_category` LowCardinality(String) DEFAULT '', "
+        "`_cf_ngwaf_wellknown_bot` LowCardinality(String) DEFAULT '', "
+        "`_cf_waf_req_id` String, "
+        "`_cf_waf_sig` String, "
+        "`_cf_sample_prob` Nullable(Float64)"
+        ") ENGINE = MergeTree ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+    )
+    sec_dim_ddl = (
+        "CREATE TABLE security_minute_dimensions ("
+        "service_id LowCardinality(String), "
+        "bucket_start DateTime('UTC'), "
+        "dimension LowCardinality(String), "
+        "value String, "
+        "requests UInt64, "
+        "wellknown_bot_name String, "
+        "bot_category String, "
+        "verified_count UInt64, "
+        "impersonator_count UInt64, "
+        "unverified_count UInt64, "
+        "batch_id UUID, "
+        "publication_state Enum8('pending' = 1, 'visible' = 2), "
+        "w_requests Float64 DEFAULT 0, "
+        "w_verified_count Float64 DEFAULT 0, "
+        "w_impersonator_count Float64 DEFAULT 0, "
+        "w_unverified_count Float64 DEFAULT 0"
+        ") ENGINE = MergeTree ORDER BY (service_id, bucket_start, dimension, value, batch_id)"
+    )
+
+    class _RawChdbClient:
+        """Executes SQL directly in chDB without rewrite_materialized_cf_sql."""
+
+        def __init__(self, session: Any) -> None:
+            self._db = session
+            self._http = SimpleNamespace(_transport=object())
+            self.enable_hourly_rollups = False
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None, **_kwargs: Any) -> list[dict[str, Any]]:
+            bound = dict(params or {})
+            self.calls.append((sql, bound))
+            rendered = _bind_params(sql, bound)
+            raw = str(self._db.query(f"{rendered} SETTINGS enable_analyzer = 1", "JSON"))
+            if not raw.strip():
+                return []
+            return list(json.loads(raw).get("data", []))
+
+    class _FakePgCursor:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return self._rows
+
+    class _FakePgConn:
+        def execute(self, sql: str, params: Any = None) -> _FakePgCursor:
+            if "waf_req_id IN" in sql:
+                req_ids = set(params or [])
+                rows = [
+                    {
+                        "waf_req_id": "req-fb-1",
+                        "bot_name": "fallback_bot",
+                        "category": "ai",
+                        "wellknown_bot_name": "FallbackBot",
+                    }
+                ]
+                return _FakePgCursor([r for r in rows if r["waf_req_id"] in req_ids])
+            return _FakePgCursor(
+                [
+                    {
+                        "bot_name": "missing_rid_bot",
+                        "category": "search",
+                        "wellknown_bot_name": "MissingRidBot",
+                        "ts_raw": "2026-12-20T10:00:20Z",
+                        "waf_req_id": None,
+                    }
+                ]
+            )
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "ws-r65")
+    monkeypatch.setattr(
+        "backend.core.metadata.base.get_pg_readonly_connection",
+        lambda: _FakePgConn(),
+    )
+
+    records = [
+        {
+            "ordinal": 1,
+            "ts": "2026-12-20 10:00:20",
+            "ip": "198.51.100.1",
+            "hdr": 300,
+            "conn": 2,
+            "fp": "fp-1",
+            "ngwaf_bot": "googlebot",
+            "ngwaf_cat": "search",
+            "ngwaf_wk": "Google",
+            "waf_req_id": "req-enriched",
+            "waf_sig": "VERIFIED-BOT.search, SQLI",
+        },
+        {
+            "ordinal": 2,
+            "ts": "2026-12-20 10:00:25",
+            "ip": "198.51.100.2",
+            "hdr": 500,
+            "conn": 1,
+            "ngwaf_bot": "",
+            "waf_req_id": "req-fb-1",
+            "waf_sig": "VERIFIED-BOT.ai",
+        },
+        {
+            "ordinal": 3,
+            "ts": "2026-12-20 10:00:30",
+            "ip": "198.51.100.3",
+            "hdr": 700,
+            "conn": 3,
+            "omit_cf_keys": True,
+            "waf_sig": "VERIFIED-BOT.search",
+        },
+        {
+            "ordinal": 4,
+            "ts": "2026-12-20 10:05:05",
+            "ip": "198.51.100.4",
+            "hdr": 900,
+            "conn": 1,
+            "fp": "fp-2",
+            "ngwaf_bot": "bingbot",
+            "ngwaf_cat": "",
+            "ngwaf_wk": "Bing",
+            "waf_req_id": "req-edge",
+            "waf_sig": "verified-bot.search-engine",
+        },
+        {
+            "ordinal": 5,
+            "ts": "2026-12-20 10:05:06",
+            "ip": "198.51.100.5",
+            "hdr": 100,
+            "conn": 1,
+            "omit_cf_keys": True,
+        },
+    ]
+
+    v1_vals = []
+    v2_vals = []
+    for rec in records:
+        cf_items: dict[str, str] = {
+            "req_header_bytes": str(rec["hdr"]),
+            "conn_requests": str(rec["conn"]),
+        }
+        if rec.get("fp"):
+            cf_items["tls_ciphers_sha"] = rec["fp"]
+        if not rec.get("omit_cf_keys"):
+            for k in ("ngwaf_bot", "ngwaf_cat", "ngwaf_wk", "waf_req_id", "waf_sig"):
+                if k in rec:
+                    cf_key = {"ngwaf_cat": "ngwaf_bot_category", "ngwaf_wk": "ngwaf_wellknown_bot"}.get(k, k)
+                    cf_items[cf_key] = rec[k]
+        elif rec.get("waf_sig"):
+            cf_items["waf_sig"] = rec["waf_sig"]
+        map_pairs = ", ".join(f"{_sql_str(k)}, {_sql_str(v)}" for k, v in cf_items.items())
+        v1_vals.append(
+            f"('svc-r47-sec', toDateTime64({_sql_str(rec['ts'])}, 3, 'UTC'), {rec['ordinal']}, "
+            f"{_sql_str(rec['ip'])}, 'US', '{vis_req}', 'visible', map({map_pairs}))"
+        )
+        # Omit all 5 ngwaf_*/waf_* keys from v2 custom_fields so those reads must hit _cf_* directly.
+        v2_cf = f"map('tls_ciphers_sha', {_sql_str(rec['fp'])})" if rec.get("fp") else "map()"
+        v2_vals.append(
+            f"('svc-r47-sec', toDateTime64({_sql_str(rec['ts'])}, 3, 'UTC'), {rec['ordinal']}, "
+            f"toIPv6('::ffff:{rec['ip']}'), 'US', '{vis_req}', {v2_cf}, "
+            f"{rec['hdr']}, {rec['conn']}, {_sql_str(rec.get('fp', ''))}, "
+            f"{_sql_str(rec.get('ngwaf_bot', ''))}, {_sql_str(rec.get('ngwaf_cat', ''))}, "
+            f"{_sql_str(rec.get('ngwaf_wk', ''))}, {_sql_str(rec.get('waf_req_id', ''))}, "
+            f"{_sql_str(rec.get('waf_sig', ''))}, CAST(NULL, 'Nullable(Float64)'))"
+        )
+
+    def _run_suite(mode_v2: bool) -> tuple[dict[str, Any], dict[str, str]]:
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1" if mode_v2 else "0")
+        with _isolated_chdb() as db:
+            db.query(_PUB_DDL)
+            db.query(v2_ddl if mode_v2 else v1_ddl)
+            db.query(sec_dim_ddl)
+            db.query(
+                "INSERT INTO high_scale_batch_publications VALUES "
+                f"('{vis_req}', 'svc-r47-sec', 'request', '1', 'visible', 1), "
+                f"('{vis_sec}', 'svc-r47-sec', 'security_dimensions', '1', 'visible', 1)"
+            )
+            if mode_v2:
+                db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_vals))
+            else:
+                db.query("INSERT INTO request_facts VALUES " + ", ".join(v1_vals))
+            db.query(
+                "INSERT INTO security_minute_dimensions VALUES "
+                f"('svc-r47-sec', toDateTime('2026-12-20 10:02:00', 'UTC'), 'ngwaf_bot', 'bingbot', "
+                f"4, 'Bing', 'search', 4, 0, 0, '{vis_sec}', 'visible', 4, 4, 0, 0)"
+            )
+
+            client = _RawChdbClient(db)
+            svc = _service(client)
+            mixed_s, mixed_e = "2026-12-20T10:00:10Z", "2026-12-20T10:05:10Z"
+            edge_s, edge_e = "2026-12-20T10:00:10Z", "2026-12-20T10:00:50Z"
+
+            scope_flt = hs_security._scope(svc, SimpleNamespace(filters={"country": ["US"]}), mixed_s, mixed_e)
+            scope_edge = hs_security._scope(svc, SimpleNamespace(filters={}), edge_s, edge_e)
+            scope_mix = hs_security._scope(svc, SimpleNamespace(filters={}), mixed_s, mixed_e)
+
+            sqls: dict[str, str] = {}
+            out: dict[str, Any] = {}
+
+            def _cap(name: str, fn: Any) -> Any:
+                before = len(client.calls)
+                res = fn()
+                sqls[name] = " || ".join(sql for sql, _ in client.calls[before:])
+                return res
+
+            out["unenriched"] = _cap(
+                "unenriched", lambda: hs_security._resolve_unenriched_ngwaf_bots(svc, scope_mix, 3600)
+            )
+            out["summary_flt"] = _cap("summary_flt", lambda: hs_security._ngwaf_summary(svc, scope_flt))
+            out["summary_edge"] = _cap("summary_edge", lambda: hs_security._ngwaf_summary(svc, scope_edge))
+            out["summary_mix"] = _cap("summary_mix", lambda: hs_security._ngwaf_summary(svc, scope_mix))
+            out["ts_flt"] = _cap("ts_flt", lambda: hs_security._ngwaf_verified_bots_ts(svc, scope_flt, 3600))
+            out["ts_edge"] = _cap("ts_edge", lambda: hs_security._ngwaf_verified_bots_ts(svc, scope_edge, 3600))
+            out["ts_mix"] = _cap("ts_mix", lambda: hs_security._ngwaf_verified_bots_ts(svc, scope_mix, 3600))
+            out["comb_ngwaf_flt"] = _cap(
+                "comb_ngwaf_flt", lambda: hs_security._sec_combined_ngwaf(svc, scope_flt, 3600, None)
+            )
+            out["comb_ngwaf_edge"] = _cap(
+                "comb_ngwaf_edge", lambda: hs_security._sec_combined_ngwaf(svc, scope_edge, 3600, None)
+            )
+            out["comb_ngwaf_mix"] = _cap(
+                "comb_ngwaf_mix", lambda: hs_security._sec_combined_ngwaf(svc, scope_mix, 3600, None)
+            )
+            out["overview"] = _cap(
+                "overview",
+                lambda: hs_security._sec_combined_overview(
+                    svc,
+                    scope_mix,
+                    None,
+                    bucket_seconds=3600,
+                    include_agg_metrics=False,
+                    include_verified_bots=True,
+                    include_unenriched_vb=True,
+                ),
+            )
+            out["tls_ips"] = _cap(
+                "tls_ips",
+                lambda: hs_security._sec_combined_tls_ips(
+                    svc,
+                    scope_mix,
+                    False,
+                    None,
+                    stride=1,
+                    breakdown_sections=("tls_fingerprints",),
+                    fold_overview=True,
+                    include_unenriched_vb=True,
+                ),
+            )
+            return out, sqls
+
+    v1_out, v1_sqls = _run_suite(False)
+    v2_out, v2_sqls = _run_suite(True)
+
+    assert v2_out == v1_out
+    # Partially-enriched window still merges late NGWAF fallback rows.
+    assert {r["bot_name"]: r["request_count"] for r in v2_out["summary_mix"]} == {
+        "bingbot": 5,
+        "googlebot": 1,
+        "fallback_bot": 1,
+        "missing_rid_bot": 1,
+    }
+    assert v2_out["overview"]["_unenriched_vb"] == 2
+    assert v2_out["tls_ips"]["_unenriched_vb"] == 2
+
+    forbidden_v2 = (
+        "custom_fields['ngwaf_bot']",
+        "custom_fields['ngwaf_bot_category']",
+        "custom_fields['ngwaf_wellknown_bot']",
+        "custom_fields['waf_req_id']",
+        "custom_fields['waf_sig']",
+    )
+    for name, sql in v2_sqls.items():
+        for needle in forbidden_v2:
+            assert needle not in sql, f"{name} leaked {needle} on v2: {sql}"
+        assert "`_cf_" not in v1_sqls[name], f"{name} leaked _cf_* on v1: {v1_sqls[name]}"
+
+    for name in ("summary_flt", "summary_edge", "summary_mix", "comb_ngwaf_flt", "comb_ngwaf_edge", "comb_ngwaf_mix"):
+        for col in ("`_cf_ngwaf_bot`", "`_cf_ngwaf_wellknown_bot`", "`_cf_ngwaf_bot_category`"):
+            assert col in v2_sqls[name], f"{name} missing {col}"
+        for col in (
+            "custom_fields['ngwaf_bot']",
+            "custom_fields['ngwaf_wellknown_bot']",
+            "custom_fields['ngwaf_bot_category']",
+        ):
+            assert col in v1_sqls[name], f"{name} missing {col}"
+    for name in ("ts_flt", "ts_edge", "ts_mix"):
+        assert "`_cf_ngwaf_bot`" in v2_sqls[name]
+        assert "custom_fields['ngwaf_bot']" in v1_sqls[name]
+    for col in ("`_cf_waf_req_id`", "`_cf_ngwaf_bot`", "`_cf_waf_sig`"):
+        assert col in v2_sqls["unenriched"]
+    for col in ("custom_fields['waf_req_id']", "custom_fields['ngwaf_bot']", "custom_fields['waf_sig']"):
+        assert col in v1_sqls["unenriched"]
+    for name in ("overview", "tls_ips"):
+        assert "`_cf_ngwaf_bot`" in v2_sqls[name]
+        assert "`_cf_waf_sig`" in v2_sqls[name]
+        assert "custom_fields['ngwaf_bot']" in v1_sqls[name]
+        assert "custom_fields['waf_sig']" in v1_sqls[name]

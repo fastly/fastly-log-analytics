@@ -852,13 +852,17 @@ def _resolve_unenriched_ngwaf_bots(
     if not ws_id or not is_real_clickhouse_client(service.client):
         return {}, bot_wk, bot_cat, []
 
+    is_v2 = _is_v2_table(scope.table)
+    waf_req_id_col = "`_cf_waf_req_id`" if is_v2 else "custom_fields['waf_req_id']"
+    ngwaf_bot_col = "`_cf_ngwaf_bot`" if is_v2 else "custom_fields['ngwaf_bot']"
+    waf_sig_col = "`_cf_waf_sig`" if is_v2 else "custom_fields['waf_sig']"
     unenriched_sql = (
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {int(bucket_seconds)}) * {int(bucket_seconds)} AS bucket_ts, "
-        f"custom_fields['waf_req_id'] AS waf_req_id, sum({_request_weight_expr(scope.table)}) AS cnt, "
+        f"{waf_req_id_col} AS waf_req_id, sum({_request_weight_expr(scope.table)}) AS cnt, "
         "min(toUnixTimestamp(event_timestamp)) AS min_epoch, "
         "max(toUnixTimestamp(event_timestamp)) AS max_epoch "
-        f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] = '' "
-        "AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 "
+        f"FROM {scope.table} WHERE __WHERE__ AND {ngwaf_bot_col} = '' "
+        f"AND position({waf_sig_col}, 'VERIFIED-BOT') > 0 "
         "GROUP BY bucket_ts, waf_req_id"
     )
     unenriched = _run(service, scope, "ngwaf_unenriched", unenriched_sql)
@@ -974,14 +978,18 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
     from backend.high_scale.value_rollup import split_minute_window
 
     w = _request_weight_expr(scope.table)
+    is_v2 = _is_v2_table(scope.table)
+    bot_col = "`_cf_ngwaf_bot`" if is_v2 else "custom_fields['ngwaf_bot']"
+    wk_col = "`_cf_ngwaf_wellknown_bot`" if is_v2 else "custom_fields['ngwaf_wellknown_bot']"
+    cat_col = "`_cf_ngwaf_bot_category`" if is_v2 else "custom_fields['ngwaf_bot_category']"
     suffix = f" LIMIT {int(limit)}" if limit is not None else ""
     extra_params: dict[str, Any] = {}
     if scope.filtered:
         sql = (
-            "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
-            "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
-            "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-            f"sum({w}) AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+            f"SELECT {bot_col} AS bot_name, "
+            f"anyIf({wk_col}, {wk_col} != '') AS wk_name, "
+            f"anyIf({cat_col}, {cat_col} != '') AS bot_cat, "
+            f"sum({w}) AS request_count FROM {scope.table} WHERE __WHERE__ AND {bot_col} != '' "
             f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
         )
     else:
@@ -994,10 +1002,10 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
             )
         elif int_start >= int_end:
             sql = (
-                "SELECT custom_fields['ngwaf_bot'] AS bot_name, "
-                "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
-                "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
-                f"sum({w}) AS request_count FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+                f"SELECT {bot_col} AS bot_name, "
+                f"anyIf({wk_col}, {wk_col} != '') AS wk_name, "
+                f"anyIf({cat_col}, {cat_col} != '') AS bot_cat, "
+                f"sum({w}) AS request_count FROM {scope.table} WHERE __WHERE__ AND {bot_col} != '' "
                 f"GROUP BY bot_name ORDER BY request_count DESC{suffix}"
             )
         else:
@@ -1016,10 +1024,10 @@ def _ngwaf_summary(service: HighScaleService, scope: _Scope, limit: int | None =
                 "AND dimension='ngwaf_bot' AND bucket_start >= {int_start:DateTime64(3)} "
                 "AND bucket_start < {int_end:DateTime64(3)} "
                 "UNION ALL "
-                "SELECT custom_fields['ngwaf_bot'] AS bot_name, custom_fields['ngwaf_wellknown_bot'] AS wk_name, "
-                f"custom_fields['ngwaf_bot_category'] AS bot_cat, {w} AS req_cnt FROM {scope.table} "
+                f"SELECT {bot_col} AS bot_name, {wk_col} AS wk_name, "
+                f"{cat_col} AS bot_cat, {w} AS req_cnt FROM {scope.table} "
                 f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
-                "AND custom_fields['ngwaf_bot'] != ''"
+                f"AND {bot_col} != ''"
                 f") GROUP BY bot_name ORDER BY request_count DESC{suffix}"
             )
     rows = [
@@ -1057,12 +1065,13 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
     from backend.high_scale.value_rollup import split_minute_window
 
     w = _request_weight_expr(scope.table)
+    bot_col = "`_cf_ngwaf_bot`" if _is_v2_table(scope.table) else "custom_fields['ngwaf_bot']"
     extra_params: dict[str, Any] = {}
     if scope.filtered:
         sql = (
             f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-            f"custom_fields['ngwaf_bot'] AS bot_name, sum({w}) AS count FROM {scope.table} "
-            "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+            f"{bot_col} AS bot_name, sum({w}) AS count FROM {scope.table} "
+            f"WHERE __WHERE__ AND {bot_col} != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
         )
     else:
         int_start, int_end, edges = split_minute_window(scope.start, scope.end)
@@ -1075,8 +1084,8 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
         elif int_start >= int_end:
             sql = (
                 f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                f"custom_fields['ngwaf_bot'] AS bot_name, sum({w}) AS count FROM {scope.table} "
-                "WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
+                f"{bot_col} AS bot_name, sum({w}) AS count FROM {scope.table} "
+                f"WHERE __WHERE__ AND {bot_col} != '' GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
         else:
             extra_params["int_start"] = int_start
@@ -1094,9 +1103,9 @@ def _ngwaf_verified_bots_ts(service: HighScaleService, scope: _Scope, bucket_sec
                 "AND bucket_start < {int_end:DateTime64(3)} "
                 "UNION ALL "
                 f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                f"custom_fields['ngwaf_bot'] AS bot_name, {w} AS req_cnt FROM {scope.table} "
+                f"{bot_col} AS bot_name, {w} AS req_cnt FROM {scope.table} "
                 f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
-                "AND custom_fields['ngwaf_bot'] != ''"
+                f"AND {bot_col} != ''"
                 ") GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
     out = [
@@ -1707,15 +1716,19 @@ def _sec_combined_ngwaf(
     from backend.high_scale.value_rollup import split_minute_window
 
     w = _request_weight_expr(scope.table)
+    is_v2 = _is_v2_table(scope.table)
+    bot_col = "`_cf_ngwaf_bot`" if is_v2 else "custom_fields['ngwaf_bot']"
+    wk_col = "`_cf_ngwaf_wellknown_bot`" if is_v2 else "custom_fields['ngwaf_wellknown_bot']"
+    cat_col = "`_cf_ngwaf_bot_category`" if is_v2 else "custom_fields['ngwaf_bot_category']"
     extra_params: dict[str, Any] = {}
     if scope.filtered:
         sql = (
             f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-            "custom_fields['ngwaf_bot'] AS bot_name, "
-            "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
-            "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
+            f"{bot_col} AS bot_name, "
+            f"anyIf({wk_col}, {wk_col} != '') AS wk_name, "
+            f"anyIf({cat_col}, {cat_col} != '') AS bot_cat, "
             f"sum({w}) AS count "
-            f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+            f"FROM {scope.table} WHERE __WHERE__ AND {bot_col} != '' "
             "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
         )
     else:
@@ -1733,11 +1746,11 @@ def _sec_combined_ngwaf(
         elif int_start >= int_end:
             sql = (
                 f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                "custom_fields['ngwaf_bot'] AS bot_name, "
-                "anyIf(custom_fields['ngwaf_wellknown_bot'], custom_fields['ngwaf_wellknown_bot'] != '') AS wk_name, "
-                "anyIf(custom_fields['ngwaf_bot_category'], custom_fields['ngwaf_bot_category'] != '') AS bot_cat, "
+                f"{bot_col} AS bot_name, "
+                f"anyIf({wk_col}, {wk_col} != '') AS wk_name, "
+                f"anyIf({cat_col}, {cat_col} != '') AS bot_cat, "
                 f"sum({w}) AS count "
-                f"FROM {scope.table} WHERE __WHERE__ AND custom_fields['ngwaf_bot'] != '' "
+                f"FROM {scope.table} WHERE __WHERE__ AND {bot_col} != '' "
                 "GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
         else:
@@ -1758,10 +1771,10 @@ def _sec_combined_ngwaf(
                 "AND bucket_start < {int_end:DateTime64(3)} "
                 "UNION ALL "
                 f"SELECT intDiv(toUnixTimestamp(event_timestamp), {bucket_seconds}) * {bucket_seconds} AS bucket_ts, "
-                "custom_fields['ngwaf_bot'] AS bot_name, custom_fields['ngwaf_wellknown_bot'] AS wk_name, "
-                f"custom_fields['ngwaf_bot_category'] AS bot_cat, {w} AS req_cnt FROM {scope.table} "
+                f"{bot_col} AS bot_name, {wk_col} AS wk_name, "
+                f"{cat_col} AS bot_cat, {w} AS req_cnt FROM {scope.table} "
                 f"WHERE service_id={{service_id:String}} AND {fact_fence} AND {edge_clause} "
-                "AND custom_fields['ngwaf_bot'] != ''"
+                f"AND {bot_col} != ''"
                 ") GROUP BY bucket_ts, bot_name ORDER BY bucket_ts, bot_name"
             )
     rows = _run(service, scope, "ngwaf_combined", sql, **extra_params)
@@ -1870,12 +1883,15 @@ def _sec_combined_overview(
         if include_agg_metrics
         else ""
     )
+    is_v2 = _is_v2_table(scope.table)
+    waf_sig_col = "`_cf_waf_sig`" if is_v2 else "custom_fields['waf_sig']"
+    ngwaf_bot_col = "`_cf_ngwaf_bot`" if is_v2 else "custom_fields['ngwaf_bot']"
     vb_select = ", sumMap(vb_tags, arrayMap(_ -> _w, vb_tags)) AS vb_map" if include_verified_bots else ""
     vb_inner = (
-        ", if(positionCaseInsensitive(custom_fields['waf_sig'], 'VERIFIED-BOT.') > 0, "
+        f", if(positionCaseInsensitive({waf_sig_col}, 'VERIFIED-BOT.') > 0, "
         "arrayMap(t -> substring(t, length('VERIFIED-BOT.') + 1), "
         "arrayFilter(t -> startsWith(lower(t), 'verified-bot.') AND length(t) > length('VERIFIED-BOT.'), "
-        "arrayMap(x -> trim(x), splitByChar(',', custom_fields['waf_sig'])))), "
+        f"arrayMap(x -> trim(x), splitByChar(',', {waf_sig_col})))), "
         "CAST([], 'Array(String)')) AS vb_tags"
         if include_verified_bots
         else ""
@@ -1884,7 +1900,7 @@ def _sec_combined_overview(
         "countIf(has_unenriched_vb) AS unenriched_vb, " if include_unenriched_vb else "toUInt64(0) AS unenriched_vb, "
     )
     unenriched_inner = (
-        "custom_fields['ngwaf_bot'] = '' AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 AS has_unenriched_vb, "
+        f"{ngwaf_bot_col} = '' AND position({waf_sig_col}, 'VERIFIED-BOT') > 0 AS has_unenriched_vb, "
         if include_unenriched_vb
         else ""
     )
@@ -1994,9 +2010,10 @@ def _sec_combined_tls_ips(
             "_c", _CONN_REUSE_BUCKETS, _CONN_REUSE_LAST, "c_b", min_exclusive=0, weight_expr="_w"
         )
         is_v2 = _is_v2_table(scope.table)
+        ngwaf_bot_col = "`_cf_ngwaf_bot`" if is_v2 else "custom_fields['ngwaf_bot']"
+        waf_sig_col = "`_cf_waf_sig`" if is_v2 else "custom_fields['waf_sig']"
         unenriched_inner = (
-            ", custom_fields['ngwaf_bot'] = '' AND position(custom_fields['waf_sig'], 'VERIFIED-BOT') > 0 "
-            "AS _has_unenriched_vb"
+            f", {ngwaf_bot_col} = '' AND position({waf_sig_col}, 'VERIFIED-BOT') > 0 AS _has_unenriched_vb"
             if include_unenriched_vb
             else ""
         )
