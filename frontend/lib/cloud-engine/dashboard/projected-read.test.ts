@@ -10,6 +10,7 @@ import {
   planParquetProjection,
   readParquetFooter,
   readsWholeFirst,
+  shouldFallbackToWhole,
   SMALL_FOOTER_PROBE_BYTES,
   wholeReadLimits,
 } from "./parquet-projection";
@@ -1594,5 +1595,97 @@ describe("readSharedCachedRange", () => {
     expect(new Uint8Array(r1.bytes)).toEqual(fileBytes.slice(0, 80 * 1024));
     expect(new Uint8Array(r2.bytes)).toEqual(fileBytes.slice(0, 80 * 1024));
     expect(r1.networkBytes + r2.networkBytes).toBe(44 * 1024);
+  });
+
+  it("skips whole-file fallback when cached ranges already cover the projection or exceed uncovered bytes", async () => {
+    const { bytes, totalRows } = makeLargeCompact({ rowGroups: 6, rowGroupSize: 200, noiseWidth: 600 });
+    const cols = ["timestamp", "status", "shared_wide", "col_b"];
+    const footer = await readParquetFooter(bytes.byteLength, async (s, e) => bytes.slice(s, e));
+    const plan = planParquetProjection(footer, new Set(cols));
+    const plannedBytes = plan.ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(plan.ranges.length).toBeGreaterThanOrEqual(5);
+    expect(shouldFallbackToWhole(plan, bytes.byteLength, plannedBytes)).toBe(true);
+
+    const entry: ManifestFile = {
+      key: "processed/request/year=2026/month=12/day=24/compact=cached-no-fallback.parquet",
+      start: "2026-12-24T00:00:00.000Z",
+      end: "2026-12-24T01:00:00.000Z",
+      size: bytes.byteLength,
+      rows: totalRows,
+      etag: '"etag-cached-no-fallback"',
+    };
+    const cacheScope = "sess:svc-cached-nofb";
+    const fullCase = createMockCacheSource({ current: bytes }, cacheScope);
+    // Warm every planned range in the shared LRU without populating the derived projection key.
+    for (const r of plan.ranges) {
+      await readSharedCachedRange({
+        cacheScope,
+        file: entry,
+        start: r.start,
+        end: r.end,
+        fetchRange: async (s, e) => bytes.slice(s, e),
+      });
+    }
+    const fullRes = await (await projectedReader(
+      fullCase.source,
+      cols,
+      undefined,
+      undefined,
+      "request",
+      { preferRanges: true },
+    )(entry)).read();
+    expect(fullCase.stats.wholeCalls).toBe(0);
+    expect(fullCase.stats.dataRangeCalls).toEqual([]);
+    expect(fullCase.stats.dataRangeBytes).toBe(0);
+    expect(fullRes.downloaded).toBe(bytes.byteLength - footer.tail!.start);
+    expect(await query({ "full.parquet": fullRes.bytes }, "SELECT count(*)::INT AS n FROM 'full.parquet'"))
+      .toEqual([{ n: totalRows }]);
+
+    // Pre-warm just over half of the planned bytes so savedBytes >= uncoveredBytes, keeping ranged reads.
+    resetProjectedReadCache();
+    const partialEntry: ManifestFile = {
+      ...entry,
+      key: "processed/request/year=2026/month=12/day=24/compact=partial-no-fallback.parquet",
+      etag: '"etag-partial-no-fallback"',
+    };
+    const partialCase = createMockCacheSource({ current: bytes }, cacheScope);
+    const tailStart = footer.tail!.start;
+    const headRanges = plan.ranges
+      .map((r) => ({ start: r.start, end: Math.min(r.end, tailStart) }))
+      .filter((r) => r.end > r.start);
+    const headTotal = headRanges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    let warmedBytes = 0;
+    const uncachedHeadRanges: Array<{ start: number; end: number }> = [];
+    for (const r of headRanges) {
+      if (warmedBytes * 2 < headTotal) {
+        await readSharedCachedRange({
+          cacheScope,
+          file: partialEntry,
+          start: r.start,
+          end: r.end,
+          fetchRange: async (s, e) => bytes.slice(s, e),
+        });
+        warmedBytes += r.end - r.start;
+      } else {
+        uncachedHeadRanges.push(r);
+      }
+    }
+    const uncoveredBytes = uncachedHeadRanges.reduce((sum, r) => sum + (r.end - r.start), 0);
+    expect(warmedBytes).toBeGreaterThanOrEqual(uncoveredBytes);
+    expect(uncachedHeadRanges.length).toBeGreaterThan(0);
+
+    const partialRes = await (await projectedReader(
+      partialCase.source,
+      cols,
+      undefined,
+      undefined,
+      "request",
+      { preferRanges: true },
+    )(partialEntry)).read();
+    expect(partialCase.stats.wholeCalls).toBe(0);
+    expect(partialCase.stats.dataRangeCalls).toEqual(uncachedHeadRanges);
+    expect(partialCase.stats.dataRangeBytes).toBe(uncoveredBytes);
+    expect(await query({ "part.parquet": partialRes.bytes }, "SELECT count(*)::INT AS n FROM 'part.parquet'"))
+      .toEqual([{ n: totalRows }]);
   });
 });

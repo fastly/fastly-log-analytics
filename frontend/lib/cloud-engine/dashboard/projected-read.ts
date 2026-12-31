@@ -1570,7 +1570,14 @@ export function projectedReader(
       if (merged.keys.length > 0 || merged.bytes > 0) setMemoryLedger(ledgerKey, merged);
       return merged;
     };
-    if (fetchFile && projection.ranges.length > 1 && shouldFallbackToWhole(projection, file.size, plannedRangeBytes)) {
+    const cachedPlan = file.etag ? uncoveredRangePlan(source.cacheScope, file, projection) : null;
+    const useCachedPlan = Boolean(cachedPlan && cachedPlan.savedBytes > 0);
+    const fallbackRanges = useCachedPlan ? cachedPlan!.ranges : projection.ranges;
+    const fallbackBytes = useCachedPlan ? cachedPlan!.bytes : plannedRangeBytes;
+    const allowWholeFallback =
+      fallbackRanges.length > 1
+      && !(useCachedPlan && cachedPlan!.savedBytes >= fallbackBytes);
+    if (fetchFile && allowWholeFallback && shouldFallbackToWhole({ ranges: fallbackRanges }, file.size, fallbackBytes)) {
       return { bytes: file.size, read: readWholeFallback };
     }
     if (trackResidual) {
