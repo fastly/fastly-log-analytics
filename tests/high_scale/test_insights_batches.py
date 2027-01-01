@@ -2778,7 +2778,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_sql = dense_q["batch_latency_dim_window"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 6 and len(set(lat_wins)) == 1
+        assert len(lat_wins) == 4 and len(set(lat_wins)) == 1
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "ARRAY JOIN" not in lat_sql
         assert "IN (SELECT custom_fields['city']" not in lat_sql
@@ -4108,22 +4108,14 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
     assert "GROUPING SETS ((pop), (server_region))" in lat_two
 
     lat_reg, _ = _build_latency_dim({"region_latency"}, present=present, rollup_span=None, filter_clause="")
-    assert (
-        "ARRAY JOIN" not in lat_reg
-        and "WHERE server_region != '' AND server_region IN (" in lat_reg
-        and "GROUP BY server_region" in lat_reg
-    )
+    assert "ARRAY JOIN" not in lat_reg and "WHERE server_region != '' GROUP BY server_region" in lat_reg
     assert "custom_fields['ottfb']" not in lat_reg
     assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_reg
     assert "quantileTDigestIf(" not in lat_reg
     assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_reg
 
     lat_city, _ = _build_latency_dim({"city_latency_regressions"}, present=present, rollup_span=None, filter_clause="")
-    assert (
-        "ARRAY JOIN" not in lat_city
-        and "WHERE city != '' AND (city, region_raw, country_raw) IN (" in lat_city
-        and "GROUP BY city, region, country" in lat_city
-    )
+    assert "ARRAY JOIN" not in lat_city and "WHERE city != '' GROUP BY city, region, country" in lat_city
     assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_city
 
 
@@ -5355,14 +5347,12 @@ def test_r79_latency_dim_collapses_rejected_cities_and_assumes_not_null(
         assert "quantileTDigestIf(" not in lat_sql
         assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_sql
         assert "quantileIf(0.95)(assumeNotNull(elapsed), is_b) / 1000.0 AS b_p95" in lat_sql
-        assert f"{city_expr} AS _city_raw" in lat_sql
-        assert f"{reg_expr} AS _region_raw" in lat_sql
-        assert f"{ctry_expr} AS _country_raw" in lat_sql
-        assert "_city_raw, '') AS city" in lat_sql
-        assert "if(city != '', _region_raw, '') AS region_raw" in lat_sql
-        assert "if(city != '', _country_raw, '') AS country_raw" in lat_sql
+        assert f"{city_expr} AS city" in lat_sql
+        assert f"{reg_expr} AS region_raw" in lat_sql
+        assert f"{ctry_expr} AS country_raw" in lat_sql
         assert "city_ok" not in lat_sql
         assert "IN (SELECT custom_fields['city']" not in lat_sql
+        assert "IN (SELECT " not in lat_sql.split(", expanded AS (", 1)[1]
 
     with chdb_session.Session(path=str(tmp_path / "chdb_lat")) as db:
         db.query("SET session_timezone = 'UTC'")
@@ -8456,18 +8446,21 @@ def test_r76_fused_lat_url_qual_urls_and_dim_prefilter_chdb_parity(
         row_sample_stride=w_stride,
     )
     min_url_cnt = math.ceil(5 / w_stride)
-    min_pop_cnt = math.ceil(20 / w_stride)
-    min_city_cnt = math.ceil(10 / w_stride)
-    assert f"HAVING count() >= {min_url_cnt} AND max(assumeNotNull(elapsed)) >= 200000" in fused_sql
-    assert f"HAVING count() >= {min_pop_cnt}" in fused_sql
-    assert f"HAVING count() >= {min_city_cnt}" in fused_sql
     assert "slow_url_subquery" not in fused_sql
+    assert "dim_qual" not in fused_sql
+    assert "GROUP BY pop HAVING count()" not in fused_sql
+    assert "GROUP BY server_region HAVING count()" not in fused_sql
+    assert "GROUP BY city, region_raw, country_raw HAVING count()" not in fused_sql
+    url_branch = fused_sql.split("SELECT toUInt8(3) AS dim", 1)[1]
+    assert f"GROUP BY url HAVING count() >= {min_url_cnt}" in url_branch
+    assert "max(assumeNotNull(elapsed)) >= 200000" not in url_branch
+    assert "WHERE url IN (SELECT " in url_branch
+    assert ("`_cf_elapsed` >= 200000" if use_v2 else ">= 200000") in url_branch
 
     lat_win_sql, _ = batches._build_latency_dim_window(
         lat_active, filter_clause="", window_hours=1.0, window_start=w_start, window_end=now, row_sample_stride=w_stride
     )
-    assert f"HAVING count() >= {min_pop_cnt}" in lat_win_sql
-    assert f"HAVING count() >= {min_city_cnt}" in lat_win_sql
+    assert "IN (SELECT " not in lat_win_sql.split(") SELECT ", 1)[1]
     lat_dim_sql, _ = batches._build_latency_dim(
         lat_active,
         present=set(ALL_FIELDS),
@@ -8480,8 +8473,7 @@ def test_r76_fused_lat_url_qual_urls_and_dim_prefilter_chdb_parity(
         window_end=now,
         row_sample_stride=w_stride,
     )
-    assert f"HAVING countIf(is_w) >= {min_pop_cnt} AND countIf(is_b) >= 50" in lat_dim_sql
-    assert f"HAVING countIf(is_w) >= {min_city_cnt} AND countIf(is_b) >= 50" in lat_dim_sql
+    assert "IN (SELECT " not in lat_dim_sql.split(", expanded AS (", 1)[1]
 
     with chdb_session.Session(path=str(tmp_path / f"r76_lat_{int(use_v2)}_{analyzer}_{w_stride}")) as db:
         db.query("SET session_timezone = 'UTC'")
@@ -8902,3 +8894,331 @@ def test_r76_nasn_phase2_split_arms_dominant_asn_7922_and_cap(
         if use_v2:
             explain = str(db.query(f"EXPLAIN indexes=1 {sql} SETTINGS enable_analyzer={analyzer}", "TSV", params=bound))
             assert "idx_asn" in explain and "idx_metro" in explain
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+def test_r78_ip_outlier_overflow_two_pass_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    rewrite_cf = sql_queries.rewrite_materialized_cf
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=24)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+    active = {"request_size_anomaly", "connection_abuse"}
+
+    ov_sql, ov_src = batches._build_ip_outlier_overflow_baseline(
+        active,
+        filter_clause="",
+        baseline_hours=24.0,
+        window_hours=1.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert ov_src == "fact"
+    assert ov_sql.startswith("/* insight:batch_ip_outlier_overflow_baseline */ WITH win AS (")
+    assert "quantile" not in ov_sql and "TDigest" not in ov_sql
+    assert "rs_b_hi" in ov_sql and "ca_b_hi" in ov_sql
+    assert "ceil(0.05 * (toFloat64(rs_b_total) - 1.0))" in ov_sql
+    assert "ceil(0.05 * (toFloat64(ca_b_total) - 1.0))" in ov_sql
+    win_part, base_part = ov_sql.split(") SELECT ", 1)
+    for branch in (win_part, base_part):
+        pre, where = branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in pre and "high_scale_batch_publications" not in pre
+        assert "batch_id" in where or "high_scale_batch_publications" in where
+
+    # Raw sample counts must stay unscaled in Pass 1 even when baseline_sample_plan scales b_scale.
+    scaled_plan: tuple[tuple[tuple[int, int], ...], float] = (
+        ((int(b_start.timestamp()), int(b_start.timestamp()) + 3600),),
+        2.0,
+    )
+    ov_scaled_sql, _ = batches._build_ip_outlier_overflow_baseline(
+        active,
+        filter_clause="",
+        baseline_hours=24.0,
+        window_hours=1.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+        baseline_sample_plan=scaled_plan,
+    )
+    assert "AS rs_b_total" in ov_scaled_sql and "* 2 AS rs_b_total" not in ov_scaled_sql
+    assert "AS ca_b_total" in ov_scaled_sql and "* 2 AS ca_b_total" not in ov_scaled_sql
+
+    with chdb_session.Session(path=str(tmp_path / f"r78_io_ov_{int(use_v2)}_{analyzer}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1','request',1,'{b_vis}','visible',1),('svc1','request',1,'{b_pend}','pending',1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), client_ip Nullable(IPv6), "
+                "country LowCardinality(String), custom_fields Map(String, String), "
+                "`_cf_req_header_bytes` Nullable(UInt32), `_cf_conn_requests` Nullable(UInt32)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), client_ip String, "
+                "country LowCardinality(String), custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+
+        vals: list[str] = []
+
+        def _add(ts: str, bid: str, ip: str, rs: int, ca: int) -> None:
+            if use_v2:
+                ip_sql = f"toIPv6('{ip}')" if ":" in ip else f"toIPv6('::ffff:{ip}')"
+                vals.append(f"('svc1','{ts}','{bid}','visible',{ip_sql},'US',map(),{rs},{ca})")
+            else:
+                vals.append(
+                    f"('svc1','{ts}','{bid}','visible','{ip}','US',"
+                    f"map('req_header_bytes','{rs}','conn_requests','{ca}'))"
+                )
+
+        ts_b = "2026-12-29 11:01:00.000"
+        ts_w = "2026-12-30 11:30:00.000"
+        # .41: clear rs outlier (20 baseline rows all 200, window max 1200).
+        for _ in range(20):
+            _add(ts_b, b_vis, "198.51.100.41", 200, 5)
+        for _ in range(3):
+            _add(ts_w, b_vis, "198.51.100.41", 1200, 5)
+        # .42: clear ca outlier (20 baseline rows all 10, window max 80 with 5 rows).
+        for _ in range(20):
+            _add(ts_b, b_vis, "198.51.100.42", 200, 10)
+        for _ in range(5):
+            _add(ts_w, b_vis, "198.51.100.42", 200, 80)
+        # .43: fails exact tail bound (2 of 20 baseline rows >= 900/3=300 -> b_hi=2 > ceil(0.05*19)=1).
+        for _ in range(18):
+            _add(ts_b, b_vis, "198.51.100.43", 200, 5)
+        for _ in range(2):
+            _add(ts_b, b_vis, "198.51.100.43", 300, 5)
+        for _ in range(3):
+            _add(ts_w, b_vis, "198.51.100.43", 900, 5)
+        # .44: tie passing tail bound (1 of 20 baseline rows == 300 -> b_hi=1 <= 1), rejected by Pass 2 exact p95.
+        for _ in range(19):
+            _add(ts_b, b_vis, "198.51.100.44", 200, 5)
+        _add(ts_b, b_vis, "198.51.100.44", 300, 5)
+        for _ in range(3):
+            _add(ts_w, b_vis, "198.51.100.44", 900, 5)
+        # .45: pending batch only (must be excluded).
+        for _ in range(5):
+            _add(ts_b, b_vis, "198.51.100.45", 100, 5)
+            _add(ts_w, b_pend, "198.51.100.45", 5000, 5)
+        if use_v2:
+            # IPv6 clear rs outlier.
+            for _ in range(20):
+                _add(ts_b, b_vis, "2001:db8::45", 200, 5)
+            for _ in range(3):
+                _add(ts_w, b_vis, "2001:db8::45", 1200, 5)
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        def _q(sql: str, extra: dict[str, Any]) -> list[dict[str, Any]]:
+            bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in extra.items()}
+            return json.loads(str(db.query(f"{sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=bound)))["data"]
+
+        params: dict[str, Any] = {
+            "service_id": "svc1",
+            "baseline_start": b_start,
+            "window_start": w_start,
+            "window_end": now,
+        }
+        ov_rows = _q(rewrite_cf(ov_sql, params, use_cf=use_v2, table=table), params)
+        ov_ips = {str(r["ip"]) for r in ov_rows}
+        assert "198.51.100.43" not in ov_ips
+        assert "198.51.100.44" in ov_ips
+        assert "198.51.100.45" not in ov_ips
+
+        ov_win_rows = [{**r, "k": r.get("ip")} for r in ov_rows]
+        rs_fin, ca_fin = batches._ip_outlier_finalists(active, ov_win_rows, ov_rows)
+        assert "198.51.100.41" in rs_fin and "198.51.100.44" in rs_fin and "198.51.100.43" not in rs_fin
+        assert ca_fin == ["198.51.100.42"]
+        fin_spec = batches._build_ip_outlier_finalists(
+            rs_fin, ca_fin, filter_clause="", baseline_hours=24.0, baseline_start=b_start, window_start=w_start
+        )
+        assert fin_spec is not None
+        fin_sql, fin_params = fin_spec
+        assert "quantileExactIf(0.95)" in fin_sql and "TDigest" not in fin_sql
+        fin_rows = _q(
+            rewrite_cf(fin_sql, {**params, **fin_params}, use_cf=use_v2, table=table),
+            {**params, **fin_params},
+        )
+        merged = batches._merge_ip_outlier_phase3(ov_win_rows, fin_rows, rs_fin, ca_fin)
+        got = batches._extract_ip_outlier(merged, active, window_hours=1.0, baseline_hours=24.0)
+
+        legacy_sql, _ = batches._build_ip_outlier(
+            active,
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=24.0,
+            window_hours=1.0,
+            candidates={"ip": None},
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+        )
+        legacy_rows = _q(rewrite_cf(legacy_sql, params, use_cf=use_v2, table=table), params)
+        exp = batches._extract_ip_outlier(legacy_rows, active, window_hours=1.0, baseline_hours=24.0)
+        # .44 has 19x 200 and 1x 300 (exact p95=300 so 900 > 300*3 is False); legacy TDigest under-reports 200.
+        assert got["connection_abuse"] == exp["connection_abuse"]
+        assert got["request_size_anomaly"] == [r for r in exp["request_size_anomaly"] if r[0] != "198.51.100.44"]
+        assert any(r[0] == "198.51.100.44" for r in exp["request_size_anomaly"])
+        expected_rs = {"198.51.100.41", "2001:db8::45"} if use_v2 else {"198.51.100.41"}
+        assert {r[0] for r in got["request_size_anomaly"]} == expected_rs
+        assert {r[0] for r in got["connection_abuse"]} == {"198.51.100.42"}
+
+        # Single-detector overflow subsets also run cleanly without touching the other metric.
+        for det, other_col, exp_ips in (
+            ("request_size_anomaly", "ca_b_hi", expected_rs),
+            ("connection_abuse", "rs_b_hi", {"198.51.100.42"}),
+        ):
+            sub_sql, _ = batches._build_ip_outlier_overflow_baseline(
+                {det},
+                filter_clause="",
+                baseline_hours=24.0,
+                window_hours=1.0,
+                baseline_start=b_start,
+                window_start=w_start,
+                window_end=now,
+            )
+            assert other_col not in sub_sql and "quantile" not in sub_sql
+            sub_rows = _q(rewrite_cf(sub_sql, params, use_cf=use_v2, table=table), params)
+            sub_win = [{**r, "k": r.get("ip")} for r in sub_rows]
+            s_rs, s_ca = batches._ip_outlier_finalists({det}, sub_win, sub_rows)
+            s_fin = batches._build_ip_outlier_finalists(
+                s_rs, s_ca, filter_clause="", baseline_hours=24.0, baseline_start=b_start, window_start=w_start
+            )
+            assert s_fin is not None
+            s_fin_rows = _q(
+                rewrite_cf(s_fin[0], {**params, **s_fin[1]}, use_cf=use_v2, table=table),
+                {**params, **s_fin[1]},
+            )
+            s_got = batches._extract_ip_outlier(
+                batches._merge_ip_outlier_phase3(sub_win, s_fin_rows, s_rs, s_ca),
+                {det},
+                window_hours=1.0,
+                baseline_hours=24.0,
+            )
+            assert {r[0] for r in s_got[det]} == exp_ips
+
+
+@pytest.mark.parametrize(
+    ("pass1_rows", "expect_finalists", "expect_findings"),
+    [
+        (
+            [
+                {
+                    "ip": "198.51.100.9",
+                    "max_bytes": 900.0,
+                    "avg_bytes": 500.0,
+                    "rs_w_total": 5,
+                    "rs_b_total": 20,
+                    "rs_b_hi": 1,
+                }
+            ],
+            True,
+            True,
+        ),
+        ([], False, False),
+        (
+            [
+                {
+                    "ip": "198.51.100.9",
+                    "max_bytes": 900.0,
+                    "avg_bytes": 500.0,
+                    "rs_w_total": 5,
+                    "rs_b_total": 20,
+                    "rs_b_hi": 2,
+                }
+            ],
+            False,
+            False,
+        ),
+    ],
+    ids=["finalist_runs_pass2", "empty_pass1_short_circuits", "rejected_tail_short_circuits"],
+)
+def test_r78_ip_outlier_overflow_evaluator_routing_and_empty_short_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+    pass1_rows: list[dict[str, Any]],
+    expect_finalists: bool,
+    expect_findings: bool,
+) -> None:
+    monkeypatch.setattr(batches, "_IP_OUTLIER_CANDIDATE_LIMIT", 2)
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    seen: dict[str, str] = {}
+
+    class _OverflowCH:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            marker = re.search(r"/\* insight:(\w+) \*/", sql)
+            tag = marker.group(1) if marker else ""
+            seen[tag] = sql
+            if tag == "history":
+                now_h = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+                return [
+                    {
+                        "earliest": now_h - timedelta(hours=200),
+                        "window_total": 5000,
+                        "min_sample_prob": 1.0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": (1 << len(ALL_FIELDS)) - 1,
+                        "window_captured": (1 << len(ALL_FIELDS)) - 1,
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "hours": [],
+                        "hour_rows": [],
+                        "hour_checksums": [],
+                    }
+                ]
+            if tag == "group_candidates":
+                return [
+                    {"_q": "batch_ip_outlier_candidates", "_r": json.dumps({"k": f"198.51.100.{i}"})}
+                    for i in (9, 10, 11)
+                ]
+            if tag == "batch_ip_outlier_overflow_baseline":
+                return pass1_rows
+            if tag == "batch_ip_outlier_finalists":
+                return [{"ip": "198.51.100.9", "rs_b_p95": 100.0, "rs_b_total": 20}]
+            return []
+
+    evaluator._INSIGHTS_CACHE.clear()
+    evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+    evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_LAST_RESULT.clear()
+    evaluator._INSIGHTS_REFRESH_FAILURES.clear()
+    svc = SimpleNamespace(service_id="svc-r78-ov", client=_OverflowCH())
+    env, has_err = evaluator._evaluate(svc, 24.0, 168.0, None, None, False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+    assert not has_err
+    assert "batch_ip_outlier_overflow_baseline" in seen
+    assert "quantile" not in seen["batch_ip_outlier_overflow_baseline"]
+    assert "TDigest" not in seen["batch_ip_outlier_overflow_baseline"]
+    assert "batch_ip_outlier" not in seen
+    assert ("batch_ip_outlier_finalists" in seen) is expect_finalists
+    if expect_finalists:
+        assert "quantileExactIf(0.95)" in seen["batch_ip_outlier_finalists"]
+        assert "TDigest" not in seen["batch_ip_outlier_finalists"]
+    card = next(c for c in env["insights"] if c["id"] == "request_size_anomaly")
+    if expect_findings:
+        assert card["items"][0]["label"] == "198.51.100.9"
+    else:
+        assert card["items"] == []
