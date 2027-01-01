@@ -700,18 +700,21 @@ def test_network_asn_baseline_grouping_sets_and_alias_dedupe() -> None:
     )
     assert not ov and set(specs) == {"combined"}
     sql, params = specs["combined"]
-    assert "ARRAY JOIN _dims AS d" in sql
-    assert "UNION ALL" not in sql
+    assert "ARRAY JOIN _dims AS d" not in sql
+    assert sql.count("UNION ALL") == 2
     assert "GROUP BY GROUPING SETS" not in sql
-    assert sql.count("high_scale_batch_publications") == 1
+    assert sql.count("high_scale_batch_publications") == 3
     assert "WITH vis AS (" not in sql and ", vis AS (" not in sql
     from backend.core.clickhouse.client import _PUB_FENCE_RE
 
     assert _PUB_FENCE_RE.search(sql) is not None
     for pname in params:
         assert sql.count(pname) == 1
-    pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert "batch_id" not in pre and "batch_id IN (SELECT batch_id FROM high_scale_batch_publications " in where
+    arms = sql.split(" UNION ALL ")
+    assert len(arms) == 3
+    for arm in arms:
+        pre, where = arm.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in pre and "batch_id IN (SELECT batch_id FROM high_scale_batch_publications " in where
 
 
 def test_multiplex_groups_parity_error_isolation_and_round_trip_reduction(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -411,8 +411,15 @@ def test_evaluator_real_ch_sets_ignore_pub_state_and_runs_fast_paths(monkeypatch
             if "/* insight:group_fact_baseline */" in sql:
                 return [
                     {
-                        "_q": "stale_browser_version",
-                        "_r": json.dumps({"label": "Chrome 120", "w_reqs": 600, "w_ips": 0, "surge_ratio": 10.0}),
+                        "_q": "_sbv_w",
+                        "_r": json.dumps({"cv": "120", "w_reqs": 600}),
+                    }
+                ]
+            if "/* insight:fused_sbv_and_shield_baseline */" in sql:
+                return [
+                    {
+                        "_q": "_sbv_b",
+                        "_r": json.dumps({"cv": "120", "b_reqs": 100}),
                     }
                 ]
             if "/* insight:stale_browser_version_ips */" in sql:
@@ -442,5 +449,9 @@ def test_evaluator_real_ch_sets_ignore_pub_state_and_runs_fast_paths(monkeypatch
     gfb_sql, gfb_settings = gfb_calls[0]
     assert gfb_settings is not None and gfb_settings.get("ignore_data_skipping_indices") == "idx_publication_state"
     assert "groupArrayIf" not in gfb_sql
-    assert "by_ua AS (" in gfb_sql
+    assert "GROUP BY GROUPING SETS" not in gfb_sql
+    assert "'_sbv_w' AS _q" in gfb_sql
+    b_calls = [(sql, st) for sql, st in recorded if "/* insight:fused_sbv_and_shield_baseline */" in sql]
+    assert len(b_calls) == 1
+    assert b_calls[0][1] is not None and b_calls[0][1].get("ignore_data_skipping_indices") == "idx_publication_state"
     assert any("/* insight:stale_browser_version_ips */" in sql for sql, _ in recorded)
