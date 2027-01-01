@@ -92,7 +92,6 @@ def test_rollup_base_sql_never_samples_long_windows_and_keeps_probe_prewhere() -
 
     sample_weight = "1.0 / toFloat64OrNull(custom_fields['sample_prob'])"
     for insight_id, shape in (
-        ("error_spikes", "url_status"),
         ("ua_monoculture", "ua"),
         ("referer_monoculture", "referer"),
         ("waf_signal_spikes", "waf"),
@@ -103,6 +102,13 @@ def test_rollup_base_sql_never_samples_long_windows_and_keeps_probe_prewhere() -
         assert "PREWHERE" not in raw_part.split("base AS (", 1)[1]
         assert sample_weight in raw_part
         assert "request_count AS n" in rollup_part
+
+    err_sql = rollup_base_sql(DETECTIONS["error_spikes"], "error_spikes", "url_status")
+    err_raw_part, err_rollup_part = err_sql.split("UNION ALL", 1)
+    assert "intDiv(toUnixTimestamp(event_timestamp)" not in err_sql
+    assert "PREWHERE service_id={service_id:String}" in err_raw_part.split("base AS (", 1)[1]
+    assert sample_weight in err_raw_part
+    assert "request_count AS n" in err_rollup_part
 
     probe_sql = rollup_base_sql(DETECTIONS["new_probe_urls"], "new_probe_urls", "url_status")
     assert f"PREWHERE {_PROBE_PREWHERE}" in probe_sql
