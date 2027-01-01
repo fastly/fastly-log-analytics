@@ -309,7 +309,11 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
     expect(fetches).toBe(1);
   });
 
-  it("skips unconditional dataset=rum&view=raw prefetch and forwards no rawManifest for defer_resources=1", async () => {
+  it("prefetches dataset=rum&view=raw once on the main thread and forwards rawManifest for defer_resources=1 with concurrent live-events", async () => {
+    const engine = getDuckDBEngine();
+    vi.spyOn(engine, "prewarm").mockResolvedValue();
+    vi.spyOn(engine, "executeSql").mockResolvedValue([]);
+
     const rollupAnswer = await import("./rollup-answer");
     const rollupSpy = vi.spyOn(rollupAnswer, "answerFromRollup").mockResolvedValue({
       no_data: false,
@@ -319,21 +323,61 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
       slowest_urls: [],
       slowest_networks: [],
     });
+    let releaseRawListing!: (res: Response) => void;
+    const listRequests: string[] = [];
+    const rawListingRequests: string[] = [];
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      throw new Error(`Unexpected fetch before rollup worker: ${String(input)}`);
+      const url = new URL(
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.href
+            : input.url,
+        "http://localhost",
+      );
+      if (url.pathname === "/api/files" && url.searchParams.get("dataset") === "rum") {
+        const key = `${url.pathname}${url.search}`;
+        listRequests.push(key);
+        if (url.searchParams.get("view") === "raw") {
+          rawListingRequests.push(key);
+          return new Promise<Response>((resolve) => {
+            releaseRawListing = resolve;
+          });
+        }
+        return Response.json({ files: [], next_cursor: null, complete: true });
+      }
+      throw new Error(`Unexpected fetch: ${url.pathname}${url.search}`);
     });
     vi.stubGlobal("fetch", fetchMock);
 
     try {
-      const res = await handleCloudAnalyticalRequest(
+      const analyticsPromise = handleCloudAnalyticalRequest(
         new Request(
           "http://localhost/api/services/svc-1/rum/analytics?start_time=2027-01-15T08:00:00.000Z&end_time=2027-01-15T09:00:00.000Z&defer_resources=1",
         ),
       );
-      expect(res?.status).toBe(200);
-      expect(fetchMock).not.toHaveBeenCalled();
+      const liveEventsPromise = handleCloudAnalyticalRequest(
+        new Request(
+          "http://localhost/api/services/svc-1/rum/live-events?start_time=2027-01-15T08:00:00.000Z&end_time=2027-01-15T09:00:00.000Z",
+        ),
+      );
+
+      await vi.waitFor(() => expect(rawListingRequests).toHaveLength(1));
+      releaseRawListing(Response.json({ files: [], next_cursor: null, complete: true }));
+
+      const [analyticsRes, liveEventsRes] = await Promise.all([
+        analyticsPromise,
+        liveEventsPromise,
+      ]);
+      expect(analyticsRes?.status).toBe(200);
+      expect(liveEventsRes?.status).toBe(200);
+      expect(listRequests.length).toBeLessThanOrEqual(2);
+      expect(new Set(listRequests).size).toBe(listRequests.length);
+      expect(rawListingRequests).toHaveLength(1);
       expect(rollupSpy).toHaveBeenCalledTimes(1);
-      expect(rollupSpy.mock.calls[0]?.[4]).toBeUndefined();
+      expect(rollupSpy.mock.calls[0]?.[4]).toEqual({
+        rawManifest: { files: [], complete: true },
+      });
     } finally {
       rollupSpy.mockRestore();
     }
@@ -388,7 +432,7 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
     }
   });
 
-  it("skips dataset=rum&view=raw for defer_resources=1 when bundles cover the range and fetches raw coverage for uncovered gaps", async () => {
+  it("prefetches dataset=rum&view=raw once and reuses it for defer_resources=1 on both covered and gap ranges", async () => {
     const summaryFile = readFileSync(path.join(__dirname, "__fixtures__/rum-rows/summary.parquet"));
     const summaryBytes = summaryFile.buffer.slice(
       summaryFile.byteOffset,
@@ -488,7 +532,7 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
       interaction_count: 2,
       error_count: 2,
     });
-    expect(views).toEqual(["summary"]);
+    expect(views).toEqual(["raw", "summary"]);
 
     clearManifestCache();
     resetRangeLoaderCache();
@@ -506,6 +550,6 @@ describe("RUM concurrent analytics + live-events manifest deduplication", () => 
       interaction_count: 2,
       error_count: 2,
     });
-    expect(views).toEqual(["summary", "raw"]);
+    expect(views).toEqual(["raw", "summary"]);
   });
 });
