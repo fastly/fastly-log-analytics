@@ -100,6 +100,9 @@ pub(super) const MERGE_VCPU_STOP_MS: u64 = 320;
 /// Hard vCPU ceiling for bypassing [`MERGE_VCPU_STOP_MS`] to pair a second merge node, and for
 /// starting another partial encode, on a turn that already spent prior work or stage reserve.
 pub(super) const PAIRING_VCPU_STOP_MS: u64 = 550;
+/// Hard ceiling for persisting an already-folded tree pair on a non-fresh turn (`750 ms` chain
+/// limit minus `120 ms` encode headroom) instead of discarding completed fold work.
+pub(super) const TREE_ENCODE_HARD_VCPU_STOP_MS: u64 = 630;
 /// The last merge of a tree writes the bundle itself unless it spent this much. Saving the merged
 /// node for another execution to read back avoids stacking a ~350-450 ms Parquet write on top of
 /// a heavy fold and hitting `BUNDLE_CHAIN_VCPU_STOP_MS` (750 ms).
