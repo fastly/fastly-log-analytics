@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
 import sys
 import threading
@@ -92,7 +93,7 @@ from backend.core.clickhouse.workload import (
 )
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
-from backend.utils.telemetry import record_call, track_query
+from backend.utils.telemetry import parse_iso_utc, record_call, track_query
 
 logger = structlog.get_logger("backend.core.clickhouse")
 _ZSTD_TLS = threading.local()
@@ -259,6 +260,18 @@ _PUB_FENCE_MAX_AGE_S = 120.0
 _PUB_FENCE_PENDING_REFRESH_AGE_S = 30.0
 _PUB_FENCE_PENDING_MAX_AGE_S = 120.0
 _PUB_FENCE_PENDING_WAIT_TIMEOUT_S = 10.0
+_PUB_FENCE_PROBE_OVERFLOW_TTL_S = 600.0
+_PUB_FENCE_FULL_RECONCILE_INTERVAL_S = 600.0
+_PUB_FENCE_JITTER_FRACTION = 0.2
+_PUB_FENCE_FAILURE_BACKOFF_S = 30.0
+_PUB_FENCE_FAILURE_BACKOFF_MAX_S = 300.0
+_PUB_FENCE_STATES = frozenset({"pending", "visible", "retired"})
+
+
+def _jitter_interval(seconds: float) -> float:
+    return seconds * random.uniform(1.0 - _PUB_FENCE_JITTER_FRACTION, 1.0 + _PUB_FENCE_JITTER_FRACTION)
+
+
 _PUB_FENCE_ID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 _PUB_FENCE_SERVICE_RE = re.compile(r"(?<![A-Za-z0-9_])service_id\s*=\s*(\{service_id:String\}|'(?:\\.|[^'\\])*'(?!'))")
 _PUB_FENCE_DELTA_RE = re.compile(
@@ -429,6 +442,14 @@ class ClickHouseClient:
         self._pub_fence_raw_non_visible: LRUCache[
             str, tuple[datetime, dict[tuple[str, str, str], tuple[int, bool]]]
         ] = LRUCache(maxsize=256)
+        self._pub_fence_raw_updated_at: LRUCache[str, dict[tuple[str, str, str], datetime | None]] = LRUCache(
+            maxsize=256
+        )
+        self._pub_fence_full_reconcile_at: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_probe_overflow: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_refresh_due: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_retry_after: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_failures: LRUCache[str, int] = LRUCache(maxsize=256)
         self._pub_fence_applied_seq: LRUCache[str, int] = LRUCache(maxsize=256)
         self._pub_fence_seq = 0
         self._pub_fence_refreshing: set[str] = set()
@@ -796,57 +817,67 @@ class ClickHouseClient:
         effective_stale_s = max(300, int(self._pub_fence_stale_s if stale_s is None else stale_s))
         dom_cond, param_doms = self._domain_filter_sql(domains)
         encoded_service_id = _parameter(service_id)
-        probe_rows = (
-            self._request(
-                "execute",
-                data={
-                    "query": (
-                        "SELECT DISTINCT batch_id FROM high_scale_batch_publications "
-                        f"PREWHERE service_id = {{service_id:String}} AND publication_state = 'pending'{dom_cond} "
-                        f"LIMIT {_PUB_FENCE_MAX_IDS + 1}"
-                    ),
-                    "param_service_id": encoded_service_id,
-                    **param_doms,
-                },
-                settings=None,
-            )
-            or []
-        )
-        if not probe_rows:
-            return []
-        if len(probe_rows) <= _PUB_FENCE_MAX_IDS:
-            valid_bids = sorted(
-                {
-                    bid
-                    for r in probe_rows
-                    if (bid := str(r.get("batch_id") or "")) and re.fullmatch(r"[0-9a-fA-F-]+", bid)
-                }
-            )
-            if not valid_bids:
-                return []
-            param_batch_ids = "[" + ",".join(f"'{bid}'" for bid in valid_bids) + "]"
-            return (
+        now_mono = time.monotonic()
+        with self._pub_fence_lock:
+            overflow_until = self._pub_fence_probe_overflow.get(service_id)
+            skip_probe = overflow_until is not None and now_mono < overflow_until
+            if overflow_until is not None and not skip_probe:
+                self._pub_fence_probe_overflow.pop(service_id, None)
+        if not skip_probe:
+            probe_rows = (
                 self._request(
                     "execute",
                     data={
                         "query": (
-                            "SELECT domain, generation, batch_id, max(manifest_version) AS latest_version, "
-                            "toUInt8(argMax(updated_at, manifest_version) < "
-                            f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
-                            "FROM high_scale_batch_publications "
-                            f"PREWHERE service_id = {{service_id:String}}{dom_cond} "
-                            "AND batch_id IN {batch_ids:Array(String)} "
-                            "GROUP BY domain, generation, batch_id "
-                            "HAVING argMax(publication_state, manifest_version) = 'pending'"
+                            "SELECT DISTINCT batch_id FROM high_scale_batch_publications "
+                            f"PREWHERE service_id = {{service_id:String}} AND publication_state = 'pending'{dom_cond} "
+                            f"LIMIT {_PUB_FENCE_MAX_IDS + 1}"
                         ),
                         "param_service_id": encoded_service_id,
-                        "param_batch_ids": param_batch_ids,
                         **param_doms,
                     },
                     settings=None,
                 )
                 or []
             )
+            if not probe_rows:
+                return []
+            if len(probe_rows) <= _PUB_FENCE_MAX_IDS:
+                valid_bids = sorted(
+                    {
+                        bid
+                        for r in probe_rows
+                        if (bid := str(r.get("batch_id") or "")) and re.fullmatch(r"[0-9a-fA-F-]+", bid)
+                    }
+                )
+                if not valid_bids:
+                    return []
+                param_batch_ids = "[" + ",".join(f"'{bid}'" for bid in valid_bids) + "]"
+                return (
+                    self._request(
+                        "execute",
+                        data={
+                            "query": (
+                                "SELECT domain, generation, batch_id, max(manifest_version) AS latest_version, "
+                                "argMax(updated_at, manifest_version) AS latest_updated_at, "
+                                "toUInt8(argMax(updated_at, manifest_version) < "
+                                f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
+                                "FROM high_scale_batch_publications "
+                                f"PREWHERE service_id = {{service_id:String}}{dom_cond} "
+                                "AND batch_id IN {batch_ids:Array(String)} "
+                                "GROUP BY domain, generation, batch_id "
+                                "HAVING argMax(publication_state, manifest_version) = 'pending'"
+                            ),
+                            "param_service_id": encoded_service_id,
+                            "param_batch_ids": param_batch_ids,
+                            **param_doms,
+                        },
+                        settings=None,
+                    )
+                    or []
+                )
+            with self._pub_fence_lock:
+                self._pub_fence_probe_overflow[service_id] = time.monotonic() + _PUB_FENCE_PROBE_OVERFLOW_TTL_S
         # Deduplicate candidate pending batches without FINAL so >250 stale unmerged
         # v1='pending' rows for already-visible/retired batches never trigger a full merge.
         return (
@@ -855,6 +886,7 @@ class ClickHouseClient:
                 data={
                     "query": (
                         "SELECT domain, generation, batch_id, max(manifest_version) AS latest_version, "
+                        "argMax(updated_at, manifest_version) AS latest_updated_at, "
                         "toUInt8(argMax(updated_at, manifest_version) < "
                         f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
                         "FROM high_scale_batch_publications "
@@ -865,10 +897,99 @@ class ClickHouseClient:
                     "param_service_id": encoded_service_id,
                     **param_doms,
                 },
+                settings={"optimize_aggregation_in_order": "1"},
+            )
+            or []
+        )
+
+    def _query_non_visible_delta(
+        self,
+        service_id: str,
+        since_taken_at: datetime,
+        *,
+        domains: Sequence[str] | None = None,
+        effective_stale_s: int,
+    ) -> list[dict[str, Any]]:
+        cutoff = since_taken_at.astimezone(UTC) - timedelta(seconds=_PUB_FENCE_DELTA_MARGIN_S)
+        cutoff_sql = f"toDateTime64('{cutoff:%Y-%m-%d %H:%M:%S}.{cutoff.microsecond // 1000:03d}', 3, 'UTC')"
+        dom_cond, param_doms = self._domain_filter_sql(domains)
+        return (
+            self._request(
+                "execute",
+                data={
+                    "query": (
+                        "SELECT domain, generation, batch_id, "
+                        "argMax(publication_state, manifest_version) AS state, "
+                        "max(manifest_version) AS latest_version, "
+                        "argMax(updated_at, manifest_version) AS latest_updated_at, "
+                        "toUInt8(argMax(updated_at, manifest_version) < "
+                        f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
+                        "FROM high_scale_batch_publications "
+                        f"PREWHERE updated_at >= {cutoff_sql} "
+                        f"WHERE service_id = {{service_id:String}}{dom_cond} "
+                        "GROUP BY domain, generation, batch_id"
+                    ),
+                    "param_service_id": _parameter(service_id),
+                    **param_doms,
+                },
                 settings=None,
             )
             or []
         )
+
+    @staticmethod
+    def _merge_non_visible_delta(
+        delta_rows: Sequence[Any],
+        merged_raw: dict[tuple[str, str, str], tuple[int, bool]],
+        merged_updated_at: dict[tuple[str, str, str], datetime | None],
+        *,
+        target_domains: set[str] | None,
+        strict: bool,
+    ) -> set[tuple[str, str, str]] | None:
+        touched: set[tuple[str, str, str]] = set()
+        for r in delta_rows:
+            if not isinstance(r, Mapping):
+                if strict:
+                    return None
+                continue
+            dom = str(r.get("domain") or "")
+            if not dom:
+                if strict:
+                    return None
+                continue
+            if target_domains is not None and dom not in target_domains:
+                continue
+            gen = str(r.get("generation") or "")
+            raw_bid = str(r.get("batch_id") or "")
+            try:
+                bid = str(UUID(raw_bid))
+            except ValueError:
+                if strict:
+                    return None
+                continue
+            state = r.get("state")
+            if state not in _PUB_FENCE_STATES:
+                return None
+            ver = _safe_count(r.get("latest_version"))
+            key = (dom, gen, bid)
+            touched.add(key)
+            prev = merged_raw.get(key)
+            if prev is not None and ver < prev[0]:
+                continue
+            if state != "pending":
+                merged_raw.pop(key, None)
+                merged_updated_at.pop(key, None)
+                continue
+            raw_dt_val = r.get("latest_updated_at")
+            row_dt = parse_iso_utc(raw_dt_val) if isinstance(raw_dt_val, str) else None
+            row_is_stale = int(r.get("is_stale") or 0) == 1
+            prev_dt = merged_updated_at.get(key)
+            if prev is not None and ver == prev[0] and prev_dt is not None and row_dt is not None and row_dt < prev_dt:
+                merged_raw[key] = (ver, prev[1] and row_is_stale)
+                continue
+            merged_raw[key] = (ver, row_is_stale)
+            merged_updated_at[key] = prev_dt if (prev is not None and ver == prev[0] and row_dt is None) else row_dt
+        return touched
 
     def _collapse_non_visible_map(
         self, raw_map: Mapping[tuple[str, str, str], tuple[int, bool]], domains: Sequence[str]
@@ -895,6 +1016,7 @@ class ClickHouseClient:
             return None
         with self._pub_fence_lock:
             raw_entry = self._pub_fence_raw_non_visible.get(service_id)
+            raw_updated_entry = self._pub_fence_raw_updated_at.get(service_id)
         if raw_entry is None:
             try:
                 rows = self.query_non_visible_batches(service_id, domains=domains)
@@ -921,71 +1043,155 @@ class ClickHouseClient:
         snap_taken_at, cached_raw = raw_entry
         target_domains = set(domains)
         merged = {k: v for k, v in cached_raw.items() if k[0] in target_domains}
+        merged_updated_at = {k: v for k, v in (raw_updated_entry or {}).items() if k[0] in target_domains}
         if (datetime.now(UTC) - snap_taken_at).total_seconds() > self._NON_VISIBLE_DELTA_REUSE_GRACE_S:
             effective_stale_s = max(300, int(self._pub_fence_stale_s))
-            cutoff = snap_taken_at.astimezone(UTC) - timedelta(seconds=_PUB_FENCE_DELTA_MARGIN_S)
-            cutoff_sql = f"toDateTime64('{cutoff:%Y-%m-%d %H:%M:%S}.{cutoff.microsecond // 1000:03d}', 3, 'UTC')"
-            dom_cond, param_doms = self._domain_filter_sql(domains)
             try:
-                delta_rows = (
-                    self._request(
-                        "execute",
-                        data={
-                            "query": (
-                                "SELECT domain, generation, batch_id, "
-                                "argMax(publication_state, manifest_version) AS state, "
-                                "max(manifest_version) AS latest_version, "
-                                "toUInt8(argMax(updated_at, manifest_version) < "
-                                f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
-                                "FROM high_scale_batch_publications "
-                                f"PREWHERE updated_at >= {cutoff_sql} "
-                                f"WHERE service_id = {{service_id:String}}{dom_cond} "
-                                "GROUP BY domain, generation, batch_id"
-                            ),
-                            "param_service_id": _parameter(service_id),
-                            **param_doms,
-                        },
-                        settings=None,
-                    )
-                    or []
+                delta_rows = self._query_non_visible_delta(
+                    service_id, snap_taken_at, domains=domains, effective_stale_s=effective_stale_s
                 )
             except Exception:
                 return None
-            for r in delta_rows:
-                if not isinstance(r, Mapping):
-                    continue
-                dom = str(r.get("domain") or "")
-                if dom not in target_domains:
-                    continue
-                gen = str(r.get("generation") or "")
-                raw_bid = str(r.get("batch_id") or "")
-                try:
-                    bid = str(UUID(raw_bid))
-                except ValueError:
-                    continue
-                ver = _safe_count(r.get("latest_version"))
-                key = (dom, gen, bid)
-                prev = merged.get(key)
-                if prev is not None and ver < prev[0]:
-                    continue
-                if str(r.get("state") or "") != "pending":
-                    merged.pop(key, None)
-                else:
-                    merged[key] = (ver, int(r.get("is_stale") or 0) == 1)
+            if (
+                self._merge_non_visible_delta(
+                    delta_rows, merged, merged_updated_at, target_domains=target_domains, strict=False
+                )
+                is None
+            ):
+                return None
         return self._collapse_non_visible_map(merged, domains)
+
+    def _finalize_pending_snapshot(
+        self,
+        service_id: str,
+        taken_at: datetime,
+        candidates_by_dom: Mapping[str, list[tuple[str, bool]]],
+        stale_by_dom: Mapping[str, dict[str, int]],
+        *,
+        defer_stale_probe: bool,
+    ) -> tuple[PendingBatchSnapshot, dict[str, list[str]], bool]:
+        if defer_stale_probe:
+            empty_stale_by_dom = {
+                dom: self.known_empty_stale_batches(service_id, dom, bids)
+                for dom, bids in stale_by_dom.items()
+                if len(candidates_by_dom.get(dom, ())) > 50
+            }
+            needs_bg_probe = not self._stale_probe_disabled() and any(
+                len(candidates_by_dom.get(dom, ())) > 50
+                and self._has_uncached_stale_batches(
+                    service_id,
+                    dom,
+                    bids,
+                    non_stale_count=len(candidates_by_dom[dom]) - len(bids),
+                )
+                for dom, bids in stale_by_dom.items()
+            )
+        else:
+            empty_stale_by_dom = {
+                dom: self._filter_empty_stale_batches(
+                    service_id,
+                    dom,
+                    bids,
+                    non_stale_count=len(candidates_by_dom[dom]) - len(bids),
+                    max_kept=_PUB_FENCE_MAX_IDS,
+                )
+                for dom, bids in stale_by_dom.items()
+                if len(candidates_by_dom.get(dom, ())) > 50
+            }
+            needs_bg_probe = False
+        by_dom: dict[str, list[str]] = {}
+        for dom, cands in candidates_by_dom.items():
+            empty_set = empty_stale_by_dom.get(dom, set())
+            kept = [bid for bid, is_stale in cands if not (is_stale and bid in empty_set)]
+            if kept:
+                by_dom[dom] = kept
+        return PendingBatchSnapshot(taken_at, {k: tuple(v) for k, v in by_dom.items()}), by_dom, needs_bg_probe
 
     def _compute_pending_batches(self, service_id: str) -> PendingBatchSnapshot | None:
         taken_at = datetime.now(UTC)
         background = bool(getattr(_PENDING_BATCHES_TLS, "background", False))
         defer_stale_probe = bool(getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False))
+        allow_delta = bool(getattr(_PENDING_BATCHES_TLS, "allow_delta", False))
         _PENDING_BATCHES_TLS.needs_bg_probe = False
         _PENDING_BATCHES_TLS.raw_non_visible = None
+        _PENDING_BATCHES_TLS.raw_updated_at = None
+        _PENDING_BATCHES_TLS.did_full_scan = False
         try:
+            if allow_delta:
+                mono_now = time.monotonic()
+                delta_anchor: (
+                    tuple[
+                        datetime,
+                        dict[tuple[str, str, str], tuple[int, bool]],
+                        dict[tuple[str, str, str], datetime | None],
+                    ]
+                    | None
+                ) = None
+                with self._pub_fence_lock:
+                    raw_entry = self._pub_fence_raw_non_visible.get(service_id)
+                    cached_entry = self._pub_fence_cache.get(service_id)
+                    full_reconcile_at = self._pub_fence_full_reconcile_at.get(service_id)
+                    cached_updated_at = self._pub_fence_raw_updated_at.get(service_id)
+                    if raw_entry is not None and full_reconcile_at is not None and mono_now < full_reconcile_at:
+                        snap_taken_at, cached_raw = raw_entry
+                        elapsed_wall = (taken_at - snap_taken_at).total_seconds()
+                        max_wall_span = _PUB_FENCE_FULL_RECONCILE_INTERVAL_S * (1.0 + _PUB_FENCE_JITTER_FRACTION)
+                        cached_snap = cached_entry[1] if cached_entry is not None else None
+                        overflowed = cached_snap is not None and any(
+                            len(v) > _PUB_FENCE_MAX_IDS for v in cached_snap.by_domain.values()
+                        )
+                        if 0.0 <= elapsed_wall < max_wall_span and not overflowed:
+                            delta_anchor = (
+                                snap_taken_at,
+                                dict(cached_raw),
+                                dict(cached_updated_at) if cached_updated_at is not None else {},
+                            )
+                if delta_anchor is not None:
+                    snap_taken_at, merged_raw, merged_updated_at = delta_anchor
+                    with workload_scope(BACKGROUND_WORKLOAD if background else None):
+                        delta_rows = self._query_non_visible_delta(
+                            service_id, snap_taken_at, effective_stale_s=self._pub_fence_stale_s
+                        )
+                    if len(delta_rows) <= _PUB_FENCE_MAX_IDS:
+                        touched = self._merge_non_visible_delta(
+                            delta_rows, merged_raw, merged_updated_at, target_domains=None, strict=True
+                        )
+                        if touched is not None:
+                            for key, (ver, was_stale) in list(merged_raw.items()):
+                                if key in touched or was_stale:
+                                    continue
+                                dt = merged_updated_at.get(key)
+                                if dt is not None and (taken_at - dt).total_seconds() >= self._pub_fence_stale_s:
+                                    merged_raw[key] = (ver, True)
+                            dom_names = {dom for dom, _gen, _bid in merged_raw}
+                            collapsed = self._collapse_non_visible_map(merged_raw, sorted(dom_names))
+                            candidates_by_dom: dict[str, list[tuple[str, bool]]] = {}
+                            stale_by_dom: dict[str, dict[str, int]] = {}
+                            for dom, bid_map in collapsed.items():
+                                for bid, (latest_version, is_stale) in bid_map.items():
+                                    candidates_by_dom.setdefault(dom, []).append((bid, is_stale))
+                                    if is_stale:
+                                        stale_by_dom.setdefault(dom, {})[bid] = latest_version
+                            snapshot, by_dom, needs_bg_probe = self._finalize_pending_snapshot(
+                                service_id,
+                                taken_at,
+                                candidates_by_dom,
+                                stale_by_dom,
+                                defer_stale_probe=defer_stale_probe,
+                            )
+                            if not any(len(v) > _PUB_FENCE_MAX_IDS for v in by_dom.values()):
+                                _PENDING_BATCHES_TLS.needs_bg_probe = needs_bg_probe
+                                _PENDING_BATCHES_TLS.raw_non_visible = merged_raw
+                                _PENDING_BATCHES_TLS.raw_updated_at = merged_updated_at
+                                _PENDING_BATCHES_TLS.did_full_scan = False
+                                return snapshot
+
             with workload_scope(BACKGROUND_WORKLOAD if background else None):
                 rows = self.query_non_visible_batches(service_id, stale_s=self._pub_fence_stale_s)
-            candidates_by_dom: dict[str, list[tuple[str, bool]]] = {}
-            stale_by_dom: dict[str, dict[str, int]] = {}
+            candidates_by_dom = {}
+            stale_by_dom = {}
             raw_non_visible: dict[tuple[str, str, str], tuple[int, bool]] = {}
+            raw_updated_at: dict[tuple[str, str, str], datetime | None] = {}
             for r in rows:
                 dom = str(r.get("domain") or "")
                 gen = str(r.get("generation") or "")
@@ -1000,82 +1206,137 @@ class ClickHouseClient:
                         norm_bid = str(UUID(bid))
                     except ValueError:
                         continue
+                    raw_dt_val = r.get("latest_updated_at")
+                    row_dt = parse_iso_utc(raw_dt_val) if isinstance(raw_dt_val, str) else None
                     key = (dom, gen, norm_bid)
                     prev = raw_non_visible.get(key)
-                    raw_non_visible[key] = (
-                        (latest_version, is_stale)
-                        if prev is None
-                        else (max(prev[0], latest_version), prev[1] and is_stale)
-                    )
-            if defer_stale_probe:
-                empty_stale_by_dom = {
-                    dom: self.known_empty_stale_batches(service_id, dom, bids)
-                    for dom, bids in stale_by_dom.items()
-                    if len(candidates_by_dom.get(dom, ())) > 50
-                }
-                _PENDING_BATCHES_TLS.needs_bg_probe = not self._stale_probe_disabled() and any(
-                    len(candidates_by_dom.get(dom, ())) > 50
-                    and self._has_uncached_stale_batches(
-                        service_id,
-                        dom,
-                        bids,
-                        non_stale_count=len(candidates_by_dom[dom]) - len(bids),
-                    )
-                    for dom, bids in stale_by_dom.items()
-                )
-            else:
-                empty_stale_by_dom = {
-                    dom: self._filter_empty_stale_batches(
-                        service_id,
-                        dom,
-                        bids,
-                        non_stale_count=len(candidates_by_dom[dom]) - len(bids),
-                        max_kept=_PUB_FENCE_MAX_IDS,
-                    )
-                    for dom, bids in stale_by_dom.items()
-                    if len(candidates_by_dom.get(dom, ())) > 50
-                }
-            by_dom: dict[str, list[str]] = {}
-            for dom, cands in candidates_by_dom.items():
-                empty_set = empty_stale_by_dom.get(dom, set())
-                kept = [bid for bid, is_stale in cands if not (is_stale and bid in empty_set)]
-                if kept:
-                    by_dom[dom] = kept
+                    if prev is None:
+                        raw_non_visible[key] = (latest_version, is_stale)
+                        raw_updated_at[key] = row_dt
+                    else:
+                        prev_ver, prev_stale = prev
+                        prev_dt = raw_updated_at.get(key)
+                        if latest_version > prev_ver:
+                            raw_updated_at[key] = row_dt
+                        elif latest_version == prev_ver and row_dt is not None:
+                            raw_updated_at[key] = max(prev_dt, row_dt) if prev_dt is not None else row_dt
+                        raw_non_visible[key] = (max(prev_ver, latest_version), prev_stale and is_stale)
+            snapshot, _by_dom, needs_bg_probe = self._finalize_pending_snapshot(
+                service_id,
+                taken_at,
+                candidates_by_dom,
+                stale_by_dom,
+                defer_stale_probe=defer_stale_probe,
+            )
+            _PENDING_BATCHES_TLS.needs_bg_probe = needs_bg_probe
             _PENDING_BATCHES_TLS.raw_non_visible = raw_non_visible
-            return PendingBatchSnapshot(taken_at, {k: tuple(v) for k, v in by_dom.items()})
+            _PENDING_BATCHES_TLS.raw_updated_at = raw_updated_at
+            _PENDING_BATCHES_TLS.did_full_scan = True
+            return snapshot
         except Exception:
             _PENDING_BATCHES_TLS.needs_bg_probe = False
             _PENDING_BATCHES_TLS.raw_non_visible = None
+            _PENDING_BATCHES_TLS.raw_updated_at = None
+            _PENDING_BATCHES_TLS.did_full_scan = False
             return None
+
+    def _record_pub_fence_result(
+        self,
+        service_id: str,
+        seq: int,
+        snapshot: PendingBatchSnapshot | None,
+        raw_non_visible: dict[tuple[str, str, str], tuple[int, bool]] | None,
+        raw_updated_at: dict[tuple[str, str, str], datetime | None] | None,
+        *,
+        did_full_scan: bool,
+        elapsed_s: float,
+    ) -> PendingBatchSnapshot | None:
+        finished = time.monotonic()
+        with self._pub_fence_lock:
+            if seq <= self._pub_fence_applied_seq.get(service_id, -1):
+                newer = self._pub_fence_cache.get(service_id)
+                return newer[1] if newer is not None else snapshot
+            self._pub_fence_cache[service_id] = (finished, snapshot)
+            has_pending = snapshot is not None and bool(snapshot.by_domain)
+            refresh_age_s = _PUB_FENCE_PENDING_REFRESH_AGE_S if has_pending else _PUB_FENCE_REFRESH_AGE_S
+            self._pub_fence_refresh_due[service_id] = _jitter_interval(refresh_age_s)
+            if snapshot is not None and raw_non_visible is not None:
+                self._pub_fence_raw_non_visible[service_id] = (snapshot.taken_at, raw_non_visible)
+                self._pub_fence_raw_updated_at[service_id] = raw_updated_at or {}
+                if did_full_scan:
+                    self._pub_fence_full_reconcile_at[service_id] = finished + _jitter_interval(
+                        _PUB_FENCE_FULL_RECONCILE_INTERVAL_S
+                    )
+            else:
+                self._pub_fence_raw_non_visible.pop(service_id, None)
+                self._pub_fence_raw_updated_at.pop(service_id, None)
+                self._pub_fence_full_reconcile_at.pop(service_id, None)
+            if snapshot is None:
+                failures = self._pub_fence_failures.get(service_id, 0) + 1
+                self._pub_fence_failures[service_id] = failures
+                backoff_s = min(
+                    _PUB_FENCE_FAILURE_BACKOFF_MAX_S,
+                    _PUB_FENCE_FAILURE_BACKOFF_S * (2 ** (failures - 1)),
+                )
+                self._pub_fence_retry_after[service_id] = finished + _jitter_interval(backoff_s)
+            else:
+                self._pub_fence_failures.pop(service_id, None)
+                if elapsed_s >= self._STALE_BATCH_SLOW_SCAN_THRESHOLD_S:
+                    backoff_s = min(
+                        self._STALE_BATCH_SLOW_BACKOFF_MAX_S,
+                        max(
+                            self._STALE_BATCH_SLOW_BACKOFF_MIN_S,
+                            elapsed_s * self._STALE_BATCH_SLOW_BACKOFF_MULTIPLIER,
+                        ),
+                    )
+                    self._pub_fence_retry_after[service_id] = finished + _jitter_interval(backoff_s)
+                elif did_full_scan or finished >= self._pub_fence_retry_after.get(service_id, 0.0):
+                    self._pub_fence_retry_after.pop(service_id, None)
+            self._pub_fence_applied_seq[service_id] = seq
+            return snapshot
 
     def _refresh_pending_batches_bg(self, service_id: str) -> None:
         prev_bg = getattr(_PENDING_BATCHES_TLS, "background", False)
         prev_defer = getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False)
+        prev_delta = getattr(_PENDING_BATCHES_TLS, "allow_delta", False)
         prev_needs = getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False)
         prev_raw = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
+        prev_raw_dt = getattr(_PENDING_BATCHES_TLS, "raw_updated_at", None)
+        prev_full = getattr(_PENDING_BATCHES_TLS, "did_full_scan", False)
         _PENDING_BATCHES_TLS.background = True
         _PENDING_BATCHES_TLS.defer_stale_probe = False
+        _PENDING_BATCHES_TLS.allow_delta = True
         _PENDING_BATCHES_TLS.needs_bg_probe = False
         _PENDING_BATCHES_TLS.raw_non_visible = None
+        _PENDING_BATCHES_TLS.raw_updated_at = None
+        _PENDING_BATCHES_TLS.did_full_scan = False
         try:
             with self._pub_fence_lock:
                 self._pub_fence_seq += 1
                 seq = self._pub_fence_seq
+            started = time.monotonic()
             snapshot = self._compute_pending_batches(service_id)
+            elapsed_s = time.monotonic() - started
             raw_non_visible = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
-            with self._pub_fence_lock:
-                if seq > self._pub_fence_applied_seq.get(service_id, -1):
-                    self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
-                    if snapshot is not None and raw_non_visible is not None:
-                        self._pub_fence_raw_non_visible[service_id] = (snapshot.taken_at, raw_non_visible)
-                    else:
-                        self._pub_fence_raw_non_visible.pop(service_id, None)
-                    self._pub_fence_applied_seq[service_id] = seq
+            raw_updated_at = getattr(_PENDING_BATCHES_TLS, "raw_updated_at", None)
+            did_full_scan = bool(getattr(_PENDING_BATCHES_TLS, "did_full_scan", False))
+            self._record_pub_fence_result(
+                service_id,
+                seq,
+                snapshot,
+                raw_non_visible,
+                raw_updated_at,
+                did_full_scan=did_full_scan,
+                elapsed_s=elapsed_s,
+            )
         finally:
             _PENDING_BATCHES_TLS.background = prev_bg
             _PENDING_BATCHES_TLS.defer_stale_probe = prev_defer
+            _PENDING_BATCHES_TLS.allow_delta = prev_delta
             _PENDING_BATCHES_TLS.needs_bg_probe = prev_needs
             _PENDING_BATCHES_TLS.raw_non_visible = prev_raw
+            _PENDING_BATCHES_TLS.raw_updated_at = prev_raw_dt
+            _PENDING_BATCHES_TLS.did_full_scan = prev_full
             with self._pub_fence_lock:
                 self._pub_fence_refreshing.discard(service_id)
 
@@ -1083,15 +1344,20 @@ class ClickHouseClient:
         if isinstance(self._http._transport, httpx.MockTransport):
             return None
         with self._pub_fence_lock:
+            now = time.monotonic()
             cached = self._pub_fence_cache.get(service_id)
-            age = time.monotonic() - cached[0] if cached is not None else 0.0
+            age = now - cached[0] if cached is not None else 0.0
             has_pending = cached is not None and cached[1] is not None and bool(cached[1].by_domain)
-            refresh_age_s = _PUB_FENCE_PENDING_REFRESH_AGE_S if has_pending else _PUB_FENCE_REFRESH_AGE_S
+            default_refresh_age = _PUB_FENCE_PENDING_REFRESH_AGE_S if has_pending else _PUB_FENCE_REFRESH_AGE_S
+            refresh_age_s = self._pub_fence_refresh_due.get(service_id, default_refresh_age)
             max_age_s = _PUB_FENCE_PENDING_MAX_AGE_S if has_pending else _PUB_FENCE_MAX_AGE_S
+            retry_after = self._pub_fence_retry_after.get(service_id, 0.0)
             if cached is not None and age < max_age_s:
-                if age >= refresh_age_s and service_id not in self._pub_fence_refreshing:
+                if age >= refresh_age_s and now >= retry_after and service_id not in self._pub_fence_refreshing:
                     self._pub_fence_refreshing.add(service_id)
                     threading.Thread(target=self._refresh_pending_batches_bg, args=(service_id,), daemon=True).start()
+                return cached[1]
+            if cached is not None and now < retry_after:
                 return cached[1]
             flight = self._pub_fence_inflight.get(service_id)
             leader = flight is None
@@ -1107,36 +1373,49 @@ class ClickHouseClient:
             return cached[1] if cached is not None else None
         prev_bg = getattr(_PENDING_BATCHES_TLS, "background", False)
         prev_defer = getattr(_PENDING_BATCHES_TLS, "defer_stale_probe", False)
+        prev_delta = getattr(_PENDING_BATCHES_TLS, "allow_delta", False)
         prev_needs = getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False)
         prev_raw = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
+        prev_raw_dt = getattr(_PENDING_BATCHES_TLS, "raw_updated_at", None)
+        prev_full = getattr(_PENDING_BATCHES_TLS, "did_full_scan", False)
         _PENDING_BATCHES_TLS.background = False
         _PENDING_BATCHES_TLS.defer_stale_probe = True
+        _PENDING_BATCHES_TLS.allow_delta = False
         _PENDING_BATCHES_TLS.needs_bg_probe = False
         _PENDING_BATCHES_TLS.raw_non_visible = None
+        _PENDING_BATCHES_TLS.raw_updated_at = None
+        _PENDING_BATCHES_TLS.did_full_scan = False
         snapshot: PendingBatchSnapshot | None = None
         spawn_bg = False
         try:
+            started = time.monotonic()
             snapshot = self._compute_pending_batches(service_id)
+            elapsed_s = time.monotonic() - started
             needs_bg_probe = bool(getattr(_PENDING_BATCHES_TLS, "needs_bg_probe", False))
             raw_non_visible = getattr(_PENDING_BATCHES_TLS, "raw_non_visible", None)
+            raw_updated_at = getattr(_PENDING_BATCHES_TLS, "raw_updated_at", None)
+            did_full_scan = bool(getattr(_PENDING_BATCHES_TLS, "did_full_scan", False))
+            snapshot = self._record_pub_fence_result(
+                service_id,
+                seq,
+                snapshot,
+                raw_non_visible,
+                raw_updated_at,
+                did_full_scan=did_full_scan,
+                elapsed_s=elapsed_s,
+            )
             with self._pub_fence_lock:
-                if seq > self._pub_fence_applied_seq.get(service_id, -1):
-                    self._pub_fence_cache[service_id] = (time.monotonic(), snapshot)
-                    if snapshot is not None and raw_non_visible is not None:
-                        self._pub_fence_raw_non_visible[service_id] = (snapshot.taken_at, raw_non_visible)
-                    else:
-                        self._pub_fence_raw_non_visible.pop(service_id, None)
-                    self._pub_fence_applied_seq[service_id] = seq
-                elif (newer := self._pub_fence_cache.get(service_id)) is not None:
-                    snapshot = newer[1]
                 if needs_bg_probe and service_id not in self._pub_fence_refreshing:
                     self._pub_fence_refreshing.add(service_id)
                     spawn_bg = True
         finally:
             _PENDING_BATCHES_TLS.background = prev_bg
             _PENDING_BATCHES_TLS.defer_stale_probe = prev_defer
+            _PENDING_BATCHES_TLS.allow_delta = prev_delta
             _PENDING_BATCHES_TLS.needs_bg_probe = prev_needs
             _PENDING_BATCHES_TLS.raw_non_visible = prev_raw
+            _PENDING_BATCHES_TLS.raw_updated_at = prev_raw_dt
+            _PENDING_BATCHES_TLS.did_full_scan = prev_full
             with self._pub_fence_lock:
                 self._pub_fence_inflight.pop(service_id, None)
             flight.set()
@@ -1660,6 +1939,12 @@ class ClickHouseClient:
             with self._pub_fence_lock:
                 self._pub_fence_cache.clear()
                 self._pub_fence_raw_non_visible.clear()
+                self._pub_fence_raw_updated_at.clear()
+                self._pub_fence_full_reconcile_at.clear()
+                self._pub_fence_probe_overflow.clear()
+                self._pub_fence_refresh_due.clear()
+                self._pub_fence_retry_after.clear()
+                self._pub_fence_failures.clear()
 
     def insert_rowbinary(
         self,
