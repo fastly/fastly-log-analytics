@@ -41,6 +41,7 @@ from typing import Any, TypeGuard
 
 from cachetools import LRUCache, TTLCache
 
+from backend.core.clickhouse.client import batch_delete_generation
 from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
     REQUEST_AGGREGATES_V2_TABLE,
@@ -83,6 +84,8 @@ _VISIBLE_RECEIPT_CACHE_MAXSIZE = 32768
 _MAX_RETIRED_RECEIPTS_PER_SWEEP = 500
 _MIN_RETIRE_PENDING_AGE_S = 60.0
 _RETIRE_START_BUCKET_SECONDS = 60.0
+_RETIRE_NONEMPTY_BACKOFF_S = 21600.0
+_RETIRE_NONEMPTY_BACKOFF_MAXSIZE = 32768
 _NIL_EVENT_ID = "00000000-0000-0000-0000-000000000000"
 
 
@@ -1120,6 +1123,9 @@ class PublicationReaper:
         self._dup_orphan_backoff: LRUCache[tuple[str, str, str, str], tuple[datetime | str | None, int, float]] = (
             LRUCache(maxsize=_DUPLICATE_ORPHAN_BACKOFF_MAXSIZE)
         )
+        self._retire_nonempty_backoff: LRUCache[tuple[str, str, str, str], tuple[int | None, int, float]] = LRUCache(
+            maxsize=_RETIRE_NONEMPTY_BACKOFF_MAXSIZE
+        )
         self._confirmed_visible_receipts: TTLCache[tuple[str, str, str, str], int] = TTLCache(
             maxsize=_VISIBLE_RECEIPT_CACHE_MAXSIZE,
             ttl=_VISIBLE_RECEIPT_CACHE_TTL_S,
@@ -1287,6 +1293,11 @@ class PublicationReaper:
                     "kept": result.kept,
                 },
             )
+
+    @staticmethod
+    def _receipt_manifest_version(row: Mapping[str, Any]) -> int | None:
+        raw = row.get("latest_manifest_version")
+        return raw if _is_int(raw) else None
 
     @staticmethod
     def _normalize_updated_at(updated_at: Any) -> datetime | str | None:
@@ -1720,6 +1731,8 @@ class PublicationReaper:
                         known_receipts=pending_known or None,
                     )
                 )
+                for dom, gen, uid in fresh_refs:
+                    self._retire_nonempty_backoff.pop((service_id, dom, gen, uid), None)
 
             if budget > 0 and callable(retired_lookup):
                 for dom in list(prev_cursors):
@@ -1759,12 +1772,34 @@ class PublicationReaper:
                             else datetime.now(UTC) - timedelta(days=120)
                         )
                         pg_retired = retired_lookup(service_id, dom, since=since)
-                        matched_uids: set[str] = set()
+                        delete_gen = batch_delete_generation()
+                        now = self._clock()
+                        matched_refs: set[PublicationRef] = set()
+                        backed_off_refs: set[PublicationRef] = set()
+                        probe_rows: list[tuple[PublicationRef, int | None]] = []
+                        probe_uids: set[str] = set()
                         for row in dom_rows:
+                            gen = row["generation"]
                             uid = row["batch_id"]
                             if uid in pg_retired:
-                                matched_uids.add(uid)
-                                known_receipts[(dom, row["generation"], uid)] = row
+                                ref = (dom, gen, uid)
+                                matched_refs.add(ref)
+                                manifest_version = self._receipt_manifest_version(row)
+                                cache_key = (service_id, dom, gen, uid)
+                                entry = self._retire_nonempty_backoff.get(cache_key)
+                                if entry is not None:
+                                    entry_version, entry_delete_gen, retry_after = entry
+                                    if (
+                                        entry_version == manifest_version
+                                        and entry_delete_gen == delete_gen
+                                        and now < retry_after
+                                    ):
+                                        backed_off_refs.add(ref)
+                                        continue
+                                    self._retire_nonempty_backoff.pop(cache_key, None)
+                                probe_rows.append((ref, manifest_version))
+                                probe_uids.add(uid)
+                                known_receipts[ref] = row
                         empty_pairs: set[tuple[str, str]] = set()
                         checked_by_dom: dict[str, set[str]] = {}
                         remaining_chunks = (
@@ -1772,14 +1807,30 @@ class PublicationReaper:
                             if zero_row_chunks_used is not None
                             else _NO_ROWS_MAX_CHUNKS_PER_SWEEP
                         )
-                        if matched_uids and remaining_chunks > 0:
+                        if probe_uids and remaining_chunks > 0:
                             empty_pairs = self._zero_rows_for_uuids(
                                 service_id,
-                                {dom: matched_uids},
+                                {dom: probe_uids},
                                 max_chunks=remaining_chunks,
                                 checked_out=checked_by_dom,
                             )
                         checked_uids = checked_by_dom.get(dom, set())
+                        confirmed_at: float | None = None
+                        for ref, manifest_version in probe_rows:
+                            p_dom, p_gen, p_uid = ref
+                            if p_uid not in checked_uids:
+                                continue
+                            cache_key = (service_id, p_dom, p_gen, p_uid)
+                            if (p_dom, p_uid) in empty_pairs:
+                                self._retire_nonempty_backoff.pop(cache_key, None)
+                            else:
+                                if confirmed_at is None:
+                                    confirmed_at = self._clock()
+                                self._retire_nonempty_backoff[cache_key] = (
+                                    manifest_version,
+                                    delete_gen,
+                                    confirmed_at + _RETIRE_NONEMPTY_BACKOFF_S,
+                                )
                         confirmed_dom: list[PublicationRef] = []
                         new_cursor: tuple[str, str] | None = None
                         completed_dom = True
@@ -1788,7 +1839,7 @@ class PublicationReaper:
                             gen = row["generation"]
                             uid = row["batch_id"]
                             ref = (dom, gen, uid)
-                            if ref in excluded_refs or uid not in matched_uids:
+                            if ref in excluded_refs or ref not in matched_refs or ref in backed_off_refs:
                                 new_cursor = (gen, uid)
                                 continue
                             if uid not in checked_uids:

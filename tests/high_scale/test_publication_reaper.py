@@ -6179,3 +6179,345 @@ def test_list_pending_receipts_restricts_to_pending_keys_and_forwards_in_order()
     assert "AND publication_state = 'pending'" in sql
     assert ") AND NOT (" in sql
     assert settings == {"optimize_aggregation_in_order": "1"}
+
+
+@pytest.mark.no_postgres
+def test_retire_receipts_backs_off_confirmed_non_empty_and_advances_cursor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid = "svc-retire-backoff"
+    uids = sorted(publication_batch_uuid(sid, "request", "1", f"b-{i:03d}") for i in range(4))
+    u0, u1, u2, u3 = uids
+    monkeypatch.setattr(publication_reaper, "_NO_ROWS_MAX_CHUNKS_PER_SWEEP", 1)
+    monkeypatch.setattr(publication_reaper, "_NO_ROWS_BLOOM_PROBE_THRESHOLD", 2)
+
+    all_rows: list[dict[str, object]] = [
+        {"domain": "request", "generation": "1", "batch_id": u0, "latest_manifest_version": 1},
+        {"domain": "request", "generation": "1", "batch_id": u1, "latest_manifest_version": 1},
+        {"domain": "request", "generation": "1", "batch_id": u2, "latest_manifest_version": 1},
+    ]
+    empty_uids: set[str] = {u2}
+    retired: list[str] = []
+    probed: list[list[str]] = []
+
+    class _Retirer:
+        def list_pending_receipts(
+            self,
+            _service_id: str,
+            *,
+            min_age_seconds: float,  # noqa: ARG002
+            limit: int = 500,  # noqa: ARG002
+            per_domain_limit: int | None = None,
+            domain_after=None,
+            domain_wrap_start=None,  # noqa: ARG002
+            default_wrap_start=None,  # noqa: ARG002
+        ):
+            rows = [r for r in all_rows if r["batch_id"] not in retired]
+            if domain_after and "request" in domain_after:
+                after_key = domain_after["request"]
+                rows = [r for r in rows if (str(r["generation"]), str(r["batch_id"])) > after_key]
+            cap = per_domain_limit if per_domain_limit is not None else len(rows)
+            return rows[:cap], None
+
+        def retire_receipts(self, _service_id: str, refs, *, known_receipts=None):  # noqa: ARG002
+            for _dom, _gen, uid in refs:
+                retired.append(uid)
+            return {"request": len(refs)} if refs else {}
+
+    def _zero_single(_s: str, _d: str, uid: str) -> bool:
+        return uid in empty_uids
+
+    def _zero_batch(
+        _s: str,
+        by_domain: dict[str, set[str]],
+        *,
+        max_chunks: int | None = None,  # noqa: ARG002
+        checked_out: set[str] | None = None,
+    ) -> frozenset[str]:
+        uids_in = sorted(by_domain["request"])
+        probed.append(uids_in)
+        if checked_out is not None:
+            checked_out.update(uids_in)
+        return frozenset(uid for uid in uids_in if uid in empty_uids)
+
+    _zero_batch._supports_max_chunks = True  # type: ignore[attr-defined]
+    _zero_batch._supports_checked_out = True  # type: ignore[attr-defined]
+    _zero_single.batch = _zero_batch  # type: ignore[attr-defined]
+
+    control = MagicMock()
+    control.retired_publication_batch_uuids.side_effect = lambda _s, _d, since: frozenset(uids)  # noqa: ARG005
+    now = [100.0]
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=_zero_single,
+        receipt_retirer=_Retirer(),
+        clock=lambda: now[0],
+    )
+
+    # Sweep 1: probes [u0, u1], caches both as non-empty, advances cursor to u1.
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [[u0, u1]]
+    assert reaper._retire_domain_cursors[sid]["request"] == ("1", u1)
+
+    # Sweep 2: resumes after u1, probes and retires u2, clears cursor.
+    now[0] += 60.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {"request": 1}
+    assert probed == [[u0, u1], [u2]]
+    assert "request" not in reaper._retire_domain_cursors[sid]
+
+    # Sweep 3: starts from head again, skips backed-off [u0, u1] with zero probes, still advances cursor to u1.
+    now[0] += 60.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [[u0, u1], [u2]]
+    assert reaper._retire_domain_cursors[sid]["request"] == ("1", u1)
+
+    # Sweep 4: mixes backed-off u0 with newly added empty u3 in the same page.
+    all_rows[:] = [
+        {"domain": "request", "generation": "1", "batch_id": u0, "latest_manifest_version": 1},
+        {"domain": "request", "generation": "1", "batch_id": u3, "latest_manifest_version": 1},
+    ]
+    empty_uids.add(u3)
+    reaper._retire_domain_cursors.pop(sid, None)
+    now[0] = 100.0 + 21599.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {"request": 1}
+    assert probed == [[u0, u1], [u2], [u3]]
+    assert retired == [u2, u3]
+    # Page had 2 rows == per_domain_limit (2), so cursor advances past both to u3; next empty page clears it.
+    assert reaper._retire_domain_cursors[sid]["request"] == ("1", u3)
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert "request" not in reaper._retire_domain_cursors[sid]
+
+
+@pytest.mark.no_postgres
+def test_retire_receipts_nonempty_backoff_invalidates_on_manifest_version_delete_gen_and_expiry() -> None:
+    from backend.core.clickhouse.client import bump_batch_delete_generation
+
+    sid = "svc-retire-inv"
+    u0 = publication_batch_uuid(sid, "request", "1", "b-inv")
+    row_version = [1]
+    empty_uids: set[str] = set()
+    retired: list[str] = []
+    probed: list[str] = []
+
+    class _Retirer:
+        def list_pending_receipts(
+            self,
+            _service_id: str,
+            *,
+            min_age_seconds: float,  # noqa: ARG002
+            limit: int = 500,  # noqa: ARG002
+            per_domain_limit: int | None = None,  # noqa: ARG002
+            domain_after=None,  # noqa: ARG002
+            domain_wrap_start=None,  # noqa: ARG002
+            default_wrap_start=None,  # noqa: ARG002
+        ):
+            if u0 in retired:
+                return [], None
+            return [
+                {"domain": "request", "generation": "1", "batch_id": u0, "latest_manifest_version": row_version[0]}
+            ], None
+
+        def retire_receipts(self, _service_id: str, refs, *, known_receipts=None):  # noqa: ARG002
+            for _dom, _gen, uid in refs:
+                retired.append(uid)
+            return {"request": len(refs)} if refs else {}
+
+    def _zero(_s: str, _d: str, uid: str) -> bool:
+        probed.append(uid)
+        return uid in empty_uids
+
+    control = MagicMock()
+    control.retired_publication_batch_uuids.return_value = frozenset({u0})
+    now = [100.0]
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=_zero,
+        receipt_retirer=_Retirer(),
+        clock=lambda: now[0],
+    )
+    key = (sid, "request", "1", u0)
+
+    # Initial probe caches u0 for 6h.
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [u0]
+    assert key in reaper._retire_nonempty_backoff
+
+    # 1s before expiry: still backed off.
+    now[0] = 100.0 + 21599.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [u0]
+
+    # Manifest version bump invalidates immediately.
+    row_version[0] = 2
+    now[0] = 200.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [u0, u0]
+
+    # Same version is skipped again.
+    now[0] = 300.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [u0, u0]
+
+    # batch_delete_generation bump invalidates immediately.
+    bump_batch_delete_generation()
+    now[0] = 400.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [u0, u0, u0]
+
+    # Same delete_gen is skipped until 6h expires at 400.0 + 21600.0.
+    now[0] = 400.0 + 21599.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert probed == [u0, u0, u0]
+
+    # At exact 6h expiry, re-probes, retires, and evicts from backoff cache.
+    empty_uids.add(u0)
+    now[0] = 400.0 + 21600.0
+    assert reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {"request": 1}
+    assert probed == [u0, u0, u0, u0]
+    assert key not in reaper._retire_nonempty_backoff
+
+    # Confirm newly_retired_zero_row evicts a pre-populated backoff entry upon retirement.
+    fresh_bid = "b-fresh-evict"
+    fresh_uid = publication_batch_uuid(sid, "request", "1", fresh_bid)
+    fresh_key = (sid, "request", "1", fresh_uid)
+    reaper._retire_nonempty_backoff[fresh_key] = (1, 0, now[0] + 21600.0)
+    control.publication_manifest_states.return_value = {fresh_bid: {"status": "superseded"}}
+    assert reaper._retire_ch_receipts(
+        sid,
+        newly_retired_zero_row=[(fresh_bid, "request", "1")],
+        grace_seconds=300.0,
+    ) == {"request": 1}
+    assert fresh_key not in reaper._retire_nonempty_backoff
+
+
+@pytest.mark.no_postgres
+def test_retire_receipts_nonempty_backoff_never_caches_errors_or_unchecked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid = "svc-retire-err"
+    u_checked, u_aborted = sorted(
+        (publication_batch_uuid(sid, "request", "1", "b-0"), publication_batch_uuid(sid, "request", "1", "b-1"))
+    )
+    rows = [
+        {"domain": "request", "generation": "1", "batch_id": u_checked, "latest_manifest_version": 1},
+        {"domain": "request", "generation": "1", "batch_id": u_aborted, "latest_manifest_version": 1},
+    ]
+    retired: list[str] = []
+
+    class _Retirer:
+        def list_pending_receipts(
+            self,
+            _service_id: str,
+            *,
+            min_age_seconds: float,  # noqa: ARG002
+            limit: int = 500,  # noqa: ARG002
+            per_domain_limit: int | None = None,  # noqa: ARG002
+            domain_after=None,  # noqa: ARG002
+            domain_wrap_start=None,  # noqa: ARG002
+            default_wrap_start=None,  # noqa: ARG002
+        ):
+            return [r for r in rows if r["batch_id"] not in retired], None
+
+        def retire_receipts(self, _service_id: str, refs, *, known_receipts=None):  # noqa: ARG002
+            for _dom, _gen, uid in refs:
+                retired.append(uid)
+            return {"request": len(refs)} if refs else {}
+
+    control = MagicMock()
+    control.retired_publication_batch_uuids.return_value = frozenset({u_checked, u_aborted})
+
+    # 1. Single-UUID checker raising must not populate backoff.
+    def _boom_single(_s: str, _d: str, _u: str) -> bool:
+        raise RuntimeError("ch timeout")
+
+    reaper_single = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=_boom_single,
+        receipt_retirer=_Retirer(),
+    )
+    assert reaper_single._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert len(reaper_single._retire_nonempty_backoff) == 0
+
+    # 2. Batch checker raising must not populate backoff.
+    def _noop_single(_s: str, _d: str, _u: str) -> bool:
+        raise AssertionError("batch should be used")
+
+    def _boom_batch(_s: str, _by_dom, *, max_chunks=None, checked_out=None):  # noqa: ARG001
+        raise RuntimeError("ch down")
+
+    _boom_batch._supports_max_chunks = True  # type: ignore[attr-defined]
+    _boom_batch._supports_checked_out = True  # type: ignore[attr-defined]
+    _noop_single.batch = _boom_batch  # type: ignore[attr-defined]
+    reaper_batch = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=_noop_single,
+        receipt_retirer=_Retirer(),
+    )
+    assert reaper_batch._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert len(reaper_batch._retire_nonempty_backoff) == 0
+
+    # 3. Partial checked_out caches only confirmed non-empty u_checked, never unchecked u_aborted.
+    probed: list[list[str]] = []
+    partial_mode = [True]
+
+    def _partial_batch(_s: str, by_dom, *, max_chunks=None, checked_out=None):  # noqa: ARG002
+        uids_in = sorted(by_dom["request"])
+        probed.append(uids_in)
+        if partial_mode[0]:
+            if checked_out is not None:
+                checked_out.add(u_checked)
+            return frozenset()
+        if checked_out is not None:
+            checked_out.update(uids_in)
+        return frozenset({u_aborted})
+
+    _partial_batch._supports_max_chunks = True  # type: ignore[attr-defined]
+    _partial_batch._supports_checked_out = True  # type: ignore[attr-defined]
+    _noop_single.batch = _partial_batch  # type: ignore[attr-defined]
+    assert reaper_batch._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert (sid, "request", "1", u_checked) in reaper_batch._retire_nonempty_backoff
+    assert (sid, "request", "1", u_aborted) not in reaper_batch._retire_nonempty_backoff
+
+    partial_mode[0] = False
+    assert reaper_batch._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {"request": 1}
+    assert probed == [[u_checked, u_aborted], [u_aborted]]
+    assert retired == [u_aborted]
+
+    # 4. Budget exhaustion on u_checked (empty) still caches confirmed non-empty u_aborted behind it.
+    retired.clear()
+    reaper_budget = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=_noop_single,
+        receipt_retirer=_Retirer(),
+    )
+    monkeypatch.setattr(publication_reaper, "_MAX_RETIRED_RECEIPTS_PER_SWEEP", 1)
+    # Add two empty rows before n2 so budget=1 exhausts before the cursor loop reaches n2.
+    u_empty_0 = publication_batch_uuid(sid, "request", "1", "b-e0")
+    u_empty_1 = publication_batch_uuid(sid, "request", "1", "b-e1")
+    u_nonempty_2 = publication_batch_uuid(sid, "request", "1", "b-n2")
+    e0, e1, n2 = sorted([u_empty_0, u_empty_1, u_nonempty_2])
+    rows[:] = [
+        {"domain": "request", "generation": "1", "batch_id": e0, "latest_manifest_version": 1},
+        {"domain": "request", "generation": "1", "batch_id": e1, "latest_manifest_version": 1},
+        {"domain": "request", "generation": "1", "batch_id": n2, "latest_manifest_version": 1},
+    ]
+    control.retired_publication_batch_uuids.return_value = frozenset({e0, e1, n2})
+
+    def _two_empty_one_nonempty(_s: str, by_dom, *, max_chunks=None, checked_out=None):  # noqa: ARG002
+        uids_in = sorted(by_dom["request"])
+        if checked_out is not None:
+            checked_out.update(uids_in)
+        return frozenset({e0, e1})
+
+    _two_empty_one_nonempty._supports_max_chunks = True  # type: ignore[attr-defined]
+    _two_empty_one_nonempty._supports_checked_out = True  # type: ignore[attr-defined]
+    _noop_single.batch = _two_empty_one_nonempty  # type: ignore[attr-defined]
+    assert reaper_budget._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {"request": 1}
+    assert (sid, "request", "1", n2) in reaper_budget._retire_nonempty_backoff
+    assert (sid, "request", "1", e0) not in reaper_budget._retire_nonempty_backoff
+    assert (sid, "request", "1", e1) not in reaper_budget._retire_nonempty_backoff
