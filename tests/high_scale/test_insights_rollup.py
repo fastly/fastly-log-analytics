@@ -36,12 +36,13 @@ from backend.high_scale.insights.rollup import (
     ROLLUP_SHAPES,
     ROLLUP_TABLE,
     covered_span,
+    error_spikes_mixed_window_sql,
     hour_totals,
     rollup_base_sql,
     rollup_problems,
     rollup_select_sql,
 )
-from backend.high_scale.insights.sql_queries import DETECTIONS, Detection, _base_sql
+from backend.high_scale.insights.sql_queries import DETECTIONS, Detection, _base_sql, split_visible_fact_clauses
 from tests.gates import container_label_args, gate
 from tests.high_scale._clickhouse_image import CLICKHOUSE_TEST_IMAGE
 from tests.high_scale.conftest import clickhouse_single_node_ddl, free_loopback_port, wait_for_clickhouse_ready
@@ -216,10 +217,17 @@ def test_converted_detections_read_baseline_hours_from_the_rollup(insight_id: st
     assert f"shape = '{shape}'" in sql
     # Every table scan applies the same publication fence, so a rollup row is visible exactly when its batch is.
     fence = " AND ".join(visible_fact_clauses("request"))
+    pk_scope, batch_fence = split_visible_fact_clauses("request")
     non_pk_fence = " AND ".join(c for c in visible_fact_clauses("request") if c != "service_id={service_id:String}")
-    assert sql.count(fence) == expected_fact_scans
-    # Raw scans plus base and repair share one hoisted publication fence in scoped_effective_rollup_from_sql.
-    assert sql.count(non_pk_fence) == expected_fact_scans
+    if insight_id == "error_spikes":
+        # Both raw scans split pk_scope into PREWHERE and keep batch_fence in WHERE; base and repair also hoist batch_fence.
+        assert sql.count(pk_scope) == expected_fact_scans
+        assert sql.count(batch_fence) == expected_fact_scans + 1
+        assert sql.count("publication_state='visible'") == expected_fact_scans + 2
+    else:
+        assert sql.count(fence) == expected_fact_scans
+        # Raw scans plus base and repair share one hoisted publication fence in scoped_effective_rollup_from_sql.
+        assert sql.count(non_pk_fence) == expected_fact_scans
     assert "event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)}" in sql
     assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 3
     assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 2
@@ -4279,3 +4287,259 @@ def test_cleanup_stale_repair_generations_default_cap_and_sql_size() -> None:
         marker_batches_pruned=500,
     )
     assert len(alter_statements) == 2
+
+
+_CHDB_ERROR_SPIKES_PREWHERE_SCRIPT = r"""
+import json
+import re
+from datetime import UTC, datetime
+import chdb.session
+from backend.high_scale.insights.rollup import error_spikes_mixed_window_sql, rollup_base_sql
+from backend.high_scale.insights.sql_queries import DETECTIONS, _base_sql
+from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+session = chdb.session.Session()
+session.query("CREATE DATABASE IF NOT EXISTS t_err_pre")
+session.query("USE t_err_pre")
+for stmt in clickhouse_single_node_ddl():
+    session.query(stmt)
+
+b_vis = "00000000-0000-0000-0000-000000000101"
+b_pend = "00000000-0000-0000-0000-000000000102"
+session.query(
+    "INSERT INTO high_scale_batch_publications "
+    "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) VALUES "
+    f"('{b_vis}', 'svc1', 'request', 1, 'd1', 1, 1, 1, 'visible', 1), "
+    f"('{b_pend}', 'svc1', 'request', 1, 'd2', 1, 1, 1, 'pending', 1)"
+)
+
+fact_rows = []
+for i in range(12):
+    fact_rows.append(
+        f"('svc1', '00000000-0000-0000-0000-00000001{i:04d}', '2026-12-27 08:{i:02d}:00.000', '2026-12-27 08:59:00.000', 'k', 'v1', {i}, '1', '{b_vis}', 'visible', 'US', '/spike', map('status', '200', 'sample_prob', '1'))"
+    )
+for i in range(8):
+    fact_rows.append(
+        f"('svc1', '00000000-0000-0000-0000-00000002{i:04d}', '2026-12-27 09:{i:02d}:00.000', '2026-12-27 09:59:00.000', 'k', 'v1', {i}, '1', '{b_vis}', 'visible', 'US', '/spike', map('status', '500', 'sample_prob', '1'))"
+    )
+for i in range(6):
+    fact_rows.append(
+        f"('svc1', '00000000-0000-0000-0000-00000003{i:04d}', '2026-12-27 10:{i:02d}:00.000', '2026-12-27 10:59:00.000', 'k', 'v1', {i}, '1', '{b_vis}', 'visible', 'US', '/spike', map('status', '500', 'sample_prob', '1'))"
+    )
+for i in range(5):
+    fact_rows.append(
+        f"('svc1', '00000000-0000-0000-0000-00000004{i:04d}', '2026-12-27 10:{10 + i:02d}:00.000', '2026-12-27 10:59:00.000', 'k', 'v1', {i}, '1', '{b_vis}', 'visible', 'US', '/ok', map('status', '200', 'sample_prob', '1'))"
+    )
+fact_rows.extend([
+    f"('svc1', '00000000-0000-0000-0000-000000050001', '2026-12-27 10:20:00.000', '2026-12-27 10:59:00.000', 'k', 'v1', 1, '1', '{b_pend}', 'visible', 'US', '/pend', map('status', '500', 'sample_prob', '1'))",
+    f"('svc2', '00000000-0000-0000-0000-000000060001', '2026-12-27 10:21:00.000', '2026-12-27 10:59:00.000', 'k', 'v1', 1, '1', '{b_vis}', 'visible', 'US', '/other', map('status', '500', 'sample_prob', '1'))",
+])
+session.query(
+    "INSERT INTO request_facts "
+    "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, line_ordinal, transform_version, batch_id, publication_state, country, url, custom_fields) VALUES "
+    + ", ".join(fact_rows)
+)
+session.query(
+    "INSERT INTO request_insight_hourly_v2 "
+    "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_status, request_count, row_count) VALUES "
+    f"('svc1', '2026-12-27 08:00:00', 'url_status', '{b_vis}', 'visible', '/spike', '200', 12.0, 12), "
+    f"('svc1', '2026-12-27 09:00:00', 'url_status', '{b_vis}', 'visible', '/spike', '500', 8.0, 8), "
+    f"('svc1', '2026-12-27 09:00:00', 'url_status', '{b_pend}', 'visible', '/pend', '500', 3.0, 3)"
+)
+
+b_start = datetime(2026, 12, 27, 8, 0, tzinfo=UTC)
+w_start = datetime(2026, 12, 27, 9, 0, tzinfo=UTC)
+w_mid = datetime(2026, 12, 27, 10, 0, tzinfo=UTC)
+w_end = datetime(2026, 12, 27, 11, 0, tzinfo=UTC)
+params = {
+    "service_id": "svc1",
+    "baseline_start": b_start,
+    "window_start": w_start,
+    "window_end": w_end,
+    "rollup_start": b_start,
+    "rollup_end": w_start,
+    "w_rollup_start": w_start,
+    "w_rollup_end": w_mid,
+    "baseline_hours": 1.0,
+    "window_hours": 2.0,
+}
+
+def _bind(sql: str) -> str:
+    def _sub(m: re.Match[str]) -> str:
+        val = params[m.group(1)]
+        if isinstance(val, datetime):
+            return f"toDateTime64('{val.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}', 3, 'UTC')"
+        if m.group(2) == "Float64":
+            return repr(float(val))
+        return f"'{val}'"
+    return re.sub(r"\{([A-Za-z0-9_]+):([^}]+)\}", _sub, sql)
+
+def _rows(sql: str, analyzer: int, nulls: int) -> list[dict[str, object]]:
+    session.query(f"SET enable_analyzer = {analyzer}")
+    session.query(f"SET join_use_nulls = {nulls}")
+    raw = session.query(_bind(sql), "JSONEachRow").bytes().decode().strip()
+    return [json.loads(line) for line in raw.splitlines() if line.strip()]
+
+det = DETECTIONS["error_spikes"]
+raw_sql = _base_sql(det, "error_spikes", baseline_hours=1.0, window_hours=2.0, baseline_start=b_start, window_start=w_start, window_end=w_end)
+roll_raw_win = rollup_base_sql(det, "error_spikes", "url_status", rollup_span=(b_start, w_start), window_start=w_start, window_end=w_end)
+roll_mixed_win = rollup_base_sql(det, "error_spikes", "url_status", rollup_span=(b_start, w_start), window_rollup_span=(w_start, w_mid), window_start=w_start, window_end=w_end)
+roll_multi_span = rollup_base_sql(
+    det,
+    "error_spikes",
+    "url_status",
+    rollup_spans=[(b_start, b_start), (b_start, w_start)],
+    window_rollup_spans=[(w_start, w_start), (w_start, w_mid)],
+    window_start=w_start,
+    window_end=w_end,
+)
+win_sql = error_spikes_mixed_window_sql("url_status", window_start=w_start, window_end=w_end, window_rollup_span=(w_start, w_mid))
+win_multi_sql = error_spikes_mixed_window_sql("url_status", window_start=w_start, window_end=w_end, window_rollup_spans=[(w_start, w_start), (w_start, w_mid)])
+phase2_inline = roll_mixed_win.split(", base AS (", 1)[1]
+phase2_inline = f"/* insight:error_spikes */ WITH base AS ({phase2_inline}".replace("url IN (SELECT url FROM err_w_urls)", "url IN ('/spike')")
+phase2_json = roll_mixed_win.split(", base AS (", 1)[1]
+phase2_json = f"/* insight:error_spikes */ WITH base AS ({phase2_json}".replace("url IN (SELECT url FROM err_w_urls)", "url IN JSONExtract('[\"/spike\"]', 'Array(String)')")
+
+for analyzer in (0, 1):
+    for nulls in (0, 1):
+        expected = _rows(raw_sql, analyzer, nulls)
+        assert expected, "expected seeded /spike rows"
+        for label, q in (
+            ("roll_raw_win", roll_raw_win),
+            ("roll_mixed_win", roll_mixed_win),
+            ("roll_multi_span", roll_multi_span),
+            ("phase2_inline", phase2_inline),
+            ("phase2_json", phase2_json),
+        ):
+            actual = _rows(q, analyzer, nulls)
+            assert actual == expected, (analyzer, nulls, label, actual, expected)
+        for label, q in (("win_sql", win_sql), ("win_multi_sql", win_multi_sql)):
+            urls = sorted(r["url"] for r in _rows(q, analyzer, nulls))
+            assert urls == ["/spike"], (analyzer, nulls, label, urls)
+
+session.query("SET enable_analyzer = 1")
+session.query("SET join_use_nulls = 0")
+plan = session.query("EXPLAIN actions=1 " + _bind(roll_raw_win), "TSV").bytes().decode().replace("\\'", "'")
+pre_lines = [line.strip() for line in plan.splitlines() if "Prewhere filter column:" in line]
+filter_lines = [line.strip() for line in plan.splitlines() if "Filter column:" in line]
+assert any("service_id = 'svc1'" in line and "event_timestamp >=" in line and "url IN" in line for line in pre_lines), plan
+assert all("batch_id" not in line for line in pre_lines), pre_lines
+assert any("batch_id IN" in line for line in filter_lines), filter_lines
+
+win_plan = session.query("EXPLAIN actions=1 " + _bind(win_sql), "TSV").bytes().decode().replace("\\'", "'")
+win_pre_lines = [line.strip() for line in win_plan.splitlines() if "Prewhere filter column:" in line]
+win_filter_lines = [line.strip() for line in win_plan.splitlines() if "Filter column:" in line]
+assert any("service_id = 'svc1'" in line and "event_timestamp >=" in line and ">= 500" in line for line in win_pre_lines), win_plan
+assert all("batch_id" not in line for line in win_pre_lines), win_pre_lines
+assert any("batch_id IN" in line for line in win_filter_lines), win_filter_lines
+
+print("CHDB_ERROR_SPIKES_PREWHERE_OK")
+"""
+
+
+def test_error_spikes_rollup_pk_first_prewhere_and_chdb_parity() -> None:
+    b_start = datetime(2026, 12, 27, 8, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 27, 9, 0, tzinfo=UTC)
+    w_mid = datetime(2026, 12, 27, 10, 0, tzinfo=UTC)
+    w_end = datetime(2026, 12, 27, 11, 0, tzinfo=UTC)
+    det = DETECTIONS["error_spikes"]
+
+    for table, expect_pub in (("request_facts", True), ("request_facts_v2", False)):
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+        status_cond = (
+            "toInt32(`_cf_status`) >= 500"
+            if table == "request_facts_v2"
+            else "toInt32OrNull(custom_fields['status']) >= 500"
+        )
+
+        for win_sql in (
+            error_spikes_mixed_window_sql(
+                "url_status",
+                table=table,
+                window_start=w_start,
+                window_end=w_end,
+                window_rollup_span=(w_start, w_mid),
+            ),
+            error_spikes_mixed_window_sql(
+                "url_status",
+                table=table,
+                row_sample_stride=4,
+                window_start=w_start,
+                window_end=w_end,
+                window_rollup_spans=[(w_start, w_start), (w_start, w_mid)],
+            ),
+        ):
+            raw_branch = win_sql.split("UNION ALL", 1)[0]
+            assert raw_branch.count("PREWHERE ") == 1
+            pre, where = raw_branch.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert pre.startswith(pk_scope)
+            assert ("publication_state='visible'" in pre) is expect_pub
+            assert "batch_id" not in pre and "high_scale_batch_publications" not in pre
+            assert batch_fence in where
+            assert (
+                pre.index("service_id={service_id:String}")
+                < pre.index("event_timestamp >= {window_start:DateTime64(3)}")
+                < pre.index("event_timestamp < {window_end:DateTime64(3)}")
+                < pre.index(status_cond)
+            )
+
+        for sql in (
+            rollup_base_sql(det, "error_spikes", "url_status", table=table, window_start=w_start, window_end=w_end),
+            rollup_base_sql(
+                det,
+                "error_spikes",
+                "url_status",
+                table=table,
+                rollup_spans=[(b_start, b_start), (b_start, w_start)],
+                window_rollup_spans=[(w_start, w_start), (w_start, w_mid)],
+                window_start=w_start,
+                window_end=w_end,
+            ),
+        ):
+            cte_part, base_part = sql.split(", base AS (", 1)
+            err_raw = cte_part.split("UNION ALL", 1)[0]
+            assert err_raw.count("PREWHERE ") == 1
+            err_pre, err_where = err_raw.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert err_pre.startswith(pk_scope)
+            assert "batch_id" not in err_pre and "high_scale_batch_publications" not in err_pre
+            assert batch_fence in err_where
+            assert (
+                err_pre.index("service_id={service_id:String}")
+                < err_pre.index("event_timestamp >= {window_start:DateTime64(3)}")
+                < err_pre.index("event_timestamp < {window_end:DateTime64(3)}")
+                < err_pre.index(status_cond)
+            )
+
+            base_raw = base_part.split("UNION ALL", 1)[0]
+            assert base_raw.count("PREWHERE ") == 1
+            base_pre, base_where = base_raw.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert base_pre.startswith(pk_scope)
+            assert "batch_id" not in base_pre and "high_scale_batch_publications" not in base_pre
+            assert batch_fence in base_where
+            assert (
+                base_pre.index("service_id={service_id:String}")
+                < base_pre.index("event_timestamp >= {baseline_start:DateTime64(3)}")
+                < base_pre.index("event_timestamp < {window_end:DateTime64(3)}")
+                < base_pre.index("url IN (SELECT url FROM err_w_urls)")
+            )
+
+    # Synthetic Detection with both prewhere and row_filter composes without double PREWHERE.
+    composed = Detection(
+        det.columns, det.sql, row_filter="url != ''", prewhere="toInt32OrZero(custom_fields['status']) >= 400"
+    )
+    composed_sql = rollup_base_sql(composed, "error_spikes", "url_status", table="request_facts")
+    comp_raw = composed_sql.split(", base AS (", 1)[1].split("UNION ALL", 1)[0]
+    assert comp_raw.count("PREWHERE ") == 1
+    comp_pre, comp_where = comp_raw.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert (
+        comp_pre.index("event_timestamp < {window_end:DateTime64(3)}")
+        < comp_pre.index("(toInt32OrZero(custom_fields['status']) >= 400)")
+        < comp_pre.index("url IN (SELECT url FROM err_w_urls)")
+    )
+    assert "(url != '')" in comp_where
+
+    # Non-error_spikes detection keeps its existing raw branch shape.
+    ua_raw = rollup_base_sql(DETECTIONS["ua_monoculture"], "ua_monoculture", "ua").split("UNION ALL", 1)[0]
+    assert "PREWHERE" not in ua_raw.split("base AS (", 1)[1]
+
+    _run_chdb_script(_CHDB_ERROR_SPIKES_PREWHERE_SCRIPT, marker="CHDB_ERROR_SPIKES_PREWHERE_OK")
