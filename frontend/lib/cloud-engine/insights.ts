@@ -684,36 +684,32 @@ export function _coalesced_stale_browser_aggregates(
   const tbl = requireSafeIdent(tableName, "tableName");
   const wEsc = escapeSqlLiteral(windowStartIso);
   return `
-    WITH distinct_uas AS (
-      SELECT "ua", lower("ua") AS l_ua
-      FROM (SELECT DISTINCT "ua" FROM ${tbl} WHERE "ua" IS NOT NULL AND contains(lower("ua"), 'chrome'))
+    WITH base AS MATERIALIZED (
+      SELECT "ua", "ip",
+        (timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
+        (timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
+      FROM ${tbl}
+      WHERE "ua" IS NOT NULL AND contains("ua", 'Chrome/')
     ),
-    stale_uas AS (
+    stale_uas AS MATERIALIZED (
       SELECT "ua", chrome_version
       FROM (
         SELECT "ua", regexp_extract("ua", 'Chrome/([0-9]+)\\.', 1) AS chrome_version
-        FROM distinct_uas
-        WHERE contains(l_ua, 'chrome')
-          AND NOT contains(l_ua, 'bot')
+        FROM (SELECT "ua", lower("ua") AS l_ua FROM (SELECT DISTINCT "ua" FROM base))
+        WHERE NOT contains(l_ua, 'bot')
           AND NOT contains(l_ua, 'crawler')
           AND NOT contains(l_ua, 'spider')
       )
       WHERE chrome_version IS NOT NULL AND chrome_version != '' AND CAST(chrome_version AS INTEGER) < 131
-    ),
-    ua_parsed AS (
-      SELECT t."ip", s.chrome_version,
-        (t.timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
-        (t.timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
-      FROM ${tbl} t
-      JOIN stale_uas s ON t."ua" = s."ua"
     )
-    SELECT 'Chrome ' || chrome_version AS label,
-      COUNT(*) FILTER (WHERE is_w) AS w_reqs,
-      COUNT(DISTINCT "ip") FILTER (WHERE is_w) AS w_ips,
-      COALESCE(COUNT(*) FILTER (WHERE is_b), 0) AS b_reqs
-    FROM ua_parsed
-    GROUP BY chrome_version
-    HAVING COUNT(*) FILTER (WHERE is_w) >= 500
+    SELECT 'Chrome ' || s.chrome_version AS label,
+      COUNT(*) FILTER (WHERE b.is_w) AS w_reqs,
+      COUNT(DISTINCT b."ip") FILTER (WHERE b.is_w) AS w_ips,
+      COALESCE(COUNT(*) FILTER (WHERE b.is_b), 0) AS b_reqs
+    FROM base b
+    JOIN stale_uas s ON b."ua" = s."ua"
+    GROUP BY s.chrome_version
+    HAVING COUNT(*) FILTER (WHERE b.is_w) >= 500
     ORDER BY w_reqs DESC
   `;
 }
@@ -959,51 +955,77 @@ export function _coalesced_cadence_aggregates(
   const tbl = requireSafeIdent(tableName, "tableName");
   const wEsc = escapeSqlLiteral(windowStartIso);
   const fpIdent = mode === "ja3" ? '"ja3"' : '"ja4"';
-  const keySelect = isIp ? '"ip"' : `COALESCE(${fpIdent}, '')`;
+  const keySelect = isIp ? 'r."ip"' : `COALESCE(r.${fpIdent}, '')`;
   const keyWhere = isIp
-    ? `"ip" IS NOT NULL AND "ip" != ''`
-    : `${fpIdent} IS NOT NULL AND ${fpIdent} != ''`;
+    ? `r."ip" IS NOT NULL AND r."ip" != ''`
+    : `r.${fpIdent} IS NOT NULL AND r.${fpIdent} != ''`;
   const hasUa = !columns || columns.has("ua");
-  const uaVal = hasUa ? 'COALESCE("ua", \'\')' : "''";
-  const divSelect = isIp ? uaVal : 'COALESCE("ip", \'\')';
-  const divAlias = isIp ? "distinct_ua" : "distinct_ip";
-  return `
-    WITH win_rows AS (
+  const uaVal = hasUa ? 'COALESCE(r."ua", \'\')' : "''";
+  const metaDiv = isIp ? "COUNT(DISTINCT b.ua_val) AS distinct_ua," : "";
+  const secsCtes = isIp
+    ? `secs AS (
       SELECT ${keySelect} AS entity,
-        (epoch_ms("timestamp") // 1000)::BIGINT AS sec,
-        ${divSelect} AS div_val,
-        ${uaVal} AS ua_val
-      FROM ${tbl}
-      WHERE "timestamp" >= CAST('${wEsc}' AS TIMESTAMPTZ)
+        (epoch_ms(r."timestamp") // 1000)::BIGINT AS sec
+      FROM ${tbl} r
+      JOIN meta m ON ${keySelect} = m.entity
+      JOIN human_ua h ON ${uaVal} = h.ua_val
+      WHERE r."timestamp" >= CAST('${wEsc}' AS TIMESTAMPTZ)
         AND ${keyWhere}
+      GROUP BY 1, 2
+    )`
+    : `secs_raw AS MATERIALIZED (
+      SELECT ${keySelect} AS entity,
+        (epoch_ms(r."timestamp") // 1000)::BIGINT AS sec,
+        COALESCE(r."ip", '') AS ip_val
+      FROM ${tbl} r
+      JOIN meta m ON ${keySelect} = m.entity
+      JOIN human_ua h ON ${uaVal} = h.ua_val
+      WHERE r."timestamp" >= CAST('${wEsc}' AS TIMESTAMPTZ)
+        AND ${keyWhere}
+      GROUP BY 1, 2, 3
     ),
-    bot_uas AS (
-      SELECT ua_str
-      FROM (SELECT DISTINCT CAST(ua_val AS VARCHAR) AS ua_str FROM win_rows WHERE ua_val IS NOT NULL)
-      WHERE regexp_matches(ua_str, '${REPEATED_BOT_UA_PATTERN}')
-    ),
-    kept AS (
-      SELECT w.entity, w.sec, w.div_val
-      FROM win_rows w
-      LEFT JOIN bot_uas b ON CAST(w.ua_val AS VARCHAR) = b.ua_str
-      WHERE b.ua_str IS NULL
-    ),
-    meta AS (
+    div AS (
       SELECT entity,
-        COUNT(DISTINCT div_val) AS ${divAlias},
-        COUNT(*) AS n_events,
-        (MAX(sec) - MIN(sec)) AS span_s
-      FROM kept
+        COUNT(DISTINCT ip_val) AS distinct_ip
+      FROM secs_raw
       GROUP BY entity
-      HAVING COUNT(*) >= 13
-        AND (COUNT(*) * 1.0 / NULLIF(MAX(sec) - MIN(sec), 0)) < 2.0
     ),
     secs AS (
-      SELECT k.entity, k.sec
-      FROM kept k
-      JOIN meta d USING(entity)
-      GROUP BY k.entity, k.sec
+      SELECT entity, sec
+      FROM secs_raw
+      GROUP BY entity, sec
+    )`;
+  const divCol = isIp ? "d.distinct_ua" : "v.distinct_ip";
+  const divJoin = isIp ? "" : "\n    JOIN div v USING(entity)";
+  return `
+    WITH by_ua AS MATERIALIZED (
+      SELECT ${keySelect} AS entity,
+        ${uaVal} AS ua_val,
+        COUNT(*) AS cnt,
+        MIN((epoch_ms(r."timestamp") // 1000)::BIGINT) AS min_sec,
+        MAX((epoch_ms(r."timestamp") // 1000)::BIGINT) AS max_sec
+      FROM ${tbl} r
+      WHERE r."timestamp" >= CAST('${wEsc}' AS TIMESTAMPTZ)
+        AND ${keyWhere}
+      GROUP BY 1, 2
     ),
+    human_ua AS MATERIALIZED (
+      SELECT ua_val
+      FROM (SELECT DISTINCT CAST(ua_val AS VARCHAR) AS ua_val FROM by_ua)
+      WHERE NOT regexp_matches(ua_val, '${REPEATED_BOT_UA_PATTERN}')
+    ),
+    meta AS MATERIALIZED (
+      SELECT b.entity,
+        ${metaDiv}
+        SUM(b.cnt)::BIGINT AS n_events,
+        (MAX(b.max_sec) - MIN(b.min_sec)) AS span_s
+      FROM by_ua b
+      JOIN human_ua h ON b.ua_val = h.ua_val
+      GROUP BY b.entity
+      HAVING SUM(b.cnt)::BIGINT >= 13
+        AND (SUM(b.cnt)::BIGINT * 1.0 / NULLIF(MAX(b.max_sec) - MIN(b.min_sec), 0)) < 2.0
+    ),
+    ${secsCtes},
     gaps AS (
       SELECT entity, sec - LAG(sec) OVER (PARTITION BY entity ORDER BY sec) AS gap
       FROM secs
@@ -1035,12 +1057,12 @@ export function _coalesced_cadence_aggregates(
       ROUND(a.sd_gap, 2) AS stddev_interval,
       ROUND(sqrt(GREATEST(a.var_gap - 1.0/12.0, 0)) / NULLIF(a.mean_gap, 0), 3) AS cv_corr,
       ROUND(m.modal_frac, 3) AS modal_frac,
-      d.${divAlias},
+      ${divCol},
       d.span_s,
       a.mode_gap
     FROM agg a
     JOIN modal m USING(entity)
-    JOIN meta d USING(entity)
+    JOIN meta d USING(entity)${divJoin}
     WHERE a.n_gaps >= 12
       AND (d.n_events * 1.0 / NULLIF(d.span_s, 0)) < 2.0
       AND (

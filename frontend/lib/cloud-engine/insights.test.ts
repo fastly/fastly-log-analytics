@@ -11,12 +11,14 @@ import {
   INSIGHT_CARDS,
   INSIGHT_DEFINITIONS,
   _coalesced_asn_aggregates,
+  _coalesced_cadence_aggregates,
   _coalesced_city_aggregates,
   _coalesced_dim_aggregates,
   _coalesced_fp_aggregates,
   _coalesced_geo_latency_aggregates,
   _coalesced_ip_security_aggregates,
   _coalesced_scalar_aggregates,
+  _coalesced_stale_browser_aggregates,
   _coalesced_url_aggregates,
   build_insights_envelope,
   handleCacheCollapseDetail,
@@ -1066,4 +1068,356 @@ describe("Insights SQL Optimization Exact Parity", () => {
       }
     }
   });
+
+  it("maintains strict SQL parity on stale_browser aggregates including Unicode, Chrome/ variants, and sampled weighting", async () => {
+    await engine.executeSql("DROP TABLE IF EXISTS requests");
+    await engine.reset();
+    await engine.executeSql(`
+      DROP VIEW IF EXISTS requests;
+      CREATE TABLE requests AS
+      -- 520 window + 40 baseline rows for Chrome 120 (stale), with mixed case/non-Chrome prefix and NULL/empty UAs
+      SELECT
+        'Mozilla/5.0 Chrome/foo Chrome/120.1 Safari/537.36' AS ua,
+        CASE WHEN range % 50 = 0 THEN NULL ELSE '198.51.100.' || (range % 25) END AS ip,
+        CASE WHEN range % 4 = 0 THEN 1.0 ELSE 0.5 END AS _sample_weight,
+        epoch_ms(1704067200000 + (range - 40) * 1000) AS "timestamp"
+      FROM range(560)
+      UNION ALL
+      -- 250 window rows * weight 2.5 = 625 weighted for Chrome 118 (only crosses 500 threshold when weighted)
+      SELECT
+        'Mozilla/5.0 Chrome/118.0.0.0' AS ua,
+        '203.0.113.' || (range % 10) AS ip,
+        2.5 AS _sample_weight,
+        epoch_ms(1704067200000 + range * 1000) AS "timestamp"
+      FROM range(250)
+      UNION ALL
+      -- 600 window rows for Chrome 099 (leading zero string preserved)
+      SELECT
+        'Mozilla/5.0 Chrome/099.4' AS ua,
+        '192.0.2.' || (range % 7) AS ip,
+        1.0 AS _sample_weight,
+        epoch_ms(1704067200000 + range * 1000) AS "timestamp"
+      FROM range(600)
+      UNION ALL
+      -- 600 window rows for Chrome 130 with Unicode chars not matching bot/crawler/spider
+      SELECT
+        'Mozilla/5.0 Chrome/130.9 Kſİ' AS ua,
+        '192.0.2.' || (range % 12) AS ip,
+        1.0 AS _sample_weight,
+        epoch_ms(1704067200000 + range * 1000) AS "timestamp"
+      FROM range(600)
+      UNION ALL
+      -- Excluded: bot, crawler, spider, Chrome 131+, lowercase chrome/, no dot, NULL, empty, NULL timestamp
+      SELECT ua, '192.0.2.200' AS ip, 1.0 AS _sample_weight, ts
+      FROM (
+        VALUES
+          ('Chrome/120.0 bot', epoch_ms(1704067200000)),
+          ('Chrome/120.0 BoT', epoch_ms(1704067200000)),
+          ('Chrome/120.0 CRAWLER', epoch_ms(1704067200000)),
+          ('Chrome/120.0 Spider/1.0', epoch_ms(1704067200000)),
+          ('Chrome/120.0 BÖT', epoch_ms(1704067200000)),
+          ('Chrome/131.0', epoch_ms(1704067200000)),
+          ('chrome/120.0', epoch_ms(1704067200000)),
+          ('Chrome/120', epoch_ms(1704067200000)),
+          (NULL, epoch_ms(1704067200000)),
+          ('', epoch_ms(1704067200000)),
+          ('Chrome/121.0', NULL)
+      ) AS v(ua, ts), range(510)
+    `);
+
+    for (const cols of [undefined, new Set(["ua", "ip"]), new Set(["ua"]), new Set(["ip"])]) {
+      for (const sampled of [false, true]) {
+        const sqlOld = _old_stale_browser_aggregates("requests", "2024-01-01T00:00:00Z", cols);
+        const sqlNew = _coalesced_stale_browser_aggregates("requests", "2024-01-01T00:00:00Z", cols);
+        const qOld = sampled ? weightInsightAggregateSql(sqlOld) : sqlOld;
+        const qNew = sampled ? weightInsightAggregateSql(sqlNew) : sqlNew;
+        const resOld = await engine.executeSql(qOld);
+        const resNew = await engine.executeSql(qNew);
+        expect(resNew).toEqual(resOld);
+        if (!cols || (cols.has("ua") && cols.has("ip"))) {
+          const labels = resNew.map((r) => r.label);
+          expect(labels).toContain("Chrome 120");
+          expect(labels).toContain("Chrome 099");
+          expect(labels).toContain("Chrome 130");
+          expect(labels).not.toContain("Chrome 131");
+          expect(labels).not.toContain("Chrome 121");
+          if (sampled) {
+            expect(labels).toContain("Chrome 118");
+          } else {
+            expect(labels).not.toContain("Chrome 118");
+          }
+        }
+      }
+    }
+  });
+
+  it("maintains strict SQL parity on cadence aggregates across ip/ja4/ja3 modes and edge cases", async () => {
+    await engine.executeSql("DROP TABLE IF EXISTS requests");
+    await engine.reset();
+    const w0 = 1704067200000;
+    await engine.executeSql(`
+      DROP VIEW IF EXISTS requests;
+      CREATE TABLE requests AS
+      -- Slow ja4/ip beacon: 15 events every 10s, mixed human UAs (NULL, '', 'App/1', 'App/2'), plus bot noise and pre-window rows
+      SELECT
+        '198.51.100.1' AS ip,
+        'ja4_slow' AS ja4,
+        'ja3_slow' AS ja3,
+        CASE WHEN range % 4 = 0 THEN NULL WHEN range % 4 = 1 THEN '' WHEN range % 4 = 2 THEN 'App/1' ELSE 'App/2' END AS ua,
+        epoch_ms(${w0} + range * 10000) AS "timestamp"
+      FROM range(15)
+      UNION ALL
+      -- Bot UA rows on same entity with tight burst (must be ignored before span_s, n_events, secs, distinct_ua, distinct_ip)
+      SELECT '198.51.100.1', 'ja4_slow', 'ja3_slow', 'Googlebot/2.1', epoch_ms(${w0} + range * 100) FROM range(30)
+      UNION ALL
+      -- Pre-window row (must be ignored)
+      SELECT '198.51.100.1', 'ja4_slow', 'ja3_slow', 'App/1', epoch_ms(${w0} - 10000)
+      UNION ALL
+      -- NULL timestamp row (must be ignored)
+      SELECT '198.51.100.1', 'ja4_slow', 'ja3_slow', 'App/1', NULL
+      UNION ALL
+      -- Fast ja4 beacon across multiple IPs (including NULL and '' ip) + bot-only IP that must not count in distinct_ip
+      SELECT
+        CASE WHEN range % 5 = 0 THEN NULL WHEN range % 5 = 1 THEN '' ELSE '203.0.113.' || (range % 4) END,
+        'ja4_fast',
+        'ja3_fast',
+        'CustomClient/1',
+        epoch_ms(${w0} + range * 2000)
+      FROM range(20)
+      UNION ALL
+      SELECT '203.0.113.250', 'ja4_fast', 'ja3_fast', 'StatusCake Monitor', epoch_ms(${w0} + range * 1000) FROM range(5)
+      UNION ALL
+      -- IP beacon with 18 events every 3s (mean_gap in [1, 5), modal_frac = 1.0)
+      SELECT '198.51.100.2', 'ja4_ip_fast', 'ja3_ip_fast', 'Client/2', epoch_ms(${w0} + range * 3000) FROM range(18)
+      UNION ALL
+      -- span_s = 0 (14 events in same second) -> must be excluded cleanly
+      SELECT '198.51.100.3', 'ja4_zero_span', 'ja3_zero_span', 'Client/3', epoch_ms(${w0} + 5000 + range) FROM range(14)
+      UNION ALL
+      -- Rate >= 2.0 req/s (20 events in 8s) -> must be excluded
+      SELECT '198.51.100.4', 'ja4_burst', 'ja3_burst', 'Client/4', epoch_ms(${w0} + range * 400) FROM range(20)
+      UNION ALL
+      -- NULL and empty entity keys -> must be excluded
+      SELECT NULL, NULL, NULL, 'Client/5', epoch_ms(${w0} + range * 10000) FROM range(15)
+      UNION ALL
+      SELECT '', '', '', 'Client/6', epoch_ms(${w0} + range * 10000) FROM range(15)
+      UNION ALL
+      -- Distinct-second count too low (< 12 gaps) because events share seconds -> must be excluded
+      SELECT '198.51.100.5', 'ja4_few_secs', 'ja3_few_secs', 'Client/7', epoch_ms(${w0} + (range // 2) * 10000) FROM range(14)
+    `);
+
+    const colCases: Record<"ip" | "ja4" | "ja3", (ReadonlySet<string> | undefined)[]> = {
+      ip: [undefined, new Set(["ip", "ua"]), new Set(["ip"]), new Set(["ua"])],
+      ja4: [undefined, new Set(["ja4", "ip", "ua"]), new Set(["ja4", "ip"]), new Set(["ja4"])],
+      ja3: [undefined, new Set(["ja3", "ip", "ua"]), new Set(["ja3", "ip"]), new Set(["ja3"])],
+    };
+
+    for (const mode of ["ip", "ja4", "ja3"] as const) {
+      for (const cols of colCases[mode]) {
+        const resOld = await engine.executeSql(_old_cadence_aggregates("requests", "2024-01-01T00:00:00Z", mode, cols));
+        const resNew = await engine.executeSql(_coalesced_cadence_aggregates("requests", "2024-01-01T00:00:00Z", mode, cols));
+        expect(resNew).toEqual(resOld);
+        if (!cols || (mode === "ip" ? cols.has("ip") : (cols.has(mode) && cols.has("ip")))) {
+          const hasUa = !cols || cols.has("ua");
+          if (mode === "ip") {
+            if (hasUa) {
+              expect(resNew.map((r) => r.entity).sort()).toEqual(["198.51.100.1", "198.51.100.2"]);
+              const slow = resNew.find((r) => r.entity === "198.51.100.1");
+              expect(Number(slow?.distinct_ua)).toBe(3);
+              expect(Number(slow?.n_events)).toBe(15);
+            } else {
+              // Without ua, Googlebot burst rows on 198.51.100.1 are kept and break cadence.
+              expect(resNew.map((r) => r.entity)).toEqual(["198.51.100.2"]);
+              expect(Number(resNew[0]?.distinct_ua)).toBe(1);
+            }
+          } else if (hasUa) {
+            expect(resNew.map((r) => r.entity).sort()).toEqual([`${mode}_fast`, `${mode}_ip_fast`, `${mode}_slow`]);
+            const fast = resNew.find((r) => r.entity === `${mode}_fast`);
+            // '' (from NULL and '') plus 203.0.113.0..3 = 5 distinct values.
+            expect(Number(fast?.distinct_ip)).toBe(5);
+            expect(Number(fast?.n_events)).toBe(20);
+          } else {
+            expect(resNew.map((r) => r.entity).sort()).toEqual([`${mode}_fast`, `${mode}_ip_fast`]);
+            const fast = resNew.find((r) => r.entity === `${mode}_fast`);
+            // Without ua, bot-only IP 203.0.113.250 is kept alongside the 5 human/null/empty IPs.
+            expect(Number(fast?.distinct_ip)).toBe(6);
+            expect(Number(fast?.n_events)).toBe(25);
+          }
+          expect(resNew.find((r) => String(r.entity).includes("zero_span"))).toBeUndefined();
+          expect(resNew.find((r) => String(r.entity).includes("burst"))).toBeUndefined();
+          expect(resNew.find((r) => String(r.entity).includes("few_secs"))).toBeUndefined();
+        }
+      }
+    }
+
+    // Empty meta short-circuit: no surviving entities
+    await engine.executeSql(`
+      DELETE FROM requests WHERE "timestamp" >= epoch_ms(${w0});
+      INSERT INTO requests VALUES ('198.51.100.9', 'ja4_only_one', 'ja3_only_one', 'Client/1', epoch_ms(${w0}));
+    `);
+    for (const mode of ["ip", "ja4", "ja3"] as const) {
+      const resOld = await engine.executeSql(_old_cadence_aggregates("requests", "2024-01-01T00:00:00Z", mode));
+      const resNew = await engine.executeSql(_coalesced_cadence_aggregates("requests", "2024-01-01T00:00:00Z", mode));
+      expect(resNew).toEqual([]);
+      expect(resNew).toEqual(resOld);
+    }
+    await engine.executeSql("DROP TABLE IF EXISTS requests");
+    await engine.reset();
+  });
 });
+
+const OLD_REPEATED_BOT_UA_PATTERN = [
+  "googlebot", "bingbot", "slurp", "duckduckbot", "baiduspider", "yandexbot", "applebot",
+  "uptimerobot", "pingdom", "statuscake", "datadoghq", "newrelic", "ahrefsbot", "semrushbot",
+  "gptbot", "claudebot", "ccbot", "facebookexternalhit", "bot", "crawler", "spider", "monitor",
+].join("|").replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
+
+function _old_stale_browser_aggregates(
+  tableName = "requests",
+  windowStartIso = "1970-01-01T00:00:00Z",
+  columns?: ReadonlySet<string>,
+): string {
+  if (columns && (!columns.has("ua") || !columns.has("ip"))) {
+    return "SELECT NULL::VARCHAR AS label WHERE FALSE";
+  }
+  const tbl = tableName;
+  const wEsc = String(windowStartIso);
+  return `
+    WITH distinct_uas AS (
+      SELECT "ua", lower("ua") AS l_ua
+      FROM (SELECT DISTINCT "ua" FROM ${tbl} WHERE "ua" IS NOT NULL AND contains(lower("ua"), 'chrome'))
+    ),
+    stale_uas AS (
+      SELECT "ua", chrome_version
+      FROM (
+        SELECT "ua", regexp_extract("ua", 'Chrome/([0-9]+)\\.', 1) AS chrome_version
+        FROM distinct_uas
+        WHERE contains(l_ua, 'chrome')
+          AND NOT contains(l_ua, 'bot')
+          AND NOT contains(l_ua, 'crawler')
+          AND NOT contains(l_ua, 'spider')
+      )
+      WHERE chrome_version IS NOT NULL AND chrome_version != '' AND CAST(chrome_version AS INTEGER) < 131
+    ),
+    ua_parsed AS (
+      SELECT t."ip", s.chrome_version,
+        (t.timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
+        (t.timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
+      FROM ${tbl} t
+      JOIN stale_uas s ON t."ua" = s."ua"
+    )
+    SELECT 'Chrome ' || chrome_version AS label,
+      COUNT(*) FILTER (WHERE is_w) AS w_reqs,
+      COUNT(DISTINCT "ip") FILTER (WHERE is_w) AS w_ips,
+      COALESCE(COUNT(*) FILTER (WHERE is_b), 0) AS b_reqs
+    FROM ua_parsed
+    GROUP BY chrome_version
+    HAVING COUNT(*) FILTER (WHERE is_w) >= 500
+    ORDER BY w_reqs DESC
+  `;
+}
+
+function _old_cadence_aggregates(
+  tableName = "requests",
+  windowStartIso = "1970-01-01T00:00:00Z",
+  mode: "ip" | "ja4" | "ja3" = "ip",
+  columns?: ReadonlySet<string>,
+): string {
+  const isIp = mode === "ip";
+  if (columns && (isIp ? !columns.has("ip") : (!columns.has(mode) || !columns.has("ip")))) {
+    return "SELECT NULL::VARCHAR AS entity WHERE FALSE";
+  }
+  const tbl = tableName;
+  const wEsc = String(windowStartIso);
+  const fpIdent = mode === "ja3" ? '"ja3"' : '"ja4"';
+  const keySelect = isIp ? '"ip"' : `COALESCE(${fpIdent}, '')`;
+  const keyWhere = isIp
+    ? `"ip" IS NOT NULL AND "ip" != ''`
+    : `${fpIdent} IS NOT NULL AND ${fpIdent} != ''`;
+  const hasUa = !columns || columns.has("ua");
+  const uaVal = hasUa ? 'COALESCE("ua", \'\')' : "''";
+  const divSelect = isIp ? uaVal : 'COALESCE("ip", \'\')';
+  const divAlias = isIp ? "distinct_ua" : "distinct_ip";
+  return `
+    WITH win_rows AS (
+      SELECT ${keySelect} AS entity,
+        (epoch_ms("timestamp") // 1000)::BIGINT AS sec,
+        ${divSelect} AS div_val,
+        ${uaVal} AS ua_val
+      FROM ${tbl}
+      WHERE "timestamp" >= CAST('${wEsc}' AS TIMESTAMPTZ)
+        AND ${keyWhere}
+    ),
+    bot_uas AS (
+      SELECT ua_str
+      FROM (SELECT DISTINCT CAST(ua_val AS VARCHAR) AS ua_str FROM win_rows WHERE ua_val IS NOT NULL)
+      WHERE regexp_matches(ua_str, '${OLD_REPEATED_BOT_UA_PATTERN}')
+    ),
+    kept AS (
+      SELECT w.entity, w.sec, w.div_val
+      FROM win_rows w
+      LEFT JOIN bot_uas b ON CAST(w.ua_val AS VARCHAR) = b.ua_str
+      WHERE b.ua_str IS NULL
+    ),
+    meta AS (
+      SELECT entity,
+        COUNT(DISTINCT div_val) AS ${divAlias},
+        COUNT(*) AS n_events,
+        (MAX(sec) - MIN(sec)) AS span_s
+      FROM kept
+      GROUP BY entity
+      HAVING COUNT(*) >= 13
+        AND (COUNT(*) * 1.0 / NULLIF(MAX(sec) - MIN(sec), 0)) < 2.0
+    ),
+    secs AS (
+      SELECT k.entity, k.sec
+      FROM kept k
+      JOIN meta d USING(entity)
+      GROUP BY k.entity, k.sec
+    ),
+    gaps AS (
+      SELECT entity, sec - LAG(sec) OVER (PARTITION BY entity ORDER BY sec) AS gap
+      FROM secs
+    ),
+    g AS (
+      SELECT entity, gap FROM gaps WHERE gap IS NOT NULL
+    ),
+    agg AS (
+      SELECT entity,
+        COUNT(*) AS n_gaps,
+        AVG(gap) AS mean_gap,
+        VAR_SAMP(gap) AS var_gap,
+        STDDEV_SAMP(gap) AS sd_gap,
+        MODE(gap) AS mode_gap
+      FROM g
+      GROUP BY entity
+      HAVING COUNT(*) >= 12
+    ),
+    modal AS (
+      SELECT g.entity, AVG(CASE WHEN abs(g.gap - a.mode_gap) <= 1 THEN 1.0 ELSE 0.0 END) AS modal_frac
+      FROM g
+      JOIN agg a USING(entity)
+      GROUP BY g.entity
+    )
+    SELECT a.entity,
+      a.n_gaps,
+      d.n_events,
+      ROUND(a.mean_gap, 2) AS avg_interval,
+      ROUND(a.sd_gap, 2) AS stddev_interval,
+      ROUND(sqrt(GREATEST(a.var_gap - 1.0/12.0, 0)) / NULLIF(a.mean_gap, 0), 3) AS cv_corr,
+      ROUND(m.modal_frac, 3) AS modal_frac,
+      d.${divAlias},
+      d.span_s,
+      a.mode_gap
+    FROM agg a
+    JOIN modal m USING(entity)
+    JOIN meta d USING(entity)
+    WHERE a.n_gaps >= 12
+      AND (d.n_events * 1.0 / NULLIF(d.span_s, 0)) < 2.0
+      AND (
+        (a.mean_gap >= 5 AND sqrt(GREATEST(a.var_gap - 1.0/12.0, 0)) / NULLIF(a.mean_gap, 0) < 0.3 AND m.modal_frac >= 0.6)
+        OR (a.mean_gap >= 1 AND a.mean_gap < 5 AND m.modal_frac >= 0.85)
+      )
+    ORDER BY m.modal_frac DESC, a.n_gaps DESC
+    LIMIT 15
+  `;
+}
