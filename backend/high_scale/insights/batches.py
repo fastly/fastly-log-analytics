@@ -2666,36 +2666,28 @@ def _build_latency_dim(
         lc_guards.append(f"{COLUMNS['city']} != ''")
     lc_guard_sql = lc_guards[0] if len(lc_guards) == 1 else (f"({' OR '.join(lc_guards)})" if lc_guards else "")
     prewhere_clause = f"{lc_guard_sql} AND {elapsed_non_empty}" if lc_guard_sql else elapsed_non_empty
-    b_stride, b_weight, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
+    b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
-    min_w_pop = _min_raw_count(20, float(w_stride))
-    min_w_reg = _min_raw_count(20, float(w_stride))
-    min_w_city = _min_raw_count(10, float(w_stride))
-    min_b_cnt = _min_raw_count(50, b_weight)
+    proj: list[tuple[str, str]] = [("elapsed", _column_expr("elapsed", table))]
     dims: list[str] = []
     if "pop_latency_regression" in active:
+        proj.append(("pop", COLUMNS["pop"]))
         dims.append("pop")
     if "region_latency" in active:
+        proj.append(("server_region", COLUMNS["server_region"]))
         dims.append("reg")
     if "city_latency_regressions" in active:
-        dims.append("city")
-    use_array_join = len(dims) > 1
-    proj: list[tuple[str, str]] = [("elapsed", _column_expr("elapsed", table))]
-    if "pop" in dims:
-        proj.append(("_pop_raw" if use_array_join else "pop", COLUMNS["pop"]))
-    if "reg" in dims:
-        proj.append(("_reg_raw" if use_array_join else "server_region", COLUMNS["server_region"]))
-    if "city" in dims:
         # Project city tuples directly instead of running a second window scan (win_cities);
         # HAVING w_total >= 10 AND b_total >= 50 enforces exact per-tuple counts.
         proj.extend(
             [
-                ("_city_raw" if use_array_join else "city", COLUMNS["city"]),
-                ("_region_raw" if use_array_join else "region_raw", COLUMNS["region"]),
-                ("_country_raw" if use_array_join else "country_raw", COLUMNS["country"]),
+                ("city", COLUMNS["city"]),
+                ("region_raw", COLUMNS["region"]),
+                ("country_raw", COLUMNS["country"]),
             ]
         )
+        dims.append("city")
     cte, source = _base_cte(
         "latency_dim",
         proj,
@@ -2771,31 +2763,6 @@ def _build_latency_dim(
         else:
             having_non_empty = f"HAVING {non_empty_branches[0]}"
 
-        mask_cols = ["elapsed", "is_w", "is_b"]
-        if "pop" in dims:
-            mask_cols.append(
-                f"if(_pop_raw != '' AND _pop_raw IN (SELECT _pop_raw FROM base WHERE _pop_raw != '' "
-                f"GROUP BY _pop_raw HAVING countIf(is_w) >= {min_w_pop} AND countIf(is_b) >= {min_b_cnt}), "
-                "_pop_raw, '') AS pop"
-            )
-        if "reg" in dims:
-            mask_cols.append(
-                f"if(_reg_raw != '' AND _reg_raw IN (SELECT _reg_raw FROM base WHERE _reg_raw != '' "
-                f"GROUP BY _reg_raw HAVING countIf(is_w) >= {min_w_reg} AND countIf(is_b) >= {min_b_cnt}), "
-                "_reg_raw, '') AS server_region"
-            )
-        if has_city:
-            mask_cols.extend(
-                [
-                    f"if(_city_raw != '' AND (_city_raw, _region_raw, _country_raw) IN ("
-                    "SELECT _city_raw, _region_raw, _country_raw FROM base WHERE _city_raw != '' "
-                    f"GROUP BY _city_raw, _region_raw, _country_raw "
-                    f"HAVING countIf(is_w) >= {min_w_city} AND countIf(is_b) >= {min_b_cnt}), "
-                    "_city_raw, '') AS city",
-                    "if(city != '', _region_raw, '') AS region_raw",
-                    "if(city != '', _country_raw, '') AS country_raw",
-                ]
-            )
         cte = (
             f"{cte}, expanded AS (SELECT "
             f"{g_pop_sel}"
@@ -2809,8 +2776,7 @@ def _build_latency_dim(
             f"countIf(is_w){w_scale} AS w_total, "
             f"countIf(is_b){b_scale} AS b_total, "
             f"{ottfb_sel} "
-            f"FROM (SELECT {', '.join(mask_cols)} FROM base) "
-            f"GROUP BY GROUPING SETS ({', '.join(sets)}) "
+            f"FROM base GROUP BY GROUPING SETS ({', '.join(sets)}) "
             f"{having_non_empty})"
         )
         pop_col = "_pop AS pop"
@@ -2836,24 +2802,11 @@ def _build_latency_dim(
             else "'' AS city, '' AS region, '' AS country"
         )
         if dims == ["pop"]:
-            from_clause = (
-                "FROM base WHERE pop != '' AND pop IN (SELECT pop FROM base WHERE pop != '' "
-                f"GROUP BY pop HAVING countIf(is_w) >= {min_w_pop} AND countIf(is_b) >= {min_b_cnt}) GROUP BY pop"
-            )
+            from_clause = "FROM base WHERE pop != '' GROUP BY pop"
         elif dims == ["reg"]:
-            from_clause = (
-                "FROM base WHERE server_region != '' AND server_region IN (SELECT server_region FROM base "
-                f"WHERE server_region != '' GROUP BY server_region "
-                f"HAVING countIf(is_w) >= {min_w_reg} AND countIf(is_b) >= {min_b_cnt}) GROUP BY server_region"
-            )
+            from_clause = "FROM base WHERE server_region != '' GROUP BY server_region"
         else:
-            from_clause = (
-                "FROM base WHERE city != '' AND (city, region_raw, country_raw) IN ("
-                "SELECT city, region_raw, country_raw FROM base WHERE city != '' "
-                f"GROUP BY city, region_raw, country_raw "
-                f"HAVING countIf(is_w) >= {min_w_city} AND countIf(is_b) >= {min_b_cnt}) "
-                "GROUP BY city, region, country"
-            )
+            from_clause = "FROM base WHERE city != '' GROUP BY city, region, country"
         elapsed_arg = "assumeNotNull(elapsed)"
     sql = (
         f"{cte} SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
@@ -2889,30 +2842,23 @@ def _build_latency_dim_window(
     prewhere_clause = f"{lc_guard_sql} AND {elapsed_non_empty}" if lc_guard_sql else elapsed_non_empty
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
-    min_w_pop = _min_raw_count(20, float(w_stride))
-    min_w_reg = _min_raw_count(20, float(w_stride))
-    min_w_city = _min_raw_count(10, float(w_stride))
+    proj: list[tuple[str, str]] = [("elapsed", _column_expr("elapsed", table))]
     dims: list[str] = []
     if "pop_latency_regression" in active:
+        proj.append(("pop", COLUMNS["pop"]))
         dims.append("pop")
     if "region_latency" in active:
+        proj.append(("server_region", COLUMNS["server_region"]))
         dims.append("reg")
     if "city_latency_regressions" in active:
-        dims.append("city")
-    multi_dim = len(dims) > 1
-    proj: list[tuple[str, str]] = [("elapsed", _column_expr("elapsed", table))]
-    if "pop" in dims:
-        proj.append(("_pop_raw" if multi_dim else "pop", COLUMNS["pop"]))
-    if "reg" in dims:
-        proj.append(("_reg_raw" if multi_dim else "server_region", COLUMNS["server_region"]))
-    if "city" in dims:
         proj.extend(
             [
-                ("_city_raw" if multi_dim else "city", COLUMNS["city"]),
-                ("_region_raw" if multi_dim else "region_raw", COLUMNS["region"]),
-                ("_country_raw" if multi_dim else "country_raw", COLUMNS["country"]),
+                ("city", COLUMNS["city"]),
+                ("region_raw", COLUMNS["region"]),
+                ("country_raw", COLUMNS["country"]),
             ]
         )
+        dims.append("city")
     cte, source = _base_cte(
         "latency_dim_window",
         proj,
@@ -2929,33 +2875,14 @@ def _build_latency_dim_window(
     has_pop = "pop" in dims
     has_reg = "reg" in dims
     has_city = "city" in dims
-    if multi_dim:
+    if len(dims) > 1:
         sets: list[str] = []
-        mask_cols = ["elapsed"]
         if has_pop:
             sets.append("(pop)")
-            mask_cols.append(
-                f"if(_pop_raw != '' AND _pop_raw IN (SELECT _pop_raw FROM base WHERE _pop_raw != '' "
-                f"GROUP BY _pop_raw HAVING count() >= {min_w_pop}), _pop_raw, '') AS pop"
-            )
         if has_reg:
             sets.append("(server_region)")
-            mask_cols.append(
-                f"if(_reg_raw != '' AND _reg_raw IN (SELECT _reg_raw FROM base WHERE _reg_raw != '' "
-                f"GROUP BY _reg_raw HAVING count() >= {min_w_reg}), _reg_raw, '') AS server_region"
-            )
         if has_city:
             sets.append("(city, region_raw, country_raw)")
-            mask_cols.extend(
-                [
-                    f"if(_city_raw != '' AND (_city_raw, _region_raw, _country_raw) IN ("
-                    "SELECT _city_raw, _region_raw, _country_raw FROM base WHERE _city_raw != '' "
-                    f"GROUP BY _city_raw, _region_raw, _country_raw HAVING count() >= {min_w_city}), "
-                    "_city_raw, '') AS city",
-                    "if(city != '', _region_raw, '') AS region_raw",
-                    "if(city != '', _country_raw, '') AS country_raw",
-                ]
-            )
         g_pop_sel = "grouping(pop) AS g_pop, " if has_pop else "toUInt8(1) AS g_pop, "
         g_reg_sel = "grouping(server_region) AS g_reg, " if has_reg else "toUInt8(1) AS g_reg, "
         g_city_sel = "grouping(city) AS g_city, " if has_city else "toUInt8(1) AS g_city, "
@@ -2982,7 +2909,7 @@ def _build_latency_dim_window(
             f"FROM (SELECT {g_pop_sel}{g_reg_sel}{g_city_sel}{p_sel}{r_sel}{c_sel}"
             "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS w_p95, "
             f"count(){w_scale} AS w_total "
-            f"FROM (SELECT {', '.join(mask_cols)} FROM base) GROUP BY GROUPING SETS ({', '.join(sets)}) "
+            f"FROM base GROUP BY GROUPING SETS ({', '.join(sets)}) "
             f"HAVING {having_sql}) "
             f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1} BY g_pop, g_reg, g_city",
             source,
@@ -2996,23 +2923,11 @@ def _build_latency_dim_window(
         "city, region_raw AS region, country_raw AS country" if has_city else "'' AS city, '' AS region, '' AS country"
     )
     if dims == ["pop"]:
-        from_clause = (
-            "FROM base WHERE pop != '' AND pop IN (SELECT pop FROM base WHERE pop != '' "
-            f"GROUP BY pop HAVING count() >= {min_w_pop}) GROUP BY pop HAVING w_total >= 20"
-        )
+        from_clause = "FROM base WHERE pop != '' GROUP BY pop HAVING w_total >= 20"
     elif dims == ["reg"]:
-        from_clause = (
-            "FROM base WHERE server_region != '' AND server_region IN (SELECT server_region FROM base "
-            f"WHERE server_region != '' GROUP BY server_region HAVING count() >= {min_w_reg}) "
-            "GROUP BY server_region HAVING w_total >= 20"
-        )
+        from_clause = "FROM base WHERE server_region != '' GROUP BY server_region HAVING w_total >= 20"
     else:
-        from_clause = (
-            "FROM base WHERE city != '' AND (city, region_raw, country_raw) IN ("
-            "SELECT city, region_raw, country_raw FROM base WHERE city != '' "
-            f"GROUP BY city, region_raw, country_raw HAVING count() >= {min_w_city}) "
-            "GROUP BY city, region, country HAVING w_total >= 10"
-        )
+        from_clause = "FROM base WHERE city != '' GROUP BY city, region, country HAVING w_total >= 10"
     return (
         f"{cte} SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
         f"{pop_col}, {reg_col}, {city_cols}, "
@@ -3040,9 +2955,6 @@ def _build_latency_and_url_perf_candidates_fused(
     elapsed_expr = _column_expr("elapsed", table)
     w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
     w_scale = f" * {w_stride}" if w_stride > 1 else ""
-    min_w_pop = _min_raw_count(20, float(w_stride))
-    min_w_reg = _min_raw_count(20, float(w_stride))
-    min_w_city = _min_raw_count(10, float(w_stride))
     min_url_cnt = _min_raw_count(5, float(w_stride))
     has_pop = "pop_latency_regression" in lat_active
     has_reg = "region_latency" in lat_active
@@ -3060,68 +2972,36 @@ def _build_latency_and_url_perf_candidates_fused(
         + ([f"({filter_clause})"] if filter_clause else [])
         + ["elapsed IS NOT NULL"]
     )
-    dim_pre_where_parts = (
-        ([batch_fence] if batch_fence else [])
-        + ([f"({filter_clause})"] if filter_clause else [])
-        + ([] if is_v2 else [f"({elapsed_expr}) IS NOT NULL"])
-    )
-    dim_pre_where_sql = f" WHERE {' AND '.join(dim_pre_where_parts)}" if dim_pre_where_parts else ""
-    dims: list[str] = []
-    if has_pop:
-        dims.append("pop")
-    if has_reg:
-        dims.append("reg")
-    if has_city:
-        dims.append("city")
-    multi_dim = len(dims) > 1
     dim_cols = [f"{elapsed_expr} AS elapsed"]
     lc_guards: list[str] = []
     sets: list[str] = []
     dim_arms: list[str] = []
     k1_arms: list[str] = []
     having_branches: list[str] = []
-    base_prewhere = (
-        f"{pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample}"
-    )
-
-    def _dim_qual_subquery(cols_sql: str, guard_sql: str, group_sql: str, min_cnt: int) -> str:
-        return (
-            f"SELECT {group_sql} FROM (SELECT {cols_sql} FROM {table} "
-            f"PREWHERE {base_prewhere} AND {guard_sql} AND {elapsed_non_empty}"
-            f"{dim_pre_where_sql}) GROUP BY {group_sql} HAVING count() >= {min_cnt}"
-        )
-
-    mask_cols = ["elapsed"]
+    dims: list[str] = []
     if has_pop:
-        dim_cols.append(f"{COLUMNS['pop']} AS {'_pop_raw' if multi_dim else 'pop'}")
+        dims.append("pop")
+        dim_cols.append(f"{COLUMNS['pop']} AS pop")
         lc_guards.append(f"{COLUMNS['pop']} != ''")
         sets.append("(pop)")
         dim_arms.append("grouping(pop) = 0, toUInt8(0)")
         k1_arms.append("grouping(pop) = 0, toString(pop)")
         having_branches.append("grouping(pop) = 0, pop != '' AND w_total >= 20")
-        pop_qual = _dim_qual_subquery(f"{COLUMNS['pop']} AS pop", f"{COLUMNS['pop']} != ''", "pop", min_w_pop)
-        mask_cols.append(f"if(_pop_raw != '' AND _pop_raw IN ({pop_qual}), _pop_raw, '') AS pop")
     if has_reg:
-        dim_cols.append(f"{COLUMNS['server_region']} AS {'_reg_raw' if multi_dim else 'server_region'}")
+        dims.append("reg")
+        dim_cols.append(f"{COLUMNS['server_region']} AS server_region")
         lc_guards.append(f"{COLUMNS['server_region']} != ''")
         sets.append("(server_region)")
         dim_arms.append("grouping(server_region) = 0, toUInt8(1)")
         k1_arms.append("grouping(server_region) = 0, toString(server_region)")
         having_branches.append("grouping(server_region) = 0, server_region != '' AND w_total >= 20")
-        reg_qual = _dim_qual_subquery(
-            f"{COLUMNS['server_region']} AS server_region",
-            f"{COLUMNS['server_region']} != ''",
-            "server_region",
-            min_w_reg,
-        )
-        mask_cols.append(f"if(_reg_raw != '' AND _reg_raw IN ({reg_qual}), _reg_raw, '') AS server_region")
     if has_city:
+        dims.append("city")
         dim_cols.extend(
             [
-                f"{COLUMNS['city']} AS {'_city_raw' if multi_dim else 'city'}",
-                f"{COLUMNS['region']} AS {'_region_raw' if multi_dim else 'region_raw'}",
-                f"{COLUMNS['country']} AS {'_country_raw' if multi_dim else 'country_raw'}",
+                f"{COLUMNS['city']} AS city",
+                f"{COLUMNS['region']} AS region_raw",
+                f"{COLUMNS['country']} AS country_raw",
             ]
         )
         lc_guards.append(f"{COLUMNS['city']} != ''")
@@ -3129,28 +3009,19 @@ def _build_latency_and_url_perf_candidates_fused(
         dim_arms.append("grouping(city) = 0, toUInt8(2)")
         k1_arms.append("grouping(city) = 0, toString(city)")
         having_branches.append("grouping(city) = 0, city != '' AND w_total >= 10")
-        city_qual = _dim_qual_subquery(
-            f"{COLUMNS['city']} AS city, {COLUMNS['region']} AS region_raw, {COLUMNS['country']} AS country_raw",
-            f"{COLUMNS['city']} != ''",
-            "city, region_raw, country_raw",
-            min_w_city,
-        )
-        mask_cols.extend(
-            [
-                f"if(_city_raw != '' AND (_city_raw, _region_raw, _country_raw) IN ({city_qual}), _city_raw, '') AS city",
-                "if(city != '', _region_raw, '') AS region_raw",
-                "if(city != '', _country_raw, '') AS country_raw",
-            ]
-        )
+    base_prewhere = (
+        f"{pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample}"
+    )
     branches: list[str] = []
     if dims:
         lc_guard_sql = lc_guards[0] if len(lc_guards) == 1 else f"({' OR '.join(lc_guards)})"
-        lc_inner = (
-            f"SELECT {', '.join(dim_cols)} FROM {table} "
+        lc_from = (
+            f"FROM (SELECT {', '.join(dim_cols)} FROM {table} "
             f"PREWHERE {base_prewhere} AND {lc_guard_sql} AND {elapsed_non_empty} "
-            f"WHERE {' AND '.join(common_where_parts)}"
+            f"WHERE {' AND '.join(common_where_parts)})"
         )
-        if multi_dim:
+        if len(dims) > 1:
             k2_expr = "if(grouping(city) = 0, toString(region_raw), '')" if has_city else "''"
             k3_expr = "if(grouping(city) = 0, toString(country_raw), '')" if has_city else "''"
             branches.append(
@@ -3160,7 +3031,7 @@ def _build_latency_and_url_perf_candidates_fused(
                 "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
                 "toFloat64(0) AS u_p95, "
                 f"count(){w_scale} AS w_total "
-                f"FROM (SELECT {', '.join(mask_cols)} FROM ({lc_inner})) "
+                f"{lc_from} "
                 f"GROUP BY GROUPING SETS ({', '.join(sets)}) "
                 f"HAVING multiIf({', '.join(having_branches)}, 0) "
                 f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1} BY dim"
@@ -3171,7 +3042,7 @@ def _build_latency_and_url_perf_candidates_fused(
                 "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
                 "toFloat64(0) AS u_p95, "
                 f"count(){w_scale} AS w_total "
-                f"FROM ({lc_inner}) WHERE pop != '' AND pop IN ({pop_qual}) GROUP BY pop HAVING w_total >= 20 "
+                f"{lc_from} WHERE pop != '' GROUP BY pop HAVING w_total >= 20 "
                 f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1}"
             )
         elif dims == ["reg"]:
@@ -3180,8 +3051,7 @@ def _build_latency_and_url_perf_candidates_fused(
                 "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
                 "toFloat64(0) AS u_p95, "
                 f"count(){w_scale} AS w_total "
-                f"FROM ({lc_inner}) WHERE server_region != '' AND server_region IN ({reg_qual}) "
-                "GROUP BY server_region HAVING w_total >= 20 "
+                f"{lc_from} WHERE server_region != '' GROUP BY server_region HAVING w_total >= 20 "
                 f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1}"
             )
         else:
@@ -3191,8 +3061,7 @@ def _build_latency_and_url_perf_candidates_fused(
                 "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS l_p95, "
                 "toFloat64(0) AS u_p95, "
                 f"count(){w_scale} AS w_total "
-                f"FROM ({lc_inner}) WHERE city != '' AND (city, region_raw, country_raw) IN ({city_qual}) "
-                "GROUP BY city, region_raw, country_raw HAVING w_total >= 10 "
+                f"{lc_from} WHERE city != '' GROUP BY city, region_raw, country_raw HAVING w_total >= 10 "
                 f"LIMIT {_LATENCY_DIM_CANDIDATE_LIMIT + 1}"
             )
     url_where_parts = [*common_where_parts, "url != ''"]
@@ -3202,10 +3071,24 @@ def _build_latency_and_url_perf_candidates_fused(
         f"WHERE {' AND '.join(url_where_parts)}"
     )
     if has_url:
-        # Scalar-only GROUP BY pre-filter avoids allocating TDigest states for low-count or fast URLs.
+        # Stream slow URLs without GROUP BY so fast 1-hit URLs never enter a hash table,
+        # then scalar-filter slow URLs by count before allocating TDigest states.
+        slow_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+        if is_v2:
+            slow_prewhere = f"{base_prewhere} AND {elapsed_non_empty} AND `_cf_elapsed` >= 200000"
+            slow_where_parts.append("url != ''")
+        else:
+            slow_prewhere = f"{base_prewhere} AND {elapsed_non_empty}"
+            slow_where_parts.extend([f"{elapsed_expr} >= 200000", "url != ''"])
+        slow_url_subquery = (
+            f"SELECT {COLUMNS['url']} AS url FROM {table} "
+            f"PREWHERE {slow_prewhere} "
+            f"WHERE {' AND '.join(slow_where_parts)}"
+        )
         qual_urls_sql = (
             f"SELECT url FROM ({url_scan}) "
-            f"GROUP BY url HAVING count() >= {min_url_cnt} AND max(assumeNotNull(elapsed)) >= 200000"
+            f"WHERE url IN ({slow_url_subquery}) "
+            f"GROUP BY url HAVING count() >= {min_url_cnt}"
         )
         url_having = "w_total >= 5 AND u_p95 >= 200.0"
     else:
@@ -4225,6 +4108,196 @@ def _merge_ip_outlier_phase3(
     return merged
 
 
+def _build_ip_outlier_overflow_sql(
+    active: set[str],
+    *,
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+    window_sample_plan: BaselineSamplePlan | None = None,
+    tail_filter: bool = False,
+) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    is_v2 = table == REQUEST_FACTS_V2_TABLE
+    ip_expr = _column_expr("ip", table)
+    ip_not_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+    stride = max(1, row_sample_stride)
+    ip_hash_pre = f"{ip_not_empty} AND cityHash64({ip_expr}) % {stride} = 0" if stride > 1 else ""
+    _, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
+    w_stride = _window_sample_stride(window_hours)
+    w_scale = "" if window_sample_plan is not None else (f" * {w_stride}" if w_stride > 1 else "")
+    w_plan_windows = list(window_sample_plan[0]) if window_sample_plan is not None else []
+    has_rs = "request_size_anomaly" in active
+    has_ca = "connection_abuse" in active
+    if not has_rs and not has_ca:
+        has_rs = has_ca = True
+    ip_out_expr = ip_expr.replace("client_ip", "b.raw_ip") if is_v2 else "b.raw_ip"
+    raw_cols = ["client_ip AS raw_ip"]
+    non_empty_parts: list[str] = []
+    pos_parts: list[str] = []
+    win_agg_cols = ["raw_ip"]
+    win_having_parts: list[str] = []
+    outer_cols = [f"{ip_out_expr} AS ip"]
+    b_gate_parts: list[str] = []
+    having_parts: list[str] = []
+    if has_rs:
+        raw_cols.append(f"{_column_expr('req_header_bytes', table)} AS rs_val")
+        non_empty_parts.append(
+            "isNotNull(`_cf_req_header_bytes`)" if is_v2 else "custom_fields['req_header_bytes'] != ''"
+        )
+        pos_parts.append("rs_val > 0")
+        win_agg_cols.extend(
+            [
+                "maxIf(rs_val, rs_val > 0) AS max_bytes",
+                "avgIf(rs_val, rs_val > 0) AS avg_bytes",
+                f"countIf(rs_val > 0){w_scale} AS rs_w_total",
+            ]
+        )
+        win_having_parts.append("rs_w_total >= 3")
+        rs_b_cond = "w.rs_w_total >= 3 AND b.rs_val > 0" if has_ca else "b.rs_val > 0"
+        b_gate_parts.append(f"({rs_b_cond})" if has_ca else rs_b_cond)
+        outer_cols.extend(
+            [
+                "any(w.max_bytes) AS max_bytes",
+                "any(w.avg_bytes) AS avg_bytes",
+                "any(w.rs_w_total) AS rs_w_total",
+            ]
+        )
+        if tail_filter:
+            outer_cols.extend(
+                [
+                    f"countIf({rs_b_cond}) AS rs_b_total",
+                    f"countIf({rs_b_cond} AND toFloat64(b.rs_val) * 3.0 >= toFloat64(w.max_bytes)) AS rs_b_hi",
+                ]
+            )
+            having_parts.append(
+                "(rs_w_total >= 3 AND rs_b_total > 0 AND rs_b_hi <= ceil(0.05 * (toFloat64(rs_b_total) - 1.0)))"
+            )
+        else:
+            outer_cols.extend(
+                [
+                    f"quantileTDigestIf(0.95)(b.rs_val, {rs_b_cond}) AS rs_b_p95",
+                    f"countIf({rs_b_cond}){b_scale} AS rs_b_total",
+                ]
+            )
+            having_parts.append("(rs_w_total >= 3 AND rs_b_total > 0 AND max_bytes > rs_b_p95 * 3)")
+    if has_ca:
+        raw_cols.append(f"{_column_expr('conn_requests', table)} AS ca_val")
+        non_empty_parts.append("isNotNull(`_cf_conn_requests`)" if is_v2 else "custom_fields['conn_requests'] != ''")
+        pos_parts.append("ca_val > 0")
+        win_agg_cols.extend(
+            [
+                "maxIf(ca_val, ca_val > 0) AS max_reqs",
+                "avgIf(ca_val, ca_val > 0) AS avg_reqs",
+                f"countIf(ca_val > 0){w_scale} AS ca_w_total",
+            ]
+        )
+        win_having_parts.append("(ca_w_total >= 5 AND max_reqs >= 50)")
+        ca_b_cond = "w.ca_w_total >= 5 AND w.max_reqs >= 50 AND b.ca_val > 0" if has_rs else "b.ca_val > 0"
+        b_gate_parts.append(f"({ca_b_cond})" if has_rs else ca_b_cond)
+        outer_cols.extend(
+            [
+                "any(w.max_reqs) AS max_reqs",
+                "any(w.avg_reqs) AS avg_reqs",
+                "any(w.ca_w_total) AS ca_w_total",
+            ]
+        )
+        if tail_filter:
+            outer_cols.extend(
+                [
+                    f"countIf({ca_b_cond}) AS ca_b_total",
+                    f"countIf({ca_b_cond} AND toFloat64(b.ca_val) * 3.0 >= toFloat64(w.max_reqs)) AS ca_b_hi",
+                ]
+            )
+            having_parts.append(
+                "(ca_w_total >= 5 AND ca_b_total > 0 AND max_reqs >= 50 "
+                "AND ca_b_hi <= ceil(0.05 * (toFloat64(ca_b_total) - 1.0)))"
+            )
+        else:
+            outer_cols.extend(
+                [
+                    f"quantileTDigestIf(0.95)(b.ca_val, {ca_b_cond}) AS ca_b_p95",
+                    f"countIf({ca_b_cond}){b_scale} AS ca_b_total",
+                ]
+            )
+            having_parts.append("(ca_w_total >= 5 AND ca_b_total > 0 AND max_reqs >= 50 AND max_reqs > ca_b_p95 * 3)")
+    sp_non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
+    sp_pos = pos_parts[0] if len(pos_parts) == 1 else f"({' OR '.join(pos_parts)})"
+    b_pos_gate = b_gate_parts[0] if len(b_gate_parts) == 1 else f"({' OR '.join(b_gate_parts)})"
+    # Single window pass enforces the exact metric thresholds before joining baseline-only rows
+    # and gates each baseline aggregate on its metric's window predicate without referencing win twice.
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    win_sample = (
+        f" AND {_pk_range_or_expr(w_plan_windows)}"
+        if w_plan_windows
+        else build_pk_time_sample_clause(
+            w_stride=1 if window_sample_plan is not None else w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+    )
+    _, _, b_sample = _baseline_pk_sample_clause(
+        baseline_hours,
+        baseline_start,
+        window_start,
+        baseline_sample_plan=baseline_sample_plan,
+    )
+    sp_pre = f"{sp_non_empty} AND {ip_hash_pre}" if ip_hash_pre else f"{sp_non_empty} AND {ip_not_empty}"
+    shared_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+    shared_where = f" WHERE {' AND '.join(shared_where_parts)}" if shared_where_parts else ""
+    marker = "batch_ip_outlier_overflow_baseline" if tail_filter else "batch_ip_outlier"
+    sql = (
+        f"/* insight:{marker} */ WITH win AS ("
+        f"SELECT {', '.join(win_agg_cols)} FROM ("
+        f"SELECT {', '.join(raw_cols)} FROM {table} "
+        f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} AND ({sp_pre}){shared_where}"
+        f") WHERE {sp_pos} GROUP BY raw_ip HAVING {' OR '.join(win_having_parts)}"
+        f") SELECT {', '.join(outer_cols)} FROM ("
+        f"SELECT {', '.join(raw_cols)} FROM {table} "
+        f"PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_sample} AND ({sp_pre}){shared_where}"
+        f") AS b INNER JOIN win AS w ON b.raw_ip = w.raw_ip "
+        f"WHERE {b_pos_gate} GROUP BY b.raw_ip HAVING {' OR '.join(having_parts)}"
+    )
+    return sql, "fact"
+
+
+def _build_ip_outlier_overflow_baseline(
+    active: set[str],
+    *,
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+    window_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[str, QuerySource]:
+    """Overflow Pass 1: single ``win INNER JOIN b`` pass with exact integer tail counts (zero TDigest)."""
+    return _build_ip_outlier_overflow_sql(
+        active,
+        filter_clause=filter_clause,
+        baseline_hours=baseline_hours,
+        window_hours=window_hours,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        row_sample_stride=row_sample_stride,
+        baseline_sample_plan=baseline_sample_plan,
+        window_sample_plan=window_sample_plan,
+        tail_filter=True,
+    )
+
+
 def _build_ip_outlier(
     active: set[str],
     *,
@@ -4280,113 +4353,20 @@ def _build_ip_outlier(
     b_stride, _, b_scale = _baseline_weight_and_scale(baseline_hours, baseline_sample_plan)
     w_stride = _window_sample_stride(window_hours)
     w_scale = "" if window_sample_plan is not None else (f" * {w_stride}" if w_stride > 1 else "")
-    w_plan_windows = list(window_sample_plan[0]) if window_sample_plan is not None else []
     if ip_cands is None:
-        has_rs = "request_size_anomaly" in active
-        has_ca = "connection_abuse" in active
-        if not has_rs and not has_ca:
-            has_rs = has_ca = True
-        ip_out_expr = ip_expr.replace("client_ip", "b.raw_ip") if is_v2 else "b.raw_ip"
-        raw_cols = ["client_ip AS raw_ip"]
-        non_empty_parts: list[str] = []
-        pos_parts: list[str] = []
-        win_agg_cols = ["raw_ip"]
-        win_having_parts: list[str] = []
-        outer_cols = [f"{ip_out_expr} AS ip"]
-        b_gate_parts: list[str] = []
-        having_parts: list[str] = []
-        if has_rs:
-            raw_cols.append(f"{_column_expr('req_header_bytes', table)} AS rs_val")
-            non_empty_parts.append(
-                "isNotNull(`_cf_req_header_bytes`)" if is_v2 else "custom_fields['req_header_bytes'] != ''"
-            )
-            pos_parts.append("rs_val > 0")
-            win_agg_cols.extend(
-                [
-                    "maxIf(rs_val, rs_val > 0) AS max_bytes",
-                    "avgIf(rs_val, rs_val > 0) AS avg_bytes",
-                    f"countIf(rs_val > 0){w_scale} AS rs_w_total",
-                ]
-            )
-            win_having_parts.append("rs_w_total >= 3")
-            rs_b_cond = "w.rs_w_total >= 3 AND b.rs_val > 0" if has_ca else "b.rs_val > 0"
-            b_gate_parts.append(f"({rs_b_cond})" if has_ca else rs_b_cond)
-            outer_cols.extend(
-                [
-                    "any(w.max_bytes) AS max_bytes",
-                    "any(w.avg_bytes) AS avg_bytes",
-                    "any(w.rs_w_total) AS rs_w_total",
-                    f"quantileTDigestIf(0.95)(b.rs_val, {rs_b_cond}) AS rs_b_p95",
-                    f"countIf({rs_b_cond}){b_scale} AS rs_b_total",
-                ]
-            )
-            having_parts.append("(rs_w_total >= 3 AND rs_b_total > 0 AND max_bytes > rs_b_p95 * 3)")
-        if has_ca:
-            raw_cols.append(f"{_column_expr('conn_requests', table)} AS ca_val")
-            non_empty_parts.append(
-                "isNotNull(`_cf_conn_requests`)" if is_v2 else "custom_fields['conn_requests'] != ''"
-            )
-            pos_parts.append("ca_val > 0")
-            win_agg_cols.extend(
-                [
-                    "maxIf(ca_val, ca_val > 0) AS max_reqs",
-                    "avgIf(ca_val, ca_val > 0) AS avg_reqs",
-                    f"countIf(ca_val > 0){w_scale} AS ca_w_total",
-                ]
-            )
-            win_having_parts.append("(ca_w_total >= 5 AND max_reqs >= 50)")
-            ca_b_cond = "w.ca_w_total >= 5 AND w.max_reqs >= 50 AND b.ca_val > 0" if has_rs else "b.ca_val > 0"
-            b_gate_parts.append(f"({ca_b_cond})" if has_rs else ca_b_cond)
-            outer_cols.extend(
-                [
-                    "any(w.max_reqs) AS max_reqs",
-                    "any(w.avg_reqs) AS avg_reqs",
-                    "any(w.ca_w_total) AS ca_w_total",
-                    f"quantileTDigestIf(0.95)(b.ca_val, {ca_b_cond}) AS ca_b_p95",
-                    f"countIf({ca_b_cond}){b_scale} AS ca_b_total",
-                ]
-            )
-            having_parts.append("(ca_w_total >= 5 AND ca_b_total > 0 AND max_reqs >= 50 AND max_reqs > ca_b_p95 * 3)")
-        sp_non_empty = non_empty_parts[0] if len(non_empty_parts) == 1 else f"({' OR '.join(non_empty_parts)})"
-        sp_pos = pos_parts[0] if len(pos_parts) == 1 else f"({' OR '.join(pos_parts)})"
-        b_pos_gate = b_gate_parts[0] if len(b_gate_parts) == 1 else f"({' OR '.join(b_gate_parts)})"
-        # Single window pass enforces the exact metric thresholds before joining baseline-only rows
-        # and gates each baseline T-Digest on its metric's window predicate without referencing win twice.
-        pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
-        win_sample = (
-            f" AND {_pk_range_or_expr(w_plan_windows)}"
-            if w_plan_windows
-            else build_pk_time_sample_clause(
-                w_stride=1 if window_sample_plan is not None else w_stride,
-                window_only=True,
-                window_start=window_start,
-                window_end=window_end,
-            )
-        )
-        _, _, b_sample = _baseline_pk_sample_clause(
-            baseline_hours,
-            baseline_start,
-            window_start,
+        return _build_ip_outlier_overflow_sql(
+            active,
+            filter_clause=filter_clause,
+            baseline_hours=baseline_hours,
+            window_hours=window_hours,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_end,
+            row_sample_stride=row_sample_stride,
             baseline_sample_plan=baseline_sample_plan,
+            window_sample_plan=window_sample_plan,
+            tail_filter=False,
         )
-        sp_pre = f"{sp_non_empty} AND {ip_hash_pre}" if ip_hash_pre else f"{sp_non_empty} AND {ip_not_empty}"
-        shared_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
-        shared_where = f" WHERE {' AND '.join(shared_where_parts)}" if shared_where_parts else ""
-        sql = (
-            f"/* insight:batch_ip_outlier */ WITH win AS ("
-            f"SELECT {', '.join(win_agg_cols)} FROM ("
-            f"SELECT {', '.join(raw_cols)} FROM {table} "
-            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{win_sample} AND ({sp_pre}){shared_where}"
-            f") WHERE {sp_pos} GROUP BY raw_ip HAVING {' OR '.join(win_having_parts)}"
-            f") SELECT {', '.join(outer_cols)} FROM ("
-            f"SELECT {', '.join(raw_cols)} FROM {table} "
-            f"PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_sample} AND ({sp_pre}){shared_where}"
-            f") AS b INNER JOIN win AS w ON b.raw_ip = w.raw_ip "
-            f"WHERE {b_pos_gate} GROUP BY b.raw_ip HAVING {' OR '.join(having_parts)}"
-        )
-        return sql, "fact"
     cte, source = _base_cte(
         "ip_outlier",
         proj,

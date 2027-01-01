@@ -3273,38 +3273,62 @@ def _evaluate(
                         return _finish(_merge_fingerprint_spread_phase2(active_ids, cand_rows, fp_b_rows, parsed)), None
                     if (
                         batch.name == "ip_outlier"
-                        and parsed.get("ip") is not None
-                        and "rs_ips" in parsed
                         and window_start is not None
                         and baseline_hours > 0
+                        and (parsed.get("ip") is None or (parsed.get("ip") is not None and "rs_ips" in parsed))
                     ):
                         from .batches import (
                             _build_ip_outlier_baseline,
                             _build_ip_outlier_finalists,
+                            _build_ip_outlier_overflow_baseline,
                             _ip_outlier_finalists,
                             _merge_ip_outlier_phase3,
                         )
 
-                        base_spec = _build_ip_outlier_baseline(
-                            active_ids,
-                            cand_rows,
-                            filter_clause=filter_clause,
-                            baseline_hours=baseline_hours,
-                            baseline_start=baseline_start,
-                            window_start=window_start,
-                            baseline_sample_plan=baseline_sample_plan,
-                        )
-                        if base_spec is None:
-                            return _finish([]), None
-                        base_sql, base_cand_params = base_spec
-                        base_merged = {**query_params, **base_cand_params}
-                        base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
-                        base_rows = trace.run(
-                            "batch_ip_outlier_baseline",
-                            lambda: _exec(base_sql, base_merged),
-                            source="fact",
-                        )
-                        rs_fin, ca_fin = _ip_outlier_finalists(active_ids, cand_rows, base_rows)
+                        if parsed.get("ip") is None:
+                            ov_sql, ov_src = _build_ip_outlier_overflow_baseline(
+                                active_ids,
+                                filter_clause=filter_clause,
+                                baseline_hours=baseline_hours,
+                                window_hours=window_hours,
+                                baseline_start=baseline_start,
+                                window_start=window_start,
+                                window_end=now,
+                                row_sample_stride=row_sample_stride,
+                                baseline_sample_plan=baseline_sample_plan,
+                                window_sample_plan=ip_outlier_window_sample_plan,
+                            )
+                            ov_sql = rewrite_materialized_cf(ov_sql, query_params, use_cf=use_cf, table=table)
+                            base_rows = trace.run(
+                                "batch_ip_outlier_overflow_baseline",
+                                lambda: _exec(ov_sql, query_params),
+                                source=ov_src,
+                            )
+                            if not base_rows:
+                                return _finish([]), None
+                            io_win_rows = [{**r, "k": r.get("ip")} for r in base_rows]
+                        else:
+                            base_spec = _build_ip_outlier_baseline(
+                                active_ids,
+                                cand_rows,
+                                filter_clause=filter_clause,
+                                baseline_hours=baseline_hours,
+                                baseline_start=baseline_start,
+                                window_start=window_start,
+                                baseline_sample_plan=baseline_sample_plan,
+                            )
+                            if base_spec is None:
+                                return _finish([]), None
+                            base_sql, base_cand_params = base_spec
+                            base_merged = {**query_params, **base_cand_params}
+                            base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
+                            base_rows = trace.run(
+                                "batch_ip_outlier_baseline",
+                                lambda: _exec(base_sql, base_merged),
+                                source="fact",
+                            )
+                            io_win_rows = cand_rows
+                        rs_fin, ca_fin = _ip_outlier_finalists(active_ids, io_win_rows, base_rows)
                         if not rs_fin and not ca_fin:
                             return _finish([]), None
                         fin_spec = _build_ip_outlier_finalists(
@@ -3326,7 +3350,7 @@ def _evaluate(
                             lambda: _exec(fin_sql, fin_merged),
                             source="fact",
                         )
-                        return _finish(_merge_ip_outlier_phase3(cand_rows, fin_rows, rs_fin, ca_fin)), None
+                        return _finish(_merge_ip_outlier_phase3(io_win_rows, fin_rows, rs_fin, ca_fin)), None
                     if (
                         batch.name == "url_perf"
                         and any("l_w_p95" in r and "l_w_total" in r for r in cand_rows)
