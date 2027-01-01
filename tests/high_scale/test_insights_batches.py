@@ -2356,7 +2356,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "sum(_sample_weight) AS _grp_w" in exact_q["impossible_distance"][0]
         assert "sum(_grp_w) AS hits" in exact_q["impossible_distance"][0]
         assert "toDateTime(" not in exact_q["batch_window_url"][0]
-        assert "countIf(_is_img)" in exact_q["batch_window_url"][0]
+        assert "UNION ALL" in exact_q["batch_window_url"][0]
+        assert "count() AS img_cnt" in exact_q["batch_window_url"][0]
         assert "GROUP BY GROUPING SETS ((ip), (ja4))" in exact_q["batch_beaconing"][0]
         assert "cityHash64(" not in exact_q["batch_beaconing"][0]
 
@@ -2382,14 +2383,14 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
 
         win_sql = dense_q["batch_window_url"][0]
         win_wins = _RANGE_RE_INS.findall(win_sql)
-        assert win_wins == [win_wins[0], win_wins[0]]
+        assert win_wins and all(w == win_wins[0] for w in win_wins)
         assert int(win_wins[0][1]) - int(win_wins[0][0]) == 180
         assert "toFloat64(20)" in win_sql
-        assert "sumIf(n, elapsed IS NOT NULL) AS tl_total" in win_sql
-        assert "sumIf(n, ttl > 0 AND hits IS NOT NULL AND age IS NOT NULL) AS ttl_cnt" in win_sql
-        assert "sumIf(n, _is_img) AS img_cnt" in win_sql
-        assert "sumIf(resp_bytes * n, _is_img) AS img_bytes" in win_sql
-        assert "sumIf(n, oretries > 0) AS ret_cnt" in win_sql
+        assert "sum(n) AS tl_total" in win_sql
+        assert "sum(n) AS ttl_cnt" in win_sql
+        assert "sum(n) AS img_cnt" in win_sql
+        assert "sum(resp_bytes * n) AS img_bytes" in win_sql
+        assert "sum(n) AS ret_cnt" in win_sql
 
         bcn_sql = dense_q["batch_beaconing"][0]
         assert "event_timestamp >= toDateTime(" in bcn_sql
@@ -2405,7 +2406,7 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "sum(_sample_weight) AS _grp_w" in miss_1h_q["impossible_distance"][0]
         assert "sum(_grp_w) AS hits" in miss_1h_q["impossible_distance"][0]
         assert "toDateTime(" not in miss_1h_q["batch_window_url"][0]
-        assert "countIf(_is_img)" in miss_1h_q["batch_window_url"][0]
+        assert "count() AS img_cnt" in miss_1h_q["batch_window_url"][0]
         assert "GROUP BY GROUPING SETS ((ip), (ja4))" in miss_1h_q["batch_beaconing"][0]
 
         miss_24h_q = _run_window(_RealBatchFakeClient(), "svc-ins-row-miss-24h", window_hours=24.0)
@@ -3848,7 +3849,8 @@ def test_insight_prewhere_candidate_and_guard_optimizations() -> None:
     assert "custom_fields['elapsed'] != ''" in win_sql
     assert "custom_fields['ttl'] NOT IN ('', '0')" in win_sql
     assert "custom_fields['oretries'] NOT IN ('', '0')" in win_sql
-    assert "AND custom_fields['resp_bytes'] != ''" in win_sql
+    assert "custom_fields['resp_bytes'] != ''" in win_sql
+    assert "UNION ALL" in win_sql
 
     # batch_network_asn gates metric parsing per detector candidate set.
     cand_p: dict[str, Any] = {}
@@ -8454,7 +8456,7 @@ def test_r76_fused_lat_url_qual_urls_and_dim_prefilter_chdb_parity(
     url_branch = fused_sql.split("SELECT toUInt8(3) AS dim", 1)[1]
     assert f"GROUP BY url HAVING count() >= {min_url_cnt}" in url_branch
     assert "max(assumeNotNull(elapsed)) >= 200000" not in url_branch
-    assert "WHERE url IN (SELECT " in url_branch
+    assert "WHERE cityHash64(url) IN (SELECT cityHash64(" in url_branch
     assert ("`_cf_elapsed` >= 200000" if use_v2 else ">= 200000") in url_branch
 
     lat_win_sql, _ = batches._build_latency_dim_window(
@@ -9222,3 +9224,105 @@ def test_r78_ip_outlier_overflow_evaluator_routing_and_empty_short_circuit(
         assert card["items"][0]["label"] == "198.51.100.9"
     else:
         assert card["items"] == []
+
+
+@pytest.mark.no_postgres
+def test_r79_url_perf_cityhash_prefilter_and_no_retry_on_group_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend.core.clickhouse.constants import ClickHouseError
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    fused_sql = batches._build_latency_and_url_perf_candidates_fused(
+        {"pop_latency_regression"},
+        {"latency_regression"},
+        filter_clause="",
+        window_hours=1.0,
+        window_start=w_start,
+        window_end=now,
+    )
+    url_branch = fused_sql.split("SELECT toUInt8(3) AS dim", 1)[1]
+    assert "SELECT cityHash64(url) FROM request_facts_v2" in url_branch
+    assert "WHERE cityHash64(url) IN (SELECT cityHash64(url)" in url_branch
+    qual_part = url_branch.split("WHERE url IN (", 1)[1].split("WHERE cityHash64(url) IN (", 1)[0]
+    assert "toFloat64(`_cf_elapsed`)" not in qual_part
+
+    # Timeout (ch_code=159) in group_candidates must NOT retry individual candidate scans.
+    group_calls: list[str] = []
+
+    class _TimeoutGroupCH:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:  # noqa: ARG002
+            marker = re.search(r"/\* insight:(\w+) \*/", sql)
+            tag = marker.group(1) if marker else ""
+            if tag == "history":
+                return [
+                    {
+                        "earliest": now - timedelta(hours=200),
+                        "window_total": 5000,
+                        "min_sample_prob": 1.0,
+                        "window_invalid_status": 0,
+                        "baseline_invalid_status": 0,
+                        "captured": (1 << len(ALL_FIELDS)) - 1,
+                        "window_captured": (1 << len(ALL_FIELDS)) - 1,
+                        "insight_mask": 0,
+                        "window_mask": 0,
+                        "hours": [],
+                        "hour_rows": [],
+                        "hour_checksums": [],
+                    }
+                ]
+            if tag == "group_candidates" or tag.endswith("_candidates") or tag == "batch_latency_dim_window":
+                group_calls.append(tag)
+                if tag == "group_candidates":
+                    raise ClickHouseError("server error", query_id="q-to", status_code=500, ch_code=159)
+            return []
+
+    evaluator._INSIGHTS_CACHE.clear()
+    evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+    evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_LAST_RESULT.clear()
+    evaluator._INSIGHTS_REFRESH_FAILURES.clear()
+    svc = SimpleNamespace(service_id="svc-r79-to", client=_TimeoutGroupCH())
+    env, has_err = evaluator._evaluate(svc, 24.0, 168.0, None, None, False, "", {}, frozenset(ALL_FIELDS))  # type: ignore[arg-type]
+    assert has_err
+    assert group_calls == ["group_candidates"]
+    assert evaluator._has_timeout_error_card(env)
+
+
+@pytest.mark.no_postgres
+def test_r79_window_url_narrow_arms_hoisted_img_and_tl_nonempty_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    sql, src = batches._build_window_url(
+        {"tail_latency", "cache_ttl_mismatch", "image_optimization_opportunities", "origin_retries"},
+        present=set(ALL_FIELDS),
+        rollup_span=None,
+        filter_clause="",
+        window_start=w_start,
+        window_end=now,
+    )
+    assert src == "fact"
+    assert sql.startswith("/* insight:batch_window_url */ WITH tl_urls AS (")
+    tl_body = sql.split("tl_urls AS (", 1)[1].split(") SELECT ", 1)[0]
+    assert "url != ''" in tl_body
+    # All 4 arms are separated by UNION ALL and each has a single narrow PREWHERE predicate.
+    assert sql.count(" UNION ALL ") == 3
+    for pred in (
+        "isNotNull(`_cf_elapsed`)",
+        "isNotNull(`_cf_ttl`) AND `_cf_ttl` > 0",
+        "`_cf_status` = 200",
+        "isNotNull(`_cf_oretries`) AND `_cf_oretries` != 0",
+    ):
+        assert pred in sql
+    # multiSearchAnyCaseInsensitive(url, ...) is hoisted out of the inner FROM scan into GROUP BY url HAVING.
+    img_arm = sql.split("`_cf_status` = 200", 1)[1].split("UNION ALL", 1)[0]
+    inner_img, having_img = img_arm.split("GROUP BY url HAVING ", 1)
+    assert "multiSearchAnyCaseInsensitive(url," not in inner_img
+    assert "multiSearchAnyCaseInsensitive(url," in having_img

@@ -31,6 +31,7 @@ from backend.core.clickhouse.constants import (
     ROLLUP_HOUR_DIMENSIONS,
     SESSION_GAP_BUCKETS_TABLE,
     VALUE_SUMMARY_TABLE,
+    _uses_batch_only_publication_fence,
     agg_v2_dual_write_enabled,
     agg_v2_read_enabled,
     assets_rollup_read_enabled,
@@ -410,10 +411,29 @@ def _watermark(client: ServingClient, service_id: str, domain: str, *, owner_epo
     can_cache = not hasattr(client, "responses") and not hasattr(client, "request_coverage_end")
     if can_cache and (cached := _WATERMARK_CACHE.get(cache_key)) is not None:
         return cached
-    params: dict[str, Any] = {"service_id": service_id}
-    fence_sql = visible_publication_fence_sql(domain, table=table)
-    if hasattr(client, "rewrite_publication_fence"):
-        fence_sql = client.rewrite_publication_fence(fence_sql, params)
+    if not _DOMAIN_IDENT_RE.fullmatch(domain):
+        raise ValueError(f"Invalid publication domain identifier: {domain!r}")
+    params: dict[str, Any] = {"service_id": service_id, "wm_domain": domain}
+    unpub_fn = getattr(client, "unpublished_batch_clause", None)
+    unpub_clause = unpub_fn(service_id, domain, "wm_domain") if callable(unpub_fn) else None
+    if unpub_clause is not None:
+        batch_fence = f"NOT ({unpub_clause})"
+    else:
+        batch_fence = (
+            "batch_id NOT IN ("
+            "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+            "PREWHERE service_id={service_id:String} AND domain={wm_domain:String} "
+            "WHERE (domain, generation, batch_id) IN ("
+            "SELECT domain, generation, batch_id FROM high_scale_batch_publications "
+            "PREWHERE service_id={service_id:String} AND domain={wm_domain:String} AND publication_state='pending'"
+            ") GROUP BY domain, generation, batch_id "
+            "HAVING argMax(publication_state, manifest_version) != 'visible')"
+        )
+    fence_sql = (
+        batch_fence
+        if _uses_batch_only_publication_fence(domain, table)
+        else f"publication_state='visible' AND {batch_fence}"
+    )
     event_id_column = "projection_key" if domain == "cmcd" else "event_id"
     published = (
         f"SELECT event_timestamp, toString({event_id_column}) AS row_id FROM {table} "
