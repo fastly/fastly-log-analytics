@@ -104,6 +104,8 @@ def test_crawler_disparity_tightens_row_filter_and_computes_bot_needle_once() ->
                     "b_bytes": 5_000_000,
                 }
             ]
+        if "/* insight:crawler_disparity_referral_matches */" in q:
+            return [{"_k": "ref", "val": "https://claude.ai/"}]
         if "/* insight:crawler_disparity_referrals */" in q:
             return [{"bot_stem": "claude", "w_referrals": 1, "b_referrals": 1}]
         return []

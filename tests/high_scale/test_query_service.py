@@ -2775,7 +2775,7 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     assert resp.leaderboard[0].p99_rtt_us == pytest.approx((60000.0 * 2500 + 66000.0 * 500) / 3000)
 
     assert not [c for c in client.matching("FROM network_minute_dimensions") if "/* network:v2_coverage */" not in c[0]]
-    assert client.matching("sumMap(")
+    assert client.matching("sumMapIf(")
 
     # Heatmap uses two-stage TDigest state+merge + the hit-outcome predicate, and single-modulo line_ordinal sampling for >24 buckets.
     ((heatmap_sql, _),) = client.matching("AS throughput_bps")
@@ -2784,7 +2784,7 @@ def test_network_health_real_ch_uses_rollups_subminute_sampling_and_fast_shieldi
     assert ") % 20 = 0" not in heatmap_sql
     assert "toMinute" not in heatmap_sql and "toSecond" not in heatmap_sql
     assert "quantileTDigestState(0.5)(" in heatmap_sql
-    assert "quantileTDigestMerge(0.5)(tp_st) AS throughput_bps" in heatmap_sql
+    assert "quantileTDigestMergeIf(0.5)(tp_st, _iw = 0) AS throughput_bps" in heatmap_sql
     assert "quantilesTDigestState(0.1, 0.5, 0.95, 0.99)(_rtt) AS rtt_st" in heatmap_sql
     assert "quantilesTDigestMerge(0.1, 0.5, 0.95, 0.99)(rtt_st) AS rtt_quants" in heatmap_sql
     hit_outcome = ch_outcome_in("custom_fields['cache']", "hit")
@@ -2873,7 +2873,7 @@ def test_network_health_real_ch_falls_back_when_network_rollup_empty(monkeypatch
     resp = network_health(svc, req, start_s, end_s)
 
     assert not [c for c in client.matching("FROM network_minute_dimensions") if "/* network:v2_coverage */" not in c[0]]
-    assert client.matching("sumMap(")
+    assert client.matching("sumMapIf(")
     assert resp.leaderboard[0].p95_rtt_us == 45000.0
     assert resp.leaderboard[0].c_speed_mix == {"fast": 1.0}
 
