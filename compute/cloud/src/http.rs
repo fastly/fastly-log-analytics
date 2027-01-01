@@ -87,6 +87,37 @@ pub fn body_limit(_request: &Request) -> usize {
     PUBLIC_BODY_LIMIT
 }
 
+/// Canonical lowercase names of every inbound request header read by this crate.
+pub const REQUEST_HEADER_ALLOWLIST: &[&str] = &[
+    "accept-encoding",
+    "authorization",
+    "content-type",
+    "cookie",
+    "fastly-client-ip",
+    "if-match",
+    "if-none-match",
+    "origin",
+    "range",
+    "traceparent",
+    "x-debug-responses",
+    "x-fla-continue",
+    "x-fla-fold-telemetry",
+    "x-fla-front-key",
+    "x-fla-front-rl",
+    "x-fla-harness",
+    "x-fla-tick-pass",
+    "x-fla-worker-key",
+    "x-page-load-id",
+    "x-service-id",
+];
+
+pub fn canonical_request_header(name: &str) -> Option<&'static str> {
+    REQUEST_HEADER_ALLOWLIST
+        .iter()
+        .copied()
+        .find(|allowed| allowed.eq_ignore_ascii_case(name))
+}
+
 #[derive(Default)]
 pub struct Request {
     pub method: String,
@@ -557,5 +588,42 @@ mod tests {
         let err_res = with_etag(&wildcard_req, Response::json_error(404, "missing"));
         assert_eq!(err_res.status, 404);
         assert!(!err_res.headers.contains_key("etag"));
+    }
+
+    #[test]
+    fn canonical_request_header_matches_allowlist_case_insensitively_and_drops_others() {
+        for &name in REQUEST_HEADER_ALLOWLIST {
+            assert_eq!(canonical_request_header(name), Some(name));
+            assert_eq!(
+                canonical_request_header(&name.to_ascii_uppercase()),
+                Some(name)
+            );
+        }
+        assert_eq!(
+            canonical_request_header("Authorization"),
+            Some("authorization")
+        );
+        assert_eq!(
+            canonical_request_header("X-Service-Id"),
+            Some("x-service-id")
+        );
+        for unrelated in [
+            "user-agent",
+            "accept",
+            "accept-language",
+            "referer",
+            "host",
+            "connection",
+            "sec-ch-ua",
+            "sec-fetch-mode",
+            "x-forwarded-for",
+            "x-custom-noise",
+        ] {
+            assert_eq!(
+                canonical_request_header(unrelated),
+                None,
+                "unexpectedly allowed {unrelated}"
+            );
+        }
     }
 }
