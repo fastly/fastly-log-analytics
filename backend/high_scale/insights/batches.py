@@ -2352,10 +2352,11 @@ def _extract_url_cache(
     }
 
 
-_IMG_COND = (
-    f"{COLUMNS['status']} = 200 AND if(multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']), "
+_IMG_URL_COND = (
+    "if(multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']), "
     "NOT multiSearchAnyCaseInsensitive(url, ['auto=webp', 'format=auto', 'format=webp', 'format=avif']), 0)"
 )
+_IMG_COND = f"{COLUMNS['status']} = 200 AND {_IMG_URL_COND}"
 _TTL_COND = "ttl > 0 AND hits IS NOT NULL AND age IS NOT NULL"
 
 
@@ -2371,218 +2372,261 @@ def _build_window_url(
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
-    img_cond = (
-        f"{_column_expr('status', table)} = 200 "
-        "AND if(multiSearchAnyCaseInsensitive(url, ['.jpg', '.jpeg', '.png', '.gif']), "
-        "NOT multiSearchAnyCaseInsensitive(url, ['auto=webp', 'format=auto', 'format=webp', 'format=avif']), 0)"
-        if is_v2
-        else _IMG_COND
-    )
     w_stride = max(1, row_sample_stride)
     weighted = w_stride > 1
-    proj: list[tuple[str, str]] = [("url", COLUMNS["url"])]
-    prewhere_parts: list[str] = []
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    w_sample_clause = build_pk_time_sample_clause(
+        w_stride=w_stride,
+        window_only=True,
+        window_start=window_start,
+        window_end=window_end,
+    )
+    time_prewhere = (
+        f"{pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_sample_clause}"
+    )
+    weight_expr = f"(toFloat64({w_stride})) * ({_sample_weight_sql(table)})" if weighted else ""
+    n_proj = f", {weight_expr} AS n" if weighted else ""
+    common_where = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
+    common_where_sql = f" WHERE {' AND '.join(common_where)}" if common_where else ""
+    cnt_zero = "toFloat64(0)" if weighted else "toUInt64(0)"
+    float_null = "CAST(NULL AS Nullable(Float64))"
+    with_prefix = ""
+    arm_specs: list[tuple[int, str, dict[str, str]]] = []
+    outer_sel = ["url"]
+
     if "tail_latency" in active:
-        prewhere_parts.append("isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''")
-        proj.append(
+        tl_pre_pred = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
+        tl_elapsed_expr = "toFloat64(`_cf_elapsed`)" if is_v2 else COLUMNS["elapsed"]
+        tl_where_parts = [*common_where, "url != ''"] + ([] if is_v2 else [f"({COLUMNS['elapsed']}) IS NOT NULL"])
+        tl_qual_cnt = f"sum({weight_expr})" if weighted else "count()"
+        with_prefix = (
+            f"WITH tl_urls AS (SELECT url FROM {table} PREWHERE {time_prewhere} "
+            f"AND {tl_pre_pred} WHERE {' AND '.join(tl_where_parts)} "
+            f"GROUP BY url HAVING {tl_qual_cnt} >= 20) "
+        )
+        tl_arm_where = f" WHERE {' AND '.join([*tl_where_parts, 'url IN (SELECT url FROM tl_urls)'])}"
+        tl_cnt_expr = "sum(n)" if weighted else "count()"
+        tl_sql = (
+            f"SELECT url, quantilesTDigest(0.50, 0.99)(elapsed) AS _tl_q, "
+            "round(_tl_q[2] / 1000.0, 0) AS tl_p99, "
+            "round(_tl_q[1] / 1000.0, 0) AS tl_p50, "
+            "round(_tl_q[2] / nullIf(_tl_q[1], 0), 1) AS tl_ratio, "
+            f"{tl_cnt_expr} AS tl_total "
+            f"FROM (SELECT {COLUMNS['url']} AS url, {tl_elapsed_expr} AS elapsed{n_proj} "
+            f"FROM {table} PREWHERE {time_prewhere} AND {tl_pre_pred}{tl_arm_where}) "
+            "GROUP BY url HAVING (tl_total >= 20 AND tl_ratio > 5)"
+        )
+        arm_specs.append(
             (
-                "elapsed",
-                "toFloat64(`_cf_elapsed`)"
-                if is_v2
-                else f"if(custom_fields['elapsed'] != '', {COLUMNS['elapsed']}, NULL)",
+                1,
+                tl_sql,
+                {
+                    "tl_p99": "tl_p99",
+                    "tl_p50": "tl_p50",
+                    "tl_ratio": "tl_ratio",
+                    "tl_total": "tl_total",
+                },
             )
         )
-    if "cache_ttl_mismatch" in active:
-        prewhere_parts.append(
-            "isNotNull(`_cf_ttl`) AND `_cf_ttl` > 0" if is_v2 else "custom_fields['ttl'] NOT IN ('', '0')"
-        )
-        if is_v2:
-            proj.extend(
-                [
-                    ("ttl", "`_cf_ttl`"),
-                    ("hits", "if(isNotNull(`_cf_ttl`) AND `_cf_ttl` != 0, toFloat64(`_cf_hits`), NULL)"),
-                    ("age", "if(isNotNull(`_cf_ttl`) AND `_cf_ttl` != 0, `_cf_age`, NULL)"),
-                ]
-            )
-        else:
-            proj.extend(
-                [
-                    ("ttl", f"if(custom_fields['ttl'] != '', {COLUMNS['ttl']}, NULL)"),
-                    (
-                        "hits",
-                        f"if(custom_fields['ttl'] NOT IN ('', '0') AND custom_fields['hits'] != '', {COLUMNS['hits']}, NULL)",
-                    ),
-                    (
-                        "age",
-                        f"if(custom_fields['ttl'] NOT IN ('', '0') AND custom_fields['age'] != '', {COLUMNS['age']}, NULL)",
-                    ),
-                ]
-            )
-    if "image_optimization_opportunities" in active:
-        prewhere_parts.append("`_cf_status` = 200" if is_v2 else f"{COLUMNS['status']} = 200")
-        ua_col = "`_cf_ua`" if is_v2 else COLUMNS["ua"]
-        proj.extend(
+        outer_sel.extend(
             [
-                ("_is_img", f"({img_cond})"),
-                (
-                    "resp_bytes",
-                    "if(_is_img, toInt64(`_cf_resp_bytes`), NULL)"
-                    if is_v2
-                    else f"if(_is_img AND custom_fields['resp_bytes'] != '', {COLUMNS['resp_bytes']}, NULL)",
-                ),
-                (
-                    "is_mob",
-                    f"if(_is_img, multiSearchAnyCaseInsensitive({ua_col}, ['mobi', 'android', 'iphone']), toUInt8(0))",
-                ),
+                "anyIf(tl_p99, _arm = 1) AS tl_p99",
+                "anyIf(tl_p50, _arm = 1) AS tl_p50",
+                "anyIf(tl_ratio, _arm = 1) AS tl_ratio",
+                "sum(tl_total) AS tl_total",
             ]
         )
+
+    if "cache_ttl_mismatch" in active:
+        ttl_pre_pred = "isNotNull(`_cf_ttl`) AND `_cf_ttl` > 0" if is_v2 else "custom_fields['ttl'] NOT IN ('', '0')"
+        if is_v2:
+            ttl_inner_proj = "`_cf_ttl` AS ttl, toFloat64(`_cf_hits`) AS hits, `_cf_age` AS age"
+            ttl_inner_where_parts = [*common_where, "isNotNull(`_cf_hits`)", "isNotNull(`_cf_age`)"]
+            ttl_outer_where = ""
+        else:
+            ttl_inner_proj = (
+                f"if(custom_fields['ttl'] != '', {COLUMNS['ttl']}, NULL) AS ttl, "
+                f"if(custom_fields['hits'] != '', {COLUMNS['hits']}, NULL) AS hits, "
+                f"if(custom_fields['age'] != '', {COLUMNS['age']}, NULL) AS age"
+            )
+            ttl_inner_where_parts = common_where
+            ttl_outer_where = f" WHERE {_TTL_COND}"
+        ttl_inner_where = f" WHERE {' AND '.join(ttl_inner_where_parts)}" if ttl_inner_where_parts else ""
+        if weighted:
+            ttl_den = "nullIf(sum(n), 0)"
+            ttl_aggs = (
+                f"(sum(ttl * n) / {ttl_den}) AS ttl_avg_raw, "
+                f"(sum(hits * n) / {ttl_den}) AS ttl_hits_raw, "
+                "round(ttl_avg_raw, 0) AS ttl_avg, "
+                "round(ttl_hits_raw, 1) AS ttl_hits, "
+                f"round(sum(age * n) / {ttl_den}, 0) AS ttl_age, "
+                "sum(n) AS ttl_cnt"
+            )
+        else:
+            ttl_aggs = (
+                "avg(ttl) AS ttl_avg_raw, "
+                "avg(hits) AS ttl_hits_raw, "
+                "round(ttl_avg_raw, 0) AS ttl_avg, "
+                "round(ttl_hits_raw, 1) AS ttl_hits, "
+                "round(avg(age), 0) AS ttl_age, "
+                "count() AS ttl_cnt"
+            )
+        ttl_sql = (
+            f"SELECT url, {ttl_aggs} "
+            f"FROM (SELECT {COLUMNS['url']} AS url, {ttl_inner_proj}{n_proj} "
+            f"FROM {table} PREWHERE {time_prewhere} AND {ttl_pre_pred}{ttl_inner_where}){ttl_outer_where} "
+            "GROUP BY url HAVING (ttl_cnt >= 10 AND ttl_hits_raw < 2 AND ttl_avg_raw > 60)"
+        )
+        arm_specs.append(
+            (
+                2,
+                ttl_sql,
+                {
+                    "ttl_avg_raw": "ttl_avg_raw",
+                    "ttl_hits_raw": "ttl_hits_raw",
+                    "ttl_avg": "ttl_avg",
+                    "ttl_hits": "ttl_hits",
+                    "ttl_age": "ttl_age",
+                    "ttl_cnt": "ttl_cnt",
+                },
+            )
+        )
+        outer_sel.extend(
+            [
+                "anyIf(ttl_avg_raw, _arm = 2) AS ttl_avg_raw",
+                "anyIf(ttl_hits_raw, _arm = 2) AS ttl_hits_raw",
+                "anyIf(ttl_avg, _arm = 2) AS ttl_avg",
+                "anyIf(ttl_hits, _arm = 2) AS ttl_hits",
+                "anyIf(ttl_age, _arm = 2) AS ttl_age",
+                "sum(ttl_cnt) AS ttl_cnt",
+            ]
+        )
+
+    if "image_optimization_opportunities" in active:
+        img_pre_pred = "`_cf_status` = 200" if is_v2 else f"{COLUMNS['status']} = 200"
+        ua_col = "`_cf_ua`" if is_v2 else COLUMNS["ua"]
+        resp_bytes_expr = (
+            "toInt64(`_cf_resp_bytes`)"
+            if is_v2
+            else f"if(custom_fields['resp_bytes'] != '', {COLUMNS['resp_bytes']}, NULL)"
+        )
+        if weighted:
+            img_aggs = (
+                "sum(n) AS img_cnt, "
+                "sum(resp_bytes * n) AS img_bytes, "
+                "round(sum(resp_bytes * n) / nullIf(sum(n), 0) / 1024, 1) AS img_avg_kb, "
+                "(sumIf(n, is_mob) * 1.0 / nullIf(sum(n), 0)) AS img_mob"
+            )
+        else:
+            img_aggs = (
+                "count() AS img_cnt, "
+                "sum(resp_bytes) AS img_bytes, "
+                "round(avg(resp_bytes) / 1024, 1) AS img_avg_kb, "
+                "(countIf(is_mob) * 1.0 / nullIf(count(), 0)) AS img_mob"
+            )
+        img_sql = (
+            f"SELECT url, {img_aggs} "
+            f"FROM (SELECT {COLUMNS['url']} AS url, {resp_bytes_expr} AS resp_bytes, "
+            f"multiSearchAnyCaseInsensitive({ua_col}, ['mobi', 'android', 'iphone']) AS is_mob{n_proj} "
+            f"FROM {table} PREWHERE {time_prewhere} AND {img_pre_pred}{common_where_sql}) "
+            f"GROUP BY url HAVING ({_IMG_URL_COND}) AND img_bytes > 1024 * 512"
+        )
+        arm_specs.append(
+            (
+                3,
+                img_sql,
+                {
+                    "img_cnt": "img_cnt",
+                    "img_bytes": "img_bytes",
+                    "img_avg_kb": "img_avg_kb",
+                    "img_mob": "img_mob",
+                },
+            )
+        )
+        outer_sel.extend(
+            [
+                "sum(img_cnt) AS img_cnt",
+                "sum(img_bytes) AS img_bytes",
+                "anyIf(img_avg_kb, _arm = 3) AS img_avg_kb",
+                "anyIf(img_mob, _arm = 3) AS img_mob",
+            ]
+        )
+
     if "origin_retries" in active:
-        prewhere_parts.append(
+        ret_pre_pred = (
             "isNotNull(`_cf_oretries`) AND `_cf_oretries` != 0"
             if is_v2
             else "custom_fields['oretries'] NOT IN ('', '0')"
         )
-        proj.append(
+        ret_expr = "toInt32(`_cf_oretries`)" if is_v2 else COLUMNS["oretries"]
+        if weighted:
+            ret_aggs = (
+                "sum(n) AS ret_cnt, "
+                "round(sum(oretries * n) / nullIf(sum(n), 0), 2) AS ret_avg, "
+                "max(oretries) AS ret_max"
+            )
+        else:
+            ret_aggs = "count() AS ret_cnt, round(avg(oretries), 2) AS ret_avg, max(oretries) AS ret_max"
+        ret_sql = (
+            f"SELECT url, {ret_aggs} "
+            f"FROM (SELECT {COLUMNS['url']} AS url, {ret_expr} AS oretries{n_proj} "
+            f"FROM {table} PREWHERE {time_prewhere} AND {ret_pre_pred}{common_where_sql}) "
+            "WHERE oretries > 0 GROUP BY url HAVING (ret_cnt >= 5)"
+        )
+        arm_specs.append(
             (
-                "oretries",
-                "if(isNotNull(`_cf_oretries`) AND `_cf_oretries` != 0, toInt32(`_cf_oretries`), NULL)"
-                if is_v2
-                else f"if(custom_fields['oretries'] NOT IN ('', '0'), {COLUMNS['oretries']}, NULL)",
+                4,
+                ret_sql,
+                {
+                    "ret_cnt": "ret_cnt",
+                    "ret_avg": "ret_avg",
+                    "ret_max": "ret_max",
+                },
             )
         )
-
-    cte, source = _base_cte(
-        "window_url",
-        proj,
-        window_only=True,
-        prewhere_clause=" OR ".join(prewhere_parts),
-        filter_clause=filter_clause,
-        weighted=weighted,
-        window_sample_stride=w_stride,
-        window_start=window_start,
-        window_end=window_end,
-        table=table,
-    )
-    sel = ["url"]
-    having: list[str] = []
-    keep_preds: list[str] = []
-    other_keep_preds: list[str] = []
-    tl_cte = ""
-    if "tail_latency" in active:
-        keep_preds.append("elapsed IS NOT NULL")
-        pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
-        w_sample_clause = build_pk_time_sample_clause(
-            w_stride=w_stride,
-            window_only=True,
-            window_start=window_start,
-            window_end=window_end,
-        )
-        tl_pre_pred = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
-        tl_where_parts = (
-            ([batch_fence] if batch_fence else [])
-            + ([f"({filter_clause})"] if filter_clause else [])
-            + ([] if is_v2 else [f"({COLUMNS['elapsed']}) IS NOT NULL"])
-        )
-        tl_where = f" WHERE {' AND '.join(tl_where_parts)}" if tl_where_parts else ""
-        tl_qual_cnt = f"sum((toFloat64({w_stride})) * ({_sample_weight_sql(table)}))" if weighted else "count()"
-        tl_cte = (
-            f", tl_urls AS (SELECT url FROM {table} PREWHERE {pk_scope} "
-            "AND event_timestamp >= {window_start:DateTime64(3)} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_sample_clause} "
-            f"AND {tl_pre_pred}{tl_where} GROUP BY url HAVING {tl_qual_cnt} >= 20)"
-        )
-        tl_cnt_expr = "sumIf(n, elapsed IS NOT NULL)" if weighted else "countIf(elapsed IS NOT NULL)"
-        sel.extend(
+        outer_sel.extend(
             [
-                "quantilesTDigestIf(0.50, 0.99)(elapsed, _tl_qual) AS _tl_q",
-                "round(_tl_q[2] / 1000.0, 0) AS tl_p99",
-                "round(_tl_q[1] / 1000.0, 0) AS tl_p50",
-                "round(_tl_q[2] / nullIf(_tl_q[1], 0), 1) AS tl_ratio",
-                f"{tl_cnt_expr} AS tl_total",
+                "sum(ret_cnt) AS ret_cnt",
+                "anyIf(ret_avg, _arm = 4) AS ret_avg",
+                "anyIf(ret_max, _arm = 4) AS ret_max",
             ]
         )
-        having.append("(tl_total >= 20 AND tl_ratio > 5)")
-    if "cache_ttl_mismatch" in active:
-        keep_preds.append(f"({_TTL_COND})")
-        other_keep_preds.append(f"({_TTL_COND})")
-        if weighted:
-            ttl_den = f"nullIf(sumIf(n, {_TTL_COND}), 0)"
-            sel.extend(
-                [
-                    f"(sumIf(ttl * n, {_TTL_COND}) / {ttl_den}) AS ttl_avg_raw",
-                    f"(sumIf(hits * n, {_TTL_COND}) / {ttl_den}) AS ttl_hits_raw",
-                    "round(ttl_avg_raw, 0) AS ttl_avg",
-                    "round(ttl_hits_raw, 1) AS ttl_hits",
-                    f"round(sumIf(age * n, {_TTL_COND}) / {ttl_den}, 0) AS ttl_age",
-                    f"sumIf(n, {_TTL_COND}) AS ttl_cnt",
-                ]
-            )
-        else:
-            sel.extend(
-                [
-                    f"avgIf(ttl, {_TTL_COND}) AS ttl_avg_raw",
-                    f"avgIf(hits, {_TTL_COND}) AS ttl_hits_raw",
-                    "round(ttl_avg_raw, 0) AS ttl_avg",
-                    "round(ttl_hits_raw, 1) AS ttl_hits",
-                    f"round(avgIf(age, {_TTL_COND}), 0) AS ttl_age",
-                    f"countIf({_TTL_COND}) AS ttl_cnt",
-                ]
-            )
-        having.append("(ttl_cnt >= 10 AND ttl_hits_raw < 2 AND ttl_avg_raw > 60)")
-    if "image_optimization_opportunities" in active:
-        keep_preds.append("_is_img")
-        other_keep_preds.append("_is_img")
-        if weighted:
-            sel.extend(
-                [
-                    "sumIf(n, _is_img) AS img_cnt",
-                    "sumIf(resp_bytes * n, _is_img) AS img_bytes",
-                    "round(sumIf(resp_bytes * n, _is_img) / nullIf(sumIf(n, _is_img), 0) / 1024, 1) AS img_avg_kb",
-                    "(sumIf(n, _is_img AND is_mob) * 1.0 / nullIf(sumIf(n, _is_img), 0)) AS img_mob",
-                ]
-            )
-        else:
-            sel.extend(
-                [
-                    "countIf(_is_img) AS img_cnt",
-                    "sumIf(resp_bytes, _is_img) AS img_bytes",
-                    "round(avgIf(resp_bytes, _is_img) / 1024, 1) AS img_avg_kb",
-                    "(countIf(_is_img AND is_mob) * 1.0 / nullIf(countIf(_is_img), 0)) AS img_mob",
-                ]
-            )
-        having.append("(img_bytes > 1024 * 512)")
-    if "origin_retries" in active:
-        keep_preds.append("oretries > 0")
-        other_keep_preds.append("oretries > 0")
-        if weighted:
-            sel.extend(
-                [
-                    "sumIf(n, oretries > 0) AS ret_cnt",
-                    "round(sumIf(oretries * n, oretries > 0) / nullIf(sumIf(n, oretries > 0), 0), 2) AS ret_avg",
-                    "maxIf(oretries, oretries > 0) AS ret_max",
-                ]
-            )
-        else:
-            sel.extend(
-                [
-                    "countIf(oretries > 0) AS ret_cnt",
-                    "round(avgIf(oretries, oretries > 0), 2) AS ret_avg",
-                    "maxIf(oretries, oretries > 0) AS ret_max",
-                ]
-            )
-        having.append("(ret_cnt >= 5)")
-    keep_where = f"WHERE {' OR '.join(keep_preds)} " if keep_preds else ""
-    if tl_cte:
-        base_cols = [alias for alias, _ in proj] + (["n"] if weighted else [])
-        outer_where = " OR ".join(["_tl_qual", *other_keep_preds])
-        return (
-            f"{cte}{tl_cte} SELECT {', '.join(sel)} "
-            f"FROM (SELECT {', '.join(base_cols)}, "
-            "(elapsed IS NOT NULL AND url IN (SELECT url FROM tl_urls)) AS _tl_qual "
-            f"FROM base {keep_where}) WHERE {outer_where} GROUP BY url HAVING {' OR '.join(having)}",
-            source,
-        )
-    return f"{cte} SELECT {', '.join(sel)} FROM base {keep_where}GROUP BY url HAVING {' OR '.join(having)}", source
+
+    if len(arm_specs) == 1:
+        return f"/* insight:batch_window_url */ {with_prefix}{arm_specs[0][1]}", "fact"
+
+    col_defaults: dict[str, str] = {
+        "tl_p99": float_null,
+        "tl_p50": float_null,
+        "tl_ratio": float_null,
+        "tl_total": cnt_zero,
+        "ttl_avg_raw": float_null,
+        "ttl_hits_raw": float_null,
+        "ttl_avg": float_null,
+        "ttl_hits": float_null,
+        "ttl_age": float_null,
+        "ttl_cnt": cnt_zero,
+        "img_cnt": cnt_zero,
+        "img_bytes": "toFloat64(0)" if weighted else "toInt64(0)",
+        "img_avg_kb": float_null,
+        "img_mob": float_null,
+        "ret_cnt": cnt_zero,
+        "ret_avg": float_null,
+        "ret_max": "toInt32(0)",
+    }
+    active_cols = [col for _, _, col_map in arm_specs for col in col_map]
+    union_arms: list[str] = []
+    for arm_id, arm_sql, col_map in arm_specs:
+        proj_parts = ["url", f"toUInt8({arm_id}) AS _arm"]
+        for col in active_cols:
+            proj_parts.append(f"{col} AS {col}" if col in col_map else f"{col_defaults[col]} AS {col}")
+        union_arms.append(f"SELECT {', '.join(proj_parts)} FROM ({arm_sql})")
+    return (
+        f"/* insight:batch_window_url */ {with_prefix}"
+        f"SELECT {', '.join(outer_sel)} FROM ({' UNION ALL '.join(union_arms)}) GROUP BY url",
+        "fact",
+    )
 
 
 def _extract_window_url(
@@ -3070,8 +3114,19 @@ def _build_latency_and_url_perf_candidates_fused(
         f"PREWHERE {base_prewhere} AND {elapsed_non_empty} "
         f"WHERE {' AND '.join(url_where_parts)}"
     )
+    if is_v2:
+        qual_where_parts = (
+            ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else []) + ["url != ''"]
+        )
+        qual_url_scan = (
+            f"SELECT {COLUMNS['url']} AS url FROM {table} "
+            f"PREWHERE {base_prewhere} AND {elapsed_non_empty} "
+            f"WHERE {' AND '.join(qual_where_parts)}"
+        )
+    else:
+        qual_url_scan = url_scan
     if has_url:
-        # Stream slow URLs without GROUP BY so fast 1-hit URLs never enter a hash table,
+        # Stream slow URL hashes without GROUP BY so fast 1-hit URLs never enter a hash table,
         # then scalar-filter slow URLs by count before allocating TDigest states.
         slow_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
         if is_v2:
@@ -3081,18 +3136,18 @@ def _build_latency_and_url_perf_candidates_fused(
             slow_prewhere = f"{base_prewhere} AND {elapsed_non_empty}"
             slow_where_parts.extend([f"{elapsed_expr} >= 200000", "url != ''"])
         slow_url_subquery = (
-            f"SELECT {COLUMNS['url']} AS url FROM {table} "
+            f"SELECT cityHash64({COLUMNS['url']}) FROM {table} "
             f"PREWHERE {slow_prewhere} "
             f"WHERE {' AND '.join(slow_where_parts)}"
         )
         qual_urls_sql = (
-            f"SELECT url FROM ({url_scan}) "
-            f"WHERE url IN ({slow_url_subquery}) "
+            f"SELECT url FROM ({qual_url_scan}) "
+            f"WHERE cityHash64(url) IN ({slow_url_subquery}) "
             f"GROUP BY url HAVING count() >= {min_url_cnt}"
         )
         url_having = "w_total >= 5 AND u_p95 >= 200.0"
     else:
-        qual_urls_sql = f"SELECT url FROM ({url_scan}) GROUP BY url HAVING count() >= {min_url_cnt}"
+        qual_urls_sql = f"SELECT url FROM ({qual_url_scan}) GROUP BY url HAVING count() >= {min_url_cnt}"
         url_having = "w_total >= 5"
     branches.append(
         "SELECT toUInt8(3) AS dim, '' AS k1, '' AS k2, '' AS k3, url AS k_url, "

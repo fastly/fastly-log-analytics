@@ -5125,18 +5125,18 @@ def test_clickhouse_batch_has_no_rows_caches_present_ttl_and_low_slow_threshold(
     assert len(calls) == 1
     assert chunks_used == {"request": 1}
 
-    # Within 15 min TTL, b_present is answered from cache with zero ClickHouse queries and 0 chunks used.
+    # Within 6h TTL, b_present is answered from cache with zero ClickHouse queries and 0 chunks used.
     calls.clear()
     chunks_used.clear()
-    now = 999.0
+    now = 21699.0
     assert checker.batch("svc-p", {"request": {b_present}}, chunks_used_out=chunks_used) == frozenset()  # type: ignore[attr-defined]
     assert calls == []
     assert chunks_used == {}
     assert checker("svc-p", "request", b_present) is False
     assert calls == []
 
-    # After 15 min TTL expires, re-queries ClickHouse (fail-closed -> self-healing).
-    now = 1001.0
+    # After 6h TTL expires, re-queries ClickHouse (fail-closed -> self-healing).
+    now = 21701.0
     present_ids.clear()
     assert checker("svc-p", "request", b_present) is True
     assert len(calls) == 1
@@ -6521,3 +6521,109 @@ def test_retire_receipts_nonempty_backoff_never_caches_errors_or_unchecked(
     assert (sid, "request", "1", n2) in reaper_budget._retire_nonempty_backoff
     assert (sid, "request", "1", e0) not in reaper_budget._retire_nonempty_backoff
     assert (sid, "request", "1", e1) not in reaper_budget._retire_nonempty_backoff
+
+
+@pytest.mark.no_postgres
+def test_r79_targeted_delete_invalidation_and_zero_rows_6h_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uuid import UUID
+
+    from backend.core.clickhouse.client import notify_batch_deleted
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    sid = "svc-r79-del"
+    u_a = publication_batch_uuid(sid, "request", "1", "b-a")
+    u_b = publication_batch_uuid(sid, "request", "1", "b-b")
+    u_agg_a = publication_batch_uuid(sid, "request", "1", "b-a")
+    assert u_a != u_b
+    assert UUID(u_a)
+
+    now = [100.0]
+    monkeypatch.setattr(publication_reaper.time, "monotonic", lambda: now[0])
+    present_ids: set[str] = {u_a, u_b}
+    calls: list[str] = []
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            calls.append(sql)
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": bid} for bid in present_ids if bid in raw_ids]
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
+    reaper = PublicationReaper(
+        control=MagicMock(),
+        visible_receipts=_no_receipts,
+        zero_rows_checker=checker,
+        clock=lambda: now[0],
+    )
+    assert reaper._zero_rows_nonempty_backoff.maxsize == 32768
+    assert reaper._retire_nonempty_backoff.maxsize == 32768
+
+    # Prime both _zero_rows_nonempty_backoff and _retire_nonempty_backoff (plus another domain).
+    candidates = [("b-a", "request", "1"), ("b-b", "request", "1")]
+    versions = {("b-a", "request", "1"): ("t1", 1), ("b-b", "request", "1"): ("t1", 1)}
+    empty, checked = reaper._zero_rows_for_batches(sid, candidates, batch_versions=versions)
+    assert empty == set() and checked == {"b-a", "b-b"}
+    assert len(calls) == 1
+    reaper._retire_nonempty_backoff[(sid, "request", "1", u_a)] = (1, 0, now[0] + 21600.0)
+    reaper._retire_nonempty_backoff[(sid, "request", "1", u_b)] = (1, 0, now[0] + 21600.0)
+    reaper._zero_rows_nonempty_backoff[(sid, "request_aggregate", "1", u_agg_a)] = (("t1", 1), 0, now[0] + 21600.0)
+
+    # Within 6h, both batches hit _zero_rows_nonempty_backoff without touching ClickHouse.
+    calls.clear()
+    now[0] = 100.0 + 21599.0
+    empty2, checked2 = reaper._zero_rows_for_batches(sid, candidates, batch_versions=versions)
+    assert empty2 == set() and checked2 == {"b-a", "b-b"}
+    assert calls == []
+
+    # Targeted delete for (request_facts, u_a) invalidates ONLY u_a; u_b and request_aggregate stay cached!
+    present_ids.discard(u_a)
+    notify_batch_deleted("request_facts", u_a)
+    assert (sid, "request", "1", u_a) not in reaper._zero_rows_nonempty_backoff
+    assert (sid, "request", "1", u_a) not in reaper._retire_nonempty_backoff
+    assert (sid, "request", "1", u_b) in reaper._zero_rows_nonempty_backoff
+    assert (sid, "request", "1", u_b) in reaper._retire_nonempty_backoff
+    assert (sid, "request_aggregate", "1", u_agg_a) in reaper._zero_rows_nonempty_backoff
+
+    empty3, checked3 = reaper._zero_rows_for_batches(sid, candidates, batch_versions=versions)
+    assert empty3 == {"b-a"} and checked3 == {"b-a", "b-b"}
+    assert len(calls) == 1
+
+    # updated_at/manifest_version change invalidates u_b immediately without waiting 6h.
+    calls.clear()
+    present_ids.discard(u_b)
+    versions_v2 = {("b-b", "request", "1"): ("t2", 2)}
+    empty4, checked4 = reaper._zero_rows_for_batches(sid, [("b-b", "request", "1")], batch_versions=versions_v2)
+    assert empty4 == {"b-b"} and checked4 == {"b-b"}
+    assert len(calls) == 1
+
+    # End-to-end ClickHouseClient.delete_batch_rows & delete_derived_batch_rows trigger targeted eviction
+    # without bumping batch_delete_global_generation().
+    from backend.core.clickhouse.client import ClickHouseClient, batch_delete_global_generation
+
+    u_c = publication_batch_uuid(sid, "request", "1", "b-c")
+    u_d = publication_batch_uuid(sid, "request", "1", "b-d")
+    reaper._retire_nonempty_backoff[(sid, "request", "1", u_c)] = (
+        1,
+        batch_delete_global_generation(),
+        now[0] + 21600.0,
+    )
+    reaper._retire_nonempty_backoff[(sid, "request", "1", u_d)] = (
+        1,
+        batch_delete_global_generation(),
+        now[0] + 21600.0,
+    )
+    global_before = batch_delete_global_generation()
+    stub_ch = ClickHouseClient.__new__(ClickHouseClient)
+    stub_ch._delete_batch_from = lambda _target, _bid: None  # type: ignore[method-assign]
+    stub_ch.execute = lambda _sql, _params=None: [{"found": 1}]  # type: ignore[method-assign]
+    stub_ch.delete_batch_rows("request_facts", u_c)
+    assert batch_delete_global_generation() == global_before
+    assert (sid, "request", "1", u_c) not in reaper._retire_nonempty_backoff
+    assert (sid, "request", "1", u_d) in reaper._retire_nonempty_backoff
+
+    reaper._retire_nonempty_backoff[(sid, "request", "1", u_c)] = (1, global_before, now[0] + 21600.0)
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", "true")
+    stub_ch.delete_derived_batch_rows("request_facts", u_c, service_id=sid)
+    assert batch_delete_global_generation() == global_before
+    assert (sid, "request", "1", u_c) not in reaper._retire_nonempty_backoff
+    assert (sid, "request", "1", u_d) in reaper._retire_nonempty_backoff

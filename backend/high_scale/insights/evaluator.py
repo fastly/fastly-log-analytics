@@ -324,6 +324,36 @@ def _is_row_limit_overflow(exc: Exception) -> bool:
     return "too_many_rows" in msg or "max_rows_to_read" in msg or "code: 158" in msg
 
 
+def _is_timeout_error(exc: Exception) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if getattr(exc, "code", None) == 159 or getattr(exc, "ch_code", None) == 159:
+        return True
+    if getattr(exc, "status_code", None) == 408:
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, str) and "timeout" in reason.lower():
+        return True
+    msg = str(exc).lower()
+    return "timeout" in msg or "timed out" in msg or "code: 159" in msg
+
+
+def _timeout_exc_for_cards(exc: Exception) -> Exception:
+    if isinstance(exc, TimeoutError):
+        return exc
+    msg = str(exc).lower()
+    if isinstance(exc, ClickHouseError):
+        if "timeout" in msg or "timed out" in msg:
+            return exc
+        return ClickHouseError(
+            f"timeout ({exc.reason})",
+            query_id=exc.query_id,
+            status_code=exc.status_code,
+            ch_code=exc.ch_code,
+        )
+    return TimeoutError(f"ClickHouse timeout ({type(exc).__name__})")
+
+
 def _asn_context(service_id: str, rows: list[tuple[Any, ...]], insight_id: str) -> dict[str, Any]:
     if not rows or not any(marker in insight_id for marker in _ASN_INSIGHT_MARKERS):
         return {}
@@ -4419,7 +4449,13 @@ def _evaluate(
                     if isinstance(decoded, dict):
                         by_key[tag].append(decoded)
                 prefetched_cands.update(by_key)
-            except Exception:
+            except Exception as exc:
+                if _is_timeout_error(exc):
+                    timeout_exc = _timeout_exc_for_cards(exc)
+                    for unit in c_units:
+                        if unit.cand_key:
+                            prefetched_cands[unit.cand_key] = timeout_exc
+                    continue
                 # Leave prefetched_cands empty so each unit retries its candidate scan individually for isolation.
                 continue
 

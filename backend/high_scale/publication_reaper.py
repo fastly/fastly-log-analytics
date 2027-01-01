@@ -29,19 +29,21 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import uuid
 from argparse import ArgumentParser
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeGuard
 
 from cachetools import LRUCache, TTLCache
 
-from backend.core.clickhouse.client import batch_delete_generation
+from backend.core.clickhouse.client import batch_delete_global_generation, register_batch_delete_listener
 from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
     REQUEST_AGGREGATES_V2_TABLE,
@@ -236,9 +238,59 @@ _NO_ROWS_SLOW_SCAN_THRESHOLD_S = 0.5
 _NO_ROWS_SLOW_BACKOFF_MIN_S = 30.0
 _NO_ROWS_SLOW_BACKOFF_MAX_S = 300.0
 _NO_ROWS_SLOW_BACKOFF_MULTIPLIER = 10.0
-_NO_ROWS_PRESENT_CACHE_TTL_S = 900.0
+_NO_ROWS_PRESENT_CACHE_TTL_S = 21600.0
 _NO_ROWS_PRESENT_CACHE_MAXSIZE = 32768
 _DUPLICATE_ORPHAN_WINDOW_PAD = timedelta(seconds=1)
+
+
+class _PresentBatchCache:
+    """Thread-safe 6h TTL cache of non-empty ``(service_id, table, batch_uuid)`` entries with targeted delete eviction."""
+
+    def __init__(self, *, maxsize: int, ttl: float) -> None:
+        self._lock = threading.Lock()
+        self._entries: TTLCache[tuple[str, str, str], bool] = TTLCache(
+            maxsize=maxsize,
+            ttl=ttl,
+            timer=lambda: time.monotonic(),
+        )
+        self._active_probes = 0
+        self._deleted_during_probe: set[tuple[str, str]] = set()
+        self._unregister = register_batch_delete_listener(self.on_batch_deleted)
+
+    def on_batch_deleted(self, table: str, batch_uuid: str) -> None:
+        with self._lock:
+            if self._active_probes > 0:
+                self._deleted_during_probe.add((table, batch_uuid))
+            stale = [key for key in self._entries if key[1] == table and key[2] == batch_uuid]
+            for key in stale:
+                self._entries.pop(key, None)
+
+    @contextmanager
+    def probe_scope(self):
+        with self._lock:
+            self._active_probes += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active_probes -= 1
+                if self._active_probes == 0:
+                    self._deleted_during_probe.clear()
+
+    def is_present(self, service_id: str, table: str, uid: str) -> bool:
+        with self._lock:
+            return (service_id, table, uid) in self._entries
+
+    def invalidate(self, service_id: str, tables: Sequence[str], uid: str) -> None:
+        with self._lock:
+            for table in tables:
+                self._entries.pop((service_id, table, uid), None)
+
+    def mark_present(self, service_id: str, table: str, uid: str) -> None:
+        with self._lock:
+            if (table, uid) in self._deleted_during_probe:
+                return
+            self._entries[(service_id, table, uid)] = True
 
 
 def _is_timeout_error(exc: BaseException) -> bool:
@@ -274,10 +326,9 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
 def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table(s); fail closed otherwise."""
     frozen_empty: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
-    known_present: TTLCache[tuple[str, str, str], bool] = TTLCache(
+    known_present = _PresentBatchCache(
         maxsize=_NO_ROWS_PRESENT_CACHE_MAXSIZE,
         ttl=_NO_ROWS_PRESENT_CACHE_TTL_S,
-        timer=lambda: time.monotonic(),
     )
     retry_after: dict[tuple[str, str], float] = {}
     timeout_failures: dict[tuple[str, str], int] = {}
@@ -359,30 +410,31 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
         for table in tables:
             frozen = _is_frozen_v1_table(table)
             cache_key = (service_id, table, uid)
-            if cache_key in known_present:
+            if known_present.is_present(service_id, table, uid):
                 return False
             if frozen and cache_key in frozen_empty:
                 continue
             if retry_after.get((service_id, table), 0.0) > time.monotonic():
                 return False
             started = time.monotonic()
-            try:
-                rows = _execute_table_query(
-                    table,
-                    f"SELECT count() AS row_count FROM `{table}` "
-                    "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
-                    {"service_id": service_id, "batch_id": uid},
-                )
-            except Exception as exc:
-                if _is_timeout_error(exc):
-                    _record_timeout(service_id, table)
-                raise
-            _record_query_duration(service_id, table, started)
-            if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
-                return False
-            if int(rows[0]["row_count"]) != 0:
-                known_present[cache_key] = True
-                return False
+            with known_present.probe_scope():
+                try:
+                    rows = _execute_table_query(
+                        table,
+                        f"SELECT count() AS row_count FROM `{table}` "
+                        "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
+                        {"service_id": service_id, "batch_id": uid},
+                    )
+                except Exception as exc:
+                    if _is_timeout_error(exc):
+                        _record_timeout(service_id, table)
+                    raise
+                _record_query_duration(service_id, table, started)
+                if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
+                    return False
+                if int(rows[0]["row_count"]) != 0:
+                    known_present.mark_present(service_id, table, uid)
+                    return False
             if frozen:
                 frozen_empty[cache_key] = True
         return True
@@ -418,7 +470,9 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 chunk = ordered[start : start + _NO_ROWS_BLOOM_PROBE_THRESHOLD]
                 end = start + len(chunk)
                 remaining = {
-                    uid for uid in chunk if not any((service_id, table, uid) in known_present for table in tables)
+                    uid
+                    for uid in chunk
+                    if not any(known_present.is_present(service_id, table, uid) for table in tables)
                 }
                 chunk_ok = True
                 queried = False
@@ -443,30 +497,31 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         if chunks_used_out is not None:
                             chunks_used_out[domain] = chunks_used
                     started = time.monotonic()
-                    try:
-                        rows = _execute_table_query(
-                            table,
-                            _batches_query(table),
-                            {"service_id": service_id, "batch_ids": param_batch_ids},
-                            batch_size=len(to_query),
-                        )
-                    except Exception as exc:
-                        if _is_timeout_error(exc):
-                            _record_timeout(service_id, table)
-                        raise
-                    _record_query_duration(service_id, table, started)
-                    if not isinstance(rows, list) or not all(
-                        isinstance(r, dict) and isinstance(r.get("batch_id_str"), str) for r in rows
-                    ):
-                        logger.warning(
-                            "high-scale publication reaper batch zero-row check returned invalid rows",
-                            extra={"service_id": service_id, "domain": domain, "table": table},
-                        )
-                        chunk_ok = False
-                        break
-                    present = {str(r["batch_id_str"]) for r in rows}
-                    for uid in present:
-                        known_present[(service_id, table, uid)] = True
+                    with known_present.probe_scope():
+                        try:
+                            rows = _execute_table_query(
+                                table,
+                                _batches_query(table),
+                                {"service_id": service_id, "batch_ids": param_batch_ids},
+                                batch_size=len(to_query),
+                            )
+                        except Exception as exc:
+                            if _is_timeout_error(exc):
+                                _record_timeout(service_id, table)
+                            raise
+                        _record_query_duration(service_id, table, started)
+                        if not isinstance(rows, list) or not all(
+                            isinstance(r, dict) and isinstance(r.get("batch_id_str"), str) for r in rows
+                        ):
+                            logger.warning(
+                                "high-scale publication reaper batch zero-row check returned invalid rows",
+                                extra={"service_id": service_id, "domain": domain, "table": table},
+                            )
+                            chunk_ok = False
+                            break
+                        present = {str(r["batch_id_str"]) for r in rows}
+                        for uid in present:
+                            known_present.mark_present(service_id, table, uid)
                     if frozen:
                         for uid in to_query - present:
                             frozen_empty[(service_id, table, uid)] = True
@@ -484,10 +539,17 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         chunk_cursors.pop(cursor_key, None)
         return frozenset(empty_uuids)
 
+    def invalidate(service_id: str, domain: str, batch_uuid: str) -> None:
+        tables = _zero_row_check_tables(domain)
+        if not tables:
+            return
+        known_present.invalidate(service_id, tables, str(uuid.UUID(batch_uuid)))
+
     batches_with_no_rows._supports_max_chunks = True  # type: ignore[attr-defined]
     batches_with_no_rows._supports_checked_out = True  # type: ignore[attr-defined]
     batches_with_no_rows._supports_chunks_used = True  # type: ignore[attr-defined]
     has_no_rows.batch = batches_with_no_rows  # type: ignore[attr-defined]
+    has_no_rows.invalidate = invalidate  # type: ignore[attr-defined]
     return has_no_rows
 
 
@@ -1123,14 +1185,47 @@ class PublicationReaper:
         self._dup_orphan_backoff: LRUCache[tuple[str, str, str, str], tuple[datetime | str | None, int, float]] = (
             LRUCache(maxsize=_DUPLICATE_ORPHAN_BACKOFF_MAXSIZE)
         )
+        self._backoff_lock = threading.Lock()
+        self._active_backoff_probes = 0
+        self._deleted_during_backoff_probe: set[tuple[str, str]] = set()
         self._retire_nonempty_backoff: LRUCache[tuple[str, str, str, str], tuple[int | None, int, float]] = LRUCache(
             maxsize=_RETIRE_NONEMPTY_BACKOFF_MAXSIZE
         )
+        self._zero_rows_nonempty_backoff: LRUCache[tuple[str, str, str, str], tuple[Any, int, float]] = LRUCache(
+            maxsize=_RETIRE_NONEMPTY_BACKOFF_MAXSIZE
+        )
+        self._unregister_delete_listener = register_batch_delete_listener(self._on_batch_deleted)
         self._confirmed_visible_receipts: TTLCache[tuple[str, str, str, str], int] = TTLCache(
             maxsize=_VISIBLE_RECEIPT_CACHE_MAXSIZE,
             ttl=_VISIBLE_RECEIPT_CACHE_TTL_S,
             timer=self._clock,
         )
+
+    def _on_batch_deleted(self, table: str, batch_uuid: str) -> None:
+        with self._backoff_lock:
+            if self._active_backoff_probes > 0:
+                self._deleted_during_backoff_probe.add((table, batch_uuid))
+            for cache in (self._retire_nonempty_backoff, self._zero_rows_nonempty_backoff):
+                stale = [key for key in cache if key[3] == batch_uuid and table in _zero_row_check_tables(key[1])]
+                for key in stale:
+                    cache.pop(key, None)
+
+    @contextmanager
+    def _backoff_probe_scope(self):
+        with self._backoff_lock:
+            self._active_backoff_probes += 1
+        try:
+            yield
+        finally:
+            with self._backoff_lock:
+                self._active_backoff_probes -= 1
+                if self._active_backoff_probes == 0:
+                    self._deleted_during_backoff_probe.clear()
+
+    def _was_deleted_during_probe(self, domain: str, batch_uuid: str) -> bool:
+        tables = _zero_row_check_tables(domain)
+        with self._backoff_lock:
+            return any((table, batch_uuid) in self._deleted_during_backoff_probe for table in tables)
 
     def maybe_reap(self, service_id: str) -> ReapResult | None:
         now = self._clock()
@@ -1555,61 +1650,117 @@ class PublicationReaper:
         *,
         max_chunks: int | None = _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
         chunks_used_out: dict[str, int] | None = None,
+        batch_versions: Mapping[tuple[str, str, str], Any] | None = None,
     ) -> tuple[set[str], set[str]]:
         if self._zero_rows_checker is None or not candidates:
             return set(), set()
-        batch_fn = getattr(self._zero_rows_checker, "batch", None)
-        if callable(batch_fn):
-            uuid_to_batches: dict[tuple[str, str], list[str]] = {}
-            by_domain: dict[str, set[str]] = {}
+        global_delete_gen = batch_delete_global_generation()
+        now = self._clock()
+        empty_batches: set[str] = set()
+        checked_batches: set[str] = set()
+        pending_candidates: list[tuple[str, str, str, str, Any]] = []
+        invalidate_fn = getattr(self._zero_rows_checker, "invalidate", None)
+        with self._backoff_lock:
             for batch_id, domain, generation in candidates:
                 batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
-                uuid_to_batches.setdefault((domain, batch_uuid), []).append(batch_id)
+                version = batch_versions.get((batch_id, domain, generation)) if batch_versions is not None else None
+                cache_key = (service_id, domain, generation, batch_uuid)
+                entry = self._zero_rows_nonempty_backoff.get(cache_key)
+                if entry is not None:
+                    entry_version, entry_delete_gen, retry_after = entry
+                    if entry_version == version and entry_delete_gen == global_delete_gen and now < retry_after:
+                        checked_batches.add(batch_id)
+                        continue
+                    self._zero_rows_nonempty_backoff.pop(cache_key, None)
+                    if callable(invalidate_fn) and (entry_version != version or entry_delete_gen != global_delete_gen):
+                        invalidate_fn(service_id, domain, batch_uuid)
+                pending_candidates.append((batch_id, domain, generation, batch_uuid, version))
+        if not pending_candidates:
+            return empty_batches, checked_batches
+
+        batch_fn = getattr(self._zero_rows_checker, "batch", None)
+        if callable(batch_fn):
+            uuid_to_items: dict[tuple[str, str], list[tuple[str, str, Any]]] = {}
+            by_domain: dict[str, set[str]] = {}
+            for batch_id, domain, generation, batch_uuid, version in pending_candidates:
+                uuid_to_items.setdefault((domain, batch_uuid), []).append((batch_id, generation, version))
                 by_domain.setdefault(domain, set()).add(batch_uuid)
             empty_by_domain: dict[str, AbstractSet[str]] = {}
             checked_by_domain: dict[str, AbstractSet[str]] = {}
             supports_budget = bool(getattr(batch_fn, "_supports_max_chunks", False))
             supports_checked = bool(getattr(batch_fn, "_supports_checked_out", False))
             supports_chunks_used = bool(getattr(batch_fn, "_supports_chunks_used", False))
-            for dom, dom_uuids in by_domain.items():
-                dom_checked: set[str] = set()
-                kwargs: dict[str, Any] = {}
-                if max_chunks is not None and supports_budget:
-                    kwargs["max_chunks"] = max_chunks
-                if supports_checked:
-                    kwargs["checked_out"] = dom_checked
-                if chunks_used_out is not None and supports_chunks_used:
-                    kwargs["chunks_used_out"] = chunks_used_out
+            can_cache_nonempty = supports_checked or max_chunks is None
+            with self._backoff_probe_scope():
+                for dom, dom_uuids in by_domain.items():
+                    dom_checked: set[str] = set()
+                    kwargs: dict[str, Any] = {}
+                    if max_chunks is not None and supports_budget:
+                        kwargs["max_chunks"] = max_chunks
+                    if supports_checked:
+                        kwargs["checked_out"] = dom_checked
+                    if chunks_used_out is not None and supports_chunks_used:
+                        kwargs["chunks_used_out"] = chunks_used_out
+                    try:
+                        empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids}, **kwargs)
+                        checked_by_domain[dom] = dom_checked if supports_checked else dom_uuids
+                    except Exception:
+                        logger.warning(
+                            "high-scale publication reaper batched zero-row check failed",
+                            extra={"service_id": service_id, "domains": [dom], "batches": len(dom_uuids)},
+                            exc_info=True,
+                        )
+                confirmed_at: float | None = None
+                for (dom, uid), items in uuid_to_items.items():
+                    if uid not in checked_by_domain.get(dom, ()):
+                        continue
+                    is_empty = uid in empty_by_domain.get(dom, ())
+                    was_deleted = (not is_empty) and can_cache_nonempty and self._was_deleted_during_probe(dom, uid)
+                    for batch_id, generation, version in items:
+                        checked_batches.add(batch_id)
+                        cache_key = (service_id, dom, generation, uid)
+                        if is_empty:
+                            empty_batches.add(batch_id)
+                            with self._backoff_lock:
+                                self._zero_rows_nonempty_backoff.pop(cache_key, None)
+                        elif can_cache_nonempty and not was_deleted:
+                            if confirmed_at is None:
+                                confirmed_at = self._clock()
+                            with self._backoff_lock:
+                                self._zero_rows_nonempty_backoff[cache_key] = (
+                                    version,
+                                    global_delete_gen,
+                                    confirmed_at + _RETIRE_NONEMPTY_BACKOFF_S,
+                                )
+            return empty_batches, checked_batches
+
+        with self._backoff_probe_scope():
+            confirmed_at = None
+            for batch_id, domain, generation, batch_uuid, version in pending_candidates:
                 try:
-                    empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids}, **kwargs)
-                    checked_by_domain[dom] = dom_checked if supports_checked else dom_uuids
+                    is_empty = bool(self._zero_rows_checker(service_id, domain, batch_uuid))
                 except Exception:
                     logger.warning(
-                        "high-scale publication reaper batched zero-row check failed",
-                        extra={"service_id": service_id, "domains": [dom], "batches": len(dom_uuids)},
+                        "high-scale publication reaper zero-row check failed",
+                        extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
                         exc_info=True,
                     )
-            empty = {b for (dom, uid), bs in uuid_to_batches.items() if uid in empty_by_domain.get(dom, ()) for b in bs}
-            checked = {
-                b for (dom, uid), bs in uuid_to_batches.items() if uid in checked_by_domain.get(dom, ()) for b in bs
-            }
-            return empty, checked
-        empty_batches: set[str] = set()
-        checked_batches: set[str] = set()
-        for batch_id, domain, generation in candidates:
-            batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
-            try:
-                is_empty = bool(self._zero_rows_checker(service_id, domain, batch_uuid))
-            except Exception:
-                logger.warning(
-                    "high-scale publication reaper zero-row check failed",
-                    extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
-                    exc_info=True,
-                )
-                continue
-            checked_batches.add(batch_id)
-            if is_empty:
-                empty_batches.add(batch_id)
+                    continue
+                checked_batches.add(batch_id)
+                cache_key = (service_id, domain, generation, batch_uuid)
+                if is_empty:
+                    empty_batches.add(batch_id)
+                    with self._backoff_lock:
+                        self._zero_rows_nonempty_backoff.pop(cache_key, None)
+                elif not self._was_deleted_during_probe(domain, batch_uuid):
+                    if confirmed_at is None:
+                        confirmed_at = self._clock()
+                    with self._backoff_lock:
+                        self._zero_rows_nonempty_backoff[cache_key] = (
+                            version,
+                            global_delete_gen,
+                            confirmed_at + _RETIRE_NONEMPTY_BACKOFF_S,
+                        )
         return empty_batches, checked_batches
 
     def _zero_rows_for_uuids(
@@ -1731,8 +1882,10 @@ class PublicationReaper:
                         known_receipts=pending_known or None,
                     )
                 )
-                for dom, gen, uid in fresh_refs:
-                    self._retire_nonempty_backoff.pop((service_id, dom, gen, uid), None)
+                with self._backoff_lock:
+                    for dom, gen, uid in fresh_refs:
+                        self._retire_nonempty_backoff.pop((service_id, dom, gen, uid), None)
+                        self._zero_rows_nonempty_backoff.pop((service_id, dom, gen, uid), None)
 
             if budget > 0 and callable(retired_lookup):
                 for dom in list(prev_cursors):
@@ -1772,34 +1925,40 @@ class PublicationReaper:
                             else datetime.now(UTC) - timedelta(days=120)
                         )
                         pg_retired = retired_lookup(service_id, dom, since=since)
-                        delete_gen = batch_delete_generation()
+                        delete_gen = batch_delete_global_generation()
                         now = self._clock()
                         matched_refs: set[PublicationRef] = set()
                         backed_off_refs: set[PublicationRef] = set()
                         probe_rows: list[tuple[PublicationRef, int | None]] = []
                         probe_uids: set[str] = set()
-                        for row in dom_rows:
-                            gen = row["generation"]
-                            uid = row["batch_id"]
-                            if uid in pg_retired:
-                                ref = (dom, gen, uid)
-                                matched_refs.add(ref)
-                                manifest_version = self._receipt_manifest_version(row)
-                                cache_key = (service_id, dom, gen, uid)
-                                entry = self._retire_nonempty_backoff.get(cache_key)
-                                if entry is not None:
-                                    entry_version, entry_delete_gen, retry_after = entry
-                                    if (
-                                        entry_version == manifest_version
-                                        and entry_delete_gen == delete_gen
-                                        and now < retry_after
-                                    ):
-                                        backed_off_refs.add(ref)
-                                        continue
-                                    self._retire_nonempty_backoff.pop(cache_key, None)
-                                probe_rows.append((ref, manifest_version))
-                                probe_uids.add(uid)
-                                known_receipts[ref] = row
+                        invalidate_fn = getattr(self._zero_rows_checker, "invalidate", None)
+                        with self._backoff_lock:
+                            for row in dom_rows:
+                                gen = row["generation"]
+                                uid = row["batch_id"]
+                                if uid in pg_retired:
+                                    ref = (dom, gen, uid)
+                                    matched_refs.add(ref)
+                                    manifest_version = self._receipt_manifest_version(row)
+                                    cache_key = (service_id, dom, gen, uid)
+                                    entry = self._retire_nonempty_backoff.get(cache_key)
+                                    if entry is not None:
+                                        entry_version, entry_delete_gen, retry_after = entry
+                                        if (
+                                            entry_version == manifest_version
+                                            and entry_delete_gen == delete_gen
+                                            and now < retry_after
+                                        ):
+                                            backed_off_refs.add(ref)
+                                            continue
+                                        self._retire_nonempty_backoff.pop(cache_key, None)
+                                        if callable(invalidate_fn) and (
+                                            entry_version != manifest_version or entry_delete_gen != delete_gen
+                                        ):
+                                            invalidate_fn(service_id, dom, uid)
+                                    probe_rows.append((ref, manifest_version))
+                                    probe_uids.add(uid)
+                                    known_receipts[ref] = row
                         empty_pairs: set[tuple[str, str]] = set()
                         checked_by_dom: dict[str, set[str]] = {}
                         remaining_chunks = (
@@ -1807,30 +1966,33 @@ class PublicationReaper:
                             if zero_row_chunks_used is not None
                             else _NO_ROWS_MAX_CHUNKS_PER_SWEEP
                         )
-                        if probe_uids and remaining_chunks > 0:
-                            empty_pairs = self._zero_rows_for_uuids(
-                                service_id,
-                                {dom: probe_uids},
-                                max_chunks=remaining_chunks,
-                                checked_out=checked_by_dom,
-                            )
-                        checked_uids = checked_by_dom.get(dom, set())
-                        confirmed_at: float | None = None
-                        for ref, manifest_version in probe_rows:
-                            p_dom, p_gen, p_uid = ref
-                            if p_uid not in checked_uids:
-                                continue
-                            cache_key = (service_id, p_dom, p_gen, p_uid)
-                            if (p_dom, p_uid) in empty_pairs:
-                                self._retire_nonempty_backoff.pop(cache_key, None)
-                            else:
-                                if confirmed_at is None:
-                                    confirmed_at = self._clock()
-                                self._retire_nonempty_backoff[cache_key] = (
-                                    manifest_version,
-                                    delete_gen,
-                                    confirmed_at + _RETIRE_NONEMPTY_BACKOFF_S,
+                        with self._backoff_probe_scope():
+                            if probe_uids and remaining_chunks > 0:
+                                empty_pairs = self._zero_rows_for_uuids(
+                                    service_id,
+                                    {dom: probe_uids},
+                                    max_chunks=remaining_chunks,
+                                    checked_out=checked_by_dom,
                                 )
+                            checked_uids = checked_by_dom.get(dom, set())
+                            confirmed_at: float | None = None
+                            for ref, manifest_version in probe_rows:
+                                p_dom, p_gen, p_uid = ref
+                                if p_uid not in checked_uids:
+                                    continue
+                                cache_key = (service_id, p_dom, p_gen, p_uid)
+                                if (p_dom, p_uid) in empty_pairs:
+                                    with self._backoff_lock:
+                                        self._retire_nonempty_backoff.pop(cache_key, None)
+                                elif not self._was_deleted_during_probe(p_dom, p_uid):
+                                    if confirmed_at is None:
+                                        confirmed_at = self._clock()
+                                    with self._backoff_lock:
+                                        self._retire_nonempty_backoff[cache_key] = (
+                                            manifest_version,
+                                            delete_gen,
+                                            confirmed_at + _RETIRE_NONEMPTY_BACKOFF_S,
+                                        )
                         confirmed_dom: list[PublicationRef] = []
                         new_cursor: tuple[str, str] | None = None
                         completed_dom = True
@@ -2173,6 +2335,13 @@ class PublicationReaper:
                 [(batch_id, info["domain"], info["generation"]) for batch_id, info, _disp in zero_row_checks],
                 max_chunks=None if abandon_after_seconds is not None else _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
                 chunks_used_out=zero_row_chunks_used,
+                batch_versions={
+                    (batch_id, info["domain"], info["generation"]): (
+                        info.get("updated_at"),
+                        info.get("manifest_version"),
+                    )
+                    for batch_id, info, _disp in zero_row_checks
+                },
             )
             republished_siblings = self._republished_siblings(
                 service_id,

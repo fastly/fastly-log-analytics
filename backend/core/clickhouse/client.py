@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -11,7 +12,8 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Mapping, Sequence
+import weakref
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import cache
@@ -341,6 +343,15 @@ def rewrite_materialized_cf_sql(
 
 _BATCH_DELETE_LOCK = threading.Lock()
 _BATCH_DELETE_GENERATION = 0
+_BATCH_DELETE_GLOBAL_GENERATION = 0
+_BATCH_DELETE_LISTENERS: list[weakref.ReferenceType[Callable[[str, str], None]]] = []
+
+
+def _normalize_batch_delete_id(batch_id: str) -> str:
+    try:
+        return str(UUID(str(batch_id)))
+    except (ValueError, TypeError, AttributeError):
+        return str(batch_id).strip().lower()
 
 
 def batch_delete_generation() -> int:
@@ -349,12 +360,57 @@ def batch_delete_generation() -> int:
         return _BATCH_DELETE_GENERATION
 
 
+def batch_delete_global_generation() -> int:
+    """Monotonic counter bumped only by explicit global batch-delete invalidations."""
+    with _BATCH_DELETE_LOCK:
+        return _BATCH_DELETE_GLOBAL_GENERATION
+
+
 def bump_batch_delete_generation() -> int:
     """Increment and return the batch-delete invalidation generation."""
-    global _BATCH_DELETE_GENERATION
+    global _BATCH_DELETE_GENERATION, _BATCH_DELETE_GLOBAL_GENERATION
     with _BATCH_DELETE_LOCK:
         _BATCH_DELETE_GENERATION += 1
+        _BATCH_DELETE_GLOBAL_GENERATION += 1
         return _BATCH_DELETE_GENERATION
+
+
+def register_batch_delete_listener(listener: Callable[[str, str], None]) -> Callable[[], None]:
+    """Register a weakly referenced ``(table, batch_uuid)`` listener for local batch deletes."""
+    ref: weakref.ReferenceType[Callable[[str, str], None]] = (
+        weakref.WeakMethod(listener) if inspect.ismethod(listener) else weakref.ref(listener)
+    )
+    with _BATCH_DELETE_LOCK:
+        _BATCH_DELETE_LISTENERS[:] = [r for r in _BATCH_DELETE_LISTENERS if r() is not None]
+        _BATCH_DELETE_LISTENERS.append(ref)
+
+    def _unregister() -> None:
+        with _BATCH_DELETE_LOCK:
+            _BATCH_DELETE_LISTENERS[:] = [r for r in _BATCH_DELETE_LISTENERS if r is not ref and r() is not None]
+
+    return _unregister
+
+
+def notify_batch_deleted(tables: str | Sequence[str], batch_id: str) -> int:
+    """Bump the global generation counter and notify listeners for specific ``(table, batch_id)`` targets."""
+    global _BATCH_DELETE_GENERATION
+    table_list = (tables,) if isinstance(tables, str) else tuple(tables)
+    norm_id = _normalize_batch_delete_id(batch_id)
+    with _BATCH_DELETE_LOCK:
+        _BATCH_DELETE_GENERATION += 1
+        gen = _BATCH_DELETE_GENERATION
+        alive_refs: list[weakref.ReferenceType[Callable[[str, str], None]]] = []
+        callbacks: list[Callable[[str, str], None]] = []
+        for ref in _BATCH_DELETE_LISTENERS:
+            cb = ref()
+            if cb is not None:
+                alive_refs.append(ref)
+                callbacks.append(cb)
+        _BATCH_DELETE_LISTENERS[:] = alive_refs
+    for cb in callbacks:
+        for target in table_list:
+            cb(target, norm_id)
+    return gen
 
 
 _MAX_QUERY_EXECUTION_TIME_S = 300.0
@@ -2100,13 +2156,14 @@ class ClickHouseClient:
 
             mark_cmcd_session_batch_hours_dirty(self, table, batch_id)
         failure: ClickHouseError | None = None
-        for target in (table, *_batch_derived_tables(table)):
+        targets = (table, *_batch_derived_tables(table))
+        for target in targets:
             try:
                 self._delete_batch_from(target, batch_id)
             except ClickHouseError as exc:
                 # ClickHouse still finishes a delete that timed out here; the other tables need theirs too.
                 failure = failure or exc
-        bump_batch_delete_generation()
+        notify_batch_deleted(targets, batch_id)
         if failure is not None:
             raise failure
 
@@ -2122,7 +2179,7 @@ class ClickHouseClient:
                 {"service_id": service_id, "batch_id": batch_id},
             ):
                 self._delete_batch_from(target, batch_id)
-                bump_batch_delete_generation()
+                notify_batch_deleted(target, batch_id)
 
     def _delete_batch_from(self, target: str, batch_id: str) -> None:
         self.execute(

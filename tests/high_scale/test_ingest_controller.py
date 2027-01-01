@@ -6387,3 +6387,50 @@ def test_watermark_bounds_edges_from_system_parts_and_falls_back_per_missing_edg
     assert len(fb_calls) == 3
     assert "SELECT 'first' AS edge" in fb_calls[2]
     assert "wm_first_hi" not in fb_calls[2] and "UNION ALL" not in fb_calls[2]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("domain", ["request", "rum_vitals", "rum_errors", "cmcd"])
+def test_watermark_fallback_uses_pending_only_deny_list_and_skips_pre_rewrite(
+    monkeypatch: pytest.MonkeyPatch,
+    domain: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from backend.high_scale.ingest_controller import service as hs_service
+
+    hs_service._WATERMARK_CACHE.clear()
+    monkeypatch.setattr(hs_service, "is_real_clickhouse_client", lambda _c: True)
+    calls: list[tuple[str, dict[str, Any]]] = []
+    rewrite_calls = 0
+
+    def _rewrite(sql: str, _params=None):
+        nonlocal rewrite_calls
+        rewrite_calls += 1
+        return sql
+
+    def _handler(sql: str, params=None):
+        calls.append((sql, dict(params or {})))
+        if "system.parts" in sql:
+            return [{"min_t": "2026-12-18 23:00:00", "max_t": "2026-12-19 00:00:00", "part_count": 2}]
+        return [
+            {"edge": "first", "event_timestamp": "2026-12-18 23:00:00.000", "row_id": "id-1"},
+            {"edge": "last", "event_timestamp": "2026-12-19 00:00:00.000", "row_id": "id-2"},
+        ]
+
+    client = SimpleNamespace(
+        execute=_handler,
+        rewrite_publication_fence=_rewrite,
+        _http=SimpleNamespace(_transport=object()),
+    )
+    wm = hs_service._watermark(client, f"svc-r79-{domain}", domain, owner_epoch=1)
+    assert wm.coverage_start == datetime(2026, 12, 18, 23, 0, tzinfo=UTC)
+    assert rewrite_calls == 0
+    sql, params = calls[1]
+    assert params["wm_domain"] == domain
+    assert "batch_id NOT IN (SELECT toUUID(batch_id) FROM high_scale_batch_publications" in sql
+    assert (
+        "PREWHERE service_id={service_id:String} AND domain={wm_domain:String} AND publication_state='pending'" in sql
+    )
+    assert "HAVING argMax(publication_state, manifest_version) != 'visible'" in sql
+    assert "HAVING argMax(publication_state, manifest_version) = 'visible'" not in sql

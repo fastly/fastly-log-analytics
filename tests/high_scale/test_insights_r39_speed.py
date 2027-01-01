@@ -223,8 +223,9 @@ def test_r39_fused_lat_url_candidates_and_window_url_chdb_parity(
             window_start=w_start,
             window_end=now,
         )
-        assert "if(_is_img," in wu_sql
-        assert "WHERE elapsed IS NOT NULL OR" in wu_sql
+        assert "multiSearchAnyCaseInsensitive(url," in wu_sql.split("GROUP BY url HAVING (", 1)[1]
+        assert "UNION ALL" in wu_sql
+        assert "tl_urls AS (" in wu_sql and "url != ''" in wu_sql.split("tl_urls AS (", 1)[1].split(") SELECT ", 1)[0]
         wu_rows = _run_chdb(
             db,
             rewrite_materialized_cf(wu_sql, params, use_cf=use_v2, table=table),
@@ -573,7 +574,9 @@ def test_r61_window_url_img_guard_and_tail_latency_prefilter_chdb_parity(
             in sql
         )
         assert "tl_urls AS (" in sql
-        assert "quantilesTDigestIf(0.50, 0.99)(elapsed, _tl_qual)" in sql
+        assert "url != ''" in sql.split("tl_urls AS (", 1)[1].split(") SELECT ", 1)[0]
+        assert "quantilesTDigest(0.50, 0.99)(elapsed)" in sql
+        assert "UNION ALL" in sql
         rows = _run_chdb(
             db, rewrite_materialized_cf(sql, params, use_cf=use_v2, table=table), params, analyzer=analyzer
         )
@@ -672,12 +675,15 @@ def test_r61_fused_lat_url_no_array_join_and_url_prefilter_chdb_parity(
         assert "ARRAY JOIN" not in fused_sql
         assert ">= 200000" in fused_sql
         url_branch = fused_sql.split("SELECT toUInt8(3) AS dim", 1)[1]
-        assert url_branch.count("AS url, ") == 2
+        assert url_branch.count("AS url, ") == (1 if use_v2 else 2)
         assert url_branch.count("GROUP BY url") == 2
         assert "HAVING count() >= 5" in url_branch
         assert "max(assumeNotNull(elapsed)) >= 200000" not in url_branch
-        assert "WHERE url IN (SELECT " in url_branch
+        assert "WHERE cityHash64(url) IN (SELECT cityHash64(" in url_branch
         assert " >= 200000" in url_branch
+        if use_v2:
+            qual_part = url_branch.split("WHERE url IN (", 1)[1].split("WHERE cityHash64(url) IN (", 1)[0]
+            assert "toFloat64(`_cf_elapsed`)" not in qual_part
         assert "SELECT if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q," in fused_sql
 
         lat_sql, _ = batches._build_latency_dim_window(
