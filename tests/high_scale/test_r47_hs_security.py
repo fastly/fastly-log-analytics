@@ -264,13 +264,15 @@ def test_v2_tls_ips_native_ipv6_and_split_grouping_sets_parity(
             include_unenriched_vb=True,
         )
         folded_sql = client.calls[-1][0]
-        assert "UNION ALL" not in folded_sql
-        assert "GROUP BY GROUPING SETS" in folded_sql
-        assert "(_ip_k)" in folded_sql
-        outer_part, inner_part = folded_sql.split("FROM (", 1)
-        assert "IPv6NumToString" not in inner_part
-        assert "replaceRegexpOne" not in inner_part
-        assert "replaceRegexpOne(ifNull(IPv6NumToString(_ip_k)" in outer_part
+        assert "UNION ALL" in folded_sql
+        dims_part, ip_part = folded_sql.split(" UNION ALL ", 1)
+        assert "GROUP BY GROUPING SETS" in dims_part
+        assert "(_ip_k)" not in dims_part
+        assert "GROUP BY _ip_k ORDER BY v1 DESC LIMIT 10" in ip_part
+        ip_outer, ip_inner = ip_part.split("FROM (", 1)
+        assert "IPv6NumToString" not in ip_inner
+        assert "replaceRegexpOne" not in ip_inner
+        assert "replaceRegexpOne(ifNull(IPv6NumToString(_ip_k)" in ip_outer
 
         unfolded = hs_security._sec_combined_tls_ips(
             svc,
@@ -418,13 +420,17 @@ def test_v2_bot_efficiency_native_ipv6_and_gated_regex_parity(
 
         assert "IPv6NumToString" not in bot_sql
         assert "replaceRegexpOne" not in bot_sql
+        assert "UNION ALL" in bot_sql
+        assert "`_cf_ua` AS ua" in bot_sql
+        assert "`_cf_referer` AS referer" in bot_sql
         if real_ch:
-            assert "UNION ALL" not in bot_sql
-            assert "GROUP BY GROUPING SETS ((ua), (ref_stem))" in bot_sql
-            assert "isNotNull(client_ip) AS has_ip" in bot_sql
+            assert "GROUP BY GROUPING SETS" not in bot_sql
+            assert "WHERE isNotNull(client_ip)" in bot_sql
+            assert "multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])" in bot_sql
             assert "if(is_ref_cand AND has_ref_ua, extract(lower(ua)," in bot_sql
             assert "if(is_ref_cand AND has_ref, extract(lower(referer)," in bot_sql
-            assert "uniqCombined64If(ip, ref_stem != '')" in bot_sql
+            assert "uniqCombined64(ip)" in bot_sql
+            assert "WHERE ref_stem != ''" in bot_sql
 
         rendered_actual = _bind_params(bot_sql, bot_params)
         actual_rows = json.loads(

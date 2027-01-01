@@ -41,6 +41,7 @@ from backend.high_scale._common import (
     _UNSUPPORTED,
     HIST_BOUNDS_SQL,
     clickhouse_string_literal,
+    f64_key_to_val_expr,
     f64_order_key_expr,
     is_real_clickhouse_client,
     normalize_cache_bound,
@@ -1983,8 +1984,9 @@ def _inline_legacy_dim_spans(
 
 
 _MAX_PREWHERE_CANDIDATES = 2000
-# Stay below ClickHouse Poco's 128 KiB HTML form field limit when sending Array(String) params.
-_MAX_CAND_ARRAY_PARAM_BYTES = 110_000
+# Chunk Array(String) params well below ClickHouse 26.9's 128 KiB http_max_field_value_size.
+_MAX_CAND_ARRAY_PARAM_BYTES = 65_536
+_MAX_CAND_ARRAY_CHUNKS = 32
 _CENTROID_UP_BOUND = 1.02
 _CENTROID_DN_BOUND = 0.98
 _SORT_QUANTILE_SPECS: dict[str, tuple[str, float, int]] = {
@@ -2011,25 +2013,94 @@ def _ch_string_array_param(values: Sequence[str]) -> str:
     return "[" + ",".join(_ch_string_literal(v) for v in values) + "]"
 
 
+def _chunk_cand_array_params(
+    cand_by_dim: dict[str, list[str]],
+    *,
+    max_bytes: int | None = None,
+    max_chunks: int = _MAX_CAND_ARRAY_CHUNKS,
+) -> tuple[dict[str, list[str]], dict[str, str]] | None:
+    """Split candidate arrays across bounded ``Array(String)`` params, preserving ``cands_{d}`` when single-chunk."""
+    limit_bytes = _MAX_CAND_ARRAY_PARAM_BYTES if max_bytes is None else max_bytes
+    chunk_names_by_dim: dict[str, list[str]] = {}
+    params_out: dict[str, str] = {}
+    total_chunks = 0
+    for dim, vals in cand_by_dim.items():
+        if not vals:
+            continue
+        full_encoded = _ch_string_array_param(vals)
+        if len(full_encoded.encode("utf-8")) <= limit_bytes:
+            total_chunks += 1
+            if total_chunks > max_chunks:
+                return None
+            name = f"cands_{dim}"
+            chunk_names_by_dim[dim] = [name]
+            params_out[name] = full_encoded
+            continue
+        names: list[str] = []
+        chunk: list[str] = []
+        chunk_bytes = 2
+        for val in vals:
+            item_encoded = _ch_string_literal(val)
+            item_bytes = len(item_encoded.encode("utf-8"))
+            if item_bytes + 2 > limit_bytes:
+                return None
+            added = item_bytes + (1 if chunk else 0)
+            if chunk and chunk_bytes + added > limit_bytes:
+                total_chunks += 1
+                if total_chunks > max_chunks:
+                    return None
+                name = f"cands_{dim}_{len(names)}"
+                names.append(name)
+                params_out[name] = _ch_string_array_param(chunk)
+                chunk = [val]
+                chunk_bytes = 2 + item_bytes
+            else:
+                chunk.append(val)
+                chunk_bytes += added
+        if chunk:
+            total_chunks += 1
+            if total_chunks > max_chunks:
+                return None
+            name = f"cands_{dim}_{len(names)}"
+            names.append(name)
+            params_out[name] = _ch_string_array_param(chunk)
+        chunk_names_by_dim[dim] = names
+    return (chunk_names_by_dim, params_out) if params_out else None
+
+
 def _cand_dim_value_clause(
     dim_col: str,
     val_col: str,
     cand_by_dim: dict[str, list[str]],
     *,
     use_array_params: bool = False,
+    chunk_names_by_dim: dict[str, list[str]] | None = None,
 ) -> str:
-    arms = [
-        (
-            f"({dim_col} = '{d}' AND {val_col} IN {{cands_{d}:Array(String)}})"
-            if use_array_params
-            else f"({dim_col} = '{d}' AND {val_col} IN ({', '.join(_ch_string_literal(v) for v in vals)}))"
-        )
-        for d, vals in cand_by_dim.items()
-        if vals
-    ]
+    arms: list[str] = []
+    for d, vals in cand_by_dim.items():
+        if not vals:
+            continue
+        if use_array_params:
+            names = chunk_names_by_dim.get(d) if chunk_names_by_dim is not None else [f"cands_{d}"]
+            if not names:
+                continue
+            rhs = (
+                f"{{{names[0]}:Array(String)}}"
+                if len(names) == 1
+                else f"arrayConcat({', '.join(f'{{{n}:Array(String)}}' for n in names)})"
+            )
+            arms.append(f"({dim_col} = '{d}' AND {val_col} IN {rhs})")
+        else:
+            arms.append(f"({dim_col} = '{d}' AND {val_col} IN ({', '.join(_ch_string_literal(v) for v in vals)}))")
     if not arms:
         return "0"
     return arms[0] if len(arms) == 1 else f"({' OR '.join(arms)})"
+
+
+def _single_weighted_map_q_expr(q_val: float, map_col: str, tot_col: str, cs_col: str) -> str:
+    k_to_v = f64_key_to_val_expr("_k")
+    pick = f"arrayFirst((_p, _c) -> _c >= {q_val} * {tot_col}, {map_col}.1, {cs_col})"
+    return f"if({tot_col} > 0, arrayElement(arrayMap(_k -> {k_to_v}, [{pick}]), 1), 0.0)"
 
 
 def _select_top_dims_candidates(
@@ -2400,28 +2471,32 @@ def _projection_percentile_batch(
     rewrite_fence_fn = getattr(service.client, "rewrite_publication_fence", None)
     can_use_array_params = callable(request_fn) and callable(rewrite_fence_fn)
     cand_array_params: dict[str, str] = {}
+    cand_chunk_names: dict[str, list[str]] | None = None
     if can_use_array_params:
-        cand_array_params = {f"cands_{d}": _ch_string_array_param(vals) for d, vals in kept_by_dim.items() if vals}
-        active_cands: dict[str, list[str]] | None = (
-            kept_by_dim
-            if cand_array_params
-            and all(len(v.encode("utf-8")) <= _MAX_CAND_ARRAY_PARAM_BYTES for v in cand_array_params.values())
-            else None
-        )
+        chunked = _chunk_cand_array_params(kept_by_dim)
+        if chunked is not None:
+            cand_chunk_names, cand_array_params = chunked
+            active_cands: dict[str, list[str]] | None = kept_by_dim
+        else:
+            active_cands = None
     else:
         total_kept = sum(len(kept_by_dim[d]) for d in dimensions)
         active_cands = kept_by_dim if total_kept <= _MAX_PREWHERE_CANDIDATES else None
     bounds_cte = f"CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds, " if edges else ""
-    p50_expr = _hist_nearest_rank_q_us_sql("0.5", "q_arr[1]")
-    p95_expr = _hist_nearest_rank_q_us_sql("0.95", "q_arr[2]")
-    p99_expr = _hist_nearest_rank_q_us_sql("0.99", "q_arr[3]")
+    q_cols = (("p50_ms", 0.5), ("p95_ms", 0.95), ("p99_ms", 0.99))
 
     def _run_stage2(
         target_dims: list[str], cand_filter: dict[str, list[str]] | None
     ) -> dict[str, list[dict[str, Any]]]:
-        use_arr = cand_filter is not None and can_use_array_params
+        use_arr = cand_filter is not None and can_use_array_params and cand_chunk_names is not None
         cand_sql = (
-            _cand_dim_value_clause("dimension", "value", cand_filter, use_array_params=use_arr)
+            _cand_dim_value_clause(
+                "dimension",
+                "value",
+                cand_filter,
+                use_array_params=use_arr,
+                chunk_names_by_dim=cand_chunk_names if use_arr else None,
+            )
             if cand_filter is not None
             else ""
         )
@@ -2461,7 +2536,7 @@ def _projection_percentile_batch(
             if cand_filter is not None:
                 edge_having = (
                     f"{edge_having} AND "
-                    f"{_cand_dim_value_clause('out_dim', 'out_val', cand_filter, use_array_params=use_arr)}"
+                    f"{_cand_dim_value_clause('out_dim', 'out_val', cand_filter, use_array_params=use_arr, chunk_names_by_dim=cand_chunk_names if use_arr else None)}"
                 )
             edge_leg = (
                 "SELECT out_dim AS dimension, out_val AS value, raw_cnt AS raw_lat_cnt, "
@@ -2484,34 +2559,79 @@ def _projection_percentile_batch(
         else:
             stage_source = f"({stage_proj})"
         with_prefix = f"WITH {bounds_cte}" if bounds_cte else "WITH "
+        agg_sql = (
+            "SELECT dimension, value, "
+            "sum(raw_lat_cnt) AS raw_req_count, "
+            "sum(g_lat_cnt) AS req_count, "
+            "sum(g_lat_sum) AS sum_us, "
+            "min(latency_min_us) AS min_us, "
+            "max(latency_max_us) AS max_us, "
+            "sum(raw_sk_w_sum) AS raw_total_w, "
+            "sumMap(latency_sk_k, latency_sk_wf) AS lat_m "
+            f"FROM {stage_source} GROUP BY dimension, value "
+            f"HAVING req_count > {min_reqs_expr}"
+        )
+        if q_spec is not None:
+            _, sort_q_val, _ = q_spec
+            sort_mid = _single_weighted_map_q_expr(sort_q_val, "lat_m", "total_w", "cum_w")
+            sort_q_expr = (
+                f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, "
+                f"{_hist_nearest_rank_q_us_sql(str(sort_q_val), sort_mid)}, "
+                "CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2)"
+            )
+            outer_q_exprs = ", ".join(
+                (
+                    f"{sort_column}"
+                    if name == sort_column
+                    else (
+                        f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, "
+                        f"{_hist_nearest_rank_q_us_sql(str(qv), _single_weighted_map_q_expr(qv, 'lat_m', 'total_w', 'cum_w'))}, "
+                        f"CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS {name}"
+                    )
+                )
+                for name, qv in q_cols
+            )
+            ranked_body = (
+                f"SELECT dimension, value, req_count, avg_ms, {outer_q_exprs} "
+                "FROM ("
+                "  SELECT dimension, value, raw_req_count, req_count, avg_ms, min_us, max_us, raw_total_w, "
+                f"  total_w, cum_w, lat_m, {sort_q_expr} AS {sort_column} "
+                "  FROM ("
+                "    SELECT dimension, value, raw_req_count, req_count, "
+                "    round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
+                "    min_us, max_us, raw_total_w, lat_m, "
+                "    arraySum(lat_m.2) AS total_w, arrayCumSum(lat_m.2) AS cum_w "
+                f"    FROM ({agg_sql})"
+                "  ) "
+                f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
+                "  LIMIT {limit:UInt32} BY dimension"
+                ")"
+            )
+        else:
+            outer_q_exprs = ", ".join(
+                f"round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, "
+                f"{_hist_nearest_rank_q_us_sql(str(qv), _single_weighted_map_q_expr(qv, 'lat_m', 'total_w', 'cum_w'))}, "
+                f"CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS {name}"
+                for name, qv in q_cols
+            )
+            ranked_body = (
+                f"SELECT dimension, value, req_count, avg_ms, {outer_q_exprs} "
+                "FROM ("
+                "  SELECT dimension, value, raw_req_count, req_count, avg_ms, min_us, max_us, raw_total_w, "
+                "  total_w, arrayCumSum(lat_m.2) AS cum_w, lat_m "
+                "  FROM ("
+                "    SELECT dimension, value, raw_req_count, req_count, "
+                "    round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
+                "    min_us, max_us, raw_total_w, lat_m, arraySum(lat_m.2) AS total_w "
+                f"    FROM ({agg_sql})"
+                "  ) "
+                f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
+                "  LIMIT {limit:UInt32} BY dimension"
+                ")"
+            )
         sql = (
             f"/* perf:top_dims */ {with_prefix}"
-            "ranked AS ("
-            "  SELECT dimension, value, req_count, "
-            "  round(sum_us / nullIf(req_count, 0) / 1000.0, 2) AS avg_ms, "
-            f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p50_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p50_ms, "
-            f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p95_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p95_ms, "
-            f"  round(if(raw_total_w > 0 AND raw_total_w >= raw_req_count, {p99_expr}, CAST(NULL, 'Nullable(Float64)')) / 1000.0, 2) AS p99_ms "
-            "  FROM ("
-            "    SELECT dimension, value, raw_req_count, req_count, sum_us, min_us, max_us, raw_total_w, "
-            "    arraySum(lat_m.2) AS total_w, "
-            f"    {_weighted_map_quantiles_sql('lat_m', (0.5, 0.95, 0.99))} AS q_arr "
-            "    FROM ("
-            "      SELECT dimension, value, "
-            "      sum(raw_lat_cnt) AS raw_req_count, "
-            "      sum(g_lat_cnt) AS req_count, "
-            "      sum(g_lat_sum) AS sum_us, "
-            "      min(latency_min_us) AS min_us, "
-            "      max(latency_max_us) AS max_us, "
-            "      sum(raw_sk_w_sum) AS raw_total_w, "
-            "      sumMap(latency_sk_k, latency_sk_wf) AS lat_m "
-            f"      FROM {stage_source} GROUP BY dimension, value "
-            f"      HAVING req_count > {min_reqs_expr}"
-            "    )"
-            "  ) "
-            f"  ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr} "
-            "  LIMIT {limit:UInt32} BY dimension"
-            ") "
+            f"ranked AS ({ranked_body}) "
             f"{q2_final}"
             f"ORDER BY dimension ASC, {sort_column} DESC NULLS LAST, avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}"
         )
@@ -2761,13 +2881,14 @@ def _facts_percentile_batch(
         f"row_number() OVER (PARTITION BY out_dim ORDER BY {sort_column} DESC NULLS LAST, "
         f"avg_ms DESC NULLS LAST, req_count DESC, {tie_expr}) AS rn "
         "FROM ("
+        "SELECT out_dim, out_val, req_count, avg_ms, "
+        "round(_qs[1], 2) AS p50_ms, round(_qs[2], 2) AS p95_ms, round(_qs[3], 2) AS p99_ms "
+        "FROM ("
         f"SELECT multiIf({dim_arms}, '') AS out_dim, "
         f"multiIf({val_arms}, '') AS out_val, "
         "count() AS req_count, "
         "round(avg(elapsed_ms), 2) AS avg_ms, "
-        "round(quantile(0.5)(elapsed_ms), 2) AS p50_ms, "
-        "round(quantile(0.95)(elapsed_ms), 2) AS p95_ms, "
-        "round(quantile(0.99)(elapsed_ms), 2) AS p99_ms "
+        "quantiles(0.5, 0.95, 0.99)(elapsed_ms) AS _qs "
         "FROM ("
         f"SELECT {', '.join(f'{expr} AS {alias}' for alias, expr in key_projections)}, "
         f"{_elapsed_ms_expr(target)} AS elapsed_ms FROM {target} WHERE {where}"
@@ -2775,6 +2896,7 @@ def _facts_percentile_batch(
         "WHERE elapsed_ms IS NOT NULL AND isFinite(elapsed_ms) "
         f"GROUP BY GROUPING SETS ({', '.join(gsets)}) "
         f"HAVING {' OR '.join(having_clauses)}"
+        ")"
         ")"
         ") "
         "WHERE rn <= {limit:UInt32} "

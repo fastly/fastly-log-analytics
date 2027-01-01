@@ -824,23 +824,23 @@ def test_pure_v2_network_queries_omit_hist_bounds_and_limit_before_quantile_unpa
     hs_network.get_pop_health(svc, s_dt, e_dt)
     hs_network.get_transport_metrics(svc, start_iso, end_iso)
 
-    for tag in ("map_metro_v2", "heatmap_whole_v2", "heatmap_v2", "pop_v2", "transport_v2"):
+    assert not any("/* hs_network:heatmap_whole_v2 */" in s for s in calls)
+    for tag in ("map_metro_v2", "heatmap_v2", "pop_v2", "transport_v2"):
         sql = next(s for s in calls if f"/* hs_network:{tag} */" in s)
         assert "_hist_bounds" not in sql, f"{tag} should not carry _hist_bounds when no raw spans are stitched"
-        assert "reinterpretAsUInt64" in sql, f"{tag} should use UInt64 bit-order sketch keys"
+    for tag in ("heatmap_v2", "transport_v2"):
+        sql = next(s for s in calls if f"/* hs_network:{tag} */" in s)
+        assert "reinterpretAsUInt64" in sql, f"{tag} should keep UInt64 bit-order keys for signed sketches"
+    pop_sql = next(s for s in calls if "/* hs_network:pop_v2 */" in s)
+    assert "reinterpretAsUInt64" not in pop_sql
+    assert pop_sql.count("arraySum(rtt_m.2)") == 1
+    assert pop_sql.count("arrayCumSum(rtt_m.2)") == 1
     mm_sql = next(s for s in calls if "/* hs_network:map_metro_v2 */" in s)
-    assert (
-        mm_sql.index("arrayCumSum(rtt_m.2)") < mm_sql.index("FROM (") < mm_sql.index("LIMIT 200 BY is_metro, bucket_ts")
-    )
-    assert mm_sql.count("arraySum(rtt_m.2)") == 1
-    assert mm_sql.count("arrayCumSum(rtt_m.2)") == 1
-    hm_whole_sql = next(s for s in calls if "/* hs_network:heatmap_whole_v2 */" in s)
-    assert hm_whole_sql.count("arraySum(rtt_m.2)") == 1
-    assert hm_whole_sql.count("arrayCumSum(rtt_m.2)") == 1
-    for unused in ("throughput_sk_", "rtt_min_sk_", "rtt_cong_sk_", "rtt_var_sk_", "c_speed", "bucket_ts"):
-        assert unused not in hm_whole_sql
+    assert "sumMap" not in mm_sql and "tcp_rtt_sk_v" not in mm_sql
+    assert "(is_metro = 1 AND rn <= 200) OR (is_metro = 0 AND rn <= 100)" in mm_sql
     hm_sql = next(s for s in calls if "/* hs_network:heatmap_v2 */" in s)
-    assert hm_sql.index("arrayCumSum(rtt_m.2)") < hm_sql.index("FROM (") < hm_sql.index("LIMIT 200 BY asn")
+    assert "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in hm_sql
+    assert hm_sql.index("FROM (") < hm_sql.index("arrayCumSum(rtt_m.2)") < hm_sql.index("LIMIT 200 BY is_whole, asn")
     assert hm_sql.count("arraySum(rtt_m.2)") == 1
     assert hm_sql.count("arrayCumSum(rtt_m.2)") == 1
 

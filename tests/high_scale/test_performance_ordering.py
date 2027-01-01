@@ -332,3 +332,50 @@ def test_dimension_row_records_semantic_version_and_min_max_us() -> None:
     assert url_row["semantic_version"] == DIMENSIONS_UNWEIGHTED_SEMANTIC_VERSION
     assert url_row["latency_min_us"] == 100_000.0
     assert url_row["latency_max_us"] == 10_000_000.0
+
+
+def test_chunk_cand_array_params_and_facts_batch_quantiles() -> None:
+    from backend.high_scale.performance import (
+        _cand_dim_value_clause,
+        _chunk_cand_array_params,
+        _facts_percentile_batch,
+    )
+
+    single = _chunk_cand_array_params({"url": ["/a", "/b"]}, max_bytes=128)
+    assert single is not None
+    single_names, single_params = single
+    assert single_names == {"url": ["cands_url"]}
+    assert _cand_dim_value_clause(
+        "dimension", "value", {"url": ["/a", "/b"]}, use_array_params=True, chunk_names_by_dim=single_names
+    ) == ("(dimension = 'url' AND value IN {cands_url:Array(String)})")
+    assert single_params == {"cands_url": "['/a','/b']"}
+
+    many = [f"/path/{i:04d}" for i in range(40)]
+    chunked = _chunk_cand_array_params({"url": many}, max_bytes=128, max_chunks=16)
+    assert chunked is not None
+    chunk_names, chunk_params = chunked
+    assert len(chunk_names["url"]) > 1
+    assert all(len(v.encode("utf-8")) <= 128 for v in chunk_params.values())
+    clause = _cand_dim_value_clause(
+        "dimension", "value", {"url": many}, use_array_params=True, chunk_names_by_dim=chunk_names
+    )
+    assert "arrayConcat(" in clause
+    assert all(f"{{{n}:Array(String)}}" in clause for n in chunk_names["url"])
+
+    assert _chunk_cand_array_params({"url": ["/x" * 200]}, max_bytes=64) is None
+    assert _chunk_cand_array_params({"url": many}, max_bytes=32, max_chunks=4) is None
+
+    client = _Client()
+    _facts_percentile_batch(
+        make_ch_test_service(client, "svc-fq", b""),
+        dimensions=["url", "asn"],
+        where="service_id = {service_id:String}",
+        params={"service_id": "svc-fq"},
+        sort_column="p95_ms",
+    )
+    sql = client.calls[0][0]
+    assert "quantiles(0.5, 0.95, 0.99)(elapsed_ms) AS _qs" in sql
+    assert "quantile(" not in sql
+    assert "round(_qs[1], 2) AS p50_ms" in sql
+    assert "round(_qs[2], 2) AS p95_ms" in sql
+    assert "round(_qs[3], 2) AS p99_ms" in sql

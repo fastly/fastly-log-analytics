@@ -1450,27 +1450,22 @@ def test_network_v2_map_metro_and_heatmap_use_quantile_state_merge(monkeypatch: 
         "2026-12-26T10:00:00Z",
     )
     map_metro_sql = next(s for s in calls if "/* hs_network:map_metro_v2 */" in s)
-    heatmap_whole_sql = next(s for s in calls if "/* hs_network:heatmap_whole_v2 */" in s)
+    assert not any("/* hs_network:heatmap_whole_v2 */" in s for s in calls)
     heatmap_sql = next(s for s in calls if "/* hs_network:heatmap_v2 */" in s)
     assert "sumMapState(" not in map_metro_sql
     assert "sumMapMerge(" not in map_metro_sql
-    assert "sumMap(" in map_metro_sql
+    assert "sumMap(" not in map_metro_sql
     assert "GROUP BY GROUPING SETS ((value, bucket_ts), (value))" in map_metro_sql
     assert "ORDER BY is_metro DESC, bucket_ts DESC, reqs DESC" in map_metro_sql
-    assert "sumMapState(" not in heatmap_whole_sql
-    assert "sumMapMerge(" not in heatmap_whole_sql
-    assert "sumMap(" in heatmap_whole_sql
-    assert "1 AS is_whole" in heatmap_whole_sql
-    for unused in ("throughput_sk_", "rtt_min_sk_", "rtt_cong_sk_", "rtt_var_sk_", "c_speed", "bucket_ts"):
-        assert unused not in heatmap_whole_sql
+    assert "(is_metro = 1 AND rn <= 200) OR (is_metro = 0 AND rn <= 100)" in map_metro_sql
     assert "sumMapState(" not in heatmap_sql
     assert "sumMapMerge(" not in heatmap_sql
     assert "sumMap(" in heatmap_sql
-    assert "GROUPING SETS" not in heatmap_sql
-    assert "ORDER BY bucket_ts DESC, reqs DESC LIMIT 200 BY asn" in heatmap_sql
-    for q in (map_metro_sql, heatmap_whole_sql, heatmap_sql):
-        assert q.count("arraySum(rtt_m.2)") == 1
-        assert q.count("arrayCumSum(rtt_m.2)") == 1
+    assert "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in heatmap_sql
+    assert "grouping(bucket_ts) AS is_whole" in heatmap_sql
+    assert "LIMIT 200 BY is_whole, asn" in heatmap_sql
+    assert heatmap_sql.count("arraySum(rtt_m.2)") == 1
+    assert heatmap_sql.count("arrayCumSum(rtt_m.2)") == 1
 
 
 @pytest.mark.no_postgres
@@ -1568,6 +1563,7 @@ def test_network_v2_heatmap_and_map_truncation_notes(monkeypatch: pytest.MonkeyP
                 return [
                     {
                         "is_metro": 0,
+                        "value": f"US\tSF\tCA\t{i // 100}",
                         "country": "US",
                         "city": "SF",
                         "region": "CA",
@@ -1575,10 +1571,19 @@ def test_network_v2_heatmap_and_map_truncation_notes(monkeypatch: pytest.MonkeyP
                         "bucket_ts": 1798192800 + (i // 100) * 60,
                         "lat": 37.7,
                         "lon": -122.4,
-                        "rtt_quants": [1000.0, 2000.0],
                         "avg_ploss": 0.0,
                         "error_pct": 0.0,
                         "reqs": 1,
+                    }
+                    for i in range(20000)
+                ]
+            if "/* hs_network:map_metro_v2_sketches */" in sql:
+                return [
+                    {
+                        "is_metro": 0,
+                        "value": f"US\tSF\tCA\t{i // 100}",
+                        "bucket_ts": 1798192800 + (i // 100) * 60,
+                        "rtt_quants": [1000.0, 2000.0],
                     }
                     for i in range(20000)
                 ]
@@ -1660,7 +1665,7 @@ def test_network_v2_v3_only_skips_sk_w_and_scalar_prepass_matches_chdb(
         )
         tr_v3 = get_transport_metrics(_svc(client), _START, _END)
         assert nh_v3.has_data is True and pop_v3.data and tr_v3.total_requests > 0
-        for tag in ("map_metro_v2", "heatmap_whole_v2", "heatmap_v2", "pop_v2", "transport_v2"):
+        for tag in ("map_metro_v2_sketches", "heatmap_v2", "pop_v2", "transport_v2"):
             matched = client.matching(f"/* hs_network:{tag} */")
             assert matched, f"missing {tag}"
             for q in matched:
@@ -1669,6 +1674,7 @@ def test_network_v2_v3_only_skips_sk_w_and_scalar_prepass_matches_chdb(
                 assert "sumMapIfState(" not in q and "sumMapIfMerge(" not in q
                 assert q.count("arraySum(rtt_m.2)") == 1
                 assert q.count("arrayCumSum(rtt_m.2)") == 1
+        assert not client.matching("/* hs_network:heatmap_whole_v2 */")
 
     # 2. Mixed/v2 sem_ver=2 rows keep the safe gated `_sk_wf` expression.
     _clear_caches()
@@ -1681,9 +1687,10 @@ def test_network_v2_v3_only_skips_sk_w_and_scalar_prepass_matches_chdb(
         )
         assert plan.status == "v2" and plan.has_pre_v3 is True
         network_health(_svc(client), NetworkHealthRequest(bucket_seconds=60, top_n=10), _START, _END)
-        for tag in ("map_metro_v2", "heatmap_whole_v2", "heatmap_v2"):
+        for tag in ("map_metro_v2_sketches", "heatmap_v2"):
             matched = client.matching(f"/* hs_network:{tag} */")
             assert matched and all("_sk_wf, arrayMap" in q for q in matched)
+        assert not client.matching("/* hs_network:heatmap_whole_v2 */")
 
     # 3. Scalar LIMIT 200 BY pre-pass on a 240-minute window (> 200 buckets) matches unfiltered heatmap bit-for-bit.
     _clear_caches()

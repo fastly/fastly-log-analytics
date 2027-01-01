@@ -204,8 +204,9 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     assert "request_facts" not in rollup_sql
 
     tls_sql = next(q for q, _ in client.calls if "/* hs_security:tls_and_ips */" in q)
-    assert "UNION ALL" not in tls_sql
+    assert "UNION ALL" in tls_sql
     assert "GROUP BY GROUPING SETS" in tls_sql
+    assert "GROUP BY k ORDER BY v1 DESC LIMIT 10" in tls_sql
     assert "line_ordinal %" not in tls_sql
     assert "tls_ciphers_sha" in tls_sql
     assert "is_ipv6" not in tls_sql
@@ -213,14 +214,16 @@ def test_security_aggregates_samples_30d_and_leaves_24h_unsampled(monkeypatch: p
     assert "waf_sig" not in tls_sql
     assert "sumIf(_w, _h <= 256) AS h_b_0" in tls_sql
     assert "sumIf(_w, _c > 0 AND _c <= 1) AS c_b_0" in tls_sql
-    assert tls_sql.count("FROM request_facts PREWHERE") == 1
-    assert 1 <= len(_RANGE_RE.findall(tls_sql)) <= 16
+    assert tls_sql.count("FROM request_facts PREWHERE") == 2
+    assert 2 <= len(_RANGE_RE.findall(tls_sql)) <= 32
 
     proxies_sql = next(q for q, _ in client.calls if "/* hs_security:proxies_combined */" in q)
     assert proxies_sql.count("FROM request_facts") == 1
     assert "sumIf(_w, rtt_min > 0 AND tcp_rtt > 0) AS q_total" in proxies_sql
     _, proxy_scan = proxies_sql.split("FROM request_facts PREWHERE", 1)
-    assert _RANGE_RE.findall(tls_sql) == _RANGE_RE.findall(proxy_scan)
+    dims_part, ip_part = tls_sql.split(" UNION ALL ", 1)
+    assert _RANGE_RE.findall(dims_part) == _RANGE_RE.findall(proxy_scan)
+    assert _RANGE_RE.findall(ip_part) == _RANGE_RE.findall(proxy_scan)
 
     assert res_30d["ipv6_adoption"] == [
         {"time": "2026-09-21T15:00:00Z", "pct": 50.0},
