@@ -2206,7 +2206,8 @@ def _filtered_aggregates(
 
         map_data = [MapPoint(country=v, count=c) for v, c in field_results.get("country", [])] if want_map else []
         if request_watermark is None:
-            assert request_watermark_fut is not None
+            if request_watermark_fut is None:
+                raise RuntimeError("dashboard watermark future missing")
             request_watermark = request_watermark_fut.result()
 
         return AggregatesResponse.with_telemetry(
@@ -3216,7 +3217,8 @@ def _dashboard_aggregates(
                         )
                     )
                 if request_watermark is None:
-                    assert wm_fut is not None
+                    if wm_fut is None:
+                        raise RuntimeError("dashboard watermark future missing")
                     request_watermark = wm_fut.result()
                 resp = AggregatesResponse.with_telemetry(
                     data=data,
