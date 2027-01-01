@@ -4477,6 +4477,8 @@ def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]
     if batch is not None:
         if f"batch_{batch.name}" in queries:
             return f"batch_{batch.name}"
+        if f"batch_{batch.name}_baseline" in queries:
+            return f"batch_{batch.name}_baseline"
         if f"batch_{batch.name}_window" in queries:
             return f"batch_{batch.name}_window"
         if f"batch_{batch.name}_candidates" in queries:
@@ -4494,7 +4496,20 @@ def _query_key_for(insight_id: str, queries: dict[str, tuple[str, dict[str, Any]
 
 
 def test_insights_read_fully_matched_baseline_hours_from_the_rollup() -> None:
-    client = _RollupInsightsClient()
+    client = _RollupInsightsClient(
+        rows={
+            "batch_url_cache_window": [{"url": "/cached", "c_w_hit": 90.0, "c_w_total": 100.0}],
+            "batch_url_cache_baseline": [{"url": "/cached", "c_b_hit": 900.0, "c_b_total": 1000.0}],
+            "batch_geo_window": [
+                {"g_city": 1, "country": "US", "w_cnt": 10.0},
+                {"g_city": 0, "country": "US", "city": "Austin", "region": "TX", "w_cnt": 10.0, "w_err": 0.0},
+            ],
+            "batch_geo_baseline": [
+                {"g_city": 1, "country": "US", "b_cnt": 2000.0},
+                {"g_city": 0, "country": "US", "city": "Austin", "region": "TX", "b_cnt": 2000.0, "b_err": 0.0},
+            ],
+        }
+    )
     cards = _insight_cards(_run_insights(client))
     assert all(card["severity"] == "clean" for card in cards.values())
     queries = client.queries()

@@ -2157,7 +2157,11 @@ def _evaluated_spans(client: ClickHouseClient) -> dict[str, tuple[tuple[datetime
     from backend.high_scale.insights import evaluator
     from backend.high_scale.insights.batches import DETECTION_BATCHES
 
-    members = {f"batch_{batch.name}": batch.member_ids for batch in DETECTION_BATCHES}
+    members = {
+        key: batch.member_ids
+        for batch in DETECTION_BATCHES
+        for key in (f"batch_{batch.name}", f"batch_{batch.name}_baseline")
+    }
     seen: dict[str, tuple[tuple[datetime, datetime], ...]] = {}
 
     class Spy:
@@ -2165,7 +2169,7 @@ def _evaluated_spans(client: ClickHouseClient) -> dict[str, tuple[tuple[datetime
             marker = re.match(r"/\* insight:(\w+) \*/", sql)
             if (
                 marker
-                and marker.group(1) != "error_spikes_window"
+                and marker.group(1) not in ("error_spikes_window", "batch_url_cache_window", "batch_geo_window")
                 and "FROM request_insight_hourly" in sql
                 and params
                 and "rollup_start" in params

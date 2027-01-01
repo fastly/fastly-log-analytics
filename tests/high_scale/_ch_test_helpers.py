@@ -87,6 +87,14 @@ class FakeRealCHClient(ClickHouseClient):
         self._pub_fence_raw_non_visible: LRUCache[
             str, tuple[datetime, dict[tuple[str, str, str], tuple[int, bool]]]
         ] = LRUCache(maxsize=256)
+        self._pub_fence_raw_updated_at: LRUCache[str, dict[tuple[str, str, str], datetime | None]] = LRUCache(
+            maxsize=256
+        )
+        self._pub_fence_full_reconcile_at: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_probe_overflow: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_refresh_due: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_retry_after: LRUCache[str, float] = LRUCache(maxsize=256)
+        self._pub_fence_failures: LRUCache[str, int] = LRUCache(maxsize=256)
         self._pub_fence_applied_seq: LRUCache[str, int] = LRUCache(maxsize=256)
         self._pub_fence_seq = 0
         self._pub_fence_refreshing: set[str] = set()

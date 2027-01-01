@@ -585,7 +585,7 @@ def test_insights_batches_window_sampling_and_candidate_prewhere_optimizations()
     assert all_batch_and_standalone
     for q in all_batch_and_standalone:
         assert "intDiv(toUnixTimestamp(event_timestamp), 300) %" not in q, q[:120]
-    for marker in ("/* insight:batch_misc */", "/* insight:batch_url_cache */"):
+    for marker in ("/* insight:batch_misc */", "/* insight:batch_url_cache_window */"):
         matched = [q for q in eval_client.calls if marker in q[0]]
         assert matched, f"Missing {marker}"
         assert "toDateTime(" in matched[0][0] and "'UTC')" in matched[0][0], marker
