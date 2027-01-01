@@ -436,7 +436,8 @@ def _error_spikes_mixed_window_body(
     shape: str,
     *,
     target: str,
-    scope: str,
+    pk_scope: str,
+    batch_fence: str,
     w_exclude: str,
     w_only_sample: str,
     w_extra_prewhere: str,
@@ -452,11 +453,13 @@ def _error_spikes_mixed_window_body(
         settled_hours=window_settled_hours,
         unsettled_spans=window_unsettled_spans,
     )
+    where_sql = f" WHERE {batch_fence}" if batch_fence else ""
     return (
         "SELECT DISTINCT url FROM ("
-        f"SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
-        f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"SELECT DISTINCT url FROM {target} PREWHERE {pk_scope} "
+        f"AND event_timestamp >= {{window_start:DateTime64(3)}} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_exclude}{w_only_sample} "
+        f"AND {_column_expr('status', target)} >= 500{where_sql} "
         "UNION ALL "
         f"SELECT DISTINCT url FROM {w_err_eff} WHERE toInt32OrZero(cf_status) >= 500"
         ")"
@@ -544,11 +547,12 @@ def error_spikes_mixed_window_sql(
         window_settled_hours=window_settled_hours,
         uncovered_window_rows=uncovered_window_rows,
     )
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     body = _error_spikes_mixed_window_body(
         shape,
         target=target,
-        scope=scope,
+        pk_scope=pk_scope,
+        batch_fence=batch_fence,
         w_exclude=w_exclude,
         w_only_sample=w_only_sample,
         w_extra_prewhere=w_extra_prewhere,
@@ -672,6 +676,7 @@ def rollup_base_sql(
     w_rollup_projection = ", ".join(f"{_to_rollup(COLUMNS[c])} AS {c}" for c in detection.columns)
     row_filter = f" AND ({detection.row_filter})" if detection.row_filter else ""
     rollup_filter = f" AND ({_to_rollup(detection.prewhere)})" if detection.prewhere else ""
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     scope = " AND ".join(visible_fact_clauses("request", table=target))
     raw_prewhere_expr = _prewhere_for_table(insight_id, detection.prewhere, target)
     raw_prewhere = f" PREWHERE {raw_prewhere_expr}" if raw_prewhere_expr else ""
@@ -734,7 +739,8 @@ def rollup_base_sql(
             err_body = _error_spikes_mixed_window_body(
                 shape,
                 target=target,
-                scope=scope,
+                pk_scope=pk_scope,
+                batch_fence=batch_fence,
                 w_exclude=w_exclude,
                 w_only_sample=w_only_sample,
                 w_extra_prewhere=w_extra_prewhere,
@@ -743,10 +749,12 @@ def rollup_base_sql(
             )
             probe_cte = f"err_w_urls AS ({err_body}), "
         else:
+            err_where_sql = f" WHERE {batch_fence}" if batch_fence else ""
             probe_cte = (
-                f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
-                f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
+                f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {pk_scope} "
+                f"AND event_timestamp >= {{window_start:DateTime64(3)}} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+                f"AND {_column_expr('status', target)} >= 500{err_where_sql}), "
             )
         probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
     else:
@@ -791,14 +799,31 @@ def rollup_base_sql(
         if has_w_rollup
         else ""
     )
-    raw = (
-        f"SELECT {raw_projection}, "
-        "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
-        f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
-        f"FROM {target}{raw_prewhere} WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter}"
-        f"{b_exclude}{w_exclude}{probe_filter}"
-    )
+    if insight_id == "error_spikes":
+        raw_pre_parts = [
+            pk_scope,
+            f"event_timestamp >= {{baseline_start:DateTime64(3)}} AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{b_exclude}{w_exclude}",
+        ]
+        if raw_prewhere_expr:
+            raw_pre_parts.append(f"({raw_prewhere_expr})")
+        raw_pre_parts.append("url IN (SELECT url FROM err_w_urls)")
+        raw_where_parts = [p for p in (batch_fence, f"({detection.row_filter})" if detection.row_filter else "") if p]
+        raw_where_sql = f" WHERE {' AND '.join(raw_where_parts)}" if raw_where_parts else ""
+        raw = (
+            f"SELECT {raw_projection}, "
+            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+            f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
+            f"FROM {target} PREWHERE {' AND '.join(raw_pre_parts)}{raw_where_sql}"
+        )
+    else:
+        raw = (
+            f"SELECT {raw_projection}, "
+            "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
+            f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
+            f"FROM {target}{raw_prewhere} WHERE {scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_time_sample}{row_filter}"
+            f"{b_exclude}{w_exclude}{probe_filter}"
+        )
     body_sql = count_to_sum(detection.sql).replace("__W_SCALE__", "")
     if is_probe_urls:
         # Weight error rate by n so pre-aggregated window rollup rows and sampled raw rows share exact weight.
