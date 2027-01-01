@@ -1244,3 +1244,55 @@ def test_has_full_page_skips_sleep_when_pg_rows_are_in_backoff(monkeypatch: pyte
             (sid, key),
         )
     assert loop._has_full_page(res) is True
+
+
+@pytest.mark.no_postgres
+def test_build_worker_from_environment_registers_strong_delete_listener_and_unregisters_on_close(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import gc
+    from uuid import uuid4
+
+    from backend.core.clickhouse.client import notify_batch_deleted
+
+    deleted: list[tuple[tuple[str, ...], str]] = []
+    fail_once = [True]
+
+    class _Control:
+        def create_schema(self) -> None:
+            pass
+
+        def mark_reaper_batch_deleted(self, table_names, batch_uuid: str) -> int:
+            deleted.append((tuple(table_names), batch_uuid))
+            if fail_once[0]:
+                fail_once[0] = False
+                raise RuntimeError("transient pg error")
+            return 1
+
+    monkeypatch.delenv("HIGH_SCALE_SERVICE_IDS", raising=False)
+    monkeypatch.setattr(worker, "from_environment", lambda: _config("local"))
+    monkeypatch.setattr(worker, "ClickHouseClient", lambda _s: MagicMock())
+    monkeypatch.setattr(worker.app_config, "load_clickhouse_config", lambda: MagicMock())
+    monkeypatch.setattr(worker.app_config, "list_configs", lambda: [])
+    monkeypatch.setattr("backend.core.metadata.base.ensure_pg_schema", lambda: None)
+    monkeypatch.setattr("backend.utils.runtime_modes.validate_mock_modes", lambda: None)
+    monkeypatch.setattr(worker, "PostgresControlPlane", lambda: _Control())
+    monkeypatch.setattr(worker, "reaper_from_environment", lambda _c, _ch: None)
+
+    built = worker.build_worker_from_environment()
+    try:
+        gc.collect()
+        u1 = str(uuid4())
+        u2 = str(uuid4())
+        with caplog.at_level(logging.WARNING, logger=worker._worker_logger.name):
+            notify_batch_deleted("request_facts", u1.upper())
+            notify_batch_deleted("request_facts", u2)
+        assert deleted == [(("request_facts",), u1), (("request_facts",), u2)]
+        assert "shared present cache delete marker failed" in caplog.text
+    finally:
+        built.close()
+
+    u3 = str(uuid4())
+    notify_batch_deleted("request_facts", u3)
+    assert deleted == [(("request_facts",), u1), (("request_facts",), u2)]

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 from backend import config as app_config
 from backend.core.clickhouse import ClickHouseClient
+from backend.core.clickhouse.client import register_batch_delete_listener
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, INGEST_WORKLOAD, workload_scope
 from backend.core.metadata.base import closing_pg_pool
 from backend.high_scale.archive import (
@@ -673,6 +674,15 @@ def _worker_interval_for_configs(configs: Iterable[Mapping[str, Any] | None]) ->
     return worker_interval_for_periods(periods)
 
 
+def _supports_reaper_delete_marker(control: Any) -> bool:
+    if control is None:
+        return False
+    if callable(getattr(type(control), "mark_reaper_batch_deleted", None)):
+        return True
+    instance_dict = getattr(control, "__dict__", None)
+    return isinstance(instance_dict, Mapping) and callable(instance_dict.get("mark_reaper_batch_deleted"))
+
+
 def _credential_signature(cfg: Mapping[str, Any] | None) -> _BindingSignature:
     if not isinstance(cfg, Mapping):
         return ("", "", "", "", "", "", "", "0")
@@ -919,6 +929,29 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
             tuple((sid, bindings_by_service[sid][2]) for sid in bindings_by_service),
         )
 
+    delete_close_callbacks: tuple[Callable[[], Any], ...] = ()
+    if _supports_reaper_delete_marker(control):
+
+        def _on_batch_deleted(table: str, batch_uuid: str) -> None:
+            try:
+                control.mark_reaper_batch_deleted((table,), batch_uuid)
+            except Exception:
+                _worker_logger.warning(
+                    "high-scale reaper shared present cache delete marker failed",
+                    extra={"table": table, "batch_uuid": batch_uuid},
+                    exc_info=True,
+                )
+
+        # Hold a strong reference in the close callback because the listener registry uses weakrefs.
+        delete_listener_ref: list[Callable[[str, str], None]] = [_on_batch_deleted]
+        unregister_delete_listener = register_batch_delete_listener(_on_batch_deleted)
+
+        def _unregister_delete_listener() -> None:
+            unregister_delete_listener()
+            delete_listener_ref.clear()
+
+        delete_close_callbacks = (_unregister_delete_listener,)
+
     pages_per_tick = int(os.getenv("HIGH_SCALE_PAGES_PER_TICK", "0") or "0") or None
     publication_retry_interval = float(os.getenv("HIGH_SCALE_PUBLICATION_RETRY_INTERVAL_SECONDS", "30"))
     publication_retry_limit = int(os.getenv("HIGH_SCALE_PUBLICATION_RETRY_LIMIT", "4"))
@@ -937,7 +970,7 @@ def build_worker_from_environment(worker_suffix: str = "") -> HighScaleWorkerLoo
         publication_retry_limit=publication_retry_limit,
         refresh_fn=_refresh_bindings,
         refresh_interval_seconds=refresh_interval_seconds,
-        close_callbacks=(clickhouse.close,),
+        close_callbacks=(clickhouse.close, *delete_close_callbacks),
     )
     return worker_loop
 
