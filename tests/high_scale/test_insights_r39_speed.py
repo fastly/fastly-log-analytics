@@ -335,6 +335,9 @@ def test_r39_sbv_shield_and_impossible_distance_chdb_parity(
             window_end=now,
             table=table,
         )
+        assert "{is_sp_expr}" not in fused_sql
+        prewhere_sql = fused_sql[fused_sql.index("PREWHERE ") :]
+        assert prewhere_sql.index("event_timestamp >=") < prewhere_sql.index("position(")
         fused_rows = _run_chdb(db, fused_sql, params, analyzer=analyzer, join_use_nulls=join_use_nulls)
         by_q: dict[str, list[dict[str, Any]]] = {}
         for r in fused_rows:

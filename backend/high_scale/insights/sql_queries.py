@@ -3238,7 +3238,7 @@ def fused_sbv_and_shield_edge_only_sql(
             f"{is_sp_expr} AS _is_sp, "
             f"{ottfb_ms_expr} AS _ottfb_ms "
             f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND (position({_column_expr('ua', target)}, 'Chrome/') > 0 OR {{is_sp_expr}}){filter_pred}"
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} AND (position({_column_expr('ua', target)}, 'Chrome/') > 0 OR {is_sp_expr}){filter_pred}"
             f"{fence_where}"
             ") "
             "GROUP BY GROUPING SETS ((_ua), (_pop))"

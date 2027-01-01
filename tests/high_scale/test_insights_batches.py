@@ -2061,7 +2061,6 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "sum(_sample_weight) AS _grp_w" in exact_q["impossible_distance"][0]
         assert "sum(_grp_w) AS hits" in exact_q["impossible_distance"][0]
         assert "toDateTime(" not in exact_q["batch_window_url"][0]
-        print("\n\n==> " + exact_q["batch_window_url"][0] + "\n\n")
         assert "countIf(_is_img)" in exact_q["batch_window_url"][0]
         assert "GROUP BY GROUPING SETS ((ip), (ja4))" in exact_q["batch_beaconing"][0]
         assert "cityHash64(" not in exact_q["batch_beaconing"][0]

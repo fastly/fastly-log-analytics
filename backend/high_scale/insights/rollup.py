@@ -221,7 +221,7 @@ def _scoped_effective_rollup_branches(
         settled_where_sql = f" WHERE {extra_where}" if extra_where else ""
         settled_sql = (
             f"SELECT {cols} FROM {SETTLED_ROLLUP_TABLE} AS s "
-            f"PREWHERE service_id={{service_id:String}} AND {time_range_bounds}{settled_shape}"
+            f"PREWHERE service_id={{service_id:String}} AND {settled_shape}{time_range_bounds}"
             f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}{settled_where_sql}"
         )
         if not unsettled_spans:
