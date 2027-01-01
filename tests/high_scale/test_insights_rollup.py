@@ -1534,17 +1534,35 @@ def _batches() -> dict[str, list[dict[str, Any]]]:
 
 
 class _Server:
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, container: str = "") -> None:
         self.base = f"http://127.0.0.1:{port}/"
         self.port = port
+        self.container = container
 
     def sql(self, sql: str, body: str | None = None) -> str:
+        import time
+
         params = {"database": DB, "date_time_input_format": "best_effort"}
         if body is not None:
             params["query"] = sql
-        response = httpx.post(
-            self.base, params=params, content=body if body is not None else sql, auth=("admin", "adminpw"), timeout=120
-        )
+        payload = body if body is not None else sql
+        for attempt in range(3):
+            try:
+                response = httpx.post(self.base, params=params, content=payload, auth=("admin", "adminpw"), timeout=120)
+                break
+            except (httpx.RemoteProtocolError, httpx.ConnectError) as exc:
+                if attempt == 2:
+                    tail = ""
+                    if self.container:
+                        logs = subprocess.run(
+                            ["docker", "logs", "--tail", "40", self.container],
+                            check=False,
+                            capture_output=True,
+                            text=True,
+                        )
+                        tail = f"\ncontainer logs:\n{logs.stdout}{logs.stderr}"
+                    raise RuntimeError(f"{sql[:80]} -> {type(exc).__name__}: {exc}{tail}") from exc
+                time.sleep(0.5 * (attempt + 1))
         if response.status_code != 200:
             raise RuntimeError(f"{sql[:80]} -> {response.text[:400]}")
         return response.text
@@ -1607,7 +1625,7 @@ def server() -> Iterator[_Server]:
         check=True,
         capture_output=True,
     )  # fmt: skip
-    srv = _Server(port)
+    srv = _Server(port, name)
     try:
         wait_for_clickhouse_ready(srv.base)
         httpx.post(srv.base, content=f"CREATE DATABASE {DB}", auth=("admin", "adminpw")).raise_for_status()

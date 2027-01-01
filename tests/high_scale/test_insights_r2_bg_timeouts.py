@@ -41,7 +41,7 @@ def test_uncovered_window_tail_samples_when_rows_exceed_exact_budget() -> None:
             uncovered_window_rows=84_800_000.0,
         )
         assert dense_src == "mixed"
-        assert "toFloat64(100)" in dense_sql.split("UNION ALL", 1)[0]
+        assert "toFloat64(100)" in dense_sql.split("base AS (", 1)[1].split("UNION ALL", 1)[0]
 
         small_sql, small_src = builder(
             active,
@@ -58,7 +58,7 @@ def test_uncovered_window_tail_samples_when_rows_exceed_exact_budget() -> None:
             uncovered_window_rows=500_000.0,
         )
         assert small_src == "mixed"
-        assert "toFloat64(100)" not in small_sql.split("UNION ALL", 1)[0]
+        assert "toFloat64(100)" not in small_sql.split("base AS (", 1)[1].split("UNION ALL", 1)[0]
 
 
 def test_ip_abuse_candidates_filters_lowcard_before_hash_and_bounds_dense_short_window() -> None:
