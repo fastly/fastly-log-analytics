@@ -88,6 +88,34 @@ class _BatchFakeClient:
             return self._rows.get("batch_latency_dim", [])
         if name == "batch_latency_dim_baseline":
             return self._rows.get("batch_latency_dim", [])
+        if name in ("batch_geo_window", "batch_geo_baseline"):
+            return self._rows.get("batch_geo", [])
+        if name == "batch_url_cache_window":
+            return [
+                {
+                    "url": r["url"],
+                    "c_w_hit": float(r.get("c_w_rate") or 0.0) * float(r.get("c_w_total") or 0.0),
+                    "c_w_total": r.get("c_w_total", 0),
+                    "p_w_pass": float(r.get("p_w_rate") or 0.0) * float(r.get("p_w_total") or 0.0),
+                    "p_w_total": r.get("p_w_total", 0),
+                }
+                if "c_w_hit" not in r
+                else r
+                for r in self._rows.get("batch_url_cache", [])
+            ]
+        if name == "batch_url_cache_baseline":
+            return [
+                {
+                    "url": r["url"],
+                    "c_b_hit": float(r.get("c_b_rate") or 0.0) * float(r.get("c_b_total") or 0.0),
+                    "c_b_total": r.get("c_b_total", 0),
+                    "p_b_pass": float(r.get("p_b_rate") or 0.0) * float(r.get("p_b_total") or 0.0),
+                    "p_b_total": r.get("p_b_total", 0),
+                }
+                if "c_b_hit" not in r
+                else r
+                for r in self._rows.get("batch_url_cache", [])
+            ]
         if name.startswith("group_"):
             fused_lat_url = "if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q" in sql
             matches = list(
@@ -449,7 +477,7 @@ def test_rollup_groups_are_not_fused_when_falling_back_to_raw_facts() -> None:
     queries = client.queries()
     assert "group_rollup_batches" not in queries
     assert "group_rollup_standalone" not in queries
-    assert {"batch_misc", "batch_geo", "batch_asn", "batch_url_cache"} <= set(queries)
+    assert {"batch_misc", "batch_geo_window", "batch_asn", "batch_url_cache_window"} <= set(queries)
     assert {"error_spikes", "new_probe_urls", "ua_monoculture", "referer_monoculture", "waf_signal_spikes"} <= set(
         queries
     )
@@ -524,20 +552,33 @@ def test_candidate_precheck_skips_empty_pushes_prewhere_and_falls_back_above_500
 
 
 def test_batched_rollup_queries_use_rollup_table_and_preserve_visibility_fence() -> None:
-    client = _BatchFakeClient(with_rollup=True)
+    client = _BatchFakeClient(
+        {
+            "batch_geo": [
+                {"g_city": 1, "country": "ZZ", "city": "", "region": "", "w_cnt": 5, "b_cnt": 0, "w_err": 0, "b_err": 0}
+            ],
+            "batch_url_cache": [{"url": "/a", "c_w_hit": 0, "c_w_total": 10, "p_w_pass": 0, "p_w_total": 10}],
+        },
+        with_rollup=True,
+    )
     _run(client)
     queries = client.queries()
     assert "group_rollup_batches" not in queries
     for batch_name, shape in {
         "batch_misc": "misc",
-        "batch_geo": "geo",
+        "batch_geo_baseline": "geo",
         "batch_asn": "asn",
-        "batch_url_cache": "url_cache",
+        "batch_url_cache_baseline": "url_cache",
     }.items():
         assert batch_name in queries
         sql, params = queries[batch_name]
         assert f"shape = '{shape}'" in sql
         assert "FROM request_insight_hourly" in sql
+        assert "svc-ch-test" not in sql
+        assert all(name in params for name in re.findall(r"\{(\w+):", sql))
+    for win_name in ("batch_geo_window", "batch_url_cache_window"):
+        assert win_name in queries
+        sql, params = queries[win_name]
         assert "svc-ch-test" not in sql
         assert all(name in params for name in re.findall(r"\{(\w+):", sql))
 
@@ -805,7 +846,7 @@ def test_batch_geo_and_asn_extract_members_accurately(monkeypatch: pytest.Monkey
 
 
 def test_batch_failure_marks_only_batch_members_as_error() -> None:
-    client = _BatchFakeClient(fail={"batch_url_cache"})
+    client = _BatchFakeClient(fail={"batch_url_cache_window"})
     cards = _cards(_run(client))
     assert cards["cache_collapse"]["severity"] == "error"
     assert cards["cacheability_regression"]["severity"] == "error"
@@ -7440,3 +7481,448 @@ def test_base_cte_prewhere_extra():
     )
     assert "AND (some_cond)" in cte_unsettled
     assert cte_unsettled.count("AND (some_cond)") == 1
+
+
+def test_r73_url_cache_and_geo_two_phase_chdb_parity_and_explain(tmp_path: Path) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+    svc = "svc-r73-uc-geo"
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_rep = "22222222-2222-2222-2222-222222222222"
+    b_pen = "33333333-3333-3333-3333-333333333333"
+    b_start = datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    w_end = datetime(2026, 12, 20, 16, 0, tzinfo=UTC)
+    b_span = (b_start, datetime(2026, 12, 20, 11, 0, tzinfo=UTC))
+    w_span = (w_start, datetime(2026, 12, 20, 15, 0, tzinfo=UTC))
+    b_settled = ((int(b_start.timestamp()), 100),)
+    b_unsettled = ((int(datetime(2026, 12, 20, 9, 0, tzinfo=UTC).timestamp()), int(b_span[1].timestamp())),)
+    w_settled = ((int(w_start.timestamp()), 100),)
+    w_unsettled = ((int(datetime(2026, 12, 20, 13, 0, tzinfo=UTC).timestamp()), int(w_span[1].timestamp())),)
+
+    def _fmt(v: Any) -> str:
+        return f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v)
+
+    def _query(db: Any, sql: str, params: dict[str, Any], analyzer: int, nulls: int) -> list[dict[str, Any]]:
+        bound = {k: _fmt(v) for k, v in params.items()}
+        out = str(db.query(f"{sql} SETTINGS enable_analyzer={analyzer}, join_use_nulls={nulls}", "JSON", params=bound))
+        return json.loads(out)["data"]
+
+    with chdb_session.Session(path=str(tmp_path / "r73_uc_geo")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        for stmt in clickhouse_single_node_ddl():
+            db.query(stmt)
+        db.query(
+            "INSERT INTO high_scale_batch_publications "
+            "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+            "quorum_acked, publication_state, manifest_version) VALUES "
+            f"('{b_vis}','{svc}','request',1,'d',1,1,1,'visible',1),"
+            f"('{b_rep}','{svc}','request',1,'d',1,1,1,'visible',2),"
+            f"('{b_pen}','{svc}','request',1,'d',1,1,1,'pending',3)"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_settled_v1 "
+            "(service_id, bucket_start, shape, url, cf_cache, generation, request_count, row_count) VALUES "
+            f"('{svc}','2026-12-20 08:00:00','url_cache','/collapse','HIT-CLUSTER',100,20.0,20),"
+            f"('{svc}','2026-12-20 08:00:00','url_cache','/pass_reg','MISS',100,50.0,50),"
+            f"('{svc}','2026-12-20 08:00:00','url_cache','/boundary_ok','HIT',100,20.0,20),"
+            f"('{svc}','2026-12-20 08:00:00','url_cache','/dead_url','HIT',100,200.0,200),"
+            f"('{svc}','2026-12-20 08:00:00','url_cache','','HIT',100,25.0,25),"
+            f"('{svc}','2026-12-20 12:00:00','url_cache','/collapse','MISS',100,2.0,2),"
+            f"('{svc}','2026-12-20 12:00:00','url_cache','/pass_reg','PASS',100,6.0,6),"
+            f"('{svc}','2026-12-20 12:00:00','url_cache','/boundary_ok','HIT',100,3.0,3),"
+            f"('{svc}','2026-12-20 12:00:00','url_cache','/boundary_ok','MISS',100,2.0,2),"
+            f"('{svc}','2026-12-20 12:00:00','url_cache','/dead_url','HIT',100,200.0,200),"
+            f"('{svc}','2026-12-20 12:00:00','url_cache','','MISS',100,6.0,6)"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_v2 "
+            "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, request_count, row_count) VALUES "
+            f"('{svc}','2026-12-20 09:00:00','url_cache','{b_vis}','visible','/collapse','HIT',10.0,10),"
+            f"('{svc}','2026-12-20 09:00:00','url_cache','{b_rep}','visible','/collapse','MISS',99.0,99),"
+            f"('{svc}','2026-12-20 09:00:00','url_cache','{b_vis}','visible','/pass_reg','PASS',10.0,10),"
+            f"('{svc}','2026-12-20 09:00:00','url_cache','{b_pen}','visible','/pending_only','HIT',50.0,50),"
+            f"('{svc}','2026-12-20 13:00:00','url_cache','{b_vis}','visible','/collapse','MISS',2.0,2),"
+            f"('{svc}','2026-12-20 13:00:00','url_cache','{b_rep}','visible','/collapse','HIT',99.0,99),"
+            f"('{svc}','2026-12-20 13:00:00','url_cache','{b_pen}','visible','/pending_only','MISS',50.0,50)"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_v2_repair "
+            "(service_id, bucket_start, shape, batch_id, publication_state, url, cf_cache, request_count, row_count, repair_generation, source_checksum) VALUES "
+            f"('{svc}','2026-12-20 09:00:00','url_cache','{b_rep}','visible','/collapse','MISS',1.0,1,1,'a'),"
+            f"('{svc}','2026-12-20 09:00:00','url_cache','{b_rep}','visible','/collapse','HIT',5.0,5,2,'b'),"
+            f"('{svc}','2026-12-20 09:00:00','url_cache','{b_pen}','visible','/pending_only','HIT',40.0,40,2,'p'),"
+            f"('{svc}','2026-12-20 13:00:00','url_cache','{b_rep}','visible','/collapse','HIT',50.0,50,1,'c'),"
+            f"('{svc}','2026-12-20 13:00:00','url_cache','{b_rep}','visible','/collapse','MISS',1.0,1,2,'d'),"
+            f"('{svc}','2026-12-20 13:00:00','url_cache','{b_pen}','visible','/pending_only','MISS',40.0,40,2,'p')"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_v2_repair_marker "
+            "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+            f"('{svc}','2026-12-20 09:00:00','{b_rep}',1,'a',1),"
+            f"('{svc}','2026-12-20 09:00:00','{b_rep}',2,'b',2),"
+            f"('{svc}','2026-12-20 09:00:00','{b_pen}',2,'p',2),"
+            f"('{svc}','2026-12-20 13:00:00','{b_rep}',1,'c',1),"
+            f"('{svc}','2026-12-20 13:00:00','{b_rep}',2,'d',2),"
+            f"('{svc}','2026-12-20 13:00:00','{b_pen}',2,'p',2)"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_settled_v1 "
+            "(service_id, bucket_start, shape, country, cf_city, cf_region, cf_status, generation, request_count, row_count) VALUES "
+            f"('{svc}','2026-12-20 08:00:00','geo','US','Austin','TX','200',100,40.0,40),"
+            f"('{svc}','2026-12-20 08:00:00','geo','US','OldA','TX','200',100,5.0,5),"
+            f"('{svc}','2026-12-20 08:00:00','geo','US','OldB','CA','200',100,10.0,10),"
+            f"('{svc}','2026-12-20 08:00:00','geo','','Phantom','R','200',100,50.0,50),"
+            f"('{svc}','2026-12-20 08:00:00','geo','ES','Madrid','MD','200',100,90.0,90),"
+            f"('{svc}','2026-12-20 08:00:00','geo','ES','Madrid','MD','500',100,5.0,5),"
+            f"('{svc}','2026-12-20 08:00:00','geo','CA','Toronto','ON','200',100,10.0,10),"
+            f"('{svc}','2026-12-20 12:00:00','geo','US','Austin','TX','200',100,2.0,2),"
+            f"('{svc}','2026-12-20 12:00:00','geo','ZZ','','','200',100,2.0,2),"
+            f"('{svc}','2026-12-20 12:00:00','geo','','Ghost','','200',100,4.0,4),"
+            f"('{svc}','2026-12-20 12:00:00','geo','ES','Madrid','MD','200',100,9.0,9),"
+            f"('{svc}','2026-12-20 12:00:00','geo','ES','Madrid','MD','500',100,3.0,3),"
+            f"('{svc}','2026-12-20 12:00:00','geo','CA','Toronto','ON','200',100,25.0,25)"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_v2 "
+            "(service_id, bucket_start, shape, batch_id, publication_state, country, cf_city, cf_region, cf_status, request_count, row_count) VALUES "
+            f"('{svc}','2026-12-20 09:00:00','geo','{b_vis}','visible','US','OldC','FL','200',5.0,5),"
+            f"('{svc}','2026-12-20 09:00:00','geo','{b_rep}','visible','ZZ','Fake','F','200',99.0,99),"
+            f"('{svc}','2026-12-20 09:00:00','geo','{b_pen}','visible','IT','Rome','LZ','200',50.0,50),"
+            f"('{svc}','2026-12-20 13:00:00','geo','{b_vis}','visible','ZZ','','','200',1.0,1),"
+            f"('{svc}','2026-12-20 13:00:00','geo','{b_rep}','visible','DE','Berlin','BE','200',99.0,99)"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_v2_repair "
+            "(service_id, bucket_start, shape, batch_id, publication_state, country, cf_city, cf_region, cf_status, request_count, row_count, repair_generation, source_checksum) VALUES "
+            f"('{svc}','2026-12-20 09:00:00','geo','{b_rep}','visible','ZZ','Fake','F','200',10.0,10,1,'g1'),"
+            f"('{svc}','2026-12-20 09:00:00','geo','{b_rep}','visible','ES','Madrid','MD','200',5.0,5,2,'g2'),"
+            f"('{svc}','2026-12-20 09:00:00','geo','{b_pen}','visible','IT','Rome','LZ','200',40.0,40,2,'gp'),"
+            f"('{svc}','2026-12-20 13:00:00','geo','{b_rep}','visible','DE','Berlin','BE','200',50.0,50,1,'g3'),"
+            f"('{svc}','2026-12-20 13:00:00','geo','{b_rep}','visible','ZZ','','','200',1.0,1,2,'g4')"
+        )
+        raw = (
+            [
+                f"('{svc}','{b_vis}','visible','a0000000-0000-0000-0000-{i:012d}','2026-12-20 11:10:00','/collapse','US',{{'cache':'HIT','city':'Austin','region':'TX','status':'200'}})"
+                for i in range(5)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','b0000000-0000-0000-0000-{i:012d}','2026-12-20 15:10:00','/collapse','FR',{{'cache':'HIT','city':'Paris','region':'IDF','status':'200'}})"
+                for i in range(3)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','c0000000-0000-0000-0000-{i:012d}','2026-12-20 15:10:00','/pass_reg','FR',{{'cache':'MISS','city':'Paris','region':'IDF','status':'200'}})"
+                for i in range(4)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','d0000000-0000-0000-0000-{i:012d}','2026-12-20 15:10:00','/other','',{{'cache':'HIT','city':'Ghost','region':'','status':'200'}})"
+                for i in range(2)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','e0000000-0000-0000-0000-{i:012d}','2026-12-20 15:10:00','/other','CA',{{'cache':'HIT','city':'Toronto','region':'ON','status':'200'}})"
+                for i in range(6)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','10000000-0000-0000-0000-{i:012d}','2026-12-20 10:10:00','/f_collapse','FR',{{'cache':'HIT','city':'Lyon','region':'ARA','status':'200'}})"
+                for i in range(20)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','20000000-0000-0000-0000-{i:012d}','2026-12-20 15:20:00','/f_collapse','FR',{{'cache':'MISS','city':'Nice','region':'PAC','status':'200'}})"
+                for i in range(6)
+            ]
+            + [
+                f"('{svc}','{b_pen}','visible','f0000000-0000-0000-0000-{i:012d}','2026-12-20 15:15:00','/pending_raw','NL',{{'cache':'MISS','city':'AMS','region':'NH','status':'500'}})"
+                for i in range(10)
+            ]
+        )
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, batch_id, publication_state, event_id, event_timestamp, url, country, custom_fields) VALUES "
+            + ",".join(raw)
+        )
+        params: dict[str, Any] = {
+            "service_id": svc,
+            "baseline_start": b_start,
+            "window_start": w_start,
+            "window_end": w_end,
+            "rollup_start": b_span[0],
+            "rollup_end": b_span[1],
+            "w_rollup_start": w_span[0],
+            "w_rollup_end": w_span[1],
+            "baseline_hours": 4.0,
+            "window_hours": 4.0,
+        }
+
+        uc_active = {"cache_collapse", "cacheability_regression"}
+        for flt, exp_src in (("", "mixed"), ("country = 'FR'", "fact")):
+            old_uc, _ = batches._build_url_cache(
+                uc_active,
+                present={"url", "cache"},
+                rollup_span=b_span,
+                window_rollup_span=w_span,
+                settled_hours=b_settled,
+                unsettled_spans=b_unsettled,
+                window_settled_hours=w_settled,
+                window_unsettled_spans=w_unsettled,
+                filter_clause=flt,
+                baseline_hours=4.0,
+                window_hours=4.0,
+                baseline_start=b_start,
+                window_start=w_start,
+                window_end=w_end,
+            )
+            uc_w, uc_w_src = batches._build_url_cache_window(
+                uc_active,
+                filter_clause=flt,
+                window_hours=4.0,
+                window_start=w_start,
+                window_end=w_end,
+                window_rollup_span=w_span,
+                window_settled_hours=w_settled,
+                window_unsettled_spans=w_unsettled,
+            )
+            assert uc_w_src == exp_src
+            for analyzer in (0, 1):
+                for nulls in (0, 1):
+                    old_r = _query(db, old_uc, params, analyzer, nulls)
+                    win_r = _query(db, uc_w, params, analyzer, nulls)
+                    spec, ov = batches._build_url_cache_baseline(
+                        uc_active,
+                        win_r,
+                        rollup_span=b_span,
+                        filter_clause=flt,
+                        baseline_hours=4.0,
+                        baseline_start=b_start,
+                        window_start=w_start,
+                        settled_hours=b_settled,
+                        unsettled_spans=b_unsettled,
+                    )
+                    assert not ov and spec is not None and spec[2] == exp_src
+                    base_r = _query(db, spec[0], {**params, **spec[1]}, analyzer, nulls)
+                    new_r = batches._merge_url_cache_phase2(uc_active, win_r, base_r)
+                    assert batches._extract_url_cache(
+                        old_r, uc_active, window_hours=4.0, baseline_hours=4.0
+                    ) == batches._extract_url_cache(new_r, uc_active, window_hours=4.0, baseline_hours=4.0)
+                    if flt == "":
+                        got = batches._extract_url_cache(new_r, uc_active, window_hours=4.0, baseline_hours=4.0)
+                        assert {r[0] for r in got["cache_collapse"]} == {"/collapse", "/boundary_ok", ""}
+                        assert {r[0] for r in got["cacheability_regression"]} == {"/pass_reg"}
+
+        geo_subsets = [
+            {"new_country_traffic"},
+            {"new_city_traffic"},
+            {"city_surges"},
+            {"city_error_spikes"},
+            {"city_error_spikes", "city_surges"},
+            {"new_country_traffic", "city_error_spikes"},
+            {"new_country_traffic", "new_city_traffic", "city_surges", "city_error_spikes"},
+        ]
+        for flt, exp_src in (("", "mixed"), ("url != '/never'", "fact")):
+            for active in geo_subsets:
+                old_g, _ = batches._build_geo(
+                    active,
+                    present={"country", "city", "region", "status"},
+                    rollup_span=b_span,
+                    window_rollup_span=w_span,
+                    settled_hours=b_settled,
+                    unsettled_spans=b_unsettled,
+                    window_settled_hours=w_settled,
+                    window_unsettled_spans=w_unsettled,
+                    filter_clause=flt,
+                    baseline_hours=4.0,
+                    window_hours=4.0,
+                    baseline_start=b_start,
+                    window_start=w_start,
+                    window_end=w_end,
+                )
+                gw, gw_src = batches._build_geo_window(
+                    active,
+                    filter_clause=flt,
+                    window_hours=4.0,
+                    window_start=w_start,
+                    window_end=w_end,
+                    window_rollup_span=w_span,
+                    window_settled_hours=w_settled,
+                    window_unsettled_spans=w_unsettled,
+                )
+                assert gw_src == exp_src
+                for analyzer in (0, 1):
+                    for nulls in (0, 1):
+                        old_r = _query(db, old_g, params, analyzer, nulls)
+                        win_r = _query(db, gw, params, analyzer, nulls)
+                        spec, ov = batches._build_geo_baseline(
+                            active,
+                            win_r,
+                            rollup_span=b_span,
+                            filter_clause=flt,
+                            baseline_hours=4.0,
+                            baseline_start=b_start,
+                            window_start=w_start,
+                            settled_hours=b_settled,
+                            unsettled_spans=b_unsettled,
+                        )
+                        assert not ov
+                        base_r = _query(db, spec[0], {**params, **spec[1]}, analyzer, nulls) if spec else []
+                        if spec is not None:
+                            assert spec[2] == exp_src
+                        new_r = batches._merge_geo_phase2(active, win_r, base_r, window_hours=4.0, baseline_hours=4.0)
+                        assert batches._extract_geo(
+                            old_r, active, window_hours=4.0, baseline_hours=4.0
+                        ) == batches._extract_geo(new_r, active, window_hours=4.0, baseline_hours=4.0)
+                        if flt == "" and active == geo_subsets[-1]:
+                            got = batches._extract_geo(new_r, active, window_hours=4.0, baseline_hours=4.0)
+                            assert any(r[3] == "" and r[1] == "Ghost" for r in got["new_city_traffic"])
+                            assert all(r[0] != "" for r in got["new_country_traffic"])
+                            assert {r[1] for r in got["city_error_spikes"]} == {"Madrid"}
+                            assert {r[1] for r in got["city_surges"]} == {"Toronto"}
+
+        # Empty window returns [] and skips baseline scan; verify EXPLAIN shows 1x window scan + PREWHERE IN + scoped repair fence.
+        e_start = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+        e_end = datetime(2026, 12, 22, 16, 0, tzinfo=UTC)
+        e_params = {**params, "window_start": e_start, "window_end": e_end}
+        uc_ew, _ = batches._build_url_cache_window(
+            uc_active, filter_clause="", window_hours=4.0, window_start=e_start, window_end=e_end
+        )
+        geo_ew, _ = batches._build_geo_window(
+            geo_subsets[-1], filter_clause="", window_hours=4.0, window_start=e_start, window_end=e_end
+        )
+        assert _query(db, uc_ew, e_params, 1, 0) == []
+        assert _query(db, geo_ew, e_params, 1, 0) == []
+
+        db.query("SET enable_analyzer = 1")
+        uc_w_mixed, _ = batches._build_url_cache_window(
+            uc_active,
+            filter_clause="",
+            window_hours=4.0,
+            window_start=w_start,
+            window_end=w_end,
+            window_rollup_span=w_span,
+            window_settled_hours=w_settled,
+            window_unsettled_spans=w_unsettled,
+        )
+        uc_w_rows = _query(db, uc_w_mixed, params, 1, 0)
+        uc_b_spec, uc_ov = batches._build_url_cache_baseline(
+            uc_active,
+            uc_w_rows,
+            rollup_span=b_span,
+            filter_clause="",
+            baseline_hours=4.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            settled_hours=b_settled,
+            unsettled_spans=b_unsettled,
+        )
+        assert not uc_ov and uc_b_spec is not None
+        uc_b_exp = (
+            db.query(
+                f"EXPLAIN actions=1 {uc_b_spec[0]}",
+                "TSV",
+                params={k: _fmt(v) for k, v in {**params, **uc_b_spec[1]}.items()},
+            )
+            .bytes()
+            .decode()
+        )
+        assert uc_w_mixed.count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1
+        assert uc_b_spec[0].count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1
+        assert "Prewhere filter column:  url IN" in uc_b_exp
+        assert uc_b_exp.count("request_insight_hourly_settled_v1") == 1
+        assert uc_b_exp.count("FINAL: 1") == 1
+
+        geo_w_mixed, _ = batches._build_geo_window(
+            geo_subsets[-1],
+            filter_clause="",
+            window_hours=4.0,
+            window_start=w_start,
+            window_end=w_end,
+            window_rollup_span=w_span,
+            window_settled_hours=w_settled,
+            window_unsettled_spans=w_unsettled,
+        )
+        geo_w_rows = _query(db, geo_w_mixed, params, 1, 0)
+        geo_b_spec, geo_ov = batches._build_geo_baseline(
+            geo_subsets[-1],
+            geo_w_rows,
+            rollup_span=b_span,
+            filter_clause="",
+            baseline_hours=4.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            settled_hours=b_settled,
+            unsettled_spans=b_unsettled,
+        )
+        assert not geo_ov and geo_b_spec is not None
+        geo_b_exp = (
+            db.query(
+                f"EXPLAIN actions=1 {geo_b_spec[0]}",
+                "TSV",
+                params={k: _fmt(v) for k, v in {**params, **geo_b_spec[1]}.items()},
+            )
+            .bytes()
+            .decode()
+        )
+        assert geo_w_mixed.count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1
+        assert geo_b_spec[0].count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1
+        assert "Prewhere filter column:  country IN" in geo_b_exp
+        assert geo_b_exp.count("request_insight_hourly_settled_v1") == 1
+        assert geo_b_exp.count("FINAL: 1") == 1
+
+
+def test_r73_url_cache_and_geo_overflow_fallback_and_empty_short_circuit() -> None:
+    empty_client = _BatchFakeClient()
+    _run(empty_client)
+    empty_q = empty_client.queries()
+    assert "batch_url_cache_window" in empty_q and "batch_url_cache_baseline" not in empty_q
+    assert "batch_geo_window" in empty_q and "batch_geo_baseline" not in empty_q
+
+    big_urls = [
+        {"url": f"/u/{i:06d}/{'x' * 60}", "c_w_hit": 0, "c_w_total": 10, "p_w_pass": 0, "p_w_total": 10}
+        for i in range(1200)
+    ]
+    big_cities = [
+        {"g_city": 0, "country": "US", "city": f"City{'x' * 40}{i:05d}", "region": "ST", "w_cnt": 10, "w_err": 0}
+        for i in range(1500)
+    ]
+    ov_client = _BatchFakeClient({"batch_url_cache": big_urls, "batch_geo": big_cities})
+    _run(ov_client)
+    ov_q = ov_client.queries()
+    assert "batch_url_cache" in ov_q and "batch_url_cache_baseline" not in ov_q
+    assert "batch_geo" in ov_q and "batch_geo_baseline" not in ov_q
+
+    fail_uc = _BatchFakeClient(
+        {"batch_url_cache": [{"url": "/a", "c_w_hit": 0, "c_w_total": 10, "p_w_pass": 0, "p_w_total": 10}]},
+        fail={"batch_url_cache_baseline"},
+    )
+    cards = _cards(_run(fail_uc))
+    assert cards["cache_collapse"]["severity"] == "error"
+    assert cards["cacheability_regression"]["severity"] == "error"
+    assert cards["error_spikes"]["severity"] == "clean"
+
+
+def test_r73_baseline_only_branches_keeps_unsampled_raw_tail_for_empty_stride1_plan() -> None:
+    b_start = datetime(2026, 12, 20, 6, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    r_span = (datetime(2026, 12, 20, 8, 0, tzinfo=UTC), datetime(2026, 12, 20, 10, 0, tzinfo=UTC))
+    branches, src = batches._baseline_only_branches(
+        table="request_facts",
+        rollup_shape="url_cache",
+        filter_clause="",
+        rollup_span=r_span,
+        b_spans=[r_span],
+        settled_hours=None,
+        unsettled_spans=None,
+        b_stride=1,
+        baseline_start=b_start,
+        window_start=w_start,
+        baseline_sample_plan=((), 1.0),
+        raw_select="url, cache",
+        rollup_select="url, cf_cache AS cache",
+        rollup_columns=("url", "cf_cache", "request_count"),
+        raw_key_prewhere="url IN ['a']",
+        rollup_key_prewhere="url IN ['a']",
+    )
+    assert src == "mixed"
+    raw_branches = [sql for sql, kind in branches if kind == "raw"]
+    assert len(raw_branches) == 1
+    assert "event_timestamp < {window_start:DateTime64(3)}" in raw_branches[0]
+    assert "event_timestamp >= {window_start:DateTime64(3)}" not in raw_branches[0]

@@ -197,6 +197,7 @@ def _scoped_effective_rollup_branches(
     *,
     columns: Sequence[str] | None = None,
     extra_prewhere: str = "",
+    table_extra_prewhere: str = "",
     extra_where: str = "",
     ts_type: str = "DateTime64(3)",
     settled_hours: Sequence[tuple[int, int]] | None = None,
@@ -236,17 +237,22 @@ def _scoped_effective_rollup_branches(
         settled_sql = (
             f"SELECT {cols} FROM {SETTLED_ROLLUP_TABLE} AS s "
             f"PREWHERE service_id={{service_id:String}} AND {settled_shape}{time_range_bounds}"
-            f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}{settled_where_sql}"
+            f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}{table_extra_prewhere}{settled_where_sql}"
         )
         if not unsettled_spans:
             return settled_sql, "", ""
         unsettled_range = f"{time_range} AND {pk_range_or_expr(list(unsettled_spans), column='bucket_start')}"
         marker_prewhere = f"service_id={{service_id:String}} AND {unsettled_range}{extra_prewhere}"
-        table_prewhere = f"service_id={{service_id:String}}{shape_clause} AND {unsettled_range}{extra_prewhere}"
+        table_prewhere = (
+            f"service_id={{service_id:String}}{shape_clause} AND {unsettled_range}"
+            f"{extra_prewhere}{table_extra_prewhere}"
+        )
     else:
         settled_sql = ""
         marker_prewhere = f"service_id={{service_id:String}} AND {time_range}{extra_prewhere}"
-        table_prewhere = f"service_id={{service_id:String}}{shape_clause} AND {time_range}{extra_prewhere}"
+        table_prewhere = (
+            f"service_id={{service_id:String}}{shape_clause} AND {time_range}{extra_prewhere}{table_extra_prewhere}"
+        )
     base_pk, batch_fence = split_visible_fact_clauses("request", table=ROLLUP_BASE_TABLE)
     repair_pk, _ = split_visible_fact_clauses("request", table=ROLLUP_REPAIR_TABLE)
     base_pub_scope = " AND ".join(c for c in base_pk.split(" AND ") if c and c != "service_id={service_id:String}")

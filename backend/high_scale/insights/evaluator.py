@@ -3564,6 +3564,160 @@ def _evaluate(
                 cand_source=lat_win_source,
             )
 
+        if batch.name == "url_cache" and window_start is not None and baseline_start is not None:
+            from .batches import (
+                _build_url_cache_baseline,
+                _build_url_cache_window,
+                _merge_url_cache_phase2,
+            )
+
+            uc_win_sql, uc_win_source = _build_url_cache_window(
+                active_ids,
+                filter_clause=filter_clause,
+                window_hours=window_hours,
+                window_start=window_start,
+                window_end=now,
+                row_sample_stride=row_sample_stride,
+                window_rollup_span=w_span,
+                window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+                window_settled_hours=w_settled,
+                window_unsettled_spans=w_unsettled,
+                uncovered_window_rows=build_kwargs.get("uncovered_window_rows"),
+            )
+            uc_win_sql = rewrite_materialized_cf(uc_win_sql, query_params, use_cf=use_cf, table=table)
+
+            def _run_url_cache() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    win_rows = trace.run(
+                        "batch_url_cache_window",
+                        lambda: _exec(uc_win_sql, query_params),
+                        source=uc_win_source,
+                    )
+                    if not win_rows:
+                        return _finish([])
+                    base_spec, overflow = _build_url_cache_baseline(
+                        active_ids,
+                        win_rows,
+                        rollup_span=span,
+                        filter_clause=filter_clause,
+                        baseline_hours=baseline_hours,
+                        baseline_start=baseline_start,
+                        window_start=window_start,
+                        rollup_spans=b_spans if len(b_spans) > 1 else None,
+                        settled_hours=b_settled,
+                        unsettled_spans=b_unsettled,
+                        baseline_sample_plan=batch_b_plan,
+                    )
+                    if overflow:
+                        fb_sql, fb_source = batch.build_sql(active_ids, **build_kwargs)
+                        fb_sql = rewrite_materialized_cf(fb_sql, query_params, use_cf=use_cf, table=table)
+                        return _finish(
+                            trace.run("batch_url_cache", lambda: _exec(fb_sql, query_params), source=fb_source)
+                        )
+                    if base_spec is None:
+                        return _finish([])
+                    base_sql, base_params, base_source = base_spec
+                    base_merged = {**query_params, **base_params}
+                    base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
+                    base_rows = trace.run(
+                        "batch_url_cache_baseline",
+                        lambda: _exec(base_sql, base_merged),
+                        source=base_source,
+                    )
+                    return _finish(_merge_url_cache_phase2(active_ids, win_rows, base_rows))
+                except Exception as exc:
+                    return _on_error(exc)
+
+            return _QueryUnit(
+                key="batch_url_cache",
+                sql=uc_win_sql,
+                query_params=query_params,
+                source=uc_win_source,
+                finish=_finish,
+                on_error=_on_error,
+                run_fn=_run_url_cache,
+            )
+
+        if batch.name == "geo" and window_start is not None and baseline_start is not None:
+            from .batches import (
+                _build_geo_baseline,
+                _build_geo_window,
+                _merge_geo_phase2,
+            )
+
+            geo_win_sql, geo_win_source = _build_geo_window(
+                active_ids,
+                filter_clause=filter_clause,
+                window_hours=window_hours,
+                window_start=window_start,
+                window_end=now,
+                row_sample_stride=row_sample_stride,
+                window_rollup_span=w_span,
+                window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+                window_settled_hours=w_settled,
+                window_unsettled_spans=w_unsettled,
+                uncovered_window_rows=build_kwargs.get("uncovered_window_rows"),
+            )
+            geo_win_sql = rewrite_materialized_cf(geo_win_sql, query_params, use_cf=use_cf, table=table)
+
+            def _run_geo() -> list[tuple[str, dict[str, Any]]]:
+                try:
+                    win_rows = trace.run(
+                        "batch_geo_window",
+                        lambda: _exec(geo_win_sql, query_params),
+                        source=geo_win_source,
+                    )
+                    if not win_rows:
+                        return _finish([])
+                    base_spec, overflow = _build_geo_baseline(
+                        active_ids,
+                        win_rows,
+                        rollup_span=span,
+                        filter_clause=filter_clause,
+                        baseline_hours=baseline_hours,
+                        baseline_start=baseline_start,
+                        window_start=window_start,
+                        rollup_spans=b_spans if len(b_spans) > 1 else None,
+                        settled_hours=b_settled,
+                        unsettled_spans=b_unsettled,
+                        baseline_sample_plan=batch_b_plan,
+                    )
+                    if overflow:
+                        fb_sql, fb_source = batch.build_sql(active_ids, **build_kwargs)
+                        fb_sql = rewrite_materialized_cf(fb_sql, query_params, use_cf=use_cf, table=table)
+                        return _finish(trace.run("batch_geo", lambda: _exec(fb_sql, query_params), source=fb_source))
+                    base_rows: list[dict[str, Any]] = []
+                    if base_spec is not None:
+                        base_sql, base_params, base_source = base_spec
+                        base_merged = {**query_params, **base_params}
+                        base_sql = rewrite_materialized_cf(base_sql, base_merged, use_cf=use_cf, table=table)
+                        base_rows = trace.run(
+                            "batch_geo_baseline",
+                            lambda: _exec(base_sql, base_merged),
+                            source=base_source,
+                        )
+                    return _finish(
+                        _merge_geo_phase2(
+                            active_ids,
+                            win_rows,
+                            base_rows,
+                            window_hours=window_hours,
+                            baseline_hours=baseline_hours,
+                        )
+                    )
+                except Exception as exc:
+                    return _on_error(exc)
+
+            return _QueryUnit(
+                key="batch_geo",
+                sql=geo_win_sql,
+                query_params=query_params,
+                source=geo_win_source,
+                finish=_finish,
+                on_error=_on_error,
+                run_fn=_run_geo,
+            )
+
         sql, source = batch.build_sql(active_ids, **build_kwargs)
         sql = rewrite_materialized_cf(sql, query_params, use_cf=use_cf, table=table)
         return _QueryUnit(
