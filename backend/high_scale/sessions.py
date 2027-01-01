@@ -223,7 +223,8 @@ _SUFFIX_MAX_BUCKETS = 16
 _SUFFIX_MAX_EXTEND_BUCKETS = 16
 # Caps non-replicated fence expansion (<=16 fences) under ClickHouse's 256 KiB default max_query_size.
 _BOUNDARY_EDGE_UNION_BATCH_SIZE = 8
-_BOUNDARY_FUSED_MAX_LIVE_SLOTS = 12
+# Fits a 24h run (48 full or 49-50 with clipped edges) in 1 query (~10 KiB raw, ~22 KiB with 250 pending IDs) while chunking 7d/30d runs.
+_BOUNDARY_FUSED_MAX_LIVE_SLOTS = 64
 
 
 def _coalesce_30m_spans(buckets: list[datetime]) -> tuple[tuple[datetime, datetime], ...]:
