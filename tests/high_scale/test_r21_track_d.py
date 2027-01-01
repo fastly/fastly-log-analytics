@@ -256,7 +256,7 @@ def test_batch_beaconing_prefilters_under_13_without_changing_results(
     )
     assert src == "fact"
     assert "HAVING _e != '' AND count() >= 13 AND (max(" in sql
-    probe_fragment = sql.split("cand_p AS (", 1)[1].split("), meta AS (", 1)[0]
+    probe_fragment = sql.split("cand_p AS (", 1)[1].split("), base AS (", 1)[0]
     assert "custom_fields['ua']" not in probe_fragment
     assert "bot_ua_regex" not in probe_fragment
 

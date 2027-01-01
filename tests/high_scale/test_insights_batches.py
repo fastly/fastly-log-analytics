@@ -518,14 +518,16 @@ def test_candidate_precheck_skips_empty_pushes_prewhere_and_falls_back_above_500
     assert json.loads(url_params["cand_url_0"]) == ["/api/a", "/api/b"]
 
     ip_out_sql, ip_out_params = few_q["batch_ip_outlier"]
-    ip_out_pre = re.search(r"\bPREWHERE\b(.*?)WHERE \(\(custom_fields\['req_header_bytes'\]", ip_out_sql)
+    ip_out_pre = re.search(r"\bPREWHERE\b(.*?)WHERE .*?\(\(custom_fields\['req_header_bytes'\]", ip_out_sql)
     assert ip_out_pre and "client_ip IN JSONExtract({cand_ip_0:String}, 'Array(String)')" in ip_out_pre.group(1)
+    assert "batch_id" not in ip_out_pre.group(1)
     assert "IN (SELECT client_ip" not in ip_out_sql
     assert json.loads(ip_out_params["cand_ip_0"]) == ["198.51.100.1"]
 
     ip_abuse_sql, ip_abuse_params = few_q["batch_ip_abuse"]
-    ip_abuse_pre = re.search(r"\bPREWHERE\b(.*?)WHERE \(\(?client_ip != ''", ip_abuse_sql)
+    ip_abuse_pre = re.search(r"\bPREWHERE\b(.*?)WHERE .*?\(\(?client_ip != ''", ip_abuse_sql)
     assert ip_abuse_pre and "client_ip IN JSONExtract({cand_ip_0:String}, 'Array(String)')" in ip_abuse_pre.group(1)
+    assert "batch_id" not in ip_abuse_pre.group(1)
     assert "IN (SELECT client_ip" not in ip_abuse_sql
     assert json.loads(ip_abuse_params["cand_ip_0"]) == ["198.51.100.1"]
 
@@ -2187,8 +2189,9 @@ def test_ip_abuse_uses_string_status_multisearch_capture_v1_and_targeted_legacy_
     sh_od_rewritten = rewrite_materialized_cf_sql(sh_od_sql, sh_od_params)
     assert "mapContains" not in sh_od_rewritten
     assert "toInt32OrNull" not in sh_od_rewritten
-    sh_od_pre = re.search(r"\bPREWHERE\b(.*?) WHERE \(?client_ip != ''", sh_od_rewritten)
+    sh_od_pre = re.search(r"\bPREWHERE\b(.*?) WHERE .*?\(?client_ip != ''", sh_od_rewritten)
     assert sh_od_pre is not None
+    assert "batch_id" not in sh_od_pre.group(1)
     assert "`_cf_edge_sid` != ''" in sh_od_pre.group(1)
     assert "`_cf_referer` IN ('', '-')" in sh_od_pre.group(1)
 
@@ -2210,10 +2213,11 @@ def test_ip_abuse_uses_string_status_multisearch_capture_v1_and_targeted_legacy_
     assert "mapContains" not in ce_rewritten
     assert "toInt32OrNull" not in ce_rewritten
     assert "multiSearchAnyCaseInsensitive(url, [" in ce_rewritten
-    ce_pre = re.search(r"\bPREWHERE\b(.*?) WHERE \(?client_ip != ''", ce_rewritten)
+    ce_pre = re.search(r"\bPREWHERE\b(.*?) WHERE .*?\(?client_ip != ''", ce_rewritten)
     assert ce_pre is not None
+    assert "batch_id" not in ce_pre.group(1)
     assert "401" not in ce_pre.group(1) and "403" not in ce_pre.group(1)
-    ce_where = re.search(r"WHERE \(\(?client_ip != ''(.*?)\)\s*SELECT\b", ce_rewritten)
+    ce_where = re.search(r"WHERE .*?\(\(?client_ip != ''(.*?)\)\s*SELECT\b", ce_rewritten)
     assert ce_where is not None and "`_cf_edge_sid` != ''" in ce_where.group(1)
 
     class _LegacyIpAbuseClient(_BatchFakeClient):
@@ -2373,7 +2377,7 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
 
         win_sql = dense_q["batch_window_url"][0]
         win_wins = _RANGE_RE_INS.findall(win_sql)
-        assert len(win_wins) == 1
+        assert win_wins == [win_wins[0], win_wins[0]]
         assert int(win_wins[0][1]) - int(win_wins[0][0]) == 180
         assert "toFloat64(20)" in win_sql
         assert "sumIf(n, elapsed IS NOT NULL) AS tl_total" in win_sql
@@ -6856,8 +6860,13 @@ def test_r63_beaconing_grouping_sets_and_bot_tokens_chdb_parity(
     assert b_sql.count("cand_p AS (") == 1
     expected_group = "GROUP BY GROUPING SETS ((m_ip), (m_fp))" if stride > 1 else "GROUP BY GROUPING SETS ((ip), (ja4))"
     assert expected_group in b_sql
+    base_body = b_sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
+    base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "cand_p" in base_pre
+    assert "batch_id" not in base_pre and "batch_id" in base_where
     meta_body = b_sql.split("meta AS (", 1)[1]
-    assert meta_body.index("cand_p") < meta_body.index("multiSearchAnyCaseInsensitive(ua,")
+    assert "multiSearchAnyCaseInsensitive(ua," in meta_body
+    assert b_sql.index("IN (SELECT _g, _e FROM cand_p)") < b_sql.index("multiSearchAnyCaseInsensitive(ua,")
 
     with Session() as db:
         db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
@@ -7926,3 +7935,244 @@ def test_r73_baseline_only_branches_keeps_unsampled_raw_tail_for_empty_stride1_p
     assert len(raw_branches) == 1
     assert "event_timestamp < {window_start:DateTime64(3)}" in raw_branches[0]
     assert "event_timestamp >= {window_start:DateTime64(3)}" not in raw_branches[0]
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("split_flag", [False, True], ids=["default", "split_flag"])
+def test_r74_base_cte_raw_only_always_splits_batch_fence(
+    monkeypatch: pytest.MonkeyPatch, use_v2: bool, split_flag: bool
+) -> None:
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    w_start = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    cte, src = batches._base_cte(
+        "r74_raw",
+        [("url", "url")],
+        window_only=True,
+        prewhere_clause="url != ''",
+        window_start=w_start,
+        window_end=w_end,
+        table=table,
+        split_batch_fence=split_flag,
+    )
+    assert src == "fact"
+    pre, where = cte.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in pre and "high_scale_batch_publications" not in pre
+    assert "service_id={service_id:String}" in pre
+    assert "AND (url != '')" in pre
+    assert "batch_id IN (SELECT batch_id FROM high_scale_batch_publications" in where
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize("join_nulls", [0, 1], ids=["nulls0", "nulls1"])
+@pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "weighted"])
+def test_r74_window_url_narrow_tl_urls_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_v2: bool,
+    analyzer: int,
+    join_nulls: int,
+    weighted: bool,
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.insights.sql_queries import rewrite_materialized_cf
+
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    w_start = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    active = {"tail_latency", "cache_ttl_mismatch", "image_optimization_opportunities", "origin_retries"}
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+
+    sql, src = batches._build_window_url(
+        active,
+        present=set(),
+        rollup_span=None,
+        filter_clause="",
+        window_start=w_start,
+        window_end=w_end,
+        row_sample_stride=20 if weighted else 1,
+    )
+    assert src == "fact"
+    tl_body = sql.split("tl_urls AS (", 1)[1].split(") SELECT ", 1)[0]
+    assert "FROM base" not in tl_body
+    assert f"FROM {table} PREWHERE " in tl_body
+    tl_pre, tl_where = tl_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in tl_pre and "batch_id IN (" in tl_where
+    for forbidden in ("_cf_ttl", "_cf_hits", "_cf_age", "_cf_status", "_cf_ua", "_cf_resp_bytes", "_cf_oretries"):
+        assert forbidden not in tl_body
+
+    with Session(path=str(tmp_path / f"r74_wu_{int(use_v2)}_{analyzer}_{join_nulls}_{int(weighted)}")) as db:
+        db.query(
+            f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}; SET join_use_nulls={join_nulls}"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{b_vis}', 'visible', 1), ('svc1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "url String, custom_fields Map(String, String), `_cf_elapsed` Nullable(UInt64), "
+                "`_cf_status` Nullable(UInt16), `_cf_ttl` Nullable(Float64), `_cf_hits` Nullable(UInt32), "
+                "`_cf_age` Nullable(Float64), `_cf_resp_bytes` Nullable(UInt64), `_cf_oretries` Nullable(UInt8), "
+                "`_cf_ua` String, `_cf_sample_prob` Nullable(Float64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), url String, custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+
+        # Place rows inside the first sampled PK window when weighted so stride=20 retains them.
+        hit_ts = (
+            batches._pk_range_windows(batches.to_utc_epoch_s(w_start), batches.to_utc_epoch_s(w_end), 20)[0][0] + 10
+            if weighted
+            else batches.to_utc_epoch_s(w_start) + 900
+        )
+        ts_str = datetime.fromtimestamp(hit_ts, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.000")
+        vals: list[str] = []
+
+        def _row(url: str, bid: str, elapsed: str | None = None, ttl: float | None = None) -> None:
+            items = ["'status', '200'", "'resp_bytes', '0'", "'oretries', '0'", "'ua', 'Desktop'"]
+            if elapsed is not None:
+                items.append(f"'elapsed', '{elapsed}'")
+            if ttl is not None:
+                items.extend([f"'ttl', '{ttl}'", "'hits', '0'", "'age', '10'"])
+            cf = f"map({', '.join(items)})"
+            if use_v2:
+                ev = elapsed if elapsed is not None and elapsed.isdigit() else "NULL"
+                tv = "NULL" if ttl is None else str(ttl)
+                hv = "NULL" if ttl is None else "0"
+                av = "NULL" if ttl is None else "10"
+                vals.append(
+                    f"('svc1', '{ts_str}', '{bid}', '{url}', {cf}, {ev}, 200, {tv}, {hv}, {av}, 0, 0, 'Desktop', NULL)"
+                )
+            else:
+                state = "visible" if bid == b_vis else "pending"
+                vals.append(f"('svc1', '{ts_str}', '{bid}', '{state}', '{url}', {cf})")
+
+        for i in range(19):
+            _row("/tl_19", b_vis, "1000" if i < 17 else "50000")
+        for i in range(20):
+            _row("/tl_20", b_vis, "1000" if i < 18 else "50000")
+        for i in range(19):
+            _row("/tl_19_bad", b_vis, "1000" if i < 17 else "50000")
+        for _ in range(10):
+            _row("/tl_19_bad", b_vis, "abc", ttl=300.0)
+        for i in range(20):
+            _row("/tl_pend", b_pend, "1000" if i < 18 else "50000")
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        params = {"service_id": "svc1", "window_start": w_start, "window_end": w_end}
+        bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in params.items()}
+        rewritten = rewrite_materialized_cf(sql, params, use_cf=use_v2, table=table)
+        rows = json.loads(str(db.query(rewritten, "JSON", params=bound)))["data"]
+        extracted = batches._extract_window_url(rows, active, window_hours=1.0, baseline_hours=1.0)
+        tl_urls_out = {r[0] for r in extracted["tail_latency"]}
+        if weighted:
+            assert tl_urls_out == {"/tl_19", "/tl_20", "/tl_19_bad"}
+        else:
+            assert tl_urls_out == {"/tl_20"}
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize("stride", [1, 20], ids=["stride1", "stride20"])
+def test_r74_beaconing_cand_p_in_prewhere_explain(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int, stride: int
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.insights.sql_queries import rewrite_materialized_cf
+
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    w_start = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+
+    sql, src = batches._build_beaconing(
+        {"repeated_patterns", "repeated_patterns_fp"},
+        present={"ip", "ua", "ja4"},
+        rollup_span=None,
+        filter_clause="",
+        row_sample_stride=stride,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    assert src == "fact"
+    assert sql.index("cand_p AS (") < sql.index("base AS (") < sql.index("meta AS (")
+    base_body = sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
+    base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "IN (SELECT _g, _e FROM cand_p)" in base_pre
+    assert "batch_id" not in base_pre and "batch_id IN (" in base_where
+    assert "multiSearchAnyCaseInsensitive" not in base_pre
+    meta_body = sql.split("meta AS (", 1)[1]
+    assert "cand_p" not in meta_body and "multiSearchAnyCaseInsensitive(ua," in meta_body
+
+    with Session(path=str(tmp_path / f"r74_bcn_{int(use_v2)}_{analyzer}_{stride}")) as db:
+        db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{b_vis}', 'visible', 1)")
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "client_ip Nullable(IPv6), `_cf_ua` String, `_cf_ja4` LowCardinality(String), "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), client_ip String, "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        ip = next(
+            f"198.51.100.{i}"
+            for i in range(1, 200)
+            if json.loads(str(db.query(f"SELECT toUInt64(cityHash64('198.51.100.{i}') % {stride}) AS m", "JSON")))[
+                "data"
+            ][0]["m"]
+            == 0
+        )
+        vals = []
+        for k in range(15):
+            ts = (w_start + timedelta(seconds=k * 10)).strftime("%Y-%m-%d %H:%M:%S.000")
+            if use_v2:
+                vals.append(
+                    f"('svc1', '{ts}', '{b_vis}', toIPv6('{ip}'), 'Mozilla/5.0', 'fp_x', map('ua','Mozilla/5.0','ja4','fp_x'))"
+                )
+            else:
+                vals.append(f"('svc1', '{ts}', '{b_vis}', 'visible', '{ip}', map('ua','Mozilla/5.0','ja4','fp_x'))")
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+        params = {"service_id": "svc1", "window_start": w_start, "window_end": w_end}
+        bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in params.items()}
+        rewritten = rewrite_materialized_cf(sql, params, use_cf=use_v2, table=table)
+        plan = str(db.query(f"EXPLAIN actions=1 {rewritten}", params=bound))
+        pre_lines = [ln for ln in plan.splitlines() if "Prewhere filter column:" in ln]
+        assert any("IN subquery" in ln for ln in pre_lines), plan
+        assert all("multiSearchAnyCaseInsensitive" not in ln for ln in pre_lines), plan
+        rows = json.loads(str(db.query(rewritten, "JSON", params=bound)))["data"]
+        assert any(r["entity"] == ip for r in rows)
