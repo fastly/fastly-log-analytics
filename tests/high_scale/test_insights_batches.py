@@ -2107,8 +2107,11 @@ def test_build_ip_abuse_keeps_materialized_prefilter_only_on_baseline_when_candi
     assert "mapContains" not in base_rewritten
     assert "bitAnd(capture_v1, 32768) != 0" in base_rewritten
     assert "od_b_legacy_rows" in base_rewritten
-    base_pre = re.search(r"\bPREWHERE\b(.*?) WHERE \(url !=", base_rewritten)
+    base_pre = re.search(r"\bPREWHERE\b(.*?) WHERE ", base_rewritten)
     assert base_pre is not None
+    base_where = base_rewritten.split(" WHERE ", 1)[1]
+    assert "batch_id" not in base_pre.group(1) and "high_scale_batch_publications" not in base_pre.group(1)
+    assert "batch_id" in base_where or "high_scale_batch_publications" in base_where
     assert "client_ip IN JSONExtract({qual_ip_0:String}" in base_pre.group(1)
     assert "`_cf_status` = '404'" in base_pre.group(1)
     assert "`_cf_referer` IN ('', '-')" in base_pre.group(1)
@@ -2773,7 +2776,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_sql = dense_q["batch_latency_dim_window"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 3 and len(set(lat_wins)) == 1
+        assert len(lat_wins) == 6 and len(set(lat_wins)) == 1
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "ARRAY JOIN" not in lat_sql
         assert "IN (SELECT custom_fields['city']" not in lat_sql
@@ -4103,14 +4106,22 @@ def test_r22_network_asn_and_latency_dim_sql_shape() -> None:
     assert "GROUPING SETS ((pop), (server_region))" in lat_two
 
     lat_reg, _ = _build_latency_dim({"region_latency"}, present=present, rollup_span=None, filter_clause="")
-    assert "ARRAY JOIN" not in lat_reg and "WHERE server_region != '' GROUP BY server_region" in lat_reg
+    assert (
+        "ARRAY JOIN" not in lat_reg
+        and "WHERE server_region != '' AND server_region IN (" in lat_reg
+        and "GROUP BY server_region" in lat_reg
+    )
     assert "custom_fields['ottfb']" not in lat_reg
     assert "CAST(NULL AS Nullable(Float64)) AS ottfb_p95" in lat_reg
     assert "quantileTDigestIf(" not in lat_reg
     assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_reg
 
     lat_city, _ = _build_latency_dim({"city_latency_regressions"}, present=present, rollup_span=None, filter_clause="")
-    assert "ARRAY JOIN" not in lat_city and "WHERE city != '' GROUP BY city, region, country" in lat_city
+    assert (
+        "ARRAY JOIN" not in lat_city
+        and "WHERE city != '' AND (city, region_raw, country_raw) IN (" in lat_city
+        and "GROUP BY city, region, country" in lat_city
+    )
     assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_city
 
 
@@ -4991,10 +5002,10 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         comb_sql, _ = specs["combined"]
         assert "/* insight:batch_network_asn_baseline */" in comb_sql
         assert "GROUP BY GROUPING SETS" not in comb_sql
-        assert "UNION ALL" not in comb_sql
-        assert comb_sql.count("high_scale_batch_publications") == 1
+        assert comb_sql.count("UNION ALL") == 2
+        assert comb_sql.count("high_scale_batch_publications") == 3
         assert "WITH vis AS (" not in comb_sql and ", vis AS (" not in comb_sql
-        assert "ARRAY JOIN _dims AS d" in comb_sql
+        assert "ARRAY JOIN _dims AS d" not in comb_sql
         assert "ploss" in comb_sql
         if flag == "true":
             assert "`_cf_rtt_var`" not in comb_sql and "`_cf_retrans`" not in comb_sql
@@ -5012,13 +5023,26 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         if flag == "true":
             assert "toString(" not in comb_sql
             assert "'Array(UInt32)'" in comb_sql and ":UInt32}" in comb_sql and ":UInt16}" not in comb_sql
+            comb_arms = comb_sql.split(" UNION ALL ")
+            assert len(comb_arms) == 3
+            for arm in comb_arms:
+                arm_pre, arm_where = arm.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+                assert "batch_id" not in arm_pre and (
+                    "batch_id" in arm_where or "high_scale_batch_publications" in arm_where
+                )
+            assert "country = 'US'" in comb_arms[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+            assert "`_cf_tcp_rtt` > 0" in comb_arms[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+            assert "`_cf_delivery_rate` > 0" in comb_arms[2].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
         else:
-            comb_pre, comb_where = comb_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-            assert "tcp_rtt" not in comb_pre and "delivery_rate" not in comb_pre
+            comb_arms = comb_sql.split(" UNION ALL ")
+            assert len(comb_arms) == 3
+            for arm in comb_arms:
+                arm_pre, arm_where = arm.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+                assert "tcp_rtt" not in arm_pre and "delivery_rate" not in arm_pre
+                assert "batch_id" not in arm_pre and (
+                    "batch_id" in arm_where or "high_scale_batch_publications" in arm_where
+                )
             assert "custom_fields['tcp_rtt'] != ''" in comb_sql and "custom_fields['delivery_rate'] != ''" in comb_sql
-            assert "batch_id" not in comb_pre and (
-                "batch_id" in comb_where or "high_scale_batch_publications" in comb_where
-            )
     amp_fin, mdd_fin = batches._network_asn_finalists(
         {
             "combined": [
@@ -5329,9 +5353,12 @@ def test_r79_latency_dim_collapses_rejected_cities_and_assumes_not_null(
         assert "quantileTDigestIf(" not in lat_sql
         assert "quantileIf(0.95)(assumeNotNull(elapsed), is_w) / 1000.0 AS w_p95" in lat_sql
         assert "quantileIf(0.95)(assumeNotNull(elapsed), is_b) / 1000.0 AS b_p95" in lat_sql
-        assert f"{city_expr} AS city" in lat_sql
-        assert f"{reg_expr} AS region_raw" in lat_sql
-        assert f"{ctry_expr} AS country_raw" in lat_sql
+        assert f"{city_expr} AS _city_raw" in lat_sql
+        assert f"{reg_expr} AS _region_raw" in lat_sql
+        assert f"{ctry_expr} AS _country_raw" in lat_sql
+        assert "_city_raw, '') AS city" in lat_sql
+        assert "if(city != '', _region_raw, '') AS region_raw" in lat_sql
+        assert "if(city != '', _country_raw, '') AS country_raw" in lat_sql
         assert "city_ok" not in lat_sql
         assert "IN (SELECT custom_fields['city']" not in lat_sql
 
@@ -6126,16 +6153,22 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
     assert "toFloat64(`_cf_delivery_rate`)" not in v2_sql
     assert "toFloat64(`_cf_rtt_var`)" not in v2_sql
     assert "toFloat64(`_cf_retrans`)" not in v2_sql
-    assert "countIf(amp_hit)" in v2_sql and "countIf(mdd_hit)" in v2_sql
-    v2_pre = v2_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert "country" not in v2_pre
-    assert "_cf_tcp_rtt" not in v2_pre
-    assert "_cf_delivery_rate" not in v2_pre
-    assert "transform(" not in v2_pre
-    assert "nasn_pre_nah" in v2_pre and "nasn_pre_mdd" in v2_pre
-    assert "AS is_nah" not in v2_pre and "AS is_amp" not in v2_pre and "AS is_mdd" not in v2_pre
-    outer_sql = v2_sql.split("FROM (SELECT ", 1)[0]
-    assert "transform(" not in outer_sql
+    assert "AS amp_b_le" in v2_sql and "AS mdd_b_ge" in v2_sql
+    v2_arms = v2_sql.split(" UNION ALL ")
+    assert len(v2_arms) == 3
+    nah_pre = v2_arms[0].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    amp_pre = v2_arms[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    mdd_pre = v2_arms[2].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert (
+        "nah_b_m7_asn" in nah_pre
+        and "country" not in nah_pre
+        and "_cf_tcp_rtt" not in nah_pre
+        and "_cf_delivery_rate" not in nah_pre
+    )
+    assert "`_cf_tcp_rtt` > 0" in amp_pre and "country = 'US'" in amp_pre and "transform(" in amp_pre
+    assert amp_pre.index("isNotNull(`_cf_tcp_rtt`) AND `_cf_tcp_rtt` > 0") < amp_pre.index("transform(")
+    assert "`_cf_delivery_rate` > 0" in mdd_pre and "transform(" in mdd_pre
+    assert mdd_pre.index("isNotNull(`_cf_delivery_rate`) AND `_cf_delivery_rate` > 0") < mdd_pre.index("transform(")
     for pname in v2_params:
         assert v2_sql.count(pname) == 1, pname
 
@@ -7342,10 +7375,14 @@ def test_r67_nasn_prewhere_and_latency_dim_set_subquery(monkeypatch: pytest.Monk
         all_det, win_rows, filter_clause="", baseline_hours=4.0, baseline_start=b_start, window_start=w_start
     )
     v2_sql, v2_params = v2_specs["combined"]
-    v2_pre = v2_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert "country" not in v2_pre and "_cf_tcp_rtt" not in v2_pre and "_cf_delivery_rate" not in v2_pre
-    assert "transform(" not in v2_pre
-    assert "AS is_nah" not in v2_pre and "AS is_amp" not in v2_pre and "AS is_mdd" not in v2_pre
+    v2_arms = v2_sql.split(" UNION ALL ")
+    assert len(v2_arms) == 3
+    nah_pre = v2_arms[0].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    amp_pre = v2_arms[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    mdd_pre = v2_arms[2].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert "country" not in nah_pre and "_cf_tcp_rtt" not in nah_pre and "_cf_delivery_rate" not in nah_pre
+    assert "`_cf_tcp_rtt` > 0" in amp_pre and "`_cf_delivery_rate`" not in amp_pre
+    assert "`_cf_delivery_rate` > 0" in mdd_pre and "`_cf_tcp_rtt`" not in mdd_pre
     assert "WHERE is_nah OR is_amp OR is_mdd" not in v2_sql
 
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
@@ -7353,9 +7390,14 @@ def test_r67_nasn_prewhere_and_latency_dim_set_subquery(monkeypatch: pytest.Monk
         all_det, win_rows, filter_clause="", baseline_hours=4.0, baseline_start=b_start, window_start=w_start
     )
     v1_sql, v1_params = v1_specs["combined"]
-    v1_pre = v1_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert "nah_k" in v1_pre and "_amp_t" in v1_pre and "_mdd_raw_id" in v1_pre
-    assert "tcp_rtt" not in v1_pre and "delivery_rate" not in v1_pre
+    v1_arms = v1_sql.split(" UNION ALL ")
+    assert len(v1_arms) == 3
+    v1_nah_pre = v1_arms[0].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    v1_amp_pre = v1_arms[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    v1_mdd_pre = v1_arms[2].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert "tcp_rtt" not in v1_nah_pre and "delivery_rate" not in v1_nah_pre
+    assert "_amp_t" in v1_amp_pre and "tcp_rtt" not in v1_amp_pre
+    assert "_mdd_raw_id" in v1_mdd_pre and "delivery_rate" not in v1_mdd_pre
 
     many_cities = [
         {
@@ -8380,3 +8422,481 @@ def test_r75_url_cache_and_geo_multichunk_budget_chdb_parity(tmp_path: Path) -> 
             assert got_g == exp_g
             assert {r[1] for r in got_g["city_error_spikes"]} == {"City Name 0001"}
             assert {r[1] for r in got_g["city_surges"]} == {"City Name 4499"}
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize("w_stride", [1, 2, 4], ids=["s1", "s2", "s4"])
+def test_r76_fused_lat_url_qual_urls_and_dim_prefilter_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int, w_stride: int
+) -> None:
+    import json
+    import math
+
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+    lat_active = {"pop_latency_regression", "region_latency", "city_latency_regressions"}
+    url_active = {"latency_regression"}
+
+    fused_sql = batches._build_latency_and_url_perf_candidates_fused(
+        lat_active,
+        url_active,
+        filter_clause="",
+        window_hours=1.0,
+        window_start=w_start,
+        window_end=now,
+        row_sample_stride=w_stride,
+    )
+    min_url_cnt = math.ceil(5 / w_stride)
+    min_pop_cnt = math.ceil(20 / w_stride)
+    min_city_cnt = math.ceil(10 / w_stride)
+    assert f"HAVING count() >= {min_url_cnt} AND max(assumeNotNull(elapsed)) >= 200000" in fused_sql
+    assert f"HAVING count() >= {min_pop_cnt}" in fused_sql
+    assert f"HAVING count() >= {min_city_cnt}" in fused_sql
+    assert "slow_url_subquery" not in fused_sql
+
+    lat_win_sql, _ = batches._build_latency_dim_window(
+        lat_active, filter_clause="", window_hours=1.0, window_start=w_start, window_end=now, row_sample_stride=w_stride
+    )
+    assert f"HAVING count() >= {min_pop_cnt}" in lat_win_sql
+    assert f"HAVING count() >= {min_city_cnt}" in lat_win_sql
+    lat_dim_sql, _ = batches._build_latency_dim(
+        lat_active,
+        present=set(ALL_FIELDS),
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=2.0,
+        window_hours=1.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+        row_sample_stride=w_stride,
+    )
+    assert f"HAVING countIf(is_w) >= {min_pop_cnt} AND countIf(is_b) >= 50" in lat_dim_sql
+    assert f"HAVING countIf(is_w) >= {min_city_cnt} AND countIf(is_b) >= 50" in lat_dim_sql
+
+    with chdb_session.Session(path=str(tmp_path / f"r76_lat_{int(use_v2)}_{analyzer}_{w_stride}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1','request',1,'{b_vis}','visible',1),('svc1','request',1,'{b_pend}','pending',1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), url String, country LowCardinality(String), "
+                "custom_fields Map(String, String), `_cf_pop` LowCardinality(String), "
+                "`_cf_server_region` LowCardinality(String), `_cf_city` LowCardinality(String), "
+                "`_cf_region` LowCardinality(String), `_cf_elapsed` Nullable(Int64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), url String, country LowCardinality(String), "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+
+        vals: list[str] = []
+
+        def _add(ts: str, bid: str, url: str, pop: str, reg: str, city: str, elapsed: int) -> None:
+            cf = f"map('pop','{pop}','server_region','{reg}','city','{city}','region','VA','elapsed','{elapsed}')"
+            if use_v2:
+                vals.append(
+                    f"('svc1','{ts}','{bid}','visible','{url}','US',{cf},'{pop}','{reg}','{city}','VA',{elapsed})"
+                )
+            else:
+                vals.append(f"('svc1','{ts}','{bid}','visible','{url}','US',{cf})")
+
+        # Place rows in trailing 15-minute bucket so w_stride=1/2/4 all include ts_w.
+        ts_w = "2026-12-30 11:50:00.000"
+        ts_b = "2026-12-30 10:01:00.000"
+        for i in range(60):
+            _add(ts_w, b_vis, f"/one_slow/{i}", "IAD", "us-east", f"Rare{i}", 350_000)
+        for _ in range(3):
+            _add(ts_w, b_vis, "/cnt3_slow", "IAD", "us-east", "Ashburn", 250_000)
+        for _ in range(2):
+            _add(ts_w, b_vis, "/cnt2_slow", "IAD", "us-east", "Ashburn", 250_000)
+        for _ in range(5):
+            _add(ts_w, b_vis, "/cnt5_fast", "SJC", "us-west", "San Jose", 199_999)
+        for _ in range(5):
+            _add(ts_w, b_vis, "/cnt5_slow", "SJC", "us-west", "San Jose", 200_000)
+        for _ in range(55):
+            _add(ts_w, b_vis, "/pending_only", "PND", "pend-reg", "PendCity", 999_999)
+        vals = [
+            v.replace(f"'{b_vis}','visible','/pending_only'", f"'{b_pend}','visible','/pending_only'") for v in vals
+        ]
+        for _ in range(25):
+            _add(ts_w, b_vis, "/ok", "IAD", "us-east", "Ashburn", 400_000)
+        for _ in range(12):
+            _add(ts_w, b_vis, "/city_ok", "TINY", "tiny-reg", "MidCity", 400_000)
+        for _ in range(55):
+            _add(ts_b, b_vis, "/base", "IAD", "us-east", "Ashburn", 50_000)
+            _add(ts_b, b_vis, "/base", "SJC", "us-west", "San Jose", 50_000)
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+
+        def _q(sql: str, extra: dict[str, Any]) -> list[dict[str, Any]]:
+            bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in extra.items()}
+            return json.loads(str(db.query(f"{sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=bound)))["data"]
+
+        params = {"service_id": "svc1", "baseline_start": b_start, "window_start": w_start, "window_end": now}
+        fused_rows = _q(fused_sql, params)
+        lat_rows = _q(lat_win_sql, params)
+        url_sql = batches._build_url_perf_candidates(
+            url_active,
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=1.0,
+            window_start=w_start,
+            window_end=now,
+            row_sample_stride=w_stride,
+        )
+        url_rows = _q(url_sql, params)
+        fused_lat = sorted(
+            (json.loads(r["_r"]) for r in fused_rows if r["_q"] == "batch_latency_dim_window"),
+            key=lambda r: (int(r["g_pop"]), int(r["g_reg"]), int(r["g_city"]), r["pop"], r["server_region"], r["city"]),
+        )
+        exp_lat = sorted(
+            lat_rows,
+            key=lambda r: (int(r["g_pop"]), int(r["g_reg"]), int(r["g_city"]), r["pop"], r["server_region"], r["city"]),
+        )
+        assert len(fused_lat) == len(exp_lat) and len(exp_lat) >= 3
+        for gr, er in zip(fused_lat, exp_lat, strict=True):
+            assert gr == pytest.approx(er, rel=1e-9, abs=1e-9)
+        fused_url = sorted(
+            (json.loads(r["_r"]) for r in fused_rows if r["_q"] == "batch_url_perf_candidates"),
+            key=lambda r: str(r["k"]),
+        )
+        exp_url = sorted(url_rows, key=lambda r: str(r["k"]))
+        assert [r["k"] for r in fused_url] == [r["k"] for r in exp_url]
+        if w_stride == 1:
+            assert "/cnt3_slow" not in {r["k"] for r in fused_url}
+            assert "/cnt2_slow" not in {r["k"] for r in fused_url}
+            assert "/cnt5_slow" in {r["k"] for r in fused_url}
+            assert "/cnt5_fast" not in {r["k"] for r in fused_url}
+        elif w_stride == 2:
+            assert "/cnt3_slow" in {r["k"] for r in fused_url}
+            assert "/cnt2_slow" not in {r["k"] for r in fused_url}
+        else:
+            assert "/cnt2_slow" in {r["k"] for r in fused_url}
+        assert not any(str(r["k"]).startswith("/one_slow/") for r in fused_url)
+        assert "/pending_only" not in {r["k"] for r in fused_url}
+        dim_rows = _q(lat_dim_sql, params)
+        assert any(r["pop"] == "IAD" for r in dim_rows)
+        assert not any(r["pop"] == "PND" for r in dim_rows)
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize("mode", ["disjoint", "overlap", "identical"])
+def test_r76_ip_outlier_finalists_split_prewhere_and_arms_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int, mode: str
+) -> None:
+    import json
+
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    b_start = datetime(2026, 12, 29, 9, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 29, 11, 0, tzinfo=UTC)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+
+    if mode == "disjoint":
+        rs_fin, ca_fin = ["10.1.0.1"], ["10.2.0.1"]
+    elif mode == "overlap":
+        rs_fin, ca_fin = ["10.1.0.1", "10.3.0.1"], ["10.2.0.1", "10.3.0.1"]
+    else:
+        rs_fin, ca_fin = ["10.3.0.1"], ["10.3.0.1"]
+
+    spec = batches._build_ip_outlier_finalists(
+        rs_fin, ca_fin, filter_clause="", baseline_hours=2.0, baseline_start=b_start, window_start=w_start
+    )
+    assert spec is not None
+    sql, fin_params = spec
+    if mode == "identical":
+        assert "UNION ALL" not in sql
+        pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in pre and "batch_id" in where
+    else:
+        arms = sql.split(" UNION ALL ")
+        assert len(arms) == 2
+        rs_pre, rs_where = arms[0].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        ca_pre, ca_where = arms[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in rs_pre and "batch_id" in rs_where
+        assert "batch_id" not in ca_pre and "batch_id" in ca_where
+        if use_v2:
+            assert "isNotNull(`_cf_req_header_bytes`)" in rs_pre and "_cf_conn_requests" not in arms[0]
+            assert "isNotNull(`_cf_conn_requests`)" in ca_pre and "_cf_req_header_bytes" not in arms[1]
+
+    # Secondary batch_fence splits on ip_abuse baseline & legacy referer helpers.
+    ia_base = batches._build_ip_abuse_baseline(
+        {"orphaned_deep_crawl"},
+        [{"ip": "10.1.0.1", "od_w_reqs": 55, "od_w_distinct": 12}],
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert ia_base is not None
+    ia_pre, ia_where = ia_base[0].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in ia_pre and "batch_id" in ia_where
+    ia_leg_w = batches._build_ip_abuse_legacy_referer([{"ip": "10.1.0.1", "od_w_legacy_rows": 2}], filter_clause="")
+    assert ia_leg_w is not None
+    lw_pre, lw_where = ia_leg_w[0].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in lw_pre and "batch_id" in lw_where
+    ia_leg_b = batches._build_ip_abuse_baseline_legacy_referer(
+        [{"ip": "10.1.0.1", "od_b_legacy_rows": 2}],
+        filter_clause="",
+        baseline_hours=2.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert ia_leg_b is not None
+    lb_pre, lb_where = ia_leg_b[0].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in lb_pre and "batch_id" in lb_where
+
+    with chdb_session.Session(path=str(tmp_path / f"r76_io_{int(use_v2)}_{analyzer}_{mode}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1','request',1,'{b_vis}','visible',1),('svc1','request',1,'{b_pend}','pending',1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), client_ip Nullable(IPv6), "
+                "custom_fields Map(String, String), `_cf_req_header_bytes` Nullable(Int64), "
+                "`_cf_conn_requests` Nullable(Int64), "
+                "INDEX idx_ip client_ip TYPE bloom_filter(0.01) GRANULARITY 1"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp) SETTINGS index_granularity = 256"
+            )
+            vals = []
+            for v in range(1, 21):
+                vals.append(
+                    f"('svc1','2026-12-29 10:00:00.000','{b_vis}','visible',toIPv6('::ffff:10.1.0.1'),map(),{v * 10},NULL)"
+                )
+                vals.append(
+                    f"('svc1','2026-12-29 10:00:00.000','{b_vis}','visible',toIPv6('::ffff:10.2.0.1'),map(),NULL,{v})"
+                )
+                vals.append(
+                    f"('svc1','2026-12-29 10:00:00.000','{b_vis}','visible',toIPv6('::ffff:10.3.0.1'),map(),{v * 20},{v * 2})"
+                )
+            vals.append(
+                f"('svc1','2026-12-29 10:00:00.000','{b_pend}','visible',toIPv6('::ffff:10.3.0.1'),map(),99999,99999)"
+            )
+            db.query("INSERT INTO request_facts_v2 VALUES " + ",".join(vals))
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), client_ip String, custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+            vals = []
+            for v in range(1, 21):
+                vals.append(
+                    f"('svc1','2026-12-29 10:00:00.000','{b_vis}','visible','10.1.0.1',map('req_header_bytes','{v * 10}'))"
+                )
+                vals.append(
+                    f"('svc1','2026-12-29 10:00:00.000','{b_vis}','visible','10.2.0.1',map('conn_requests','{v}'))"
+                )
+                vals.append(
+                    f"('svc1','2026-12-29 10:00:00.000','{b_vis}','visible','10.3.0.1',map('req_header_bytes','{v * 20}','conn_requests','{v * 2}'))"
+                )
+            vals.append(
+                f"('svc1','2026-12-29 10:00:00.000','{b_pend}','visible','10.3.0.1',map('req_header_bytes','99999','conn_requests','99999'))"
+            )
+            db.query("INSERT INTO request_facts VALUES " + ",".join(vals))
+
+        bound = {
+            k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v)
+            for k, v in {"service_id": "svc1", "baseline_start": b_start, "window_start": w_start, **fin_params}.items()
+        }
+        res = json.loads(str(db.query(f"{sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=bound)))["data"]
+        by_ip = {str(r["ip"]): r for r in res}
+        if "10.1.0.1" in rs_fin:
+            assert float(by_ip["10.1.0.1"]["rs_b_p95"]) == pytest.approx(200.0)
+            assert int(by_ip["10.1.0.1"]["rs_b_total"]) == 20
+        if "10.2.0.1" in ca_fin:
+            assert float(by_ip["10.2.0.1"]["ca_b_p95"]) == pytest.approx(20.0)
+            assert int(by_ip["10.2.0.1"]["ca_b_total"]) == 20
+        if "10.3.0.1" in rs_fin:
+            assert float(by_ip["10.3.0.1"]["rs_b_p95"]) == pytest.approx(400.0)
+            assert int(by_ip["10.3.0.1"]["rs_b_total"]) == 20
+        if "10.3.0.1" in ca_fin:
+            assert float(by_ip["10.3.0.1"]["ca_b_p95"]) == pytest.approx(40.0)
+            assert int(by_ip["10.3.0.1"]["ca_b_total"]) == 20
+        if use_v2:
+            explain = str(db.query(f"EXPLAIN indexes=1 {sql} SETTINGS enable_analyzer={analyzer}", "TSV", params=bound))
+            assert "client_ip" in explain and "idx_ip" in explain
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+def test_r76_nasn_phase2_split_arms_dominant_asn_7922_and_cap(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int
+) -> None:
+    import json
+
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    b_start = datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    all_det = {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"}
+    win_rows = [
+        {"kind": "nah_asn", "k": "7922", "w_total": 100, "w_ploss": 0.0, "w_jitter": 0.0, "w_retrans": 1.0},
+        {"kind": "nah_asn", "k": "15169", "w_total": 100, "w_ploss": 0.05, "w_jitter": 0.0, "w_retrans": 0.0},
+        {"kind": "nah_asn", "k": "64501", "w_total": 100, "w_ploss": 0.0, "w_jitter": 25000.0, "w_retrans": 0.0},
+        {"kind": "amp", "k": "15169", "k2": "502", "w_total": 50, "amp_w_med": 60.0},
+        {"kind": "mdd_metro", "k": "503", "w_total": 50, "mdd_w_med": 15000.0},
+    ]
+    specs, ov = batches._build_network_asn_phase2_specs(
+        all_det, win_rows, filter_clause="", baseline_hours=4.0, baseline_start=b_start, window_start=w_start
+    )
+    assert not ov and set(specs) == {"combined"}
+    sql, p = specs["combined"]
+    arms = sql.split(" UNION ALL ")
+    assert len(arms) == 5
+    if use_v2:
+        assert "`_cf_retrans`" in arms[2] and "`_cf_ploss`" not in arms[2] and "`_cf_rtt_var`" not in arms[2]
+        assert "`_cf_ploss`" in arms[0] and "`_cf_retrans`" not in arms[0] and "`_cf_rtt_var`" not in arms[0]
+        assert "`_cf_rtt_var`" in arms[1] and "`_cf_ploss`" not in arms[1] and "`_cf_retrans`" not in arms[1]
+        amp_pre = arms[3].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+        assert "country = 'US'" in amp_pre and "`_cf_tcp_rtt` > 0" in amp_pre
+        mdd_pre = arms[4].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+        assert "`_cf_delivery_rate` > 0" in mdd_pre and "mdd_b_metro_0" in mdd_pre
+    for pv in p.values():
+        assert len(str(pv).encode("utf-8")) <= batches._CANDIDATE_JSON_MAX_WIRE_BYTES
+
+    # Verify >4 distinct nah bitmasks cap multi-metric legs into one gated arm to protect max_query_size.
+    many_mask_rows = [
+        {"kind": "nah_asn", "k": "1", "w_total": 100, "w_ploss": 0.0, "w_jitter": 0.0, "w_retrans": 0.0},
+        {"kind": "nah_asn", "k": "2", "w_total": 100, "w_ploss": 0.05, "w_jitter": 0.0, "w_retrans": 0.0},
+        {"kind": "nah_asn", "k": "3", "w_total": 100, "w_ploss": 0.0, "w_jitter": 25000.0, "w_retrans": 0.0},
+        {"kind": "nah_asn", "k": "4", "w_total": 100, "w_ploss": 0.0, "w_jitter": 0.0, "w_retrans": 1.0},
+        {"kind": "nah_asn", "k": "5", "w_total": 100, "w_ploss": 0.05, "w_jitter": 25000.0, "w_retrans": 0.0},
+        {"kind": "nah_asn", "k": "6", "w_total": 100, "w_ploss": 0.05, "w_jitter": 0.0, "w_retrans": 1.0},
+        {"kind": "nah_asn", "k": "7", "w_total": 100, "w_ploss": 0.05, "w_jitter": 25000.0, "w_retrans": 1.0},
+    ]
+    cap_specs, _ = batches._build_network_asn_phase2_specs(
+        {"network_asn_health"},
+        many_mask_rows,
+        filter_clause="",
+        baseline_hours=4.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    cap_sql, _ = cap_specs["network_asn_health"]
+    assert len(cap_sql.split(" UNION ALL ")) == 5 and "nah_b_multi_asn" in cap_sql
+
+    with chdb_session.Session(path=str(tmp_path / f"r76_nasn_{int(use_v2)}_{analyzer}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1','request',1,'{b_vis}','visible',1)")
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), country LowCardinality(String), "
+                "custom_fields Map(String, String), `_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt32), "
+                "`_cf_ploss` Nullable(Float64), `_cf_rtt_var` Nullable(UInt32), `_cf_retrans` Nullable(UInt64), "
+                "`_cf_tcp_rtt` Nullable(UInt32), `_cf_delivery_rate` Nullable(UInt64), "
+                "INDEX idx_asn `_cf_asn` TYPE bloom_filter(0.01) GRANULARITY 1, "
+                "INDEX idx_metro `_cf_metro` TYPE bloom_filter(0.01) GRANULARITY 1"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp) SETTINGS index_granularity = 256"
+            )
+            vals = []
+            for _ in range(300):
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','CA',map(),7922,999,0.01,500,2,50000,5000)"
+                )
+            for i in range(100):
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',map(),15169,502,0.05,500,0,{30000 if i < 40 else 50000},5000)"
+                )
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',map(),64501,888,0.0,30000,0,30000,5000)"
+                )
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',map(),12345,503,0.0,100,0,30000,{40000 if i < 70 else 10000})"
+                )
+            db.query("INSERT INTO request_facts_v2 VALUES " + ",".join(vals))
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1,'visible'=2), country LowCardinality(String), "
+                "custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+            vals = []
+            for _ in range(300):
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','CA',map('asn','7922','metro','999','ploss','0.01','rtt_var','500','retrans','2','tcp_rtt','50000','delivery_rate','5000'))"
+                )
+            for i in range(100):
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',map('asn','15169','metro','502','ploss','0.05','rtt_var','500','retrans','0','tcp_rtt','{30000 if i < 40 else 50000}','delivery_rate','5000'))"
+                )
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',map('asn','64501','metro','888','ploss','0.0','rtt_var','30000','retrans','0','tcp_rtt','30000','delivery_rate','5000'))"
+                )
+                vals.append(
+                    f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',map('asn','12345','metro','503','ploss','0.0','rtt_var','100','retrans','0','tcp_rtt','30000','delivery_rate','{40000 if i < 70 else 10000}'))"
+                )
+            db.query("INSERT INTO request_facts VALUES " + ",".join(vals))
+
+        bound = {
+            k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v)
+            for k, v in {"service_id": "svc1", "baseline_start": b_start, "window_start": w_start, **p}.items()
+        }
+        rows = json.loads(str(db.query(f"{sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=bound)))["data"]
+        by_key = {(int(r["d"]), str(r["asn_str"]), str(r["metro"])): r for r in rows}
+        z = "0" if use_v2 else ""
+        assert set(by_key) == {
+            (0, "7922", z),
+            (0, "15169", z),
+            (0, "64501", z),
+            (1, "15169", "502"),
+            (2, z, "503"),
+        }
+        assert by_key[(0, "7922", z)]["b_retrans"] == pytest.approx(2.0)
+        assert by_key[(0, "7922", z)]["b_ploss"] is None and by_key[(0, "7922", z)]["b_jitter"] is None
+        assert by_key[(0, "15169", z)]["b_ploss"] == pytest.approx(0.05)
+        assert by_key[(0, "15169", z)]["b_retrans"] is None and by_key[(0, "15169", z)]["b_jitter"] is None
+        assert by_key[(0, "64501", z)]["b_jitter"] == pytest.approx(30000.0)
+        assert int(by_key[(1, "15169", "502")]["amp_b_le"]) == 40
+        assert int(by_key[(2, z, "503")]["mdd_b_ge"]) == 70
+        if use_v2:
+            explain = str(db.query(f"EXPLAIN indexes=1 {sql} SETTINGS enable_analyzer={analyzer}", "TSV", params=bound))
+            assert "idx_asn" in explain and "idx_metro" in explain
