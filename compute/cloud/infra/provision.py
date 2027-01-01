@@ -22,11 +22,13 @@ import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +99,7 @@ STATIC_FOS_MIN_BILLED_DAYS = 30
 STATIC_FOS_DEFAULT_KEEP_BUILDS = 2
 CONFIG_STORE_MAX_ITEM_BYTES = 8000
 STATIC_FOS_UPLOAD_ATTEMPTS = 3
+STATIC_FOS_UPLOAD_WORKERS = 8
 STATIC_FOS_BUCKET_ATTEMPTS = 5
 STATIC_COMPRESSIBLE_EXTS = frozenset({".wasm", ".js", ".mjs", ".css", ".json", ".geojson", ".topojson", ".tsv", ".svg"})
 MAX_ASSET_BYTES = 64 * 1024 * 1024
@@ -176,16 +179,24 @@ API_READ_ATTEMPTS = 3
 API_RETRY_BASE_DELAY_S = 1.0
 
 
-def _http_client(*, timeout: float, transport: httpx.BaseTransport | None = None) -> httpx.Client:
+def _http_client(
+    *,
+    timeout: float,
+    transport: httpx.BaseTransport | None = None,
+    limits: httpx.Limits | None = None,
+) -> httpx.Client:
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     active_transport = transport if transport is not None else HTTP_TRANSPORT
-    return httpx.Client(
-        timeout=timeout,
-        transport=active_transport,
-        follow_redirects=False,
-        trust_env=False,
-    )
+    kwargs: dict[str, Any] = {
+        "timeout": timeout,
+        "transport": active_transport,
+        "follow_redirects": False,
+        "trust_env": False,
+    }
+    if limits is not None:
+        kwargs["limits"] = limits
+    return httpx.Client(**kwargs)
 
 
 class APIError(RuntimeError):
@@ -1205,6 +1216,7 @@ def _s3_request(
     content_encoding: str | None = None,
     extra_headers: Mapping[str, str] | None = None,
     transport: httpx.BaseTransport | None = None,
+    client: httpx.Client | None = None,
     timeout: float = 120.0,
     attempts: int = 1,
 ) -> httpx.Response:
@@ -1251,8 +1263,11 @@ def _s3_request(
             query_params=query_params,
             extra_headers=extra,
         )
-        with _http_client(timeout=timeout, transport=transport) as client:
+        if client is not None:
             resp = client.request(method.upper(), url, content=body if body else None, headers=headers)
+        else:
+            with _http_client(timeout=timeout, transport=transport) as ephemeral:
+                resp = ephemeral.request(method.upper(), url, content=body if body else None, headers=headers)
         if resp.status_code == 429 or 500 <= resp.status_code < 600:
             raise APIError(f"FOS {method.upper()} returned {resp.status_code}", status=resp.status_code)
         return resp
@@ -1731,7 +1746,15 @@ def _write_static_fos_usage(api: Any, config_store_id: str, usage: Mapping[str, 
     if len(encoded.encode("utf-8")) > CONFIG_STORE_MAX_ITEM_BYTES:
         raise ValueError(f"static_fos_usage exceeds {CONFIG_STORE_MAX_ITEM_BYTES} bytes")
     endpoint = f"{_stores.STORE_ENDPOINTS['config']}/{config_store_id}"
-    _put_config_items(api, endpoint, {}, {STATIC_FOS_USAGE_CONFIG_KEY: encoded})
+    # Store inside fla_config_bundle instead of a 21st Config Store key: default Fastly
+    # accounts cap Config Stores at 20 items, and setup.rs loads all string keys from the bundle.
+    existing = _config_items_map(api.request("GET", f"{endpoint}/items"))
+    bundle = {key: existing[key] for key in BUNDLED_CONFIG_KEYS if key in existing}
+    bundle[STATIC_FOS_USAGE_CONFIG_KEY] = encoded
+    bundle_raw = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+    if len(bundle_raw.encode("utf-8")) > CONFIG_STORE_MAX_ITEM_BYTES:
+        raise ValueError(f"{CONFIG_BUNDLE_KEY} exceeds {CONFIG_STORE_MAX_ITEM_BYTES} bytes")
+    api.request("PUT", f"{endpoint}/item/{CONFIG_BUNDLE_KEY}", {"item_value": bundle_raw}, form=True)
 
 
 def prune_static_assets(
@@ -1747,8 +1770,11 @@ def prune_static_assets(
     put_ops: int = 0,
     transport: httpx.BaseTransport | None = None,
     now: datetime.datetime | None = None,
+    max_workers: int = STATIC_FOS_UPLOAD_WORKERS,
 ) -> dict[str, Any]:
     """Delete unreferenced `static/` objects older than `keep_builds` and update the 30-day ledger."""
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError("max_workers must be a positive integer")
     if type(keep_builds) is not int or keep_builds < 1:
         raise ValueError("keep_builds must be an integer >= 1")
     if not isinstance(bucket, str) or not _STATIC_BUCKET_RE.fullmatch(bucket):
@@ -1793,74 +1819,106 @@ def prune_static_assets(
         buckets=[bucket],
     )
     try:
-        listed: dict[str, int] = {}
-        continuation_token: str | None = None
-        seen_tokens: set[str] = set()
-        while True:
-            params: dict[str, str] = {"list-type": "2", "prefix": "static/"}
-            if continuation_token is not None:
-                params["continuation-token"] = continuation_token
-            list_resp = _s3_request(
-                "GET",
-                region,
-                bucket,
-                "",
-                access_key=temp_key["access_key"],
-                secret_key=temp_key["secret_key"],
-                query_params=params,
-                transport=transport,
-                attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
-            )
-            if list_resp.status_code != 200:
-                raise APIError(
-                    f"Static FOS ListObjectsV2 failed with status {list_resp.status_code}",
-                    status=list_resp.status_code,
+        pool_limits = httpx.Limits(max_connections=max_workers, max_keepalive_connections=max_workers)
+        with _http_client(timeout=120.0, transport=transport, limits=pool_limits) as s3_client:
+            listed: dict[str, int] = {}
+            continuation_token: str | None = None
+            seen_tokens: set[str] = set()
+            while True:
+                params: dict[str, str] = {"list-type": "2", "prefix": "static/"}
+                if continuation_token is not None:
+                    params["continuation-token"] = continuation_token
+                list_resp = _s3_request(
+                    "GET",
+                    region,
+                    bucket,
+                    "",
+                    access_key=temp_key["access_key"],
+                    secret_key=temp_key["secret_key"],
+                    query_params=params,
+                    client=s3_client,
+                    attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
                 )
-            list_ops += 1
-            page_items, is_truncated, next_token = _parse_list_objects_v2(list_resp.content)
-            for obj_key, obj_size in page_items:
-                if obj_key.startswith("static/"):
-                    listed[obj_key] = obj_size
-            if not is_truncated:
-                break
-            if not next_token or next_token in seen_tokens:
-                raise APIError("Static FOS ListObjectsV2 returned an invalid continuation token")
-            seen_tokens.add(next_token)
-            continuation_token = next_token
-
-        for obj_key, obj_size in sorted(listed.items()):
-            if obj_key in keep_keys:
-                continue
-            if not obj_key.startswith("static/") or not _STATIC_KEY_SAFE_RE.fullmatch(obj_key):
-                LOG.warning(
-                    json.dumps(
-                        {
-                            "timestamp": now_iso,
-                            "event": "static_fos.prune_skipped_invalid_key",
-                        }
+                if list_resp.status_code != 200:
+                    raise APIError(
+                        f"Static FOS ListObjectsV2 failed with status {list_resp.status_code}",
+                        status=list_resp.status_code,
                     )
-                )
-                continue
-            del_resp = _s3_request(
-                "DELETE",
-                region,
-                bucket,
-                obj_key,
-                access_key=temp_key["access_key"],
-                secret_key=temp_key["secret_key"],
-                transport=transport,
-                attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
-            )
-            if del_resp.status_code not in {200, 204, 404}:
-                raise APIError(
-                    f"Static FOS DELETE failed with status {del_resp.status_code}",
-                    status=del_resp.status_code,
-                )
-            delete_ops += 1
-            if del_resp.status_code in {200, 204}:
-                deleted_count += 1
-                deleted_bytes += obj_size
-                retired_ledger.append({"key": obj_key, "size": obj_size, "deleted_at": now_iso})
+                list_ops += 1
+                page_items, is_truncated, next_token = _parse_list_objects_v2(list_resp.content)
+                for obj_key, obj_size in page_items:
+                    if obj_key.startswith("static/"):
+                        listed[obj_key] = obj_size
+                if not is_truncated:
+                    break
+                if not next_token or next_token in seen_tokens:
+                    raise APIError("Static FOS ListObjectsV2 returned an invalid continuation token")
+                seen_tokens.add(next_token)
+                continuation_token = next_token
+
+            to_delete: list[tuple[str, int]] = []
+            for obj_key, obj_size in sorted(listed.items()):
+                if obj_key in keep_keys:
+                    continue
+                if not obj_key.startswith("static/") or not _STATIC_KEY_SAFE_RE.fullmatch(obj_key):
+                    LOG.warning(
+                        json.dumps(
+                            {
+                                "timestamp": now_iso,
+                                "event": "static_fos.prune_skipped_invalid_key",
+                            }
+                        )
+                    )
+                    continue
+                to_delete.append((obj_key, obj_size))
+
+            if to_delete:
+                abort = threading.Event()
+
+                def _delete_one(item: tuple[str, int]) -> tuple[str, int, int] | None:
+                    obj_key, obj_size = item
+                    if abort.is_set():
+                        return None
+                    del_resp = _s3_request(
+                        "DELETE",
+                        region,
+                        bucket,
+                        obj_key,
+                        access_key=temp_key["access_key"],
+                        secret_key=temp_key["secret_key"],
+                        client=s3_client,
+                        attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
+                    )
+                    if del_resp.status_code not in {200, 204, 404}:
+                        abort.set()
+                        raise APIError(
+                            f"Static FOS DELETE failed with status {del_resp.status_code}",
+                            status=del_resp.status_code,
+                        )
+                    return obj_key, obj_size, del_resp.status_code
+
+                workers = max(1, min(max_workers, len(to_delete)))
+                first_exc: BaseException | None = None
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(_delete_one, item) for item in to_delete]
+                    for fut in as_completed(futures):
+                        try:
+                            res = fut.result()
+                        except BaseException as exc:
+                            abort.set()
+                            if first_exc is None:
+                                first_exc = exc
+                            continue
+                        if res is None:
+                            continue
+                        obj_key, obj_size, status = res
+                        delete_ops += 1
+                        if status in {200, 204}:
+                            deleted_count += 1
+                            deleted_bytes += obj_size
+                            retired_ledger.append({"key": obj_key, "size": obj_size, "deleted_at": now_iso})
+                if first_exc is not None:
+                    raise first_exc
         completed = True
     finally:
         _delete_fos_key(api, temp_key["access_key"])
@@ -1952,8 +2010,11 @@ def upload_static_assets(
     archive_file: io.BufferedReader | None = None,
     manifest: Mapping[str, Any],
     transport: httpx.BaseTransport | None = None,
+    max_workers: int = STATIC_FOS_UPLOAD_WORKERS,
 ) -> dict[str, int]:
     """Upload static assets and variants via SigV4 PUT, skipping objects already matching integrity."""
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError("max_workers must be a positive integer")
     if not isinstance(bucket, str) or not _STATIC_BUCKET_RE.fullmatch(bucket):
         raise ValueError(f"Invalid static FOS bucket name: {bucket!r}")
     if (archive_path is None) == (archive_file is None):
@@ -2044,82 +2105,104 @@ def upload_static_assets(
         head_ops = 0
         put_ops = 0
         try:
-            for key, content_type, encoding, expected_sha, expected_size, member in plan:
-                arcname = member.name
-                cached_data: bytes | None = None
-                entry_archive = archive
-                entry_member = member
-                entry_arcname = arcname
-                entry_expected_size = expected_size
-                entry_expected_sha = expected_sha
+            if plan:
+                workers = max(1, min(max_workers, len(plan)))
+                pool_limits = httpx.Limits(max_connections=workers, max_keepalive_connections=workers)
+                tar_lock = threading.Lock()
+                abort = threading.Event()
 
-                def _read_entry(
-                    _archive: tarfile.TarFile = entry_archive,
-                    _member: tarfile.TarInfo = entry_member,
-                    _arcname: str = entry_arcname,
-                    _expected_size: int = entry_expected_size,
-                    _expected_sha: str = entry_expected_sha,
-                ) -> bytes:
-                    nonlocal cached_data
-                    if cached_data is None:
-                        entry_stream = _archive.extractfile(_member)
-                        if entry_stream is None:
-                            raise ValueError(f"Could not read static archive entry {_arcname!r}")
-                        raw = entry_stream.read(_expected_size + 1)
-                        if len(raw) != _expected_size or hashlib.sha256(raw).hexdigest() != _expected_sha:
-                            raise ValueError(f"Static archive entry {_arcname!r} failed integrity check")
-                        cached_data = raw
-                    return cached_data
+                def _upload_one(
+                    item: tuple[str, str, str | None, str, int, tarfile.TarInfo],
+                    _client: httpx.Client,
+                ) -> tuple[int, int, int, int]:
+                    key, content_type, encoding, expected_sha, expected_size, member = item
+                    if abort.is_set():
+                        return 0, 0, 0, 0
+                    arcname = member.name
+                    cached_data: bytes | None = None
 
-                head_resp = _s3_request(
-                    "HEAD",
-                    region,
-                    bucket,
-                    key,
-                    access_key=temp_key["access_key"],
-                    secret_key=temp_key["secret_key"],
-                    transport=transport,
-                    attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
-                )
-                head_ops += 1
-                if head_resp.status_code == 200:
-                    if _head_matches_variant(
-                        head_resp,
-                        expected_size=expected_size,
-                        expected_content_type=content_type,
-                        expected_encoding=encoding,
-                        expected_sha=expected_sha,
-                        read_data=_read_entry,
-                    ):
-                        skipped += 1
-                        continue
-                elif head_resp.status_code != 404:
-                    raise APIError(
-                        f"Static FOS HEAD failed with status {head_resp.status_code}",
-                        status=head_resp.status_code,
+                    def _read_entry() -> bytes:
+                        nonlocal cached_data
+                        if cached_data is None:
+                            with tar_lock:
+                                entry_stream = archive.extractfile(member)
+                                if entry_stream is None:
+                                    raise ValueError(f"Could not read static archive entry {arcname!r}")
+                                raw = entry_stream.read(expected_size + 1)
+                            if len(raw) != expected_size or hashlib.sha256(raw).hexdigest() != expected_sha:
+                                raise ValueError(f"Static archive entry {arcname!r} failed integrity check")
+                            cached_data = raw
+                        return cached_data
+
+                    head_resp = _s3_request(
+                        "HEAD",
+                        region,
+                        bucket,
+                        key,
+                        access_key=temp_key["access_key"],
+                        secret_key=temp_key["secret_key"],
+                        client=_client,
+                        attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
                     )
-                data = _read_entry()
-                put_resp = _s3_request(
-                    "PUT",
-                    region,
-                    bucket,
-                    key,
-                    access_key=temp_key["access_key"],
-                    secret_key=temp_key["secret_key"],
-                    body=data,
-                    content_type=content_type,
-                    content_encoding=encoding,
-                    extra_headers={"x-amz-meta-sha256": expected_sha},
-                    transport=transport,
-                    attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
-                )
-                put_ops += 1
-                if not (200 <= put_resp.status_code < 300):
-                    raise APIError(
-                        f"Static FOS PUT failed with status {put_resp.status_code}",
-                        status=put_resp.status_code,
+                    if head_resp.status_code == 200:
+                        if _head_matches_variant(
+                            head_resp,
+                            expected_size=expected_size,
+                            expected_content_type=content_type,
+                            expected_encoding=encoding,
+                            expected_sha=expected_sha,
+                            read_data=_read_entry,
+                        ):
+                            return 0, 1, 1, 0
+                    elif head_resp.status_code != 404:
+                        abort.set()
+                        raise APIError(
+                            f"Static FOS HEAD failed with status {head_resp.status_code}",
+                            status=head_resp.status_code,
+                        )
+                    if abort.is_set():
+                        return 0, 0, 1, 0
+                    data = _read_entry()
+                    put_resp = _s3_request(
+                        "PUT",
+                        region,
+                        bucket,
+                        key,
+                        access_key=temp_key["access_key"],
+                        secret_key=temp_key["secret_key"],
+                        body=data,
+                        content_type=content_type,
+                        content_encoding=encoding,
+                        extra_headers={"x-amz-meta-sha256": expected_sha},
+                        client=_client,
+                        attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
                     )
-                uploaded += 1
+                    if not (200 <= put_resp.status_code < 300):
+                        abort.set()
+                        raise APIError(
+                            f"Static FOS PUT failed with status {put_resp.status_code}",
+                            status=put_resp.status_code,
+                        )
+                    return 1, 0, 1, 1
+
+                with _http_client(timeout=120.0, transport=transport, limits=pool_limits) as s3_client:
+                    first_exc: BaseException | None = None
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [pool.submit(_upload_one, item, s3_client) for item in plan]
+                        for fut in as_completed(futures):
+                            try:
+                                u, s, h, p = fut.result()
+                            except BaseException as exc:
+                                abort.set()
+                                if first_exc is None:
+                                    first_exc = exc
+                                continue
+                            uploaded += u
+                            skipped += s
+                            head_ops += h
+                            put_ops += p
+                    if first_exc is not None:
+                        raise first_exc
         finally:
             _delete_fos_key(api, temp_key["access_key"])
     return {"uploaded": uploaded, "skipped": skipped, "put_ops": put_ops, "head_ops": head_ops}
@@ -2765,10 +2848,21 @@ def _put_config_items(api: Any, endpoint: str, existing: Mapping[str, str], upda
     if any(key in BUNDLED_CONFIG_KEYS for key in updates):
         merged = {**existing, **updates}
         bundle = {key: merged[key] for key in BUNDLED_CONFIG_KEYS if key in merged}
+        prior_bundle_raw = existing.get(CONFIG_BUNDLE_KEY)
+        if isinstance(prior_bundle_raw, str):
+            try:
+                prior_bundle = json.loads(prior_bundle_raw)
+            except ValueError:
+                prior_bundle = None
+            if isinstance(prior_bundle, dict) and isinstance(prior_bundle.get(STATIC_FOS_USAGE_CONFIG_KEY), str):
+                bundle[STATIC_FOS_USAGE_CONFIG_KEY] = prior_bundle[STATIC_FOS_USAGE_CONFIG_KEY]
+        bundle_raw = json.dumps(bundle, sort_keys=True, separators=(",", ":"))
+        if len(bundle_raw.encode("utf-8")) > CONFIG_STORE_MAX_ITEM_BYTES:
+            raise ValueError(f"{CONFIG_BUNDLE_KEY} exceeds {CONFIG_STORE_MAX_ITEM_BYTES} bytes")
         api.request(
             "PUT",
             f"{endpoint}/item/{CONFIG_BUNDLE_KEY}",
-            {"item_value": json.dumps(bundle, sort_keys=True, separators=(",", ":"))},
+            {"item_value": bundle_raw},
             form=True,
         )
 

@@ -3190,6 +3190,9 @@ class _SyntheticStaticFOSAPI(SyntheticDeployAPI):
         if path.endswith("/purge/fla-static") and method == "POST":
             self.calls.append((method, path, payload, form))
             return {"status": "ok"}
+        if path.startswith("/resources/stores/config/") and path.endswith("/items") and method == "GET":
+            self.calls.append((method, path, payload, form))
+            return [{"item_key": k, "item_value": v} for k, v in self.config_items.items()]
         if path.startswith("/resources/stores/config/") and "/item/" in path and method == "PUT":
             self.calls.append((method, path, payload, form))
             key = path.split("/item/", 1)[1]
@@ -3737,6 +3740,8 @@ def test_deploy_uploads_static_before_activation_and_purges_after_readiness(
     inventory_path.write_text(json.dumps(inv))
 
     api = _SyntheticStaticFOSAPI()
+    api.config_items["window_s"] = "300"
+    api.config_items["install_name"] = "team-a"
     events: list[str] = []
     orig_request = api.request
 
@@ -3801,9 +3806,13 @@ def test_deploy_uploads_static_before_activation_and_purges_after_readiness(
     assert f'"/geo/asn-names.tsv": "{asn_hash}",' in uploaded_vcl
     assert "set req.backend = F_fos_us_east_1;" in uploaded_vcl
     assert '"/_next/static/chunks/tiny.js": "",' in uploaded_vcl
-    assert "fla_config_bundle" not in api.config_items
-    usage_raw = api.config_items["static_fos_usage"]
-    assert len(usage_raw.encode("utf-8")) < 8000
+    assert "static_fos_usage" not in api.config_items
+    bundle_raw = api.config_items["fla_config_bundle"]
+    assert len(bundle_raw.encode("utf-8")) < 8000
+    bundle = json.loads(bundle_raw)
+    assert bundle["window_s"] == "300"
+    assert bundle["install_name"] == "team-a"
+    usage_raw = bundle["static_fos_usage"]
     usage = json.loads(usage_raw)
     assert set(usage.keys()) == {
         "schema_version",
@@ -3983,3 +3992,342 @@ def test_deploy_rejects_keep_builds_less_than_one(package: Path, inventory_path:
     api = _SyntheticStaticFOSAPI()
     with pytest.raises(ValueError, match="keep_builds"):
         provision.deploy(api, inventory_path, package, "team-a", keep_builds=0)
+
+
+def test_put_config_items_preserves_static_fos_usage_in_bundle() -> None:
+    api = _SyntheticStaticFOSAPI()
+    prior_usage = json.dumps({"schema_version": 1, "active_bytes": 123}, separators=(",", ":"))
+    existing = {
+        "window_s": "300",
+        "fla_config_bundle": json.dumps({"window_s": "300", "static_fos_usage": prior_usage}),
+    }
+    provision._put_config_items(api, "/resources/stores/config/cfg-1", existing, {"window_s": "600"})
+    bundle = json.loads(api.config_items["fla_config_bundle"])
+    assert bundle == {"window_s": "600", "static_fos_usage": prior_usage}
+    assert "static_fos_usage" not in api.config_items
+
+
+def test_upload_static_assets_runs_concurrent_keepalive_requests_and_cleans_up_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    sha = "e" * 40
+    archive_path, _manifest_path, manifest = _make_static_bundle(tmp_path, sha)
+    api = _SyntheticStaticFOSAPI()
+
+    for bad_workers in (0, -1, True, "2"):
+        with pytest.raises(ValueError, match="max_workers"):
+            provision.upload_static_assets(
+                api,
+                name="team-a",
+                bucket="team-a-static-abc",
+                region="us-east-1",
+                archive_path=archive_path,
+                manifest=manifest,
+                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+                max_workers=bad_workers,  # type: ignore[arg-type]
+            )
+
+    created_clients: list[tuple[httpx.Client, httpx.Limits | None]] = []
+    real_http_client = provision._http_client
+
+    def spy_http_client(
+        *,
+        timeout: float,
+        transport: httpx.BaseTransport | None = None,
+        limits: httpx.Limits | None = None,
+    ) -> httpx.Client:
+        client = real_http_client(timeout=timeout, transport=transport, limits=limits)
+        created_clients.append((client, limits))
+        return client
+
+    monkeypatch.setattr(provision, "_http_client", spy_http_client)
+
+    head_barrier = threading.Barrier(2, timeout=5.0)
+    barrier_lock = threading.Lock()
+    barrier_used = 0
+    put_count = 0
+    head_count = 0
+
+    def concurrent_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal barrier_used, put_count, head_count
+        if request.method == "HEAD":
+            with barrier_lock:
+                head_count += 1
+                enter_barrier = barrier_used < 2
+                if enter_barrier:
+                    barrier_used += 1
+            if enter_barrier:
+                head_barrier.wait()
+            return httpx.Response(404)
+        if request.method == "PUT":
+            with barrier_lock:
+                put_count += 1
+            return httpx.Response(200)
+        raise AssertionError(f"Unexpected S3 method {request.method}")
+
+    stats = provision.upload_static_assets(
+        api,
+        name="team-a",
+        bucket="team-a-static-abc",
+        region="us-east-1",
+        archive_path=archive_path,
+        manifest=manifest,
+        transport=httpx.MockTransport(concurrent_handler),
+        max_workers=3,
+    )
+    assert stats == {"uploaded": 9, "skipped": 0, "put_ops": 9, "head_ops": 9}
+    assert head_count == 9
+    assert put_count == 9
+    assert len(created_clients) == 1
+    client, limits = created_clients[0]
+    assert client.is_closed
+    assert limits is not None
+    assert limits.max_connections == 3
+    assert limits.max_keepalive_connections == 3
+    assert api.access_keys == []
+
+    # Partial failure aborts queued PUTs and waits for in-flight workers before deleting temp_key.
+    in_flight = 0
+    in_flight_at_delete: list[int] = []
+    state_lock = threading.Lock()
+    fail_entered = threading.Event()
+    slow_head_started = threading.Event()
+    slow_head_release = threading.Event()
+    puts_after_fail: list[str] = []
+    failed_once = False
+
+    class _TrackingAPI(_SyntheticStaticFOSAPI):
+        def request(self, method, path, payload=None, *, form=False):
+            if method == "DELETE" and path.startswith("/resources/object-storage/access-keys/"):
+                with state_lock:
+                    in_flight_at_delete.append(in_flight)
+            return super().request(method, path, payload, form=form)
+
+    tracking_api = _TrackingAPI()
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, failed_once
+        with state_lock:
+            in_flight += 1
+        try:
+            key = request.url.path.split("/team-a-static-abc/", 1)[1]
+            if request.method == "HEAD":
+                if not slow_head_started.is_set():
+                    slow_head_started.set()
+                    assert fail_entered.wait(timeout=5.0)
+                    assert slow_head_release.wait(timeout=5.0)
+                return httpx.Response(404)
+            if request.method == "PUT":
+                with state_lock:
+                    is_first_fail = not failed_once
+                    if is_first_fail:
+                        failed_once = True
+                if is_first_fail:
+                    assert slow_head_started.wait(timeout=5.0)
+                    fail_entered.set()
+                    # Release the blocked HEAD shortly after returning 403 so abort is observed.
+                    timer = threading.Timer(0.05, slow_head_release.set)
+                    timer.start()
+                    return httpx.Response(403)
+                with state_lock:
+                    puts_after_fail.append(key)
+                return httpx.Response(200)
+            raise AssertionError(f"Unexpected S3 method {request.method}")
+        finally:
+            with state_lock:
+                in_flight -= 1
+
+    with pytest.raises(provision.APIError) as exc_info:
+        provision.upload_static_assets(
+            tracking_api,
+            name="team-a",
+            bucket="team-a-static-abc",
+            region="us-east-1",
+            archive_path=archive_path,
+            manifest=manifest,
+            transport=httpx.MockTransport(failing_handler),
+            max_workers=2,
+        )
+    assert exc_info.value.status == 403
+    assert in_flight_at_delete == [0]
+    assert tracking_api.access_keys == []
+    assert len(puts_after_fail) < 8
+
+
+def test_prune_static_assets_reuses_keepalive_client_runs_concurrent_deletes_and_cleans_up_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import datetime
+    import threading
+
+    state_path = tmp_path / "static-fos-state.json"
+    t0 = datetime.datetime(2026, 10, 1, 12, 0, 0, tzinfo=datetime.UTC)
+    keep_key = "static/hash/3333333333333333/favicon.ico"
+    del_keys = [f"static/hash/{i:016x}/favicon.ico" for i in range(1, 5)]
+
+    api = _SyntheticStaticFOSAPI()
+    for bad_workers in (0, -1, True, "2"):
+        with pytest.raises(ValueError, match="max_workers"):
+            provision.prune_static_assets(
+                api,
+                name="team-a",
+                bucket="team-a-static-abc",
+                region="us-east-1",
+                state_path=state_path,
+                active_build_sha="3" * 40,
+                active_objects={keep_key: 100},
+                keep_builds=1,
+                transport=httpx.MockTransport(lambda _r: pytest.fail("must not call S3")),
+                now=t0,
+                max_workers=bad_workers,  # type: ignore[arg-type]
+            )
+
+    created_clients: list[tuple[httpx.Client, httpx.Limits | None]] = []
+    real_http_client = provision._http_client
+
+    def spy_http_client(
+        *,
+        timeout: float,
+        transport: httpx.BaseTransport | None = None,
+        limits: httpx.Limits | None = None,
+    ) -> httpx.Client:
+        client = real_http_client(timeout=timeout, transport=transport, limits=limits)
+        created_clients.append((client, limits))
+        return client
+
+    monkeypatch.setattr(provision, "_http_client", spy_http_client)
+
+    delete_barrier = threading.Barrier(2, timeout=5.0)
+    lock = threading.Lock()
+    barrier_entries = 0
+    deleted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal barrier_entries
+        if request.method == "GET":
+            xml = (
+                '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                "<IsTruncated>false</IsTruncated>"
+                f"<Contents><Key>{keep_key}</Key><Size>100</Size></Contents>"
+                + "".join(f"<Contents><Key>{k}</Key><Size>25</Size></Contents>" for k in del_keys)
+                + "</ListBucketResult>"
+            )
+            return httpx.Response(200, content=xml.encode(), headers={"Content-Type": "application/xml"})
+        if request.method == "DELETE":
+            key = request.url.path.split("/team-a-static-abc/", 1)[1]
+            with lock:
+                enter = barrier_entries < 2
+                if enter:
+                    barrier_entries += 1
+            if enter:
+                delete_barrier.wait()
+            with lock:
+                deleted.append(key)
+            return httpx.Response(204)
+        raise AssertionError(f"Unexpected S3 method {request.method}")
+
+    stats = provision.prune_static_assets(
+        api,
+        name="team-a",
+        bucket="team-a-static-abc",
+        region="us-east-1",
+        state_path=state_path,
+        active_build_sha="3" * 40,
+        active_objects={keep_key: 100},
+        keep_builds=1,
+        put_ops=2,
+        transport=httpx.MockTransport(handler),
+        now=t0,
+        max_workers=3,
+    )
+    assert sorted(deleted) == sorted(del_keys)
+    assert stats == {
+        "list_ops": 1,
+        "delete_ops": 4,
+        "deleted_count": 4,
+        "deleted_bytes": 100,
+        "retired_30d_bytes": 100,
+        "retained_builds": 1,
+        "cumulative_class_a_ops": 7,  # put(2) + list(1) + delete(4)
+    }
+    assert len(created_clients) == 1
+    client, limits = created_clients[0]
+    assert client.is_closed
+    assert limits is not None
+    assert limits.max_connections == 3
+    assert limits.max_keepalive_connections == 3
+    assert api.access_keys == []
+
+    # Partial DELETE failure keeps previous retained_builds and waits for in-flight threads before key cleanup.
+    prev_retained = json.loads(state_path.read_text())["retained_builds"]
+    in_flight = 0
+    in_flight_at_delete: list[int] = []
+    fail_lock = threading.Lock()
+    failed_once = False
+    slow_started = threading.Event()
+    fail_sent = threading.Event()
+
+    class _TrackingAPI(_SyntheticStaticFOSAPI):
+        def request(self, method, path, payload=None, *, form=False):
+            if method == "DELETE" and path.startswith("/resources/object-storage/access-keys/"):
+                with fail_lock:
+                    in_flight_at_delete.append(in_flight)
+            return super().request(method, path, payload, form=form)
+
+    tracking_api = _TrackingAPI()
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, failed_once
+        with fail_lock:
+            in_flight += 1
+        try:
+            if request.method == "GET":
+                xml = (
+                    '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    "<IsTruncated>false</IsTruncated>"
+                    + "".join(f"<Contents><Key>{k}</Key><Size>10</Size></Contents>" for k in del_keys)
+                    + "</ListBucketResult>"
+                )
+                return httpx.Response(200, content=xml.encode(), headers={"Content-Type": "application/xml"})
+            if request.method == "DELETE":
+                with fail_lock:
+                    first = not failed_once
+                    if first:
+                        failed_once = True
+                if first:
+                    assert slow_started.wait(timeout=5.0)
+                    fail_sent.set()
+                    return httpx.Response(403)
+                if not slow_started.is_set():
+                    slow_started.set()
+                    assert fail_sent.wait(timeout=5.0)
+                return httpx.Response(204)
+            raise AssertionError(f"Unexpected S3 method {request.method}")
+        finally:
+            with fail_lock:
+                in_flight -= 1
+
+    with pytest.raises(provision.APIError) as exc_info:
+        provision.prune_static_assets(
+            tracking_api,
+            name="team-a",
+            bucket="team-a-static-abc",
+            region="us-east-1",
+            state_path=state_path,
+            active_build_sha="4" * 40,
+            active_objects={keep_key: 100},
+            keep_builds=1,
+            transport=httpx.MockTransport(failing_handler),
+            now=t0,
+            max_workers=2,
+        )
+    assert exc_info.value.status == 403
+    assert in_flight_at_delete == [0]
+    assert tracking_api.access_keys == []
+    saved = json.loads(state_path.read_text())
+    assert saved["retained_builds"] == prev_retained
+    assert saved["cumulative_class_a_ops"] > 7
