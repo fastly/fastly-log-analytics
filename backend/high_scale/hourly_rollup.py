@@ -368,7 +368,7 @@ def compute_hour_digest(client: _RollupClient, service_id: str, hour_start: date
 
 
 _UNPUBLISHED_BATCH_SCAN_LIMIT = 200
-_RETIRED_NOT_IN_CHUNK_SIZE = 2000
+_UNPUBLISHED_FULL_SCAN_LIMIT = 50_000
 
 
 def _load_retired_batch_uuids(service_id: str, domain: str, *, since: datetime) -> frozenset[str]:
@@ -427,25 +427,22 @@ def _has_active_unpublished_batch(
         return True
     if len(rows) < _UNPUBLISHED_BATCH_SCAN_LIMIT:
         return False
-    # Over the first page and every batch was retired: verify no active batch hides past LIMIT.
-    retired_sorted = sorted(retired_batch_uuids)
-    clauses: list[str] = []
-    extra_params: dict[str, Any] = {}
-    for idx in range(0, len(retired_sorted), _RETIRED_NOT_IN_CHUNK_SIZE):
-        chunk = retired_sorted[idx : idx + _RETIRED_NOT_IN_CHUNK_SIZE]
-        key = f"retired_batch_ids_{idx}"
-        clauses.append(f"batch_id NOT IN {{{key}:Array(UUID)}}")
-        extra_params[key] = chunk
-    extra_rows = (
+    # Over the first page and every batch was retired: re-scan once with a wider cap (never Array(UUID) params).
+    second_limit = min(len(retired_batch_uuids) + 1, _UNPUBLISHED_FULL_SCAN_LIMIT)
+    all_rows = (
         _execute_with_optional_settings(
             client,
-            f"SELECT 1 AS found FROM {table} WHERE {where_sql} AND {' AND '.join(clauses)} LIMIT 1",
-            {**params, **extra_params},
+            f"SELECT DISTINCT toString(batch_id) AS batch_id FROM {table} WHERE {where_sql} LIMIT {second_limit}",
+            params,
             settings,
         )
         or []
     )
-    return bool(extra_rows)
+    for row in all_rows:
+        bid = str(row.get("batch_id") or "")
+        if not bid or bid not in retired_batch_uuids:
+            return True
+    return len(all_rows) >= second_limit
 
 
 def has_unpublished_batch_in_hour(
