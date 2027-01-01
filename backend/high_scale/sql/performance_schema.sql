@@ -27,7 +27,8 @@ ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_dime
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;
 
 CREATE TABLE IF NOT EXISTS performance_minute_dimensions_v2
 (
@@ -59,6 +60,7 @@ PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, dimension, bucket_start, value, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1,
+         min_bytes_for_wide_part = 67108864,
          merge_selector_base = 8;
 
 -- Batch-free hourly rollup populated by rebuilding settled v2/v3 hours from visible
@@ -159,7 +161,9 @@ ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_minute_summ
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         min_bytes_for_wide_part = 67108864,
+         merge_selector_base = 8;
 
 CREATE TABLE IF NOT EXISTS performance_scatter_samples
 (
@@ -178,4 +182,5 @@ ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/performance_scatter_sam
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, sample_key, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;

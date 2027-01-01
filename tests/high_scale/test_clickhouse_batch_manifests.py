@@ -138,6 +138,7 @@ class _FakeInsertManyAdapter(BaseClickHouseBatchAdapter):
         self.pre_visible_ids = pre_visible_ids or set()
         self.fail_ids = fail_ids or set()
         self.insert_many_calls = 0
+        self.seen_new_pending_ids: list[frozenset[str]] = []
 
     def insert_many(
         self,
@@ -145,8 +146,10 @@ class _FakeInsertManyAdapter(BaseClickHouseBatchAdapter):
         *,
         max_workers: int = 1,
         on_visible: Callable[[InsertReceipt], None] | None = None,
+        new_pending_ids: frozenset[str] = frozenset(),
     ) -> list[InsertReceipt]:
         self.insert_many_calls += 1
+        self.seen_new_pending_ids.append(new_pending_ids)
         receipts: list[InsertReceipt] = []
         pending: list[HighScaleBatch] = []
         for batch in batches:
@@ -197,6 +200,7 @@ def test_publish_many_uses_three_pg_transactions_for_nine_batches() -> None:
     assert all(r.status is PublicationStatus.VISIBLE and not r.duplicate for r in results)
     assert ctrl.tx_calls == [True, False, False]
     assert adapter.insert_many_calls == 1
+    assert adapter.seen_new_pending_ids == [frozenset(b.batch_id for b in batches)]
     assert all(m.status is PublicationStatus.VISIBLE for m in ctrl.rows.values())
 
     ctrl.tx_calls.clear()
@@ -207,6 +211,7 @@ def test_publish_many_uses_three_pg_transactions_for_nine_batches() -> None:
         )
     pub.publish_many(pending_batches, max_workers=2)
     assert ctrl.tx_calls == [True, False]
+    assert adapter.seen_new_pending_ids[-1] == frozenset()
 
     ctrl.tx_calls.clear()
     repeated = pub.publish_many(pending_batches, max_workers=2)
@@ -498,3 +503,115 @@ def test_execute_table_insert_cleans_up_v1_rows_when_sync_request_facts_v2_fails
             v2_columns=REQUEST_FACTS_V2_COLUMNS,
         )
     assert deletes == []
+
+
+@pytest.mark.no_postgres
+def test_publish_many_skips_existing_publications_only_for_fresh_pg_manifests() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+    from backend.high_scale.ingest_controller.service import AggregateBatchAdapter
+
+    bucket = (datetime.now(UTC).replace(minute=10, second=0, microsecond=0) - timedelta(hours=2)).isoformat()
+
+    def _agg_batch(batch_id: str) -> HighScaleBatch:
+        return HighScaleBatch(
+            batch_id=batch_id,
+            service_id="svc-1",
+            domain="request_aggregate",
+            generation="1",
+            rows=({"bucket_start": bucket, "dimension": "status", "value": "200", "count": 1},),
+        )
+
+    class _TrackingClient:
+        def __init__(self) -> None:
+            self.pub_selects: list[tuple[str, dict[str, Any]]] = []
+
+        def insert_rows(self, _table: str, _columns: Sequence[str], rows: Sequence[tuple[Any, ...]]) -> int:
+            return len(rows)
+
+        def delete_batch_rows(self, _table: str, _batch_id: str) -> None:
+            return None
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            if "FROM high_scale_batch_publications" in sql:
+                self.pub_selects.append((sql, dict(params or {})))
+                return []
+            if "SELECT count() AS row_count" in sql:
+                return [{"row_count": 1}]
+            return []
+
+    ctrl = _FakePoolControlPlane()
+    client = _TrackingClient()
+    adapter = AggregateBatchAdapter(client)  # type: ignore[arg-type]
+    pub = ClickHousePublication(PostgresBatchManifestStore(ctrl), adapter)
+
+    # All fresh PG manifests: skip publication lookup entirely.
+    fresh_a, fresh_b = _agg_batch("fresh-a"), _agg_batch("fresh-b")
+    pub.publish_many([fresh_a, fresh_b], max_workers=1)
+    assert client.pub_selects == []
+
+    # Mixed fresh + retry: look up only the retry manifest's (domain, batch_uuid).
+    fresh_c, retry_d = _agg_batch("fresh-c"), _agg_batch("retry-d")
+    ctrl.rows[retry_d.batch_id] = BatchManifest(
+        retry_d.batch_id,
+        retry_d.service_id,
+        retry_d.domain,
+        retry_d.generation,
+        retry_d.digest,
+        1,
+        PublicationStatus.PENDING,
+        0,
+    )
+    pub.publish_many([fresh_c, retry_d], max_workers=1)
+    fresh_c_uuid = publication_batch_uuid(fresh_c.service_id, fresh_c.domain, fresh_c.generation, fresh_c.batch_id)
+    retry_d_uuid = publication_batch_uuid(retry_d.service_id, retry_d.domain, retry_d.generation, retry_d.batch_id)
+    assert len(client.pub_selects) == 1
+    assert retry_d_uuid in client.pub_selects[0][1].values()
+    assert fresh_c_uuid not in client.pub_selects[0][1].values()
+
+    # Retry only (single pending batch with visible sibling): still runs publication lookup via singular path.
+    client.pub_selects.clear()
+    retry_e = _agg_batch("retry-e")
+    ctrl.rows[retry_e.batch_id] = BatchManifest(
+        retry_e.batch_id,
+        retry_e.service_id,
+        retry_e.domain,
+        retry_e.generation,
+        retry_e.digest,
+        1,
+        PublicationStatus.PENDING,
+        0,
+    )
+    pub.publish_many([fresh_c, retry_e], max_workers=1)
+    retry_e_uuid = publication_batch_uuid(retry_e.service_id, retry_e.domain, retry_e.generation, retry_e.batch_id)
+    assert len(client.pub_selects) == 1
+    assert client.pub_selects[0][1]["batch_id"] == retry_e_uuid
+
+    # Retry pair (two pending batches): still runs plural _existing_publications lookup for both.
+    client.pub_selects.clear()
+    retry_f, retry_g = _agg_batch("retry-f"), _agg_batch("retry-g")
+    for b in (retry_f, retry_g):
+        ctrl.rows[b.batch_id] = BatchManifest(
+            b.batch_id, b.service_id, b.domain, b.generation, b.digest, 1, PublicationStatus.PENDING, 0
+        )
+    pub.publish_many([retry_f, retry_g], max_workers=1)
+    assert len(client.pub_selects) == 1
+    for b in (retry_f, retry_g):
+        uid = publication_batch_uuid(b.service_id, b.domain, b.generation, b.batch_id)
+        assert uid in client.pub_selects[0][1].values()
+
+    # Direct insert_many default (no new_pending_ids): still runs _existing_publications.
+    client.pub_selects.clear()
+    direct_a, direct_b = _agg_batch("direct-a"), _agg_batch("direct-b")
+    adapter.insert_many([direct_a, direct_b], max_workers=1)
+    assert len(client.pub_selects) == 1
+    for b in (direct_a, direct_b):
+        uid = publication_batch_uuid(b.service_id, b.domain, b.generation, b.batch_id)
+        assert uid in client.pub_selects[0][1].values()
+
+    # Single fresh batch with new_pending_ids bypasses self.insert() fallback and skips lookup.
+    client.pub_selects.clear()
+    single = _agg_batch("single-fresh")
+    adapter.insert_many([single], max_workers=1, new_pending_ids=frozenset({single.batch_id}))
+    assert client.pub_selects == []

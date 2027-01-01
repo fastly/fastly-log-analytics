@@ -21,4 +21,5 @@ ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/security_minute_dimensi
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;
