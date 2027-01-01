@@ -7652,3 +7652,32 @@ def test_r73_url_cache_and_geo_overflow_fallback_and_empty_short_circuit() -> No
     assert cards["cache_collapse"]["severity"] == "error"
     assert cards["cacheability_regression"]["severity"] == "error"
     assert cards["error_spikes"]["severity"] == "clean"
+
+
+def test_r73_baseline_only_branches_keeps_unsampled_raw_tail_for_empty_stride1_plan() -> None:
+    b_start = datetime(2026, 12, 20, 6, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    r_span = (datetime(2026, 12, 20, 8, 0, tzinfo=UTC), datetime(2026, 12, 20, 10, 0, tzinfo=UTC))
+    branches, src = batches._baseline_only_branches(
+        table="request_facts",
+        rollup_shape="url_cache",
+        filter_clause="",
+        rollup_span=r_span,
+        b_spans=[r_span],
+        settled_hours=None,
+        unsettled_spans=None,
+        b_stride=1,
+        baseline_start=b_start,
+        window_start=w_start,
+        baseline_sample_plan=((), 1.0),
+        raw_select="url, cache",
+        rollup_select="url, cf_cache AS cache",
+        rollup_columns=("url", "cf_cache", "request_count"),
+        raw_key_prewhere="url IN ['a']",
+        rollup_key_prewhere="url IN ['a']",
+    )
+    assert src == "mixed"
+    raw_branches = [sql for sql, kind in branches if kind == "raw"]
+    assert len(raw_branches) == 1
+    assert "event_timestamp < {window_start:DateTime64(3)}" in raw_branches[0]
+    assert "event_timestamp >= {window_start:DateTime64(3)}" not in raw_branches[0]

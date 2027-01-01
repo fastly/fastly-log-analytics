@@ -426,12 +426,15 @@ def _baseline_only_branches(
         include_batch_fence=True,
     )
     branches: list[tuple[str, Literal["raw", "b_rollup"]]] = []
-    if b_uncovered_spans and not (eff_b_plan is not None and not eff_b_plan[0]):
+    # build_baseline_sample_plan returns ((), 1.0) for stride <= 1 (unsampled), not only empty uncovered spans.
+    skip_empty_raw = b_stride > 1 and eff_b_plan is not None and not eff_b_plan[0]
+    if b_uncovered_spans and not skip_empty_raw:
         exclude_clause = (
             f" AND NOT ({_pk_range_or_expr(b_spans_sec)})"
             if len(b_spans_sec) > 1
             else " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
         )
+        raw_b_plan = None if (b_stride <= 1 and eff_b_plan is not None and not eff_b_plan[0]) else eff_b_plan
         b_sample_clause = build_pk_time_sample_clause(
             b_stride=b_stride,
             w_stride=1,
@@ -441,7 +444,7 @@ def _baseline_only_branches(
             window_end=window_start,
             rollup_span=rollup_span if len(b_spans) <= 1 else None,
             rollup_spans=b_spans if len(b_spans) > 1 else None,
-            baseline_sample_plan=eff_b_plan,
+            baseline_sample_plan=raw_b_plan,
         )
         raw_where_parts = ([batch_fence] if batch_fence else []) + ([raw_extra_where] if raw_extra_where else [])
         raw_where_sql = f" WHERE {' AND '.join(raw_where_parts)}" if raw_where_parts else ""
