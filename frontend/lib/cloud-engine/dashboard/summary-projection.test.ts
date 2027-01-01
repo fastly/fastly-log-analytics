@@ -2631,4 +2631,49 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
     expect(await readSummaryColumns(read.parts, wantCols, true, specTail))
       .toEqual(await readSummaryColumns([bundle], wantCols, true, specTail));
   });
+
+  it("batches persisted rangeDirId writes once per multi-range indexed read", async () => {
+    const payload = "x".repeat(40 * 1024);
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: [["g1"], ["skip1"], ["g2"], ["skip2"]] }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: ["g1", "skip1", "g2", "skip2"] },
+        { name: "bucket", type: "TIMESTAMP", data: [0, 1, 2, 3].map((i) => new Date(i * 1000)) },
+        { name: "field", type: "STRING", data: ["", "", "", ""] },
+        { name: "value", type: "STRING", data: ["", "", "", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(1), BigInt(2), BigInt(3), BigInt(4)] },
+        { name: "pad", type: "STRING", data: [payload, "s".repeat(256 * 1024), payload, "t".repeat(256 * 1024)] },
+      ],
+    });
+    const idx = makeIndex(bundle);
+    const base = fakeSource(bundle);
+    const rangeDirWrites: string[] = [];
+    const rangeBlobWrites: string[] = [];
+    const source: SummaryProjectionSource = {
+      ...base,
+      async writeDerivedFile(key, identity, data, meta) {
+        if (identity.includes("summary-range-dir-v1")) rangeDirWrites.push(meta);
+        if (identity.includes("parquet-range-v1")) rangeBlobWrites.push(identity);
+        await base.writeDerivedFile(key, identity, data, meta);
+      },
+    };
+    const spec = defineSummarySpec({ groups: ["g1", "g2"], columns: ["requests", "pad"] });
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r76-range-dir-batch"',
+      summary_index: idx,
+    };
+    const read = await readSummaryProjection(source, file, spec);
+    expect(read.whole).toBe(false);
+    expect(rangeBlobWrites.length).toBeGreaterThanOrEqual(2);
+    expect(rangeDirWrites).toHaveLength(1);
+    expect(JSON.parse(rangeDirWrites[0])).toHaveLength(rangeBlobWrites.length);
+  });
 });

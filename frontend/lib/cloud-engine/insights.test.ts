@@ -11,8 +11,10 @@ import {
   INSIGHT_CARDS,
   INSIGHT_DEFINITIONS,
   _coalesced_asn_aggregates,
+  _coalesced_asn_metro_aggregates,
   _coalesced_cadence_aggregates,
   _coalesced_city_aggregates,
+  _coalesced_crawler_disparity_aggregates,
   _coalesced_dim_aggregates,
   _coalesced_fp_aggregates,
   _coalesced_geo_latency_aggregates,
@@ -1421,3 +1423,211 @@ function _old_cadence_aggregates(
     LIMIT 15
   `;
 }
+
+describe("R76 exact SQL parity in DuckDB-WASM", () => {
+  it("_coalesced_asn_metro_aggregates matches legacy HAVING semantics", async () => {
+    const engine = getDuckDBEngine();
+    await engine.reset();
+    const wIso = "2027-01-15T12:00:00Z";
+    const wMs = Date.parse(wIso);
+    await engine.executeSql(`
+      DROP VIEW IF EXISTS requests;
+      DROP TABLE IF EXISTS requests;
+      CREATE TABLE requests AS
+      SELECT epoch_ms(${wMs} + range * 1000) AS "timestamp", ${wMs} + range * 1000 AS ts_ms, 1001::BIGINT AS "asn", 501::BIGINT AS "metro", 100000::DOUBLE AS "tcp_rtt", 'US' AS "country" FROM range(25)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 1001::BIGINT, 501::BIGINT, 40000::DOUBLE, 'US' FROM range(60)
+      UNION ALL SELECT epoch_ms(${wMs} + range * 1000), ${wMs} + range * 1000, 1002::BIGINT, 502::BIGINT, 50000::DOUBLE, 'US' FROM range(25)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 1002::BIGINT, 502::BIGINT, 35000::DOUBLE, 'US' FROM range(60)
+      UNION ALL SELECT epoch_ms(${wMs} + range * 1000), ${wMs} + range * 1000, 1003::BIGINT, 503::BIGINT, 120000::DOUBLE, 'US' FROM range(25)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 1003::BIGINT, 503::BIGINT, 105000::DOUBLE, 'US' FROM range(60)
+      UNION ALL SELECT epoch_ms(${wMs} + range * 1000), ${wMs} + range * 1000, 1004::BIGINT, 504::BIGINT, 40000::DOUBLE, 'US' FROM range(25)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 1004::BIGINT, 504::BIGINT, 22000::DOUBLE, 'US' FROM range(60)
+      UNION ALL SELECT epoch_ms(${wMs} + range * 1000), ${wMs} + range * 1000, 1005::BIGINT, 505::BIGINT, 200000::DOUBLE, 'US' FROM range(19)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 1005::BIGINT, 505::BIGINT, 20000::DOUBLE, 'US' FROM range(60)
+      UNION ALL SELECT epoch_ms(${wMs} + range * 1000), ${wMs} + range * 1000, 1006::BIGINT, 506::BIGINT, 200000::DOUBLE, 'US' FROM range(25)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 1006::BIGINT, 506::BIGINT, 20000::DOUBLE, 'US' FROM range(49)
+      UNION ALL SELECT epoch_ms(${wMs} + range * 1000), ${wMs} + range * 1000, 1007::BIGINT, 507::BIGINT, 200000::DOUBLE, 'US' FROM range(25)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 1007::BIGINT, 507::BIGINT, 100000::DOUBLE, 'US' FROM range(60)
+    `);
+
+    const legacySql = `
+      WITH base AS (
+        SELECT "asn", "metro", "tcp_rtt",
+          (timestamp < CAST('${wIso}' AS TIMESTAMPTZ)) AS is_b,
+          (timestamp >= CAST('${wIso}' AS TIMESTAMPTZ)) AS is_w
+        FROM requests
+        WHERE "asn" IS NOT NULL AND "metro" IS NOT NULL AND "tcp_rtt" > 0 AND "country" = 'US'
+      )
+      SELECT "asn", "metro",
+        PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 AS w_med,
+        PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 AS b_med,
+        COUNT(*) FILTER (WHERE is_w) AS w_total,
+        COUNT(*) FILTER (WHERE is_b) AS b_total
+      FROM base
+      GROUP BY "asn", "metro"
+      HAVING COUNT(*) FILTER (WHERE is_w) >= 20
+        AND COUNT(*) FILTER (WHERE is_b) >= 50
+        AND PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 >=
+            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 * 1.5
+        AND PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 -
+            PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 >= 20
+      ORDER BY (w_med - b_med) DESC
+      LIMIT 15
+    `;
+    try {
+      const actual = await engine.executeSql(_coalesced_asn_metro_aggregates("requests", wIso));
+      const expected = await engine.executeSql(legacySql);
+      expect(actual).toEqual(expected);
+      expect(actual.map((r) => Number(r.asn))).toEqual([1007, 1001]);
+
+      const winOnly = await engine.executeSql(_coalesced_asn_metro_aggregates("requests", wIso, undefined, true));
+      expect(winOnly.map((r) => Number(r.asn))).toEqual([1006, 1007, 1003, 1001, 1002, 1004]);
+    } finally {
+      await engine.executeSql("DROP TABLE IF EXISTS requests");
+    }
+  });
+
+  it("_coalesced_crawler_disparity_aggregates matches legacy join semantics and avoids row multiplication", async () => {
+    const engine = getDuckDBEngine();
+    await engine.reset();
+    const wIso = "2027-01-15T12:00:00Z";
+    const wMs = Date.parse(wIso);
+    await engine.executeSql(`
+      DROP VIEW IF EXISTS requests;
+      DROP TABLE IF EXISTS requests;
+      CREATE TABLE requests AS
+      SELECT epoch_ms(${wMs} + range * 1000) AS "timestamp", ${wMs} + range * 1000 AS ts_ms, 'AlphaBot/1.0 (+https://alphacorp.example/bot)' AS "ua", '-' AS "referer", '10.0.0.1' AS "ip", 50000::BIGINT AS "resp_bytes" FROM range(250)
+      UNION ALL SELECT epoch_ms(${wMs} - 3600000 + range * 1000), ${wMs} - 3600000 + range * 1000, 'AlphaBot/1.0 (+https://alphacorp.example/bot)', '-', '10.0.0.1', 20000::BIGINT FROM range(100)
+      UNION ALL SELECT epoch_ms(${wMs} + range * 1000), ${wMs} + range * 1000, 'ZetaCrawler/2.0', '-', '10.0.0.2', 10000::BIGINT FROM range(80)
+      UNION ALL SELECT * FROM (VALUES
+        (epoch_ms(${wMs} + 1000), ${wMs} + 1000, 'Mozilla/5.0', 'https://alpha.example/a', '20.0.0.1', 1000::BIGINT),
+        (epoch_ms(${wMs} + 2000), ${wMs} + 2000, 'Mozilla/5.0', 'https://alpho.example/b', '20.0.0.1', 1000::BIGINT),
+        (epoch_ms(${wMs} + 3000), ${wMs} + 3000, 'Mozilla/5.0', 'https://alphacorp.example/c', '20.0.0.1', 1000::BIGINT),
+        (epoch_ms(${wMs} + 4000), ${wMs} + 4000, 'Alpha-User/1.0', NULL, '20.0.0.1', 1000::BIGINT),
+        (epoch_ms(${wMs} + 5000), ${wMs} + 5000, 'Mozilla/5.0', NULL, '20.0.0.9', 1000::BIGINT),
+        (epoch_ms(${wMs} - 1000), ${wMs} - 1000, 'Mozilla/5.0', 'https://alpha.example/old', '20.0.0.1', 1000::BIGINT),
+        (epoch_ms(${wMs} - 2000), ${wMs} - 2000, 'Mozilla/5.0', 'https://alphaz.example/old', '20.0.0.2', 1000::BIGINT)
+      )
+    `);
+
+    const legacySql = `
+      WITH ua_agg AS (
+        SELECT "ua",
+          COUNT(*) FILTER (WHERE is_w) AS w_cnt,
+          COUNT(*) FILTER (WHERE is_b) AS b_cnt,
+          CAST(COALESCE(SUM(COALESCE("resp_bytes", 0)) FILTER (WHERE is_w), 0) AS BIGINT) AS w_bytes,
+          CAST(COALESCE(SUM(COALESCE("resp_bytes", 0)) FILTER (WHERE is_b), 0) AS BIGINT) AS b_bytes
+        FROM (
+          SELECT "ua", "resp_bytes",
+            (timestamp >= CAST('${wIso}' AS TIMESTAMPTZ)) AS is_w,
+            (timestamp < CAST('${wIso}' AS TIMESTAMPTZ)) AS is_b
+          FROM requests
+        )
+        GROUP BY "ua"
+      ),
+      site_win AS (
+        SELECT GREATEST(CAST(COALESCE(SUM(w_bytes), 0) AS BIGINT), 1) AS total_site_bytes FROM ua_agg
+      ),
+      ua_extracted AS (
+        SELECT "ua", l_ua, w_cnt, b_cnt, w_bytes, b_bytes,
+          regexp_extract(
+            l_ua,
+            '([a-z0-9_.-]*(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|other|preview)[a-z0-9_.-]*|headless[a-z0-9_.-]*|python-[a-z0-9_.-]+|go-http-client|curl|wget|scrapy|aiohttp|httpx|okhttp|axios)',
+            1
+          ) AS raw_tok,
+          regexp_extract(l_ua, 'http[s]*://(www\\.)*([^/.:;\\s)]+)', 2) AS ua_dom,
+          regexp_extract(l_ua, '([a-z0-9]+)-(user|externalfetcher)', 1) AS user_fetcher_stem
+        FROM (SELECT "ua", lower("ua") AS l_ua, w_cnt, b_cnt, w_bytes, b_bytes FROM ua_agg WHERE "ua" IS NOT NULL)
+      ),
+      ua_info AS (
+        SELECT "ua", w_cnt, b_cnt, w_bytes, b_bytes, raw_tok, ua_dom, user_fetcher_stem,
+          (raw_tok != '') AS is_crawler,
+          (raw_tok = '') AS is_human,
+          NULLIF(
+            regexp_replace(
+              raw_tok,
+              '(-searchbot|-assistbot|-externalagent|-extended|-user|searchbot|assistbot|externalagent|extended|crawler|spider|slurp|archiver|scraper|preview|other|bot).*$',
+              ''
+            ),
+            ''
+          ) AS stem
+        FROM ua_extracted
+      ),
+      crawler_traffic AS (
+        SELECT COALESCE(stem, raw_tok) AS bot_stem,
+          MIN(raw_tok) FILTER (WHERE w_cnt > 0) AS raw_tok,
+          ANY_VALUE("ua") FILTER (WHERE w_cnt > 0) AS sample_ua,
+          MAX(ua_dom) FILTER (WHERE w_cnt > 0) AS ua_dom,
+          CAST(COALESCE(SUM(w_cnt), 0) AS BIGINT) AS w_crawls,
+          CAST(COALESCE(SUM(w_bytes), 0) AS BIGINT) AS w_bytes,
+          CAST(COALESCE(SUM(b_cnt), 0) AS BIGINT) AS b_crawls,
+          CAST(COALESCE(SUM(b_bytes), 0) AS BIGINT) AS b_bytes
+        FROM ua_info WHERE is_crawler
+        GROUP BY COALESCE(stem, raw_tok) HAVING SUM(w_cnt) >= 50
+      ),
+      ref_info AS (
+        SELECT "referer", NULLIF(regexp_extract(l_ref, 'http[s]*://(www\\.)*([^/.:;\\s]+)', 2), '') AS ref_dom
+        FROM (SELECT "referer", lower("referer") AS l_ref FROM (SELECT DISTINCT "referer" FROM requests WHERE "referer" IS NOT NULL AND EXISTS (SELECT 1 FROM crawler_traffic)))
+      ),
+      all_ref_stems AS (
+        SELECT DISTINCT ref_stem FROM (
+          SELECT user_fetcher_stem AS ref_stem FROM ua_info WHERE is_human AND user_fetcher_stem != ''
+          UNION
+          SELECT ref_dom AS ref_stem FROM ref_info WHERE ref_dom IS NOT NULL AND ref_dom != ''
+        ) WHERE ref_stem IS NOT NULL AND ref_stem != ''
+      ),
+      stem_matches AS (
+        SELECT c.bot_stem, rs.ref_stem
+        FROM crawler_traffic c
+        JOIN all_ref_stems rs
+          ON c.bot_stem = rs.ref_stem
+          OR (length(regexp_replace(c.bot_stem, '[aeiou]', '', 'g')) >= 3 AND regexp_replace(c.bot_stem, '[aeiou]', '', 'g') = regexp_replace(rs.ref_stem, '[aeiou]', '', 'g'))
+          OR (length(c.bot_stem) >= 3 AND length(rs.ref_stem) >= 3 AND (contains(rs.ref_stem, c.bot_stem) OR contains(c.bot_stem, rs.ref_stem)))
+          OR (c.ua_dom != '' AND c.ua_dom = rs.ref_stem)
+      ),
+      referred_raw AS (
+        SELECT t."ip",
+          (t.timestamp >= CAST('${wIso}' AS TIMESTAMPTZ)) AS is_w,
+          (t.timestamp < CAST('${wIso}' AS TIMESTAMPTZ)) AS is_b,
+          COALESCE(NULLIF(u.user_fetcher_stem, ''), r.ref_dom) AS ref_stem
+        FROM requests t
+        JOIN ua_info u ON t."ua" = u."ua"
+        LEFT JOIN ref_info r ON t."referer" = r."referer"
+        WHERE u.is_human AND t."ip" IS NOT NULL AND t.timestamp IS NOT NULL AND EXISTS (SELECT 1 FROM crawler_traffic)
+      ),
+      referred_traffic AS (
+        SELECT sm.bot_stem,
+          COUNT(DISTINCT rr."ip") FILTER (WHERE rr.is_w) AS w_referrals,
+          COUNT(DISTINCT rr."ip") FILTER (WHERE rr.is_b) AS b_referrals
+        FROM referred_raw rr JOIN stem_matches sm ON rr.ref_stem = sm.ref_stem
+        GROUP BY sm.bot_stem
+      )
+      SELECT c.raw_tok AS label, c.sample_ua, c.w_crawls, COALESCE(r.w_referrals, 0) AS w_referrals, c.w_bytes,
+        c.w_crawls * 1.0 / GREATEST(COALESCE(r.w_referrals, 0), 1) AS crawls_per_referral,
+        c.b_crawls * 1.0 / GREATEST(COALESCE(r.b_referrals, 0), 1) AS baseline_crawls_per_referral,
+        c.w_bytes * 1.0 / GREATEST(COALESCE(r.w_referrals, 0), 1) AS bytes_per_referral,
+        c.b_bytes * 1.0 / GREATEST(COALESCE(r.b_referrals, 0), 1) AS baseline_bytes_per_referral,
+        ROUND(c.w_bytes * 100.0 / s.total_site_bytes, 2) AS bandwidth_share_pct
+      FROM crawler_traffic c CROSS JOIN site_win s LEFT JOIN referred_traffic r ON c.bot_stem = r.bot_stem
+      WHERE c.w_crawls >= 50 AND (r.w_referrals IS NULL OR r.w_referrals = 0 OR c.w_crawls * 1.0 / GREATEST(r.w_referrals, 1) >= 100.0 OR c.w_bytes * 1.0 / GREATEST(r.w_referrals, 1) >= 1048576.0)
+      ORDER BY crawls_per_referral DESC, c.w_bytes DESC
+      LIMIT 10
+    `;
+    const optimizedSql = _coalesced_crawler_disparity_aggregates("requests", wIso);
+    try {
+      const actual = await engine.executeSql(optimizedSql);
+      const expected = await engine.executeSql(legacySql);
+      expect(actual).toEqual(expected);
+      const alpha = actual.find((r) => r.label === "alphabot");
+      expect(alpha).toMatchObject({ w_crawls: 250, w_referrals: 1 });
+      expect(Number(alpha?.baseline_crawls_per_referral)).toBe(50);
+
+      const weighted = await engine.executeSql(
+        `WITH reqs AS (SELECT *, 1.0 AS _sample_weight FROM requests) SELECT * FROM (${weightInsightAggregateSql(optimizedSql.replaceAll("FROM requests", "FROM reqs"))})`,
+      );
+      expect(weighted).toEqual(expected);
+    } finally {
+      await engine.executeSql("DROP TABLE IF EXISTS requests");
+    }
+  });
+});

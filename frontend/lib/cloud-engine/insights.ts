@@ -645,7 +645,8 @@ export function _coalesced_asn_metro_aggregates(
   }
   const tbl = requireSafeIdent(tableName, "tableName");
   const wEsc = escapeSqlLiteral(windowStartIso);
-  return `
+  if (windowOnly) {
+    return `
     WITH base AS (
       SELECT "asn", "metro", "tcp_rtt",
         (timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
@@ -655,21 +656,39 @@ export function _coalesced_asn_metro_aggregates(
     )
     SELECT "asn", "metro",
       PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 AS w_med,
-      ${windowOnly ? "0.0" : `PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0`} AS b_med,
+      0.0 AS b_med,
       COUNT(*) FILTER (WHERE is_w) AS w_total,
-      ${windowOnly ? "0::BIGINT" : "COUNT(*) FILTER (WHERE is_b)"} AS b_total
+      0::BIGINT AS b_total
     FROM base
     GROUP BY "asn", "metro"
-    ${windowOnly
-      ? "HAVING COUNT(*) FILTER (WHERE is_w) >= 20 ORDER BY w_med DESC"
-      : `HAVING COUNT(*) FILTER (WHERE is_w) >= 20
-      AND COUNT(*) FILTER (WHERE is_b) >= 50
-      AND PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 >=
-          PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 * 1.5
-      AND PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 -
-          PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 >= 20
+    HAVING COUNT(*) FILTER (WHERE is_w) >= 20 ORDER BY w_med DESC
+  `;
+  }
+  return `
+    WITH base AS (
+      SELECT "asn", "metro", "tcp_rtt",
+        (timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
+        (timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
+      FROM ${tbl}
+      WHERE "asn" IS NOT NULL AND "metro" IS NOT NULL AND "tcp_rtt" > 0 AND "country" = 'US'
+    ),
+    grouped AS (
+      SELECT "asn", "metro",
+        PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_w) / 1000.0 AS w_med,
+        PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY "tcp_rtt") FILTER (WHERE is_b) / 1000.0 AS b_med,
+        COUNT(*) FILTER (WHERE is_w) AS w_total,
+        COUNT(*) FILTER (WHERE is_b) AS b_total
+      FROM base
+      GROUP BY "asn", "metro"
+      HAVING COUNT(*) FILTER (WHERE is_w) >= 20
+        AND COUNT(*) FILTER (WHERE is_b) >= 50
+    )
+    SELECT "asn", "metro", w_med, b_med, w_total, b_total
+    FROM grouped
+    WHERE w_med >= b_med * 1.5
+      AND w_med - b_med >= 20
     ORDER BY (w_med - b_med) DESC
-    LIMIT 15`}
+    LIMIT 15
   `;
 }
 
@@ -774,6 +793,7 @@ export function _coalesced_crawler_disparity_aggregates(
     ),
     crawler_traffic AS (
       SELECT COALESCE(stem, raw_tok) AS bot_stem,
+        regexp_replace(COALESCE(stem, raw_tok), '[aeiou]', '', 'g') AS consonant_stem,
         MIN(raw_tok) FILTER (WHERE w_cnt > 0) AS raw_tok,
         ANY_VALUE("ua") FILTER (WHERE w_cnt > 0) AS sample_ua,
         MAX(ua_dom) FILTER (WHERE w_cnt > 0) AS ua_dom,
@@ -799,41 +819,55 @@ export function _coalesced_crawler_disparity_aggregates(
       )
     ),
     all_ref_stems AS (
-      SELECT DISTINCT ref_stem
+      SELECT ref_stem,
+        regexp_replace(ref_stem, '[aeiou]', '', 'g') AS consonant_stem
       FROM (
-        SELECT user_fetcher_stem AS ref_stem FROM ua_info WHERE is_human AND user_fetcher_stem != ''
-        UNION
-        SELECT ref_dom AS ref_stem FROM ref_info WHERE ref_dom IS NOT NULL AND ref_dom != ''
+        SELECT DISTINCT ref_stem
+        FROM (
+          SELECT user_fetcher_stem AS ref_stem FROM ua_info WHERE is_human AND user_fetcher_stem != ''
+          UNION
+          SELECT ref_dom AS ref_stem FROM ref_info WHERE ref_dom IS NOT NULL AND ref_dom != ''
+        )
+        WHERE ref_stem IS NOT NULL AND ref_stem != ''
       )
-      WHERE ref_stem IS NOT NULL AND ref_stem != ''
     ),
     stem_matches AS (
       SELECT c.bot_stem, rs.ref_stem
       FROM crawler_traffic c
+      JOIN all_ref_stems rs ON c.bot_stem = rs.ref_stem
+      UNION
+      SELECT c.bot_stem, rs.ref_stem
+      FROM crawler_traffic c
       JOIN all_ref_stems rs
-        ON c.bot_stem = rs.ref_stem
-        OR (
-          length(regexp_replace(c.bot_stem, '[aeiou]', '', 'g')) >= 3
-          AND regexp_replace(c.bot_stem, '[aeiou]', '', 'g') = regexp_replace(rs.ref_stem, '[aeiou]', '', 'g')
-        )
-        OR (
-          length(c.bot_stem) >= 3 AND length(rs.ref_stem) >= 3
-          AND (contains(rs.ref_stem, c.bot_stem) OR contains(c.bot_stem, rs.ref_stem))
-        )
-        OR (c.ua_dom != '' AND c.ua_dom = rs.ref_stem)
+        ON length(c.consonant_stem) >= 3
+        AND c.consonant_stem = rs.consonant_stem
+      UNION
+      SELECT c.bot_stem, rs.ref_stem
+      FROM crawler_traffic c
+      JOIN all_ref_stems rs
+        ON c.ua_dom != '' AND c.ua_dom = rs.ref_stem
+      UNION
+      SELECT c.bot_stem, rs.ref_stem
+      FROM crawler_traffic c
+      JOIN all_ref_stems rs
+        ON length(c.bot_stem) >= 3 AND length(rs.ref_stem) >= 3
+        AND (contains(rs.ref_stem, c.bot_stem) OR contains(c.bot_stem, rs.ref_stem))
     ),
     referred_raw AS (
-      SELECT t."ip",
-        (t.timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w,
-        (t.timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
-        COALESCE(NULLIF(u.user_fetcher_stem, ''), r.ref_dom) AS ref_stem
+      SELECT
+        COALESCE(NULLIF(u.user_fetcher_stem, ''), r.ref_dom) AS ref_stem,
+        t."ip",
+        BOOL_OR(t.timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w,
+        BOOL_OR(t.timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b
       FROM ${tbl} t
       JOIN ua_info u ON t."ua" = u."ua"
       LEFT JOIN ref_info r ON t."referer" = r."referer"
       WHERE u.is_human
         AND t."ip" IS NOT NULL
         AND t.timestamp IS NOT NULL
+        AND COALESCE(NULLIF(u.user_fetcher_stem, ''), r.ref_dom) IS NOT NULL
         AND EXISTS (SELECT 1 FROM crawler_traffic)
+      GROUP BY 1, 2
     ),
     referred_traffic AS (
       SELECT sm.bot_stem,

@@ -1606,4 +1606,63 @@ describe("local Parquet insight scans", () => {
     );
     expect(windowLower.sampling).toEqual({ weighted: true, min_sample_prob: 0.2 });
   });
+
+  it("caps concurrent insight DuckDB scans at 4 and stops launching queued scans on failure", async () => {
+    settings.ids = new Set(SEEDED_FIELDS);
+    await engine.reset();
+    const baseMs = endMs - 3600_000;
+    const marker = sourceMarker(SEEDED_FIELDS, true);
+    await engine.executeSql(
+      `INSERT INTO requests (timestamp, ts_ms, url, status, ip, _fla_source_fields_v1)
+       VALUES (epoch_ms(${baseMs + 1000}), ${baseMs + 1000}, '/a', 200, '1.1.1.1', '${marker}'),
+              (epoch_ms(${endMs - 40 * 3600_000}), ${endMs - 40 * 3600_000}, '/a', 200, '1.1.1.1', '${marker}')`,
+    );
+
+    const baseCtx = engine.readContext();
+    const isCoalescedScan = (sql: string) =>
+      sql.includes("SELECT * FROM (") && !sql.includes("AS observed_requests");
+    let active = 0;
+    let maxActive = 0;
+    let totalCalls = 0;
+    const countingCtx: DuckDBReadContext = {
+      ...baseCtx,
+      executeSql: async (sql, params, sig) => {
+        if (!isCoalescedScan(sql)) {
+          return baseCtx.executeSql(sql, params, sig);
+        }
+        totalCalls += 1;
+        active += 1;
+        if (active > maxActive) maxActive = active;
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return await baseCtx.executeSql(sql, params, sig);
+        } finally {
+          active -= 1;
+        }
+      },
+    };
+    await queryCloudInsights(body, { ...options, engine: countingCtx });
+    expect(totalCalls).toBeGreaterThan(8);
+    expect(maxActive).toBe(4);
+
+    let callsBeforeError = 0;
+    const failingCtx: DuckDBReadContext = {
+      ...baseCtx,
+      executeSql: async (sql, params, sig) => {
+        if (isCoalescedScan(sql)) {
+          const callNum = ++callsBeforeError;
+          if (callNum === 2) {
+            await new Promise((resolve) => setTimeout(resolve, 5));
+            throw new Error("boom scan failure");
+          }
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          return [];
+        }
+        return baseCtx.executeSql(sql, params, sig);
+      },
+    };
+    await expect(queryCloudInsights(body, { ...options, engine: failingCtx })).rejects.toThrow("boom scan failure");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(callsBeforeError).toBe(4);
+  });
 });
