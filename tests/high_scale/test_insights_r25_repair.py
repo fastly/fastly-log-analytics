@@ -991,7 +991,8 @@ def test_hoisted_publication_fence_single_subquery_and_chdb_parity(
             window_end=w_end,
         )
         assert src == "mixed"
-        assert sql.count("high_scale_batch_publications") == 1, sql
+        assert sql.count("high_scale_batch_publications") == 3, sql
+        assert sql.count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1, sql
     eff_sql = rollup.scoped_effective_rollup_from_sql(
         "geo",
         "rollup_start",
@@ -1000,7 +1001,8 @@ def test_hoisted_publication_fence_single_subquery_and_chdb_parity(
         settled_hours=b_settled,
         unsettled_spans=b_unsettled,
     )
-    assert eff_sql.count("high_scale_batch_publications") == 1, eff_sql
+    assert eff_sql.count("high_scale_batch_publications") == 2, eff_sql
+    assert eff_sql.count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1, eff_sql
 
     session = chs.Session(str(tmp_path / "r36_hoist_fence"))
     request.addfinalizer(session.close)

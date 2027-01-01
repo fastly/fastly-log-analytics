@@ -610,6 +610,33 @@ def wait_for_clickhouse_ready(base_url: str, timeout_s: float = 90.0) -> None:
     raise RuntimeError("clickhouse-server did not become ready")
 
 
+def stop_clickhouse_container(name: str) -> None:
+    """Log exit/tail diagnostics to stderr if the container is not running, then force-remove it."""
+    import subprocess
+    import sys
+
+    inspect = subprocess.run(
+        [
+            "docker",
+            "inspect",
+            "--format",
+            "{{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} status={{.State.Status}}",
+            name,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    state = inspect.stdout.strip()
+    if inspect.returncode != 0 or not state.startswith("true "):
+        print(f"[clickhouse-teardown] {name}: {state or inspect.stderr.strip()}", file=sys.stderr)
+        logs = subprocess.run(["docker", "logs", "--tail", "80", name], check=False, capture_output=True, text=True)
+        detail = (logs.stdout + logs.stderr).strip()
+        if detail:
+            print(f"[clickhouse-teardown] {name} logs (tail 80):\n{detail}", file=sys.stderr)
+    subprocess.run(["docker", "rm", "-f", name], check=False, capture_output=True)
+
+
 def make_archive_parquet_bytes(rows: tuple[dict, ...]) -> bytes:
     """Serialize a tuple of row dicts into Parquet bytes."""
     from io import BytesIO

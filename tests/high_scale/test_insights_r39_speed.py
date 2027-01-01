@@ -397,7 +397,8 @@ def test_r39_batch_url_cache_and_geo_city_only_sql_and_chdb_parity(
     assert uc_src == "mixed"
     assert "GROUP BY url, cache" not in uc_sql
     assert "win_urls AS (" in uc_sql
-    assert uc_sql.count("high_scale_batch_publications") == 1
+    assert uc_sql.count("high_scale_batch_publications") == 3
+    assert uc_sql.count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1
 
     geo_city_sql, geo_src = batches._build_geo(
         {"new_city_traffic", "city_surges"},
@@ -414,7 +415,8 @@ def test_r39_batch_url_cache_and_geo_city_only_sql_and_chdb_parity(
     )
     assert geo_src == "mixed"
     assert "(country, cf_city, cf_region) IN (SELECT country, _wc, _wr FROM win_geo)" in geo_city_sql
-    assert geo_city_sql.count("high_scale_batch_publications") == 1
+    assert geo_city_sql.count("high_scale_batch_publications") == 3
+    assert geo_city_sql.count("AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY") == 1
 
     from tests.high_scale.conftest import clickhouse_single_node_ddl
 

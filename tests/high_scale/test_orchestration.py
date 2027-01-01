@@ -2044,6 +2044,7 @@ from tests.high_scale.conftest import (
     free_loopback_port as _free_port,
 )
 from tests.high_scale.conftest import (
+    stop_clickhouse_container,
     wait_for_clickhouse_ready,
 )
 
@@ -3118,7 +3119,7 @@ def server() -> Iterator[_Server]:
     name = f"fla-console-it-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "docker", "run", "-d", "--rm", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
+            "docker", "run", "-d", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
             "-e", "CLICKHOUSE_USER=admin", "-e", "CLICKHOUSE_PASSWORD=adminpw",
             "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", IMAGE,
         ],
@@ -3168,7 +3169,7 @@ def server() -> Iterator[_Server]:
         admin_client.close()
         yield srv
     finally:
-        subprocess.run(["docker", "stop", name], capture_output=True)
+        stop_clickhouse_container(name)
 
 
 @pytest.fixture
@@ -3587,7 +3588,7 @@ def chart_server() -> Iterator[dict]:
     name = f"fla-prov-it-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "docker", "create", "--rm", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
+            "docker", "create", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
             "-e", "CLICKHOUSE_USER=fla_user", "-e", "CLICKHOUSE_PASSWORD=apppw", "-e", f"CLICKHOUSE_DB={DB}",
             "-e", f"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT={env['CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT']}",
             "-e", "CLICKHOUSE_PROVISIONER_PASSWORD=provpw", IMAGE,
@@ -3609,7 +3610,7 @@ def chart_server() -> Iterator[dict]:
             assert resp.status_code == 200, f"{statement[:60]} -> {resp.text[:200]}"
         yield {"port": port, "base": base}
     finally:
-        subprocess.run(["docker", "stop", name], capture_output=True)
+        stop_clickhouse_container(name)
         shutil.rmtree(workdir, ignore_errors=True)
 
 
