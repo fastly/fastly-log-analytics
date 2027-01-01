@@ -18,12 +18,16 @@ pub(super) const PARTIAL_MAGIC: &[u8; 5] = b"FLPB\x0c";
 /// Still accepted on read with untagged [`part_key`] continuation objects.
 pub(super) const PACKED_LEGACY_MAGIC: &[u8; 5] = b"FLPB\x04";
 pub(super) const PACKED_LEGACY_HEAD: usize = PACKED_LEGACY_MAGIC.len() + 4 + 8;
-/// A packed partial: [`PACKED_MAGIC`], the object count (u32 LE), the raw length (u64 LE), and a
-/// 64-bit tag (u64 LE) derived from continuation part bytes so each write uses immutable
-/// [`packed_part_key`] continuation objects, then the first slice of the zstd-compressed
-/// [`PARTIAL_MAGIC`] body.
+/// Legacy SHA-256-tagged packed partial head: [`PACKED_MAGIC`], object count (u32 LE),
+/// raw length (u64 LE), and the first 8 bytes (u64 LE) of SHA-256 over length-framed
+/// continuation parts. Still accepted on read for rollback and historical partials.
 pub(super) const PACKED_MAGIC: &[u8; 5] = b"FLPB\x05";
-pub(super) const PACKED_HEAD: usize = PACKED_MAGIC.len() + 4 + 8 + 8;
+/// A packed partial: [`PACKED_V6_MAGIC`], the object count (u32 LE), the raw length (u64 LE),
+/// and a fast deterministic 64-bit tag (u64 LE) derived from continuation part bytes so each
+/// write uses immutable [`packed_part_key`] continuation objects, then the first slice of the
+/// zstd-compressed [`PARTIAL_MAGIC`] body.
+pub(super) const PACKED_V6_MAGIC: &[u8; 5] = b"FLPB\x06";
+pub(super) const PACKED_HEAD: usize = PACKED_V6_MAGIC.len() + 4 + 8 + 8;
 /// A raw partial is a few times its bundle; larger means a corrupt length.
 /// `absorb_reader` streams without allocating the raw body, so 256 MiB accommodates
 /// multi-level packed nodes while rejecting corrupt length headers on both write and read.
@@ -70,7 +74,20 @@ pub(super) fn zstd_error_token(prefix: &str, err: &std::io::Error) -> String {
     format!("partial_unreadable:{segment}")
 }
 
-fn compute_parts_tag(parts: &[Vec<u8>]) -> u64 {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PartsTagAlgo {
+    Sha256,
+    Fast64,
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+fn compute_parts_tag_v5(parts: &[Vec<u8>]) -> u64 {
     use sha2::{Digest, Sha256};
     if parts.is_empty() {
         return 0;
@@ -84,15 +101,54 @@ fn compute_parts_tag(parts: &[Vec<u8>]) -> u64 {
     u64::from_le_bytes(digest[..8].try_into().expect("8-byte digest prefix"))
 }
 
+fn compute_parts_tag_v6(parts: &[Vec<u8>]) -> u64 {
+    if parts.is_empty() {
+        return 0;
+    }
+    let mut acc = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        acc = mix64(acc ^ (part.len() as u64));
+        let (chunks, rem) = part.as_chunks::<8>();
+        for chunk in chunks {
+            let word = u64::from_le_bytes(*chunk);
+            acc = (acc ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            acc = acc.rotate_left(27);
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            let word = u64::from_le_bytes(tail);
+            acc = (acc ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            acc = acc.rotate_left(27);
+        }
+    }
+    mix64(acc ^ (parts.len() as u64))
+}
+
+fn verify_parts_tag(header: PackedHeader, parts: &[Vec<u8>]) -> Result<(), String> {
+    let Some(expected) = header.parts_tag else {
+        return Ok(());
+    };
+    let actual = match header.parts_tag_algo {
+        Some(PartsTagAlgo::Fast64) => compute_parts_tag_v6(parts),
+        Some(PartsTagAlgo::Sha256) => compute_parts_tag_v5(parts),
+        None => return Err("partial_unreadable:parts_tag".into()),
+    };
+    if actual != expected {
+        return Err("partial_unreadable:parts_tag".into());
+    }
+    Ok(())
+}
+
 fn write_packed_header(objects: &mut [Vec<u8>], raw_len: usize) -> Result<(), String> {
     let count = u32::try_from(objects.len()).map_err(|_| "partial_encode_failed")?;
-    let tag = compute_parts_tag(&objects[1..]);
+    let tag = compute_parts_tag_v6(&objects[1..]);
     let head = &mut objects[0];
-    head[..PACKED_MAGIC.len()].copy_from_slice(PACKED_MAGIC);
-    head[PACKED_MAGIC.len()..PACKED_MAGIC.len() + 4].copy_from_slice(&count.to_le_bytes());
-    head[PACKED_MAGIC.len() + 4..PACKED_MAGIC.len() + 12]
+    head[..PACKED_V6_MAGIC.len()].copy_from_slice(PACKED_V6_MAGIC);
+    head[PACKED_V6_MAGIC.len()..PACKED_V6_MAGIC.len() + 4].copy_from_slice(&count.to_le_bytes());
+    head[PACKED_V6_MAGIC.len() + 4..PACKED_V6_MAGIC.len() + 12]
         .copy_from_slice(&(raw_len as u64).to_le_bytes());
-    head[PACKED_MAGIC.len() + 12..PACKED_HEAD].copy_from_slice(&tag.to_le_bytes());
+    head[PACKED_V6_MAGIC.len() + 12..PACKED_HEAD].copy_from_slice(&tag.to_le_bytes());
     Ok(())
 }
 
@@ -440,14 +496,18 @@ pub(super) struct PackedHeader {
     pub(super) raw_len: u64,
     pub(super) head_len: usize,
     pub(super) parts_tag: Option<u64>,
+    pub(super) parts_tag_algo: Option<PartsTagAlgo>,
 }
 
-/// Parses a tagged (`FLPB\x05`) or legacy (`FLPB\x04`) packed partial head.
+/// Parses a fast-tagged (`FLPB\x06`), SHA-256-tagged (`FLPB\x05`), or legacy (`FLPB\x04`) packed
+/// partial head.
 pub(super) fn parse_packed_header(head: &[u8]) -> Option<PackedHeader> {
-    let (head_len, has_tag) = if head.starts_with(PACKED_MAGIC) {
-        (PACKED_HEAD, true)
+    let (head_len, tag_algo) = if head.starts_with(PACKED_V6_MAGIC) {
+        (PACKED_HEAD, Some(PartsTagAlgo::Fast64))
+    } else if head.starts_with(PACKED_MAGIC) {
+        (PACKED_HEAD, Some(PartsTagAlgo::Sha256))
     } else if head.starts_with(PACKED_LEGACY_MAGIC) {
-        (PACKED_LEGACY_HEAD, false)
+        (PACKED_LEGACY_HEAD, None)
     } else {
         return None;
     };
@@ -457,16 +517,20 @@ pub(super) fn parse_packed_header(head: &[u8]) -> Option<PackedHeader> {
     let count = u32::from_le_bytes(head[5..9].try_into().ok()?);
     let parts = usize::try_from(count).ok().filter(|n| *n > 0)?;
     let raw_len = u64::from_le_bytes(head[9..17].try_into().ok()?);
-    let parts_tag = if has_tag && parts > 1 {
-        Some(u64::from_le_bytes(head[17..25].try_into().ok()?))
+    let (parts_tag, parts_tag_algo) = if let Some(algo) = tag_algo.filter(|_| parts > 1) {
+        (
+            Some(u64::from_le_bytes(head[17..25].try_into().ok()?)),
+            Some(algo),
+        )
     } else {
-        None
+        (None, None)
     };
     Some(PackedHeader {
         parts,
         raw_len,
         head_len,
         parts_tag,
+        parts_tag_algo,
     })
 }
 
@@ -486,11 +550,7 @@ pub(super) fn unpack_partial(objects: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if header.raw_len > PARTIAL_RAW_MAX {
         return Err("partial_unreadable:raw_len_max".into());
     }
-    if let Some(expected) = header.parts_tag {
-        if compute_parts_tag(&objects[1..]) != expected {
-            return Err("partial_unreadable:parts_tag".into());
-        }
-    }
+    verify_parts_tag(header, &objects[1..])?;
     let mut decoder = zstd::stream::read::Decoder::new(SliceChainReader::new(
         &head[header.head_len..],
         &objects[1..],
@@ -998,11 +1058,7 @@ impl Acc {
         if header.raw_len > PARTIAL_RAW_MAX {
             return Err("partial_unreadable:raw_len_max".into());
         }
-        if let Some(expected) = header.parts_tag {
-            if compute_parts_tag(&objects[1..]) != expected {
-                return Err("partial_unreadable:parts_tag".into());
-            }
-        }
+        verify_parts_tag(header, &objects[1..])?;
         let raw_len = usize::try_from(header.raw_len)
             .map_err(|_| "partial_unreadable:raw_len_overflow".to_string())?;
         let decoder =
@@ -2281,5 +2337,123 @@ mod tests {
             "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-t0123456789abcdef-p.parquet"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn packed_v6_roundtrips_and_preserves_v5_and_v4_compat() {
+        let acc = make_hour_with_join();
+        let mut raw_acc = acc;
+        fill_pseudo_random_urls(&mut raw_acc, 0, 200);
+        let raw = raw_acc.encode_partial();
+        let compressed = zstd::bulk::compress(&raw, 1).expect("compress");
+        let limit = PACKED_HEAD + 32;
+
+        // New writes emit FLPB\x06 with Fast64 tag.
+        let v6 = pack_partial_chunks(raw.len(), &compressed, limit).expect("pack v6");
+        assert!(v6.len() >= 3);
+        assert!(v6[0].starts_with(PACKED_V6_MAGIC));
+        let v6_hdr = parse_packed_header(&v6[0]).expect("parse v6");
+        assert_eq!(v6_hdr.parts_tag_algo, Some(PartsTagAlgo::Fast64));
+        assert_eq!(v6_hdr.parts_tag, Some(compute_parts_tag_v6(&v6[1..])));
+        assert_eq!(unpack_partial(&v6).expect("unpack v6"), raw);
+        let decoded_v6 = Acc::decode_packed_partial(v6.clone(), Unit::Hour).expect("decode v6");
+        assert_eq!(decoded_v6.shield_join, raw_acc.shield_join);
+
+        // Tampering with a v6 continuation byte fails verification.
+        let mut v6_tampered = v6.clone();
+        v6_tampered[1][0] ^= 0x01;
+        assert_eq!(
+            unpack_partial(&v6_tampered).unwrap_err(),
+            "partial_unreadable:parts_tag"
+        );
+        assert_eq!(
+            Acc::decode_packed_partial(v6_tampered, Unit::Hour)
+                .err()
+                .as_deref(),
+            Some("partial_unreadable:parts_tag")
+        );
+
+        // A v6 tag is rejected if relabeled as FLPB\x05 (algorithm mismatch).
+        let mut v6_as_v5 = v6.clone();
+        v6_as_v5[0][..PACKED_MAGIC.len()].copy_from_slice(PACKED_MAGIC);
+        assert_eq!(
+            unpack_partial(&v6_as_v5).unwrap_err(),
+            "partial_unreadable:parts_tag"
+        );
+
+        // Legacy FLPB\x05 with SHA-256 tag round-trips and detects tampering.
+        let v5_tag = compute_parts_tag_v5(&v6[1..]);
+        let mut v5 = v6.clone();
+        v5[0][..PACKED_MAGIC.len()].copy_from_slice(PACKED_MAGIC);
+        v5[0][17..25].copy_from_slice(&v5_tag.to_le_bytes());
+        let v5_hdr = parse_packed_header(&v5[0]).expect("parse v5");
+        assert_eq!(v5_hdr.parts_tag_algo, Some(PartsTagAlgo::Sha256));
+        assert_eq!(v5_hdr.parts_tag, Some(v5_tag));
+        assert_eq!(unpack_partial(&v5).expect("unpack v5"), raw);
+        assert_eq!(
+            Acc::decode_packed_partial(v5.clone(), Unit::Hour)
+                .expect("decode v5")
+                .shield_join,
+            raw_acc.shield_join
+        );
+        let mut v5_tampered = v5;
+        v5_tampered[2][0] ^= 0x80;
+        assert_eq!(
+            unpack_partial(&v5_tampered).unwrap_err(),
+            "partial_unreadable:parts_tag"
+        );
+        assert_eq!(
+            Acc::decode_packed_partial(v5_tampered, Unit::Hour)
+                .err()
+                .as_deref(),
+            Some("partial_unreadable:parts_tag")
+        );
+
+        // Legacy FLPB\x04 remains readable through decode_packed_partial as well as unpack_partial.
+        let mut v4_head = Vec::with_capacity(PACKED_LEGACY_HEAD + v6[0].len() - PACKED_HEAD);
+        v4_head.extend_from_slice(PACKED_LEGACY_MAGIC);
+        v4_head.extend_from_slice(&(v6.len() as u32).to_le_bytes());
+        v4_head.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        v4_head.extend_from_slice(&v6[0][PACKED_HEAD..]);
+        let mut v4 = vec![v4_head];
+        v4.extend_from_slice(&v6[1..]);
+        assert_eq!(unpack_partial(&v4).expect("unpack v4"), raw);
+        assert_eq!(
+            Acc::decode_packed_partial(v4, Unit::Hour)
+                .expect("decode v4")
+                .shield_join,
+            raw_acc.shield_join
+        );
+
+        // v6 rejects raw_len above PARTIAL_RAW_MAX.
+        let over = PARTIAL_RAW_MAX + 1;
+        let mut over_head = Vec::new();
+        over_head.extend_from_slice(PACKED_V6_MAGIC);
+        over_head.extend_from_slice(&1u32.to_le_bytes());
+        over_head.extend_from_slice(&over.to_le_bytes());
+        over_head.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            unpack_partial(&[over_head]).unwrap_err(),
+            "partial_unreadable:raw_len_max"
+        );
+
+        // Fast64 tag respects empty parts, part boundaries, trailing zeros, and part ordering.
+        assert_eq!(compute_parts_tag_v6(&[]), 0);
+        assert_ne!(
+            compute_parts_tag_v6(&[b"ab".to_vec(), b"c".to_vec()]),
+            compute_parts_tag_v6(&[b"a".to_vec(), b"bc".to_vec()])
+        );
+        assert_ne!(
+            compute_parts_tag_v6(&[b"a".to_vec()]),
+            compute_parts_tag_v6(&[b"a\0".to_vec()])
+        );
+        assert_ne!(
+            compute_parts_tag_v6(&[b"first".to_vec(), b"second".to_vec()]),
+            compute_parts_tag_v6(&[b"second".to_vec(), b"first".to_vec()])
+        );
+        assert_ne!(
+            compute_parts_tag_v6(&[Vec::new()]),
+            compute_parts_tag_v6(&[Vec::new(), Vec::new()])
+        );
     }
 }

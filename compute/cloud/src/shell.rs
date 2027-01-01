@@ -2376,8 +2376,6 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             }
         }
 
-        let mut base_headers = request.headers.clone();
-        base_headers.insert("content-type".into(), "application/json".into());
         let service_response = crate::admin::services_for_bootstrap(self.runtime);
         let service_response = if user.role == Role::Admin {
             service_response
@@ -2421,7 +2419,10 @@ impl<'a, R: Runtime, S: StateStore> Shell<'a, R, S> {
             let catalog_request = Request {
                 method: "GET".into(),
                 path: catalog_path,
-                headers: base_headers,
+                headers: std::collections::BTreeMap::from([(
+                    "content-type".into(),
+                    "application/json".into(),
+                )]),
                 body: Vec::new(),
             };
             let catalog_response = crate::admin::handle(self.runtime, &user.id, &catalog_request);

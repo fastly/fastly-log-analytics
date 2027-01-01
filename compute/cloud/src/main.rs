@@ -66,20 +66,22 @@ fn main() -> Result<(), fastly::Error> {
     let started = Instant::now();
     let mut request = fastly::Request::from_client();
     let method = request.get_method().to_string();
-    let path = request.get_path().to_owned();
+    let path = match request.get_query_str() {
+        Some(query) => format!("{}?{query}", request.get_path()),
+        None => request.get_path().to_owned(),
+    };
     let headers = request
         .get_header_names()
         .filter_map(|name| {
+            let canonical = http::canonical_request_header(name.as_str())?;
             request
                 .get_header_str(name)
-                .map(|value| (name.as_str().to_lowercase(), value.to_owned()))
+                .map(|value| (canonical.to_owned(), value.to_owned()))
         })
         .collect();
     let mut input = http::Request {
-        method: method.clone(),
-        path: request
-            .get_query_str()
-            .map_or_else(|| path.clone(), |query| format!("{path}?{query}")),
+        method,
+        path,
         headers,
         body: Vec::new(),
     };
@@ -142,10 +144,27 @@ fn main() -> Result<(), fastly::Error> {
             None,
         ),
     };
-    println!(
-        "{}",
-        serde_json::json!({"event":"request.end","level":"info","method":method,"path":safe_path(&path),"status":status,"work_status":after_ack,"duration_ms":started.elapsed().as_millis()})
-    );
+    #[derive(serde::Serialize)]
+    struct RequestEnd<'a> {
+        event: &'static str,
+        level: &'static str,
+        method: &'a str,
+        path: &'a str,
+        status: u16,
+        work_status: Option<u16>,
+        duration_ms: u128,
+    }
+    if let Ok(line) = serde_json::to_string(&RequestEnd {
+        event: "request.end",
+        level: "info",
+        method: &input.method,
+        path: safe_path(input.path_only()),
+        status,
+        work_status: after_ack,
+        duration_ms: started.elapsed().as_millis(),
+    }) {
+        println!("{line}");
+    }
     Ok(())
 }
 
