@@ -3300,6 +3300,14 @@ table fla_fos_credentials {{
   "{sid}.sk": "test-sentinel-fos-sk-0001",
 }}
 
+table fla_static_fos {{
+  "bucket": "fos-test-static",
+  "region": "us-east-1",
+  "ak": "test-sentinel-static-ak-0001",
+  "sk": "test-sentinel-static-sk-0001",
+  "build_sha": "0123456789abcdef0123456789abcdef01234567",
+}}
+
 sub vcl_recv {{
   set req.backend = F_compute;
 }}

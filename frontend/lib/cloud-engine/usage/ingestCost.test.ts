@@ -18,7 +18,7 @@ import { INGEST_ASSUMPTIONS, INGEST_LIMITS } from "./ingestShape";
 import { priceCdnEgress } from "./pricing";
 
 const MIB = 1024 * 1024;
-const BASE_IDS = ["storage", "delivery", "compute", "kv", "secrets", "config"];
+const BASE_IDS = ["storage", "static_assets", "delivery", "compute", "kv", "secrets", "config"];
 
 const zeroUnits = Object.fromEntries(
   Object.keys(DEFAULT_UNITS).map((key) => [key, 0]),
@@ -49,7 +49,7 @@ describe("high-RPS ingest costs", () => {
       NO_COMPACTION,
       { relay: 0 },
     );
-    expect(defaults.total).toBeCloseTo(6.8527815259365195, 9);
+    expect(defaults.total).toBeCloseTo(6.85603193091652, 9);
     expect(defaults.lines.map((l) => l.id)).toEqual(BASE_IDS);
     const unsplit = estimateMonthly(
       atRps(1_000),
