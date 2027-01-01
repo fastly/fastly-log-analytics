@@ -732,3 +732,175 @@ def test_r61_fused_lat_url_no_array_join_and_url_prefilter_chdb_parity(
         assert len(fused_lat) == len(lat_exp)
         for gr, er in zip(fused_lat, lat_exp, strict=True):
             assert gr == pytest.approx(er, rel=1e-9, abs=1e-9)
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize("join_use_nulls", [0, 1], ids=["nulls0", "nulls1"])
+def test_r71_fused_sbv_shield_oip_prewhere_and_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int, join_use_nulls: int
+) -> None:
+    chs = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+
+    with chs.Session(path=str(tmp_path / f"r71_oip_{int(use_v2)}_{analyzer}_{join_use_nulls}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        _seed_pubs(db)
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), url String, country LowCardinality(String), "
+                "client_ip Nullable(IPv6), custom_fields Map(String, String), `_cf_ua` String, "
+                "`_cf_pop` LowCardinality(String), `_cf_edge` Nullable(UInt8), `_cf_ottfb` Nullable(UInt64), "
+                "`_cf_rid` String, `_cf_oip` LowCardinality(String), `_cf_ost` Nullable(UInt16), "
+                "`_cf_sample_prob` Nullable(Float64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending' = 1, 'visible' = 2), url String, country LowCardinality(String), "
+                "client_ip String, custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        rows: list[str] = []
+
+        def _add(
+            ts: str,
+            ua: str,
+            pop: str,
+            *,
+            edge: int | None = None,
+            ottfb: int | None = None,
+            rid: str = "",
+            oip: str = "",
+            ost: int | None = None,
+            country: str = "US",
+            bid: str = _BID,
+        ) -> None:
+            edge_str = "" if edge is None else str(edge)
+            ottfb_str = "" if ottfb is None else str(ottfb)
+            ost_str = "" if ost is None else str(ost)
+            cf = (
+                f"map('ua', '{ua}', 'pop', '{pop}', 'edge', '{edge_str}', 'rid', '{rid}', "
+                f"'ottfb', '{ottfb_str}', 'oip', '{oip}', 'ost', '{ost_str}')"
+            )
+            if use_v2:
+                edge_sql = "NULL" if edge is None else str(edge)
+                ottfb_sql = "NULL" if ottfb is None else str(ottfb)
+                ost_sql = "NULL" if ost is None else str(ost)
+                rows.append(
+                    f"('{_SVC}', '{ts}', '{bid}', 'visible', '/', '{country}', toIPv6('192.0.2.1'), {cf}, "
+                    f"'{ua}', '{pop}', {edge_sql}, {ottfb_sql}, '{rid}', '{oip}', {ost_sql}, NULL)"
+                )
+            else:
+                rows.append(f"('{_SVC}', '{ts}', '{bid}', 'visible', '/', '{country}', '192.0.2.1', {cf})")
+
+        # Branch 1 only: Chrome UA rows with NULL edge/ottfb/ost and empty oip
+        for _ in range(510):
+            _add("2026-12-30 11:30:00.000", "Mozilla/5.0 Chrome/120.0", "SJC")
+        for _ in range(10):
+            _add("2026-12-30 10:30:00.000", "Mozilla/5.0 Chrome/120.0", "SJC")
+            _add("2026-12-30 11:30:00.000", "Chrome/120.0 Googlebot/2.1", "UNK")
+
+        # Branch 2 only: non-Chrome shield path rows with empty oip/ost
+        for _ in range(10):
+            _add("2026-12-30 11:30:00.000", "Safari/605.1", "SJC", edge=1, ottfb=500_000, rid="r1")
+            _add("2026-12-30 10:30:00.000", "Safari/605.1", "SJC", edge=1, ottfb=100_000, rid="r1")
+            _add("2026-12-30 11:30:00.000", "Safari/605.1", "IAD", edge=1, ottfb=600_000, rid="r2")
+            _add("2026-12-30 10:30:00.000", "Safari/605.1", "IAD", edge=1, ottfb=100_000, rid="r2")
+            _add("2026-12-30 11:30:00.000", "Safari/605.1", "DEN", edge=None, ottfb=500_000, rid="r3")
+            _add("2026-12-30 10:30:00.000", "Safari/605.1", "DEN", edge=0, ottfb=100_000, rid="r3")
+
+        # Branch 3 only: non-Chrome window oip rows (5xx + non-5xx) with NULL edge/ottfb
+        for _ in range(8):
+            _add("2026-12-30 11:30:00.000", "curl/8.0", "LAX", oip="198.51.100.1", ost=503)
+        for _ in range(2):
+            _add("2026-12-30 11:30:00.000", "curl/8.0", "LAX", oip="198.51.100.1", ost=200)
+        for oip_ok in ("198.51.100.2", "198.51.100.3"):
+            _add("2026-12-30 11:30:00.000", "curl/8.0", "LAX", oip=oip_ok, ost=502)
+            for _ in range(9):
+                _add("2026-12-30 11:30:00.000", "curl/8.0", "LAX", oip=oip_ok, ost=200)
+
+        # Excluded rows: baseline oip failures, invalid ost, non-matching filter country, noise, pending batch
+        for _ in range(20):
+            _add("2026-12-30 10:30:00.000", "curl/8.0", "LAX", oip="198.51.100.4", ost=503)
+            _add("2026-12-30 10:30:00.000", "curl/8.0", "LAX", oip="198.51.100.2", ost=503)
+        for _ in range(10):
+            _add("2026-12-30 11:30:00.000", "curl/8.0", "LAX", oip="198.51.100.3", ost=None)
+            _add("2026-12-30 11:30:00.000", "curl/8.0", "LAX", oip="198.51.100.5", ost=503, country="GB")
+            _add("2026-12-30 11:30:00.000", "curl/8.0", "LAX", oip="198.51.100.9", ost=503, bid=_BPEND)
+        for _ in range(50):
+            _add("2026-12-30 10:30:00.000", "Firefox/128.0", "ORD")
+            _add("2026-12-30 11:30:00.000", "Firefox/128.0", "ORD")
+
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(rows))
+
+        params = {
+            "service_id": _SVC,
+            "baseline_start": b_start,
+            "window_start": w_start,
+            "window_end": now,
+            "baseline_hours": 2.0,
+            "window_hours": 1.0,
+        }
+        fused_sql = sql_queries.fused_sbv_and_shield_edge_only_sql(
+            use_cf=use_v2,
+            params=params,
+            filter_clause="country = 'US'",
+            baseline_hours=2.0,
+            window_hours=1.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=now,
+            table=table,
+            include_oip=True,
+        )
+        assert "{{" not in fused_sql and "}}" not in fused_sql
+        assert "{is_sp_expr}" not in fused_sql and "{oip_ok_expr}" not in fused_sql
+
+        prewhere_sql = fused_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+        assert "event_timestamp < {window_end:DateTime64(3)}" in prewhere_sql
+        pos_end = prewhere_sql.index("event_timestamp < {window_end:DateTime64(3)}")
+        pos_or = prewhere_sql.index("AND (position(")
+        pos_win = prewhere_sql.index("event_timestamp >= {window_start:DateTime64(3)}")
+        pos_flt = prewhere_sql.index("AND (country = 'US')")
+        assert pos_end < pos_or < pos_win < pos_flt
+        if use_v2:
+            assert "`_cf_ua`" in prewhere_sql[pos_or:pos_win]
+            assert "isNotNull(`_cf_ottfb`) AND `_cf_edge` = 1 AND `_cf_rid` != ''" in prewhere_sql[pos_or:pos_win]
+            assert "`_cf_oip` != '' AND isNotNull(`_cf_ost`)" in prewhere_sql[pos_win:pos_flt]
+        else:
+            assert (
+                "custom_fields['oip'] != '' AND toInt32OrNull(custom_fields['ost']) IS NOT NULL"
+                in prewhere_sql[pos_win:pos_flt]
+            )
+
+        filter_pred = prewhere_sql[pos_or:pos_flt].strip()
+        assert filter_pred.startswith("AND (") and filter_pred.endswith(")")
+        unfiltered_sql = fused_sql.replace(f" {filter_pred}", "", 1)
+        assert unfiltered_sql != fused_sql
+
+        fused_rows = _run_chdb(db, fused_sql, params, analyzer=analyzer, join_use_nulls=join_use_nulls)
+        unfiltered_rows = _run_chdb(db, unfiltered_sql, params, analyzer=analyzer, join_use_nulls=join_use_nulls)
+        assert fused_rows == unfiltered_rows
+
+        by_q: dict[str, list[dict[str, Any]]] = {}
+        for r in fused_rows:
+            by_q.setdefault(str(r["_q"]), []).append(json.loads(r["_r"]))
+        assert len(by_q.get("stale_browser_version", [])) == 1
+        assert by_q["stale_browser_version"][0]["label"] == "Chrome 120"
+        assert int(by_q["stale_browser_version"][0]["w_reqs"]) == 510
+        assert {r["edge_pop"] for r in by_q.get("shield_path_degradation", [])} == {"SJC", "IAD"}
+        assert len(by_q.get("origin_ip_failure", [])) == 1
+        oip_row = by_q["origin_ip_failure"][0]
+        assert oip_row["oip"] == "198.51.100.1"
+        assert int(oip_row["requests"]) == 10
+        assert float(oip_row["error_pct"]) == 80.0
+        assert float(oip_row["median_rate"]) == 10.0
