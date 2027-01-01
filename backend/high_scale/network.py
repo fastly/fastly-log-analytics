@@ -2056,17 +2056,18 @@ def _run_network_quality_scatter(
         if len(fast_rows) >= _SCATTER_SAMPLE:
             return fast_rows
         if est_rows is not None:
-            baseline_slices = _scatter_time_slices(start, end, cap_cold=not bool(filter_sql))
+            baseline_slices = _scatter_time_slices(start, end, cap_cold=False)
             cur_width = sum(hi - lo for lo, hi in slices)
             base_width = sum(hi - lo for lo, hi in baseline_slices)
             if base_width > cur_width:
                 wide_rows = service.client.execute(_sliced_query(baseline_slices), params)
-                best = wide_rows if len(wide_rows) >= len(fast_rows) else fast_rows
-                if best:
-                    return best
-            elif fast_rows:
+                if len(wide_rows) >= 50:
+                    return wide_rows if len(wide_rows) >= len(fast_rows) else fast_rows
+                if len(fast_rows) >= 50:
+                    return fast_rows
+            elif len(fast_rows) >= 50:
                 return fast_rows
-        elif fast_rows:
+        elif len(fast_rows) >= 50:
             return fast_rows
     return service.client.execute(_scatter_query(""), params)
 
