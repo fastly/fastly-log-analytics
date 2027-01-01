@@ -212,11 +212,16 @@ def _scoped_effective_rollup_branches(
     cols = ", ".join(out_cols)
     if settled_pairs:
         settled_pairs_sql = ", ".join(f"(toDateTime({h}, 'UTC'), toUInt64({g}))" for h, g in settled_pairs)
+        min_h = min(h for h, _ in settled_pairs)
+        max_h = max(h for h, _ in settled_pairs)
+        time_range_bounds = (
+            f"bucket_start >= toDateTime({min_h}, 'UTC') AND bucket_start <= toDateTime({max_h}, 'UTC') AND "
+        )
         settled_shape = f"shape = '{shape}' AND " if shape is not None else ""
         settled_where_sql = f" WHERE {extra_where}" if extra_where else ""
         settled_sql = (
             f"SELECT {cols} FROM {SETTLED_ROLLUP_TABLE} AS s "
-            f"PREWHERE service_id={{service_id:String}} AND {settled_shape}"
+            f"PREWHERE service_id={{service_id:String}} AND {time_range_bounds}{settled_shape}"
             f"(bucket_start, generation) IN ({settled_pairs_sql}){extra_prewhere}{settled_where_sql}"
         )
         if not unsettled_spans:
