@@ -371,9 +371,13 @@ def test_security_folded_tls_ips_preserves_empty_ip_and_header_rows_chdb_parity(
             include_unenriched_vb=True,
         )
         tls_sql = client.calls[-1][0]
-        assert "UNION ALL" not in tls_sql
-        assert tls_sql.count("FROM request_facts PREWHERE") == 1
-        assert "GROUP BY GROUPING SETS" in tls_sql
+        dims_ov_sql, ip_branch_sql = tls_sql.split(" UNION ALL ")
+        assert dims_ov_sql.count("FROM request_facts PREWHERE") == 1
+        assert ip_branch_sql.count("FROM request_facts PREWHERE") == 1
+        assert "GROUP BY GROUPING SETS" in dims_ov_sql
+        assert "_ip_k" not in dims_ov_sql and "g_ip" not in dims_ov_sql
+        assert "SELECT 'ip' AS kind," in ip_branch_sql
+        assert "GROUP BY GROUPING SETS" not in ip_branch_sql
 
         unfolded_tls = hs_security._sec_combined_tls_ips(
             svc,

@@ -475,8 +475,8 @@ def test_v7_wire_end_to_end_zero_python_rb_and_bit_exact_parity(monkeypatch: pyt
     assert finalize_calls[0]["max_chunk_bytes"] == 32 * 1024 * 1024
     assert set(finalize_calls[0]["derived_batch_uuids"]) == set(_ALL_DERIVED_DOMAINS)
 
-    # Coalesced single publication lookup, pending INSERT, and visible INSERT across all 12 domains.
-    assert len(ch.pub_selects) == 1
+    # Fresh PG PENDING manifests skip publication lookup; single pending INSERT and visible INSERT across all 12 domains.
+    assert len(ch.pub_selects) == 0
     assert [tag for tag, _ in ch.pub_inserts] == ["pending", "visible"]
     assert {str(r[2]) for r in ch.pub_inserts[0][1]} == {"request", *_ALL_DERIVED_DOMAINS}
     assert {str(r[2]) for r in ch.pub_inserts[1][1]} == {"request", *_ALL_DERIVED_DOMAINS}

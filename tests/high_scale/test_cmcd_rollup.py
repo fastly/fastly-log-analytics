@@ -891,18 +891,11 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
         country_sql = next(sql for sql in bd_sqls if "session_breakdowns:rebuffer_by_country" in sql)
         sdim_sql = next(sql for sql in bd_sqls if "session_breakdowns:session_dims" in sql)
         assert "mtp_hist" not in content_sql and "mtp_hist" not in asn_sql
-        if native_available():
-            assert "if(semantic_version >=" not in summary_sql
-            assert "if(semantic_version >=" not in life_ts_sql
-            for sql in bd_sqls:
-                assert "if(semantic_version >=" not in sql
-                assert "CAST(mtp_hist" not in sql
-            assert "w_mtp_hist_v AS _mh" in country_sql and re.search(r"\bmedian_mtp\b", country_sql)
-        else:
-            assert (
-                f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
-                "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)')) AS _mh" in country_sql
-            )
+        assert (
+            f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+            "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)')) AS _mh" in country_sql
+        )
+        assert re.search(r"\bmedian_mtp\b", country_sql)
         assert "mtp_hist_all" not in country_sql and re.search(r"\bmedian_mtp_all\b", country_sql) is None
         assert "WITH top_c AS (" in country_sql and "country IN (SELECT country FROM top_c)" in country_sql
         assert "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, asn ASC LIMIT {top_n:UInt32}" in asn_sql
@@ -1067,18 +1060,10 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
         for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
             assert re.search(rf"\b{col}\b", content_sql) is None, col
             assert re.search(rf"\b{col}\b", asn_sql) is None, col
-        if native_available():
-            assert "if(semantic_version >=" not in summary_sql
-            assert "if(semantic_version >=" not in life_ts_sql
-            for sql in bd_sqls:
-                assert "if(semantic_version >=" not in sql
-                assert "CAST(mtp_hist" not in sql
-            assert "w_mtp_hist_all AS _mh" in country_sql
-        else:
-            assert (
-                f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
-                "w_mtp_hist_all, CAST(mtp_hist_all, 'Map(UInt16, Float64)')) AS _mh" in country_sql
-            )
+        assert (
+            f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+            "w_mtp_hist_all, CAST(mtp_hist_all, 'Map(UInt16, Float64)')) AS _mh" in country_sql
+        )
         assert "arrayCumSum(" in country_sql and "quantileTDigestWeighted" not in country_sql
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]

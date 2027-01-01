@@ -140,8 +140,9 @@ def test_insights_batches_use_prewhere_uniq_combined_and_single_pass_quantiles()
 
     win_sql, _ = _build_window_url({"tail_latency"}, present=present, rollup_span=None, filter_clause="")
     assert "FROM request_facts PREWHERE " in win_sql
-    assert "quantilesTDigestIf(0.50, 0.99)" in win_sql
+    assert "quantilesTDigest(0.50, 0.99)" in win_sql
     assert "quantileTDigestIf(" not in win_sql
+    assert "quantilesTDigestIf(" not in win_sql
 
     url_sql, _ = _build_url_perf(
         {"latency_regression", "payload_compression_regression"}, present=present, rollup_span=None, filter_clause=""
