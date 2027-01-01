@@ -2038,12 +2038,168 @@ def test_source_extents_chunks_large_stale_arrays_below_poco_form_limit() -> Non
         [hs_dashboard._ExtentSource("request", "request_facts", "request")],
         tag="t_chunk",
     )
-    assert len(req_calls) == 3
+    assert len(req_calls) == 1
+    data = req_calls[0]
+    assert "arrayConcat({b0:Array(UUID)}, {b1:Array(UUID)}, {b2:Array(UUID)})" in data["query"]
+    assert "param_batch_ids" not in data
     seen_ids: list[str] = []
-    for data in req_calls:
-        assert len(data["param_batch_ids"]) <= 131_072
-        seen_ids.extend(json.loads(data["param_batch_ids"].replace("'", '"')))
+    for idx in range(3):
+        raw = data[f"param_b{idx}"]
+        assert len(raw) <= 131_072
+        seen_ids.extend(json.loads(raw.replace("'", '"')))
     assert set(seen_ids) == set(stale_bids)
+
+    # Above 16 chunks (32,000 UUIDs), split into bounded queries of at most 16 chunks each.
+    hs_dashboard._stale_unpublished_extents.clear()
+    req_calls.clear()
+    huge_bids = [str(UUID(int=100_000 + i)) for i in range(32_001)]
+    stale_bids = huge_bids
+    hs_dashboard._source_extents(
+        _ChunkClient(),
+        "svc-chunk-huge",
+        [hs_dashboard._ExtentSource("request", "request_facts", "request")],
+        tag="t_chunk_huge",
+    )
+    assert len(req_calls) == 2
+    first_data, second_data = req_calls
+    assert "arrayConcat(" in first_data["query"]
+    assert "param_batch_ids" not in first_data
+    huge_seen: list[str] = []
+    for idx in range(16):
+        raw = first_data[f"param_b{idx}"]
+        assert len(raw) <= 131_072
+        huge_seen.extend(json.loads(raw.replace("'", '"')))
+    assert "param_b16" not in first_data
+    assert "arrayConcat(" not in second_data["query"]
+    assert "batch_id IN {batch_ids:Array(UUID)}" in second_data["query"]
+    assert len(second_data["param_batch_ids"]) <= 131_072
+    huge_seen.extend(json.loads(second_data["param_batch_ids"].replace("'", '"')))
+    assert set(huge_seen) == set(huge_bids)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_source_extents_stale_array_concat_chdb_parity(analyzer: int) -> None:
+    import json
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.core.clickhouse.client import batch_delete_generation
+    from backend.core.clickhouse.params import _parameter
+    from backend.high_scale import dashboard as hs_dashboard
+    from backend.repositories.utils.response_cache import client_cache_token
+
+    hs_dashboard._stale_unpublished_extents.clear()
+    hs_dashboard._partition_row_counts.clear()
+    stale_bids = sorted(str(UUID(int=80_000 + i)) for i in range(2005))
+    pub_bid = str(UUID(int=79_999))
+    pend_bid = str(UUID(int=79_998))
+    stale_edge_early = stale_bids[0]
+    stale_mid = stale_bids[1]
+    stale_edge_late = stale_bids[2002]
+    d_base = (datetime.now(UTC) - timedelta(days=2)).strftime("%Y-%m-%d")
+
+    session = chdb.Session()
+    try:
+        session.query(f"SET session_timezone='UTC', enable_analyzer={analyzer}")
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, manifest_version UInt64, "
+            "publication_state String, updated_at DateTime('UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        session.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), batch_id UUID, publication_state String"
+            ") ENGINE = MergeTree PARTITION BY toYYYYMMDD(event_timestamp) "
+            "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        session.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc-sc', 'request', 1, '{pub_bid}', 1, 'visible', '{d_base} 01:00:00')"
+        )
+        old_ts = f"{d_base} 00:00:00"
+        stale_pub_rows = ", ".join(f"('svc-sc', 'request', 1, '{bid}', 1, 'pending', '{old_ts}')" for bid in stale_bids)
+        session.query(f"INSERT INTO high_scale_batch_publications VALUES {stale_pub_rows}")
+        session.query(
+            "INSERT INTO request_facts VALUES "
+            f"('svc-sc', '{d_base} 01:00:00.000', '{stale_edge_early}', 'visible'), "
+            f"('svc-sc', '{d_base} 02:00:00.000', '{stale_edge_early}', 'visible'), "
+            f"('svc-sc', '{d_base} 03:00:00.000', '{pub_bid}', 'visible'), "
+            f"('svc-sc', '{d_base} 04:00:00.000', '{stale_mid}', 'visible'), "
+            f"('svc-sc', '{d_base} 05:00:00.000', '{pub_bid}', 'visible'), "
+            f"('svc-sc', '{d_base} 06:00:00.000', '{stale_edge_late}', 'visible'), "
+            f"('svc-sc', '{d_base} 07:00:00.000', '{stale_edge_late}', 'visible'), "
+            f"('svc-sc', '{d_base} 08:00:00.000', '{stale_edge_late}', 'visible'), "
+            f"('svc-sc', '{d_base} 04:30:00.000', '{stale_edge_late}', 'pending'), "
+            f"('svc-sc', '{d_base} 09:00:00.000', '{pend_bid}', 'pending'), "
+            f"('svc-other', '{d_base} 01:00:00.000', '{stale_edge_early}', 'visible')"
+        )
+        req_calls: list[dict[str, str]] = []
+
+        class _ChdbArrayClient:
+            _http = SimpleNamespace(_transport=object())
+            _pub_fence_stale_s = 300
+
+            def execute(self, sql: str, params=None):
+                encoded = {k: _parameter(v) for k, v in (params or {}).items()}
+                raw = str(session.query(sql, "JSON", params=encoded))
+                return json.loads(raw)["data"] if raw.strip() else []
+
+            def _request(self, _op: str, *, data=None, settings=None):  # noqa: ARG002
+                req_calls.append(dict(data))
+                ch_params = {k.removeprefix("param_"): v for k, v in data.items() if k.startswith("param_")}
+                raw = str(session.query(data["query"], "JSON", params=ch_params))
+                return json.loads(raw)["data"] if raw.strip() else []
+
+        client = _ChdbArrayClient()
+        src = [hs_dashboard._ExtentSource("request", "request_facts", "request")]
+        out = hs_dashboard._source_extents(client, "svc-sc", src, tag="chdb_sc1")
+        assert out["request"] == (2, f"{d_base}T03:00:00+00:00", f"{d_base}T05:00:00+00:00")
+        assert len(req_calls) == 1
+        data = req_calls[0]
+        assert "arrayConcat({b0:Array(UUID)}, {b1:Array(UUID)})" in data["query"]
+        assert len(data["param_b0"]) <= 131_072
+        assert len(data["param_b1"]) <= 131_072
+        token = client_cache_token(client)
+        delete_gen = batch_delete_generation()
+        assert hs_dashboard._stale_unpublished_extents[
+            (token, "svc-sc", "request_facts", delete_gen, stale_edge_early, 1)
+        ] == (
+            2,
+            f"{d_base}T01:00:00+00:00",
+            f"{d_base}T02:00:00+00:00",
+        )
+        assert hs_dashboard._stale_unpublished_extents[
+            (token, "svc-sc", "request_facts", delete_gen, stale_mid, 1)
+        ] == (
+            1,
+            f"{d_base}T04:00:00+00:00",
+            f"{d_base}T04:00:00+00:00",
+        )
+        assert hs_dashboard._stale_unpublished_extents[
+            (token, "svc-sc", "request_facts", delete_gen, stale_edge_late, 1)
+        ] == (
+            3,
+            f"{d_base}T06:00:00+00:00",
+            f"{d_base}T08:00:00+00:00",
+        )
+        assert hs_dashboard._stale_unpublished_extents[
+            (token, "svc-sc", "request_facts", delete_gen, stale_bids[500], 1)
+        ] == (
+            0,
+            None,
+            None,
+        )
+
+        # Second call hits the per-batch cache and issues zero stale array queries.
+        req_calls.clear()
+        out2 = hs_dashboard._source_extents(client, "svc-sc", src, tag="chdb_sc2")
+        assert out2 == out
+        assert req_calls == []
+    finally:
+        session.close()
 
 
 @pytest.mark.no_postgres

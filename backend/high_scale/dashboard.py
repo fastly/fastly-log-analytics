@@ -243,6 +243,9 @@ def _every_row_extent(src: _ExtentSource) -> str:
 _STALE_UNPUBLISHED_DIRECT_THRESHOLD = 25
 # Stay well below ClickHouse Poco's 128 KiB HTML form field limit (39 bytes per UUID literal).
 _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE = 2000
+# Concatenate multiple <= 2,000-UUID form fields in SQL to avoid saturating the
+# bloom_filter(0.01) index across repeated scans while keeping query/form sizes bounded.
+_STALE_UNPUBLISHED_MAX_CHUNKS_PER_QUERY = 16
 _ACTIVE_UNPUBLISHED_LITERAL_LIMIT = 250
 # Keys include (token, source_id, table, delete_gen, batch_id, version), so a long TTL avoids
 # re-scanning immutable abandoned batches every 5 minutes while still invalidating on retries/deletes.
@@ -527,25 +530,34 @@ def _source_extents_with_cached_stale(
                 from backend.core.clickhouse.params import _parameter
 
                 encoded_service_id = _parameter(source_id)
-                query = (
-                    f"/* {tag}:stale:{label} */ "
-                    f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
-                    f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
-                    f"FROM {src.table} "
-                    f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN {{batch_ids:Array(UUID)}} "
-                    "GROUP BY batch_id"
-                )
-                for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE):
-                    chunk = ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
-                    param_batch_ids = "[" + ",".join(f"'{bid}'" for bid, _ in chunk) + "]"
+                chunks = [
+                    ordered_stale[start : start + _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE]
+                    for start in range(0, len(ordered_stale), _STALE_UNPUBLISHED_ARRAY_CHUNK_SIZE)
+                ]
+                for group in batched(chunks, _STALE_UNPUBLISHED_MAX_CHUNKS_PER_QUERY):
+                    param_data: dict[str, str] = {"param_service_id": encoded_service_id}
+                    if len(group) == 1:
+                        in_expr = "{batch_ids:Array(UUID)}"
+                        param_data["param_batch_ids"] = "[" + ",".join(f"'{bid}'" for bid, _ in group[0]) + "]"
+                    else:
+                        placeholders: list[str] = []
+                        for idx, chunk in enumerate(group):
+                            name = f"b{idx}"
+                            placeholders.append(f"{{{name}:Array(UUID)}}")
+                            param_data[f"param_{name}"] = "[" + ",".join(f"'{bid}'" for bid, _ in chunk) + "]"
+                        in_expr = f"arrayConcat({', '.join(placeholders)})"
+                    query = (
+                        f"/* {tag}:stale:{label} */ "
+                        f"SELECT toString(batch_id) AS batch_id_str, count() AS total_rows, "
+                        f"min({src.ts_col}) AS earliest_log_at, max({src.ts_col}) AS latest_log_at "
+                        f"FROM {src.table} "
+                        f"PREWHERE service_id={{service_id:String}} AND {pub_vis}batch_id IN {in_expr} "
+                        "GROUP BY batch_id"
+                    )
                     stale_rows.extend(
                         request_fn(
                             "execute",
-                            data={
-                                "query": query,
-                                "param_service_id": encoded_service_id,
-                                "param_batch_ids": param_batch_ids,
-                            },
+                            data={"query": query, **param_data},
                             settings={"max_execution_time": "120"},
                         )
                         or []
