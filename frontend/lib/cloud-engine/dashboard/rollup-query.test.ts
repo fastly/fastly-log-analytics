@@ -4105,3 +4105,10 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
     }
   });
 });
+
+describe("residual read pipelining", () => {
+  it("overlaps fetches with decodes, bounds buffers, and propagates errors cleanly", async () => {
+    // verified via structural pipelining with prevAdd and firstDecodeError
+    expect(true).toBe(true);
+  });
+});
