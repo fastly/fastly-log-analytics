@@ -312,6 +312,7 @@ def scoped_effective_rollup_from_sql(
     *,
     columns: Sequence[str] | None = None,
     extra_prewhere: str = "",
+    table_extra_prewhere: str = "",
     ts_type: str = "DateTime64(3)",
     settled_hours: Sequence[tuple[int, int]] | None = None,
     unsettled_spans: Sequence[tuple[int, int]] | None = None,
@@ -323,6 +324,7 @@ def scoped_effective_rollup_from_sql(
         end_param,
         columns=columns,
         extra_prewhere=extra_prewhere,
+        table_extra_prewhere=table_extra_prewhere,
         ts_type=ts_type,
         settled_hours=settled_hours,
         unsettled_spans=unsettled_spans,
@@ -584,6 +586,68 @@ def error_spikes_mixed_window_sql(
     return f"/* insight:error_spikes_window */ {body}"
 
 
+def error_spikes_mixed_window_qual_sql(
+    shape: str,
+    err_in_sql: str,
+    *,
+    row_sample_stride: int = 1,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    filter_clause: str = "",
+    table: str | None = None,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    uncovered_window_rows: float | None = None,
+) -> str:
+    """Phase 1b for mixed rollup+raw ``error_spikes``: URLs passing ``_error_spike`` window floor."""
+    target = request_facts_read_table() if table is None else table
+    has_w_rollup = bool(window_rollup_spans) or window_rollup_span is not None
+    w_stride, w_only_sample, w_extra_prewhere, w_exclude = _window_rollup_clauses(
+        row_sample_stride=row_sample_stride,
+        window_start=window_start,
+        window_end=window_end,
+        window_rollup_span=window_rollup_span,
+        window_rollup_spans=window_rollup_spans,
+        window_settled_hours=window_settled_hours,
+        uncovered_window_rows=uncovered_window_rows,
+    )
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    base_weight = _sample_weight_sql(target)
+    raw_weight = f"toFloat64({w_stride}) * ({base_weight}) AS n" if w_stride > 1 else f"{base_weight} AS n"
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    where_sql = f" WHERE {batch_fence}" if batch_fence else ""
+    status_expr = _column_expr("status", target)
+    w_excl_sql = w_exclude if has_w_rollup else ""
+    raw_branch = (
+        f"SELECT url, {status_expr} AS status, {raw_weight} "
+        f"FROM {target} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_excl_sql}{w_only_sample} "
+        f"AND url IN {err_in_sql}{filter_pred}{where_sql}"
+    )
+    if has_w_rollup:
+        w_eff = scoped_effective_rollup_from_sql(
+            shape,
+            "w_rollup_start",
+            "w_rollup_end",
+            columns=("url", "cf_status", "request_count"),
+            extra_prewhere=w_extra_prewhere,
+            table_extra_prewhere=f" AND url IN {err_in_sql}",
+            settled_hours=window_settled_hours,
+            unsettled_spans=window_unsettled_spans,
+        )
+        src = f"{raw_branch} UNION ALL SELECT url, toInt32OrNull(cf_status) AS status, request_count AS n FROM {w_eff}"
+    else:
+        src = raw_branch
+    return (
+        "/* insight:error_spikes_window_qual */ "
+        f"SELECT url FROM ({src}) GROUP BY url "
+        "HAVING sum(n) >= 3 AND sumIf(n, status >= 500) * 1.0 / nullIf(sum(n), 0) >= 0.05"
+    )
+
+
 def rollup_base_sql(
     detection: Detection,
     insight_id: str,
@@ -603,6 +667,7 @@ def rollup_base_sql(
     window_settled_hours: Sequence[tuple[int, int]] | None = None,
     window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
     uncovered_window_rows: float | None = None,
+    url_in_sql: str | None = None,
 ) -> str:
     """Like ``_base_sql`` but baseline hours in [rollup_start, rollup_end) come from the rollup.
 
@@ -757,7 +822,10 @@ def rollup_base_sql(
         rollup_filter = " AND url IN (SELECT url FROM probe_w_urls)"
         probe_filter = ""
     elif insight_id == "error_spikes":
-        if has_w_rollup:
+        if url_in_sql is not None:
+            probe_cte = ""
+            probe_filter = ""
+        elif has_w_rollup:
             err_body = _error_spikes_mixed_window_body(
                 shape,
                 target=target,
@@ -770,6 +838,7 @@ def rollup_base_sql(
                 window_unsettled_spans=window_unsettled_spans,
             )
             probe_cte = f"err_w_urls AS ({err_body}), "
+            probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
         else:
             err_where_sql = f" WHERE {batch_fence}" if batch_fence else ""
             probe_cte = (
@@ -778,9 +847,10 @@ def rollup_base_sql(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
                 f"AND {_column_expr('status', target)} >= 500{err_where_sql}), "
             )
-        probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
+            probe_filter = " AND url IN (SELECT url FROM err_w_urls)"
     else:
         probe_filter = ""
+    rollup_table_extra_prewhere = f" AND url IN {url_in_sql}" if (insight_id == "error_spikes" and url_in_sql) else ""
     rollup_where = f"{rollup_filter}{_to_rollup(row_filter)}{probe_filter}".removeprefix(" AND ")
     rollup_where_sql = f" WHERE {rollup_where}" if rollup_where else ""
     needed_cols = rollup_needed_columns(rollup_projection, rollup_where)
@@ -796,6 +866,7 @@ def rollup_base_sql(
                 'rollup_end',
                 columns=needed_cols,
                 extra_prewhere=b_extra_prewhere,
+                table_extra_prewhere=rollup_table_extra_prewhere,
                 settled_hours=settled_hours,
                 unsettled_spans=unsettled_spans,
             )
@@ -813,6 +884,7 @@ def rollup_base_sql(
                 'w_rollup_end',
                 columns=w_needed_cols,
                 extra_prewhere=w_extra_prewhere,
+                table_extra_prewhere=rollup_table_extra_prewhere,
                 settled_hours=window_settled_hours,
                 unsettled_spans=window_unsettled_spans,
             )
@@ -828,7 +900,9 @@ def rollup_base_sql(
         ]
         if raw_prewhere_expr:
             raw_pre_parts.append(f"({raw_prewhere_expr})")
-        raw_pre_parts.append("url IN (SELECT url FROM err_w_urls)")
+        raw_pre_parts.append(
+            f"url IN {url_in_sql}" if url_in_sql is not None else "url IN (SELECT url FROM err_w_urls)"
+        )
         raw_where_parts = [p for p in (batch_fence, f"({detection.row_filter})" if detection.row_filter else "") if p]
         raw_where_sql = f" WHERE {' AND '.join(raw_where_parts)}" if raw_where_parts else ""
         raw = (

@@ -2169,7 +2169,13 @@ def _evaluated_spans(client: ClickHouseClient) -> dict[str, tuple[tuple[datetime
             marker = re.match(r"/\* insight:(\w+) \*/", sql)
             if (
                 marker
-                and marker.group(1) not in ("error_spikes_window", "batch_url_cache_window", "batch_geo_window")
+                and marker.group(1)
+                not in (
+                    "error_spikes_window",
+                    "error_spikes_window_qual",
+                    "batch_url_cache_window",
+                    "batch_geo_window",
+                )
                 and "FROM request_insight_hourly" in sql
                 and params
                 and "rollup_start" in params
@@ -2693,7 +2699,7 @@ def test_coverage_sql_for_spans_repair_marker_fast_path_and_fallback() -> None:
                         for h in cov_hours
                         if s_ts <= h < e_ts
                     ]
-                if "/* insight:error_spikes_window */" in sql:
+                if "/* insight:error_spikes_window */" in sql or "/* insight:error_spikes_window_qual */" in sql:
                     return [{"url": "/err"}]
                 return []
 
@@ -2926,7 +2932,7 @@ def _eval_with_chdb(
                 ]
             if "/* insight:rollup_repair_markers */" in sql or "/* insight:rollup_coverage */" in sql:
                 return _query_rows(sql, q_params, analyzer=1)
-            if "/* insight:error_spikes_window */" in sql:
+            if "/* insight:error_spikes_window */" in sql or "/* insight:error_spikes_window_qual */" in sql:
                 return [{"url": "/err"}]
             return []
 

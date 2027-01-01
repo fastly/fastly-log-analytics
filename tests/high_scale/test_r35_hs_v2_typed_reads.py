@@ -685,6 +685,8 @@ def test_evaluator_emits_fused_group_fact_baseline_on_v2(monkeypatch: pytest.Mon
                 if "/* insight:group_fact_baseline */" in sql:
                     gfb_sqls.append((sql, _ch_read_count(db, sql, params, analyzer=1)))
                     return _ch_exec(db, sql, params, analyzer=1)
+                if "/* insight:fused_sbv_and_shield_baseline */" in sql:
+                    return _ch_exec(db, sql, params, analyzer=1)
                 return []
 
         payload, _ = evaluator._evaluate(
@@ -701,9 +703,9 @@ def test_evaluator_emits_fused_group_fact_baseline_on_v2(monkeypatch: pytest.Mon
         )
         assert len(gfb_sqls) == 1
         gfb_sql, read_count = gfb_sqls[0]
-        assert read_count == 2, f"expected 2 ReadFromMergeTree scans, got {read_count}: {gfb_sql}"
-        assert "GROUPING SETS ((_ua), (_pop), (_oip))" in gfb_sql
-        assert "position(_raw_ua, 'Chrome/') > 0" in gfb_sql
+        assert read_count == 4, f"expected 4 ReadFromMergeTree scans, got {read_count}: {gfb_sql}"
+        assert "GROUPING SETS" not in gfb_sql
+        assert "'_sbv_w'" in gfb_sql and "'_sp_w'" in gfb_sql and "'origin_ip_failure'" in gfb_sql
         cards = {c["id"]: c for c in payload["insights"]}
         assert cards["fastly_error_spike"]["items"]
         assert cards["stale_browser_version"]["items"]
@@ -728,9 +730,9 @@ def test_evaluator_emits_fused_group_fact_baseline_on_v2(monkeypatch: pytest.Mon
         )
         assert len(gfb_sqls) == 1
         gfb_sql_s, read_count_s = gfb_sqls[0]
-        assert read_count_s == 2, f"expected 2 ReadFromMergeTree scans, got {read_count_s}: {gfb_sql_s}"
+        assert read_count_s == 4, f"expected 4 ReadFromMergeTree scans, got {read_count_s}: {gfb_sql_s}"
         assert "GROUPING SETS ((_fe_k), (_rfd_k))" in gfb_sql_s
-        assert "GROUPING SETS ((_ua), (_pop), (_oip))" in gfb_sql_s
+        assert "'_sbv_w'" in gfb_sql_s and "'_sp_w'" in gfb_sql_s and "'origin_ip_failure'" in gfb_sql_s
         cards_s = {c["id"]: c for c in payload_standalone["insights"]}
         assert cards_s["fastly_error_spike"]["items"]
         assert cards_s["residential_fingerprint_dispersion"]["items"]

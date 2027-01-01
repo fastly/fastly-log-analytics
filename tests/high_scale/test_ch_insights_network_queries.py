@@ -64,7 +64,7 @@ def test_shield_path_degradation_skips_ch_when_shield_cache_false(monkeypatch: p
     def _has_shield_query(calls: list[tuple[str, Any, Any]]) -> bool:
         return any(
             "/* insight:shield_path_degradation */" in q
-            or ("/* insight:group_fact_baseline */" in q and "'shield_path_degradation'" in q)
+            or ("/* insight:group_fact_baseline */" in q and ("'shield_path_degradation'" in q or "'_sp_w'" in q))
             for q, _, _ in calls
         )
 
@@ -112,7 +112,7 @@ def test_shield_path_degradation_uses_v2_shield_cache_key(monkeypatch: pytest.Mo
     def _has_shield_query(calls: list[tuple[str, Any, Any]]) -> bool:
         return any(
             "/* insight:shield_path_degradation */" in q
-            or ("/* insight:group_fact_baseline */" in q and "'shield_path_degradation'" in q)
+            or ("/* insight:group_fact_baseline */" in q and ("'shield_path_degradation'" in q or "'_sp_w'" in q))
             for q, _, _ in calls
         )
 

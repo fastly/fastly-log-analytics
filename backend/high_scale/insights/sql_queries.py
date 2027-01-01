@@ -1753,7 +1753,7 @@ def orphaned_deep_crawl_window_sql(
     """Phase 1: window-only qualifying IPs with request and distinct URL counts."""
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     ip_col = _column_expr("ip", target)
     ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
     od_hash = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
@@ -1768,12 +1768,14 @@ def orphaned_deep_crawl_window_sql(
     od_where = _orphaned_deep_crawl_where(target, row_filter_sql)
     if filter_clause:
         od_where = f"{od_where} AND ({filter_clause})"
+    if batch_fence:
+        od_where = f"{batch_fence} AND {od_where}"
     weighted = weight_counts and not constant_sample_weight
     w_cnt_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
     sql = (
         "/* insight:orphaned_deep_crawl_window */ "
         f"SELECT {ip_col} AS ip, {w_cnt_expr} AS w_reqs, uniqExact(url) AS w_distinct_urls "
-        f"FROM {target} PREWHERE {scope} "
+        f"FROM {target} PREWHERE {pk_scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{od_sub_clause} "
         f"{ip_guard}AND ({prewhere_sql}){od_hash} "
@@ -1802,7 +1804,7 @@ def orphaned_deep_crawl_baseline_sql(
     """Phase 2: baseline-only request counts for qualifying IPs without re-scanning the window."""
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     ip_col = _column_expr("ip", target)
     ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
     b_stride = baseline_sample_stride(baseline_hours) if baseline_sample_plan is None else 1
@@ -1824,12 +1826,14 @@ def orphaned_deep_crawl_baseline_sql(
     od_where = _orphaned_deep_crawl_where(target, row_filter_sql)
     if filter_clause:
         od_where = f"{od_where} AND ({filter_clause})"
+    if batch_fence:
+        od_where = f"{batch_fence} AND {od_where}"
     weighted = weight_counts and not constant_sample_weight
     b_cnt_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
     sql = (
         "/* insight:orphaned_deep_crawl */ "
         f"SELECT {ip_col} AS ip, {b_cnt_expr} AS b_reqs "
-        f"FROM {target} PREWHERE {scope} "
+        f"FROM {target} PREWHERE {pk_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_sample} "
         f"{ip_guard}AND {ip_in_sql} AND ({prewhere_sql}) "
@@ -1839,8 +1843,9 @@ def orphaned_deep_crawl_baseline_sql(
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
-def apply_error_spikes_urls(sql: str, err_in_sql: str, url_count: int) -> str:
-    """Inline Phase 1 error URLs, pushing small lists into ``PREWHERE`` to skip status reads."""
+def apply_error_spikes_urls(sql: str, err_in_sql: str, url_count: int = 0) -> str:
+    """Inline Phase 1 error URLs, always pushing ``url IN ...`` into ``PREWHERE``."""
+    del url_count
     base_sql = re.sub(
         r"err_w_urls AS \(.*?\),\s*base AS \(",
         "base AS (",
@@ -1848,23 +1853,22 @@ def apply_error_spikes_urls(sql: str, err_in_sql: str, url_count: int) -> str:
         count=1,
         flags=re.DOTALL,
     )
-    if url_count <= 200:
-        pushed = re.sub(
-            r" WHERE url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
-            f" AND url IN {err_in_sql}",
-            base_sql,
-            count=1,
-        )
-        if pushed != base_sql:
-            return pushed
-        pushed = re.sub(
-            r" WHERE (.+?) AND url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
-            rf" AND url IN {err_in_sql} WHERE \1",
-            base_sql,
-            count=1,
-        )
-        if pushed != base_sql:
-            return pushed
+    pushed = re.sub(
+        r" WHERE url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
+        f" AND url IN {err_in_sql}",
+        base_sql,
+        count=1,
+    )
+    if pushed != base_sql:
+        return pushed
+    pushed = re.sub(
+        r" WHERE (.+?) AND url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
+        rf" AND url IN {err_in_sql} WHERE \1",
+        base_sql,
+        count=1,
+    )
+    if pushed != base_sql:
+        return pushed
     return base_sql.replace("url IN (SELECT url FROM err_w_urls)", f"url IN {err_in_sql}")
 
 
@@ -1881,7 +1885,7 @@ def error_spikes_window_sql(
 ) -> str:
     """Phase 1: distinct URLs with status >= 500 in the evaluation window only."""
     target = request_facts_read_table() if table is None else table
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
     w_stride = max(base_w_stride, max(1, row_sample_stride))
     w_only_sample = (
@@ -1894,11 +1898,57 @@ def error_spikes_window_sql(
         if w_stride > 1
         else ""
     )
+    where_sql = f" WHERE {batch_fence}" if batch_fence else ""
     sql = (
         "/* insight:error_spikes_window */ "
-        f"SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
-        f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}"
+        f"SELECT DISTINCT url FROM {target} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+        f"AND {_column_expr('status', target)} >= 500{where_sql}"
+    )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def error_spikes_window_qual_sql(
+    err_in_sql: str,
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    window_hours: float = 0.0,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    filter_clause: str = "",
+    table: str | None = None,
+) -> str:
+    """Phase 1b: window-only error URLs passing ``_error_spike`` floor (w_total >= 3, w_rate >= 0.05)."""
+    target = request_facts_read_table() if table is None else table
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    where_sql = f" WHERE {batch_fence}" if batch_fence else ""
+    status_expr = _column_expr("status", target)
+    sql = (
+        "/* insight:error_spikes_window_qual */ "
+        f"SELECT url FROM {target} PREWHERE {pk_scope} "
+        "AND event_timestamp >= {window_start:DateTime64(3)} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
+        f"AND url IN {err_in_sql}{filter_pred}{where_sql} "
+        "GROUP BY url "
+        f"HAVING count(){w_scale} >= 3 AND countIf({status_expr} >= 500) * 1.0 / nullIf(count(), 0) >= 0.05"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
@@ -2017,6 +2067,7 @@ def _base_sql(
             f"{rtt_var_expr} AS rtt_var, {retrans_expr} AS retrans"
         )
     elif window_start is not None and insight_id == "orphaned_deep_crawl":
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
         ip_col = _column_expr("ip", target)
         ip_guard = "AND isNotNull(client_ip) " if is_v2 else ""
         od_hash = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
@@ -2027,8 +2078,10 @@ def _base_sql(
             est_window_rows=est_window_rows,
         )
         od_where = _orphaned_deep_crawl_where(target, row_filter_sql)
+        if batch_fence:
+            od_where = f"{batch_fence} AND {od_where}"
         win_od_sql = (
-            f"SELECT client_ip FROM {target} PREWHERE {scope} "
+            f"SELECT client_ip FROM {target} PREWHERE {pk_scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{od_sub_clause} "
             f"{ip_guard}AND ({prewhere_sql}){od_hash} "
@@ -2060,11 +2113,13 @@ def _base_sql(
             "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )
-        probe_outer_pre = f"{_URL_IS_PROBE_PREWHERE} AND " if use_url_probe_col else ""
-        from_where = f"WHERE {batch_fence} AND " if batch_fence else "WHERE "
+        probe_outer_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if use_url_probe_col else ""
+        from_where = f" WHERE {batch_fence}" if batch_fence else ""
         from_clause = (
-            f"FROM {target} PREWHERE {probe_outer_pre}{pk_scope} AND url IN (SELECT url FROM probe_w_urls) "
-            f"{from_where}event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+            f"{probe_outer_pre} AND url IN (SELECT url FROM probe_w_urls)"
+            f"{from_where}"
         )
     elif insight_id == "error_spikes":
         pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
@@ -2443,6 +2498,7 @@ def stale_browser_version_ips_sql(
 
 
 _LOW_AND_SLOW_JSON_MAX_WIRE_BYTES = 65536
+_STR_IN_MAX_WIRE_BYTES = 61_440  # 60 KiB per param_* field (under 128 KiB http_max_field_value_size)
 
 
 def _v2_format_non_null_ip_sql(expr: str) -> str:
@@ -2455,6 +2511,7 @@ def _chunked_ip_json_array_sql(
     params: dict[str, Any] | None,
     *,
     ch_type: str,
+    max_wire_bytes: int = _LOW_AND_SLOW_JSON_MAX_WIRE_BYTES,
 ) -> str:
     chunks: list[list[str]] = []
     chunk: list[str] = []
@@ -2462,7 +2519,7 @@ def _chunked_ip_json_array_sql(
     for val in values:
         item_wire = len(_parameter(json_compat.dumps(val).decode("utf-8")).encode("utf-8"))
         sep = 1 if chunk else 0
-        if chunk and chunk_wire + sep + item_wire > _LOW_AND_SLOW_JSON_MAX_WIRE_BYTES:
+        if chunk and chunk_wire + sep + item_wire > max_wire_bytes:
             chunks.append(chunk)
             chunk = [val]
             chunk_wire = 2 + item_wire
@@ -2479,6 +2536,18 @@ def _chunked_ip_json_array_sql(
             params[pname] = json_compat.dumps(ch).decode("utf-8")
         exprs.append(f"JSONExtract({{{pname}:String}}, 'Array({ch_type})')")
     return exprs[0] if len(exprs) == 1 else f"arrayConcat({', '.join(exprs)})"
+
+
+def _str_in_sql(
+    values: Sequence[str],
+    prefix: str,
+    params: dict[str, Any] | None,
+    *,
+    literal_cap: int = 256,
+) -> str:
+    if len(values) <= literal_cap:
+        return f"({', '.join(clickhouse_string_literal(v) for v in values)})"
+    return _chunked_ip_json_array_sql(values, prefix, params, ch_type="String", max_wire_bytes=_STR_IN_MAX_WIRE_BYTES)
 
 
 def low_and_slow_ip_in_clause(
@@ -2669,7 +2738,7 @@ def new_probe_urls_window_sql(
     """Phase 1: distinct probe-matching URLs in the evaluation window only."""
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     w_stride = max(1, row_sample_stride)
     w_only_sample = (
         build_pk_time_sample_clause(
@@ -2684,12 +2753,14 @@ def new_probe_urls_window_sql(
     use_url_probe_col = is_v2 and has_url_is_probe
     lead_prewhere = _URL_IS_PROBE_PREWHERE if use_url_probe_col else _PROBE_PREWHERE
     lead_probe_where = f" AND ({_PROBE_PREWHERE})" if use_url_probe_col else ""
+    fence_prefix = f"{batch_fence} AND " if batch_fence else ""
     sql = (
         "/* insight:new_probe_urls_window */ "
-        f"SELECT DISTINCT url FROM {target} PREWHERE {lead_prewhere} WHERE {scope} "
+        f"SELECT DISTINCT url FROM {target} PREWHERE {pk_scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-        f"AND url != ''{lead_probe_where} AND match(url, {{probe_regex:String}})"
+        f"AND {lead_prewhere} "
+        f"WHERE {fence_prefix}url != ''{lead_probe_where} AND match(url, {{probe_regex:String}})"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
@@ -2705,14 +2776,15 @@ def new_probe_urls_prior_sql(
     """Phase 2: subset of candidate probe URLs seen in the 2 hours preceding the window."""
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
+    where_sql = f" WHERE {batch_fence}" if batch_fence else ""
     sql = (
         "/* insight:new_probe_urls_prior */ "
-        f"SELECT DISTINCT url FROM {target} PREWHERE {scope} "
+        f"SELECT DISTINCT url FROM {target} PREWHERE {pk_scope} "
         "AND event_timestamp >= greatest({baseline_start:DateTime64(3)}, {window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
         f"AND event_timestamp < {{window_start:DateTime64(3)}}{probe_col_pre} "
-        f"AND url IN {candidate_urls_sql}"
+        f"AND url IN {candidate_urls_sql}{where_sql}"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
@@ -2775,7 +2847,8 @@ def crawler_disparity_candidates_sql(
     """Phase 1: window-only bot stems meeting the crawl floor, without reading referer, IP, or bytes."""
     target = request_facts_read_table() if table is None else table
     ua_col = _column_expr("ua", target)
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
     _, w_scale, w_only_sample, _ = _crawler_sample_params(
         baseline_hours=0.0,
         window_hours=window_hours,
@@ -2790,18 +2863,18 @@ def crawler_disparity_candidates_sql(
         distinct_ua_sql = (
             "SELECT _ua, sum(_sample_weight) AS _ua_cnt FROM ("
             f"SELECT {ua_col} AS _ua, {_sample_weight_sql(target)} AS _sample_weight "
-            f"FROM {target} PREWHERE {scope} "
+            f"FROM {target} PREWHERE {pk_scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-            f"AND {ua_col} != '') GROUP BY _ua"
+            f"AND {ua_col} != ''{fence_where}) GROUP BY _ua"
         )
     else:
         distinct_ua_sql = (
             f"SELECT {ua_col} AS _ua, count() AS _ua_cnt "
-            f"FROM {target} PREWHERE {scope} "
+            f"FROM {target} PREWHERE {pk_scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-            f"AND {ua_col} != '' GROUP BY _ua"
+            f"AND {ua_col} != ''{fence_where} GROUP BY _ua"
         )
     sql = (
         "/* insight:crawler_disparity_candidates */ "
@@ -2878,7 +2951,26 @@ def crawler_disparity_bots_sql(
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 
-def crawler_disparity_referrals_sql(
+def _baseline_only_sample_clause(
+    *,
+    baseline_hours: float,
+    baseline_start: datetime | None,
+    window_start: datetime | None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> str:
+    if baseline_sample_plan is not None:
+        b_plan_windows = list(baseline_sample_plan[0])
+        return f" AND {_pk_range_or_expr(b_plan_windows)}" if b_plan_windows else ""
+    b_stride = baseline_sample_stride(baseline_hours)
+    if b_stride <= 1:
+        return ""
+    if baseline_start is not None and window_start is not None:
+        b_windows = _pk_range_windows(to_utc_epoch_s(baseline_start), to_utc_epoch_s(window_start), b_stride)
+        return f" AND {_pk_range_or_expr(b_windows)}" if b_windows else ""
+    return f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_stride} = 0"
+
+
+def _crawler_ref_stem_exprs(
     *,
     cand_bots_arr: str,
     cand_cons_arr: str,
@@ -2888,79 +2980,7 @@ def crawler_disparity_referrals_sql(
     cand_bots_ge3_arr: str | None = None,
     cand_bots_ge3_max_len_sql: str | None = None,
     cand_bots_ge3_concat_sql: str | None = None,
-    use_cf: bool = False,
-    params: Mapping[str, Any] | None = None,
-    baseline_hours: float = 0.0,
-    window_hours: float = 0.0,
-    baseline_start: datetime | None = None,
-    window_start: datetime | None = None,
-    window_end: datetime | None = None,
-    row_sample_stride: int = 1,
-    row_sample_exact: bool = False,
-    table: str | None = None,
-    baseline_sample_plan: BaselineSamplePlan | None = None,
-    phase: Literal["both", "window", "baseline"] = "both",
-) -> str:
-    """Phase 2b: unique referral IPs only for ``ref_stem`` values matching candidate bots."""
-    target = request_facts_read_table() if table is None else table
-    ua_col = _column_expr("ua", target)
-    ref_col = _column_expr("referer", target)
-    ip_col = "assumeNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else _column_expr("ip", target)
-    ip_non_empty = "isNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else "client_ip != ''"
-    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
-    _, _, w_only_sample, time_sample = _crawler_sample_params(
-        baseline_hours=baseline_hours,
-        window_hours=window_hours,
-        baseline_start=baseline_start,
-        window_start=window_start,
-        window_end=window_end,
-        row_sample_stride=row_sample_stride,
-        row_sample_exact=row_sample_exact,
-        baseline_sample_plan=baseline_sample_plan,
-    )
-    if phase == "window":
-        marker = "/* insight:crawler_disparity_referrals */"
-        time_bounds = (
-            "AND event_timestamp >= {window_start:DateTime64(3)} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample} "
-        )
-        outer_aggs = "uniqCombinedMerge(ip_state) AS w_referrals, toUInt64(0) AS b_referrals "
-        inner_is_w = ""
-        inner_group = "GROUP BY ref_stem"
-    elif phase == "baseline":
-        marker = "/* insight:crawler_disparity_referrals_baseline */"
-        if baseline_sample_plan is not None:
-            b_plan_windows = list(baseline_sample_plan[0])
-            b_only_sample = f" AND {_pk_range_or_expr(b_plan_windows)}" if b_plan_windows else ""
-        else:
-            b_stride = baseline_sample_stride(baseline_hours)
-            if b_stride <= 1:
-                b_only_sample = ""
-            elif baseline_start is not None and window_start is not None:
-                b_windows = _pk_range_windows(to_utc_epoch_s(baseline_start), to_utc_epoch_s(window_start), b_stride)
-                b_only_sample = f" AND {_pk_range_or_expr(b_windows)}" if b_windows else ""
-            else:
-                b_only_sample = f" AND intDiv(toUnixTimestamp(event_timestamp), 300) % {b_stride} = 0"
-        time_bounds = (
-            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
-            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_only_sample} "
-        )
-        outer_aggs = "toUInt64(0) AS w_referrals, uniqCombinedMerge(ip_state) AS b_referrals "
-        inner_is_w = ""
-        inner_group = "GROUP BY ref_stem"
-    else:
-        marker = "/* insight:crawler_disparity_referrals */"
-        time_bounds = (
-            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
-        )
-        outer_aggs = (
-            "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals, "
-            "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals "
-        )
-        inner_is_w = "event_timestamp >= {window_start:DateTime64(3)} AS is_w, "
-        inner_group = "GROUP BY ref_stem, is_w"
-
+) -> tuple[str, str, str, str, str]:
     with_defs: list[str] = []
 
     def _hoist_cand_arg(expr: str, alias: str) -> str:
@@ -2984,39 +3004,229 @@ def crawler_disparity_referrals_sql(
         else None
     )
 
-    def _stem_match_expr(stem_expr: str) -> str:
-        clauses = [f"{stem_expr} IN {bots_ref}"]
-        if doms_ne_ref:
-            clauses.append(f"{stem_expr} IN {doms_ne_ref}")
-        ge3: list[str] = []
-        if cons_ge3_ref:
-            ge3.append(f"translate({stem_expr}, 'aeiou', '') IN {cons_ge3_ref}")
-        if bots_ge3_ref:
-            max_len_expr = (
-                cand_bots_ge3_max_len_sql
-                if cand_bots_ge3_max_len_sql is not None
-                else f"arrayMax(arrayMap(bs -> length(bs), {bots_ge3_ref}))"
-            )
-            concat_expr = (
-                cand_bots_ge3_concat_sql
-                if cand_bots_ge3_concat_sql is not None
-                else f"arrayStringConcat({bots_ge3_ref}, char(0))"
-            )
-            ge3.append(
-                f"(multiSearchAny({stem_expr}, {bots_ge3_ref}) "
-                f"OR (length({stem_expr}) <= {max_len_expr} "
-                f"AND if(position({stem_expr}, char(0)) = 0, "
-                f"position({concat_expr}, {stem_expr}) > 0, "
-                f"arrayExists(bs -> position(bs, {stem_expr}) > 0, {bots_ge3_ref}))))"
-            )
-        if ge3:
-            clauses.append(f"(length({stem_expr}) >= 3 AND ({' OR '.join(ge3)}))")
-        return " OR ".join(clauses)
+    clauses = [f"ref_stem IN {bots_ref}"]
+    if doms_ne_ref:
+        clauses.append(f"ref_stem IN {doms_ne_ref}")
+    ge3: list[str] = []
+    if cons_ge3_ref:
+        ge3.append(f"translate(ref_stem, 'aeiou', '') IN {cons_ge3_ref}")
+    if bots_ge3_ref:
+        max_len_expr = (
+            cand_bots_ge3_max_len_sql
+            if cand_bots_ge3_max_len_sql is not None
+            else f"arrayMax(arrayMap(bs -> length(bs), {bots_ge3_ref}))"
+        )
+        concat_expr = (
+            cand_bots_ge3_concat_sql
+            if cand_bots_ge3_concat_sql is not None
+            else f"arrayStringConcat({bots_ge3_ref}, char(0))"
+        )
+        ge3.append(
+            f"(multiSearchAny(ref_stem, {bots_ge3_ref}) "
+            f"OR (length(ref_stem) <= {max_len_expr} "
+            f"AND if(position(ref_stem, char(0)) = 0, "
+            f"position({concat_expr}, ref_stem) > 0, "
+            f"arrayExists(bs -> position(bs, ref_stem) > 0, {bots_ge3_ref}))))"
+        )
+    if ge3:
+        clauses.append(f"(length(ref_stem) >= 3 AND ({' OR '.join(ge3)}))")
+    with_prefix = f"WITH {', '.join(with_defs)} " if with_defs else ""
+    return with_prefix, bots_ref, cons_ref, doms_ref, " OR ".join(clauses)
 
-    match_ref_stem = _stem_match_expr("ref_stem")
+
+def crawler_disparity_referral_matches_sql(
+    *,
+    cand_bots_arr: str,
+    cand_cons_arr: str,
+    cand_doms_arr: str,
+    cand_doms_non_empty_arr: str | None = None,
+    cand_cons_ge3_arr: str | None = None,
+    cand_bots_ge3_arr: str | None = None,
+    cand_bots_ge3_max_len_sql: str | None = None,
+    cand_bots_ge3_concat_sql: str | None = None,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+    phase: Literal["both", "window", "baseline"] = "both",
+    filter_clause: str = "",
+    limit: int = 2001,
+) -> str:
+    """Pre-query distinct matching referer and referral-UA values without reading ``client_ip``."""
+    target = request_facts_read_table() if table is None else table
+    ua_col = _column_expr("ua", target)
+    ref_col = _column_expr("referer", target)
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    _, _, w_only_sample, time_sample = _crawler_sample_params(
+        baseline_hours=baseline_hours,
+        window_hours=window_hours,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        row_sample_stride=row_sample_stride,
+        row_sample_exact=row_sample_exact,
+        baseline_sample_plan=baseline_sample_plan,
+    )
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    if phase == "window":
+        time_bounds = (
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}{filter_pred} "
+        )
+    elif phase == "baseline":
+        b_only_sample = _baseline_only_sample_clause(
+            baseline_hours=baseline_hours,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            baseline_sample_plan=baseline_sample_plan,
+        )
+        time_bounds = (
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_only_sample}{filter_pred} "
+        )
+    else:
+        time_bounds = (
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{filter_pred} "
+        )
+    with_prefix, _, _, _, match_ref_stem = _crawler_ref_stem_exprs(
+        cand_bots_arr=cand_bots_arr,
+        cand_cons_arr=cand_cons_arr,
+        cand_doms_arr=cand_doms_arr,
+        cand_doms_non_empty_arr=cand_doms_non_empty_arr,
+        cand_cons_ge3_arr=cand_cons_ge3_arr,
+        cand_bots_ge3_arr=cand_bots_ge3_arr,
+        cand_bots_ge3_max_len_sql=cand_bots_ge3_max_len_sql,
+        cand_bots_ge3_concat_sql=cand_bots_ge3_concat_sql,
+    )
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+    ref_arm = (
+        f"SELECT _k, val FROM ({with_prefix}SELECT 'ref' AS _k, val FROM ("
+        "SELECT val, toLowCardinality(substringIndex(domainWithoutWWW(lower(domain(val))), '.', 1)) AS ref_stem "
+        f"FROM (SELECT DISTINCT {ref_col} AS val FROM {target} PREWHERE {pk_scope} "
+        f"{time_bounds}AND {ref_col} != '' AND {ref_col} != '-'{fence_where})) "
+        f"WHERE ref_stem != '' AND ({match_ref_stem}) LIMIT {int(limit)})"
+    )
+    ua_arm = (
+        f"SELECT _k, val FROM ({with_prefix}SELECT 'ua' AS _k, val FROM ("
+        "SELECT val, toLowCardinality(lower(extract(val, '(?i)([a-z0-9]+)-(?:user|externalfetcher)'))) AS ref_stem "
+        f"FROM (SELECT DISTINCT {ua_col} AS val FROM {target} PREWHERE {pk_scope} "
+        f"{time_bounds}AND {ua_col} != '' "
+        f"AND multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']) "
+        f"AND NOT multiSearchAnyCaseInsensitive({ua_col}, {_CRAWLER_UA_NEEDLES}){fence_where})) "
+        f"WHERE ref_stem != '' AND ({match_ref_stem}) LIMIT {int(limit)})"
+    )
+    sql = f"/* insight:crawler_disparity_referral_matches */ {ref_arm} UNION ALL {ua_arm}"
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def crawler_disparity_referrals_sql(
+    *,
+    cand_bots_arr: str,
+    cand_cons_arr: str,
+    cand_doms_arr: str,
+    cand_doms_non_empty_arr: str | None = None,
+    cand_cons_ge3_arr: str | None = None,
+    cand_bots_ge3_arr: str | None = None,
+    cand_bots_ge3_max_len_sql: str | None = None,
+    cand_bots_ge3_concat_sql: str | None = None,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+    phase: Literal["both", "window", "baseline"] = "both",
+    match_refs_sql: str | None = None,
+    match_uas_sql: str | None = None,
+    filter_clause: str = "",
+) -> str:
+    """Phase 2b: unique referral IPs only for ``ref_stem`` values matching candidate bots."""
+    target = request_facts_read_table() if table is None else table
+    ua_col = _column_expr("ua", target)
+    ref_col = _column_expr("referer", target)
+    ip_col = "assumeNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else _column_expr("ip", target)
+    ip_non_empty = "isNotNull(client_ip)" if target == REQUEST_FACTS_V2_TABLE else "client_ip != ''"
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    _, _, w_only_sample, time_sample = _crawler_sample_params(
+        baseline_hours=baseline_hours,
+        window_hours=window_hours,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        window_end=window_end,
+        row_sample_stride=row_sample_stride,
+        row_sample_exact=row_sample_exact,
+        baseline_sample_plan=baseline_sample_plan,
+    )
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    if phase == "window":
+        marker = "/* insight:crawler_disparity_referrals */"
+        time_bounds = (
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}{filter_pred} "
+        )
+        outer_aggs = "uniqCombinedMerge(ip_state) AS w_referrals, toUInt64(0) AS b_referrals "
+        inner_group = "GROUP BY ref_stem"
+    elif phase == "baseline":
+        marker = "/* insight:crawler_disparity_referrals_baseline */"
+        b_only_sample = _baseline_only_sample_clause(
+            baseline_hours=baseline_hours,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            baseline_sample_plan=baseline_sample_plan,
+        )
+        time_bounds = (
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_only_sample}{filter_pred} "
+        )
+        outer_aggs = "toUInt64(0) AS w_referrals, uniqCombinedMerge(ip_state) AS b_referrals "
+        inner_group = "GROUP BY ref_stem"
+    else:
+        marker = "/* insight:crawler_disparity_referrals */"
+        time_bounds = (
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{filter_pred} "
+        )
+        outer_aggs = (
+            "uniqCombinedMergeIf(ip_state, is_w) AS w_referrals, "
+            "uniqCombinedMergeIf(ip_state, NOT is_w) AS b_referrals "
+        )
+        inner_group = "GROUP BY ref_stem, is_w"
+
+    with_prefix, bots_ref, cons_ref, doms_ref, match_ref_stem = _crawler_ref_stem_exprs(
+        cand_bots_arr=cand_bots_arr,
+        cand_cons_arr=cand_cons_arr,
+        cand_doms_arr=cand_doms_arr,
+        cand_doms_non_empty_arr=cand_doms_non_empty_arr,
+        cand_cons_ge3_arr=cand_cons_ge3_arr,
+        cand_bots_ge3_arr=cand_bots_ge3_arr,
+        cand_bots_ge3_max_len_sql=cand_bots_ge3_max_len_sql,
+        cand_bots_ge3_concat_sql=cand_bots_ge3_concat_sql,
+    )
     main_where_parts = [ip_non_empty]
     if batch_fence:
         main_where_parts.append(batch_fence)
+    if match_refs_sql and match_uas_sql:
+        extra_pre = f"AND ({ref_col} IN {match_refs_sql} OR {ua_col} IN {match_uas_sql}) AND {ua_col} != '' "
+    elif match_refs_sql:
+        extra_pre = f"AND {ref_col} IN {match_refs_sql} "
+        main_where_parts.append(f"{ua_col} != ''")
+    elif match_uas_sql:
+        extra_pre = f"AND {ua_col} IN {match_uas_sql} AND {ua_col} != '' "
+    else:
+        extra_pre = f"AND {ua_col} != '' "
     main_where_parts.append(
         f"(({ref_col} != '' AND {ref_col} != '-') "
         f"OR multiSearchAnyCaseInsensitive({ua_col}, ['-user', '-externalfetcher']))"
@@ -3025,7 +3235,6 @@ def crawler_disparity_referrals_sql(
     main_where = " AND ".join(main_where_parts)
     inner_is_w_b = "event_timestamp >= {window_start:DateTime64(3)} AS is_w, " if phase == "both" else ""
     inner_is_w_keep = "is_w, " if phase == "both" else ""
-    with_prefix = f"WITH {', '.join(with_defs)} " if with_defs else ""
     sql = (
         f"{marker} {with_prefix}"
         "SELECT b.1 AS bot_stem, "
@@ -3041,7 +3250,7 @@ def crawler_disparity_referrals_sql(
         f"lower(extract({ua_col}, '(?i)([a-z0-9]+)-(?:user|externalfetcher)')), '')) AS _ua_stem, "
         f"toLowCardinality(substringIndex(domainWithoutWWW(lower(domain({ref_col}))), '.', 1)) AS _ref_dom "
         f"FROM {target} PREWHERE {pk_scope} "
-        f"{time_bounds}AND {ua_col} != '' "
+        f"{time_bounds}{extra_pre}"
         f"WHERE {main_where})) "
         f"WHERE ref_stem != '' AND ({match_ref_stem}) "
         f"{inner_group}) "
@@ -3088,13 +3297,14 @@ def crawler_disparity_site_total_sql(
         if target == REQUEST_FACTS_V2_TABLE
         else "toInt64OrZero(custom_fields['resp_bytes'])"
     )
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    where_sql = f" WHERE {batch_fence}" if batch_fence else ""
     sql = (
         "/* insight:crawler_disparity_site_totals */ "
         f"SELECT greatest(sum({resp_bytes_expr}){w_scale}, 1) AS site_resp_total "
-        f"FROM {target} PREWHERE {scope} "
+        f"FROM {target} PREWHERE {pk_scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} "
-        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}"
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}{where_sql}"
     )
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
@@ -3377,6 +3587,218 @@ def fused_sbv_and_shield_edge_only_sql(
         "OR (_q = 'origin_ip_failure' AND _oip_err_pct > _oip_median_rate * 3 AND _oip_err_pct > 5) "
         "ORDER BY _q, _rn"
     )
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def fused_sbv_and_shield_edge_only_window_sql(
+    *,
+    use_cf: bool = False,
+    params: Mapping[str, Any] | None = None,
+    filter_clause: str = "",
+    baseline_hours: float = 0.0,
+    window_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    window_end: datetime | None = None,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    row_sample_stride: int = 1,
+    row_sample_exact: bool = False,
+    table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+    include_oip: bool = False,
+) -> str:
+    """Phase 1 (window-only) for SBV/shield-edge/OIP: finishes OIP and finds qualifying CVs and POPs."""
+    del baseline_hours, baseline_start, baseline_sample_plan
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    base_w_stride = 1 if row_sample_exact else window_sample_stride(window_hours)
+    w_stride = max(base_w_stride, max(1, row_sample_stride))
+    w_scale = f" * {w_stride}" if w_stride > 1 else ""
+    w_only_sample = (
+        build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        if w_stride > 1
+        else ""
+    )
+    weighted = weight_counts and not constant_sample_weight
+    sw_expr = _sample_weight_sql(target)
+    cnt_expr = f"sum({sw_expr})" if weighted else "count()"
+    oip_5xx_agg = f"sumIf({sw_expr}, _oip_5xx = 1)" if weighted else "countIf(_oip_5xx = 1)"
+    ua_col = _column_expr("ua", target)
+    if is_v2:
+        sp_pre_expr = "`_cf_edge` = 1 AND isNotNull(`_cf_ottfb`)"
+        sp_rid_expr = "custom_fields['rid'] != ''"
+        ottfb_ms_expr = "ifNull(toFloat64(`_cf_ottfb`), 0.0) / 1000.0"
+        oip_col = "`_cf_oip`"
+        oip_ok_expr = "(`_cf_oip` != '' AND isNotNull(`_cf_ost`))"
+        oip_5xx_expr = "(`_cf_ost` >= 500)"
+    else:
+        sp_pre_expr = (
+            "custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') "
+            "AND custom_fields['ottfb'] != '' AND toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL"
+        )
+        sp_rid_expr = "custom_fields['rid'] != ''"
+        ottfb_ms_expr = "ifNull(toFloat64OrNull(custom_fields['ottfb']), 0.0) / 1000.0"
+        oip_col = "custom_fields['oip']"
+        oip_ok_expr = "(custom_fields['oip'] != '' AND toInt32OrNull(custom_fields['ost']) IS NOT NULL)"
+        oip_5xx_expr = "(toInt32OrNull(custom_fields['ost']) >= 500)"
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    time_pre = (
+        f"{pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}{filter_pred}"
+    )
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
+    sp_where = f" WHERE {batch_fence} AND {sp_rid_expr}" if batch_fence else f" WHERE {sp_rid_expr}"
+    sbv_arm = (
+        "SELECT '_sbv_w' AS _q, formatRow('JSONEachRow', _cv AS cv, _w_reqs AS w_reqs) AS _r, toUInt64(0) AS _rn "
+        "FROM ("
+        rf"SELECT extract({ua_col}, 'Chrome/([0-9]+)\.') AS _cv, ({cnt_expr}{w_scale}) AS _w_reqs "
+        f"FROM {target} PREWHERE {time_pre} "
+        f"AND position({ua_col}, 'Chrome/') > 0 "
+        f"AND NOT multiSearchAnyCaseInsensitive({ua_col}, ['bot', 'crawler', 'spider'])"
+        f"{fence_where} "
+        "GROUP BY _cv "
+        "HAVING _cv != '' AND toInt32OrZero(_cv) < 131 AND _w_reqs >= 500"
+        ")"
+    )
+    sp_arm = (
+        "SELECT '_sp_w' AS _q, "
+        "formatRow('JSONEachRow', _pop AS pop, _sp_w_p50 AS w_p50, _sp_w_cnt AS w_cnt) AS _r, "
+        "toUInt64(0) AS _rn "
+        "FROM ("
+        "SELECT toLowCardinality(custom_fields['pop']) AS _pop, "
+        f"quantile(0.50)({ottfb_ms_expr}) AS _sp_w_p50, "
+        f"({cnt_expr}{w_scale}) AS _sp_w_cnt "
+        f"FROM {target} PREWHERE {time_pre} AND {sp_pre_expr}"
+        f"{sp_where} "
+        "GROUP BY _pop "
+        "HAVING _sp_w_cnt >= 5"
+        ")"
+    )
+    arms = [sbv_arm, sp_arm]
+    if include_oip:
+        oip_arm = (
+            "SELECT 'origin_ip_failure' AS _q, "
+            "formatRow('JSONEachRow', _oip AS oip, _oip_reqs AS requests, "
+            "_oip_err_pct AS error_pct, _oip_median_rate AS median_rate) AS _r, "
+            "_rn "
+            "FROM ("
+            "SELECT _oip, _oip_reqs, _oip_err_pct, _oip_median_rate, "
+            "row_number() OVER (ORDER BY _oip_err_pct DESC) AS _rn "
+            "FROM ("
+            "SELECT _oip, _oip_reqs, _oip_err_pct, "
+            "quantileExactInclusive(0.5)(_oip_err_pct) OVER () AS _oip_median_rate "
+            "FROM ("
+            f"SELECT _oip, "
+            f"({cnt_expr}{w_scale}) AS _oip_reqs, "
+            f"round(({oip_5xx_agg}) * 100.0 / nullIf({cnt_expr}, 0), 1) AS _oip_err_pct "
+            f"FROM (SELECT {oip_col} AS _oip, toUInt8({oip_5xx_expr}) AS _oip_5xx"
+            f"{f', {sw_expr} AS _sw' if weighted else ''} "
+            f"FROM {target} PREWHERE {time_pre} AND {oip_ok_expr}{fence_where}) "
+            f"GROUP BY _oip HAVING _oip_reqs >= 10"
+            ")"
+            ")"
+            "WHERE _oip_err_pct > _oip_median_rate * 3 AND _oip_err_pct > 5"
+            ")"
+        )
+        if weighted:
+            oip_arm = oip_arm.replace(f"sumIf({sw_expr}, _oip_5xx = 1)", "sumIf(_sw, _oip_5xx = 1)").replace(
+                f"sum({sw_expr})", "sum(_sw)"
+            )
+        arms.append(oip_arm)
+    sql = f"SELECT _q, _r FROM ({' UNION ALL '.join(arms)}) ORDER BY _q, _rn"
+    return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
+
+
+def fused_sbv_and_shield_edge_only_baseline_sql(
+    qual_cvs: Sequence[str],
+    qual_pops: Sequence[str],
+    *,
+    use_cf: bool = False,
+    params: dict[str, Any] | None = None,
+    filter_clause: str = "",
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    weight_counts: bool = False,
+    constant_sample_weight: bool = False,
+    table: str | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> str | None:
+    """Phase 2 (baseline-only) for surviving SBV Chrome versions and shield-edge POPs; drops OIP/OST."""
+    if not qual_cvs and not qual_pops:
+        return None
+    target = request_facts_read_table() if table is None else table
+    is_v2 = target == REQUEST_FACTS_V2_TABLE
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    if baseline_sample_plan is not None:
+        b_scale = format_sample_weight_scale(baseline_sample_plan[1])
+    else:
+        b_stride = baseline_sample_stride(baseline_hours)
+        b_scale = f" * {b_stride}" if b_stride > 1 else ""
+    b_only_sample = _baseline_only_sample_clause(
+        baseline_hours=baseline_hours,
+        baseline_start=baseline_start,
+        window_start=window_start,
+        baseline_sample_plan=baseline_sample_plan,
+    )
+    weighted = weight_counts and not constant_sample_weight
+    cnt_expr = f"sum({_sample_weight_sql(target)})" if weighted else "count()"
+    filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    time_pre = (
+        f"{pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+        f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_only_sample}{filter_pred}"
+    )
+    arms: list[str] = []
+    if qual_cvs:
+        ua_col = _column_expr("ua", target)
+        cv_needles = ", ".join(clickhouse_string_literal(f"Chrome/{cv}.") for cv in qual_cvs)
+        cv_in_sql = _str_in_sql(qual_cvs, "sbv_b_cv", params)
+        sbv_where_parts = ([batch_fence] if batch_fence else []) + [
+            rf"extract({ua_col}, 'Chrome/([0-9]+)\.') IN {cv_in_sql}"
+        ]
+        arms.append(
+            "SELECT '_sbv_b' AS _q, formatRow('JSONEachRow', _cv AS cv, _b_reqs AS b_reqs) AS _r "
+            "FROM ("
+            rf"SELECT extract({ua_col}, 'Chrome/([0-9]+)\.') AS _cv, ({cnt_expr}{b_scale}) AS _b_reqs "
+            f"FROM {target} PREWHERE {time_pre} "
+            f"AND multiSearchAny({ua_col}, [{cv_needles}]) "
+            f"AND NOT multiSearchAnyCaseInsensitive({ua_col}, ['bot', 'crawler', 'spider']) "
+            f"WHERE {' AND '.join(sbv_where_parts)} "
+            "GROUP BY _cv"
+            ")"
+        )
+    if qual_pops:
+        pop_in_sql = _str_in_sql(qual_pops, "sp_b_pop", params)
+        if is_v2:
+            sp_pre_expr = "`_cf_edge` = 1 AND isNotNull(`_cf_ottfb`)"
+            ottfb_ms_expr = "ifNull(toFloat64(`_cf_ottfb`), 0.0) / 1000.0"
+        else:
+            sp_pre_expr = (
+                "custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE') "
+                "AND custom_fields['ottfb'] != '' AND toFloat64OrNull(custom_fields['ottfb']) IS NOT NULL"
+            )
+            ottfb_ms_expr = "ifNull(toFloat64OrNull(custom_fields['ottfb']), 0.0) / 1000.0"
+        sp_where_parts = ([batch_fence] if batch_fence else []) + ["custom_fields['rid'] != ''"]
+        arms.append(
+            "SELECT '_sp_b' AS _q, formatRow('JSONEachRow', _pop AS pop, _sp_b_p50 AS b_p50) AS _r "
+            "FROM ("
+            "SELECT toLowCardinality(custom_fields['pop']) AS _pop, "
+            f"quantile(0.50)({ottfb_ms_expr}) AS _sp_b_p50 "
+            f"FROM {target} PREWHERE {time_pre} "
+            f"AND toLowCardinality(custom_fields['pop']) IN {pop_in_sql} "
+            f"AND {sp_pre_expr} "
+            f"WHERE {' AND '.join(sp_where_parts)} "
+            "GROUP BY _pop"
+            ")"
+        )
+    sql = f"/* insight:fused_sbv_and_shield_baseline */ {' UNION ALL '.join(arms)}"
     return rewrite_materialized_cf(sql, params, use_cf=use_cf, table=target)
 
 

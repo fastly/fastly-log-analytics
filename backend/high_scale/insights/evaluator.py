@@ -82,7 +82,14 @@ from backend.utils.bounded_cache import BoundedTTLCache
 from backend.utils.bounded_cache import CacheRegistry as _CacheRegistry
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour, parse_iso_utc
 
-from .batches import DetectionBatch, _candidate_in_clause, _ip_candidate_in_clause, plan_execution
+from .batches import (
+    _CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES,
+    DetectionBatch,
+    _candidate_in_clause,
+    _ip_candidate_in_clause,
+    _json_array_wire_bytes,
+    plan_execution,
+)
 from .rollup import (
     _WINDOW_AVG,
     ROLLUP_BASE_TABLE,
@@ -93,6 +100,7 @@ from .rollup import (
     coverage_sql_for_spans,
     covered_span,
     covered_spans,
+    error_spikes_mixed_window_qual_sql,
     error_spikes_mixed_window_sql,
     hour_totals,
     new_probe_urls_mixed_window_sql,
@@ -120,12 +128,15 @@ from .sql_queries import (
     compression_snapshot_sql,
     crawler_disparity_bots_sql,
     crawler_disparity_candidates_sql,
+    crawler_disparity_referral_matches_sql,
     crawler_disparity_referrals_sql,
     crawler_disparity_site_total_sql,
     ddos_detection_events_buckets_sql,
+    error_spikes_window_qual_sql,
     error_spikes_window_sql,
     fused_fastly_error_and_rfd_sql,
-    fused_sbv_and_shield_edge_only_sql,
+    fused_sbv_and_shield_edge_only_baseline_sql,
+    fused_sbv_and_shield_edge_only_window_sql,
     low_and_slow_candidates_sql,
     low_and_slow_ip_in_clause,
     low_and_slow_sql,
@@ -358,6 +369,72 @@ def _split_settled_for_spans(
             else:
                 unsettled_spans.append((h, h + 3600))
     return (tuple(settled_pairs), tuple(unsettled_spans)) if settled_pairs else (None, None)
+
+
+_CRAWLER_REF_MATCH_LIMIT = 2000
+
+
+def _merge_sbv_sp_phases(
+    sbv_w_rows: list[dict[str, Any]],
+    sp_w_rows: list[dict[str, Any]],
+    sbv_b_rows: list[dict[str, Any]],
+    sp_b_rows: list[dict[str, Any]],
+    *,
+    baseline_hours: float,
+    window_hours: float,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    b_hours = max(float(baseline_hours), 1.0)
+    w_hours = float(window_hours)
+    sbv_b_by_cv = {str(r["cv"]): float(r.get("b_reqs") or 0.0) for r in sbv_b_rows if r.get("cv")}
+    sbv_out: list[dict[str, Any]] = []
+    for r in sbv_w_rows:
+        cv = str(r.get("cv") or "")
+        if not cv:
+            continue
+        raw_w_reqs = r.get("w_reqs") or 0
+        w_reqs = float(raw_w_reqs)
+        expected = sbv_b_by_cv.get(cv, 0.0) / b_hours * w_hours
+        if w_reqs > expected * 2.5:
+            surge = w_reqs * 1.0 / max(expected, 1.0)
+            sbv_out.append({"label": f"Chrome {cv}", "w_reqs": raw_w_reqs, "w_ips": 0, "surge_ratio": surge})
+    sbv_out.sort(key=lambda r: float(r["surge_ratio"]), reverse=True)
+    sbv_out = sbv_out[:10]
+
+    sp_b_by_pop: dict[str, Any] = {}
+    for r in sp_b_rows:
+        if r.get("pop") is not None and r.get("b_p50") is not None:
+            sp_b_by_pop[str(r["pop"])] = r["b_p50"]
+    sp_out: list[dict[str, Any]] = []
+    for r in sp_w_rows:
+        if r.get("pop") is None or r.get("w_p50") is None:
+            continue
+        pop = str(r["pop"])
+        raw_b_p50 = sp_b_by_pop.get(pop)
+        if raw_b_p50 is None:
+            continue
+        w_p50 = float(r["w_p50"])
+        b_p50 = float(raw_b_p50)
+        if math.isnan(w_p50) or math.isnan(b_p50):
+            continue
+        if w_p50 > b_p50 * 1.5:
+            sp_out.append(
+                {
+                    "edge_pop": pop,
+                    "shield_pop": "Direct to Origin",
+                    "w_p50": r["w_p50"],
+                    "b_p50": raw_b_p50,
+                    "w_cnt": r.get("w_cnt") or 0,
+                }
+            )
+    sp_out.sort(
+        key=lambda r: (
+            float(r["b_p50"]) != 0.0,
+            float(r["w_p50"]) / float(r["b_p50"]) if float(r["b_p50"]) != 0.0 else 0.0,
+        ),
+        reverse=True,
+    )
+    sp_out = sp_out[:20]
+    return sbv_out, sp_out
 
 
 def _format_duration_short(seconds: int) -> str:
@@ -2223,7 +2300,9 @@ def _evaluate(
 
         def _url_in_sql(urls: list[str], prefix: str, out_params: dict[str, Any]) -> str:
             if len(urls) <= 256:
-                return f"({', '.join(clickhouse_string_literal(u) for u in urls)})"
+                lit = f"({', '.join(clickhouse_string_literal(u) for u in urls)})"
+                if len(lit.encode("utf-8")) <= 16_384:
+                    return lit
             return _candidate_in_clause("__URL__", urls, prefix, out_params).removeprefix("__URL__ IN ")
 
         if definition.id == "new_probe_urls" and source in ("fact", "mixed"):
@@ -2368,20 +2447,91 @@ def _evaluate(
                     err_urls = sorted({str(r["url"]) for r in win_rows if r.get("url") is not None})
                     if not err_urls:
                         return _finish([])
-                    base_params: dict[str, Any] = {}
-                    err_in_sql = _url_in_sql(err_urls, "err_spike_url", base_params)
-                    base_sql = (
-                        apply_error_spikes_urls(sql, err_in_sql, len(err_urls))
-                        if source == "fact"
-                        else re.sub(
-                            r"err_w_urls AS \(.*?\),\s*base AS \(",
-                            "base AS (",
-                            sql,
-                            count=1,
-                            flags=re.DOTALL,
-                        ).replace("url IN (SELECT url FROM err_w_urls)", f"url IN {err_in_sql}")
+                    if _json_array_wire_bytes(err_urls) > _CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES:
+                        raw_rows = trace.run(definition.id, lambda: _exec(sql, query_params), source=source)
+                        return _finish(raw_rows)
+                    qual_params: dict[str, Any] = {}
+                    err_in_sql = _url_in_sql(err_urls, "err_spike_url", qual_params)
+                    qual_merged = {**query_params, **qual_params}
+                    if source == "mixed" and shape:
+                        err_qual_sql = rewrite_materialized_cf(
+                            error_spikes_mixed_window_qual_sql(
+                                shape,
+                                err_in_sql,
+                                row_sample_stride=row_sample_stride,
+                                window_start=window_start,
+                                window_end=now,
+                                filter_clause=filter_clause,
+                                table=table,
+                                window_rollup_span=w_span,
+                                window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+                                window_settled_hours=w_settled,
+                                window_unsettled_spans=w_unsettled,
+                                uncovered_window_rows=uncovered_w_rows,
+                            ),
+                            qual_merged,
+                            use_cf=use_cf,
+                            table=table,
+                        )
+                    else:
+                        err_qual_sql = rewrite_materialized_cf(
+                            error_spikes_window_qual_sql(
+                                err_in_sql,
+                                window_hours=window_hours,
+                                window_start=window_start,
+                                window_end=now,
+                                row_sample_stride=eff_row_stride,
+                                row_sample_exact=is_row_sample_exact,
+                                filter_clause=filter_clause,
+                                table=table,
+                            ),
+                            qual_merged,
+                            use_cf=use_cf,
+                            table=table,
+                        )
+                    qual_rows = trace.run(
+                        "error_spikes_window_qual",
+                        lambda: _exec(err_qual_sql, qual_merged),
+                        source="mixed" if (source == "mixed" and w_spans) else "fact",
                     )
+                    qual_urls = sorted({str(r["url"]) for r in qual_rows if r.get("url") is not None})
+                    if not qual_urls:
+                        return _finish([])
+                    base_params: dict[str, Any] = {}
+                    qual_in_sql = _url_in_sql(qual_urls, "err_spike_url", base_params)
                     base_merged = {**query_params, **base_params}
+                    if source == "fact":
+                        base_sql = apply_error_spikes_urls(sql, qual_in_sql, len(qual_urls))
+                    elif shape:
+                        base_sql = rewrite_materialized_cf(
+                            _apply_filter(
+                                rollup_base_sql(
+                                    detection,
+                                    definition.id,
+                                    shape,
+                                    row_sample_stride=row_sample_stride,
+                                    window_start=window_start,
+                                    window_end=now,
+                                    table=table,
+                                    has_url_is_probe=probe_col_ready,
+                                    rollup_span=span,
+                                    rollup_spans=b_spans if len(b_spans) > 1 else None,
+                                    window_rollup_span=w_span,
+                                    window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+                                    settled_hours=b_settled,
+                                    unsettled_spans=b_unsettled,
+                                    window_settled_hours=w_settled,
+                                    window_unsettled_spans=w_unsettled,
+                                    uncovered_window_rows=uncovered_w_rows,
+                                    url_in_sql=qual_in_sql,
+                                )
+                            ),
+                            base_merged,
+                            use_cf=use_cf,
+                            table=table,
+                        )
+                    else:
+                        base_sql = sql
                     raw_rows = trace.run(definition.id, lambda: _exec(base_sql, base_merged), source=source)
                 except Exception as exc:
                     return [_error_card(definition, _failure_message(exc))]
@@ -2734,11 +2884,18 @@ def _evaluate(
                             "cand_bots_ge3_concat_sql": f"{{{concat_k}:String}}" if bots_ge3 else None,
                         }
 
-                    w_ref_params: dict[str, Any] = {}
-                    w_refs_sql = rewrite_materialized_cf(
-                        _apply_filter(
-                            crawler_disparity_referrals_sql(
-                                **_ref_args(bot_rows, "cand_ref", w_ref_params),
+                    def _run_referral_phase(
+                        target_bots: list[dict[str, Any]],
+                        prefix: str,
+                        phase: Literal["window", "baseline"],
+                        trace_key: str,
+                    ) -> list[dict[str, Any]]:
+                        ref_params: dict[str, Any] = {}
+                        ref_args = _ref_args(target_bots, prefix, ref_params)
+                        ref_base_params = {**query_params, **ref_params}
+                        matches_sql = rewrite_materialized_cf(
+                            crawler_disparity_referral_matches_sql(
+                                **ref_args,
                                 baseline_hours=baseline_hours,
                                 window_hours=window_hours,
                                 baseline_start=baseline_start,
@@ -2748,18 +2905,71 @@ def _evaluate(
                                 row_sample_exact=is_row_sample_exact,
                                 table=table,
                                 baseline_sample_plan=baseline_sample_plan,
-                                phase="window",
+                                phase=phase,
+                                filter_clause=filter_clause,
+                                limit=_CRAWLER_REF_MATCH_LIMIT + 1,
+                            ),
+                            ref_base_params,
+                            use_cf=use_cf,
+                            table=table,
+                        )
+                        match_rows = trace.run(
+                            f"{trace_key}_matches",
+                            lambda: _exec(matches_sql, ref_base_params),
+                            source="fact",
+                        )
+                        match_refs = sorted(
+                            {str(r["val"]) for r in match_rows if r.get("_k") == "ref" and r.get("val") is not None}
+                        )
+                        match_uas = sorted(
+                            {str(r["val"]) for r in match_rows if r.get("_k") == "ua" and r.get("val") is not None}
+                        )
+                        if not match_refs and not match_uas:
+                            return []
+                        overflow = (
+                            len(match_refs) > _CRAWLER_REF_MATCH_LIMIT
+                            or len(match_uas) > _CRAWLER_REF_MATCH_LIMIT
+                            or (_json_array_wire_bytes(match_refs) + _json_array_wire_bytes(match_uas))
+                            > _CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES
+                        )
+                        match_params: dict[str, Any] = {}
+                        if overflow:
+                            match_refs_sql = None
+                            match_uas_sql = None
+                        else:
+                            match_refs_sql = (
+                                _url_in_sql(match_refs, f"{prefix}_mref", match_params) if match_refs else None
                             )
-                        ),
-                        {**query_params, **w_ref_params},
-                        use_cf=use_cf,
-                        table=table,
-                    )
-                    w_ref_rows = trace.run(
-                        "crawler_disparity_referrals",
-                        lambda: _exec(w_refs_sql, {**query_params, **w_ref_params}),
-                        source="fact",
-                    )
+                            match_uas_sql = _url_in_sql(match_uas, f"{prefix}_mua", match_params) if match_uas else None
+                        ref_merged = {**ref_base_params, **match_params}
+                        refs_sql = rewrite_materialized_cf(
+                            crawler_disparity_referrals_sql(
+                                **ref_args,
+                                baseline_hours=baseline_hours,
+                                window_hours=window_hours,
+                                baseline_start=baseline_start,
+                                window_start=window_start,
+                                window_end=now,
+                                row_sample_stride=row_sample_stride,
+                                row_sample_exact=is_row_sample_exact,
+                                table=table,
+                                baseline_sample_plan=baseline_sample_plan,
+                                phase=phase,
+                                match_refs_sql=match_refs_sql,
+                                match_uas_sql=match_uas_sql,
+                                filter_clause=filter_clause,
+                            ),
+                            ref_merged,
+                            use_cf=use_cf,
+                            table=table,
+                        )
+                        return trace.run(
+                            trace_key,
+                            lambda: _exec(refs_sql, ref_merged),
+                            source="fact",
+                        )
+
+                    w_ref_rows = _run_referral_phase(bot_rows, "cand_ref", "window", "crawler_disparity_referrals")
                     w_ref_by_bot = {str(r.get("bot_stem") or ""): int(r.get("w_referrals") or 0) for r in w_ref_rows}
                     candidates_top: list[tuple[dict[str, Any], dict[str, Any]]] = []
                     for bot_row in bot_rows:
@@ -2803,31 +3013,8 @@ def _evaluate(
                         b_ref_by_bot: dict[str, int] = {}
                         if baseline_hours > 0:
                             top_bots = [bot_row for bot_row, _ in candidates_top]
-                            b_ref_params: dict[str, Any] = {}
-                            b_refs_sql = rewrite_materialized_cf(
-                                _apply_filter(
-                                    crawler_disparity_referrals_sql(
-                                        **_ref_args(top_bots, "cand_ref_b", b_ref_params),
-                                        baseline_hours=baseline_hours,
-                                        window_hours=window_hours,
-                                        baseline_start=baseline_start,
-                                        window_start=window_start,
-                                        window_end=now,
-                                        row_sample_stride=row_sample_stride,
-                                        row_sample_exact=is_row_sample_exact,
-                                        table=table,
-                                        baseline_sample_plan=baseline_sample_plan,
-                                        phase="baseline",
-                                    )
-                                ),
-                                {**query_params, **b_ref_params},
-                                use_cf=use_cf,
-                                table=table,
-                            )
-                            b_ref_rows = trace.run(
-                                "crawler_disparity_referrals_baseline",
-                                lambda: _exec(b_refs_sql, {**query_params, **b_ref_params}),
-                                source="fact",
+                            b_ref_rows = _run_referral_phase(
+                                top_bots, "cand_ref_b", "baseline", "crawler_disparity_referrals_baseline"
                             )
                             b_ref_by_bot = {
                                 str(r.get("bot_stem") or ""): int(r.get("b_referrals") or 0) for r in b_ref_rows
@@ -3861,6 +4048,7 @@ def _evaluate(
                     for mk in matched_keys:
                         fused_members[mk] = (fkey, lead, include_oip)
             emitted_fused: set[tuple[Any, ...]] = set()
+            sbv_sp_lead: tuple[_QueryUnit, bool] | None = None
             for idx, unit in enumerate(mux_units):
                 if unit.key in fused_members:
                     fkey, lead, include_oip = fused_members[unit.key]
@@ -3870,13 +4058,13 @@ def _evaluate(
                     spec = lead.fusion_spec
                     if spec is None:
                         raise RuntimeError(f"missing fusion_spec for {lead.key}")
-                    fused_sql = (
-                        fused_fastly_error_and_rfd_sql(params=combined_params, **spec["kwargs"])
-                        if fkey[0] == "fe_rfd"
-                        else fused_sbv_and_shield_edge_only_sql(
+                    if fkey[0] == "fe_rfd":
+                        fused_sql = fused_fastly_error_and_rfd_sql(params=combined_params, **spec["kwargs"])
+                    else:
+                        sbv_sp_lead = (lead, include_oip)
+                        fused_sql = fused_sbv_and_shield_edge_only_window_sql(
                             params=combined_params, include_oip=include_oip, **spec["kwargs"]
                         )
-                    )
                     branches.append(f"SELECT _q, _r FROM ({fused_sql})")
                     continue
                 branch_sql = _INSIGHT_MARKER_RE.sub("", unit.sql, count=1).strip()
@@ -3905,8 +4093,69 @@ def _evaluate(
                     out.extend(unit_cards)
                     group_sampling = _combine_sampling(group_sampling, unit_sampling)
             else:
+                sbv_sp_fallback_keys: set[str] = set()
+                if sbv_sp_lead is not None:
+                    lead, include_oip = sbv_sp_lead
+                    spec = lead.fusion_spec
+                    if spec is None:
+                        raise RuntimeError(f"missing fusion_spec for {lead.key}")
+                    kw = spec["kwargs"]
+                    if include_oip and "origin_ip_failure" in by_key:
+                        by_key["origin_ip_failure"].sort(key=lambda r: float(r.get("error_pct") or 0.0), reverse=True)
+                    sbv_w_rows = by_key.get("_sbv_w", [])
+                    sp_w_rows = by_key.get("_sp_w", [])
+                    qual_cvs = sorted({str(r["cv"]) for r in sbv_w_rows if r.get("cv")})
+                    qual_pops = sorted({str(r["pop"]) for r in sp_w_rows if r.get("pop") is not None})
+                    if qual_cvs or qual_pops:
+                        b_params = dict(params)
+                        b_sql = fused_sbv_and_shield_edge_only_baseline_sql(
+                            qual_cvs,
+                            qual_pops,
+                            use_cf=kw["use_cf"],
+                            params=b_params,
+                            filter_clause=kw["filter_clause"],
+                            baseline_hours=kw["baseline_hours"],
+                            baseline_start=kw["baseline_start"],
+                            window_start=kw["window_start"],
+                            weight_counts=kw["weight_counts"],
+                            constant_sample_weight=kw["constant_sample_weight"],
+                            table=kw["table"],
+                            baseline_sample_plan=kw["baseline_sample_plan"],
+                        )
+                        if b_sql is not None:
+                            try:
+                                b_raw = trace.run(
+                                    "fused_sbv_and_shield_baseline",
+                                    lambda: _exec(b_sql, b_params),
+                                    source="fact",
+                                )
+                                b_by_key: dict[str, list[dict[str, Any]]] = {}
+                                for row in b_raw:
+                                    tag = str(row.get("_q") or "")
+                                    raw_json = row.get("_r")
+                                    decoded = json.loads(raw_json) if isinstance(raw_json, str) else raw_json
+                                    if isinstance(decoded, dict):
+                                        b_by_key.setdefault(tag, []).append(decoded)
+                                sbv_merged, sp_merged = _merge_sbv_sp_phases(
+                                    sbv_w_rows,
+                                    sp_w_rows,
+                                    b_by_key.get("_sbv_b", []),
+                                    b_by_key.get("_sp_b", []),
+                                    baseline_hours=kw["baseline_hours"],
+                                    window_hours=kw["window_hours"],
+                                )
+                                by_key["stale_browser_version"] = sbv_merged
+                                by_key["shield_path_degradation"] = sp_merged
+                            except Exception:
+                                sbv_sp_fallback_keys = {"stale_browser_version", "shield_path_degradation"}
+                    else:
+                        by_key["stale_browser_version"] = []
+                        by_key["shield_path_degradation"] = []
                 for unit in mux_units:
-                    unit_cards, unit_sampling = _finish_unit(unit, by_key.get(unit.key, []))
+                    if unit.key in sbv_sp_fallback_keys:
+                        unit_cards, unit_sampling = _run_unit(unit)
+                    else:
+                        unit_cards, unit_sampling = _finish_unit(unit, by_key.get(unit.key, []))
                     out.extend(unit_cards)
                     group_sampling = _combine_sampling(group_sampling, unit_sampling)
         for unit in direct_units:
