@@ -1,3 +1,8 @@
+import { getDuckDBEngine } from "./dashboard/test-fixtures";
+import { weightInsightAggregateSql } from "./insight-scans";
+import { cacheOutcomeInSql } from "./cache-state";
+import { NEW_PROBE_PATTERN } from "./insights";
+
 import { describe, expect, it } from "vitest";
 import {
   COALESCED_SCAN_NAMES,
@@ -840,5 +845,225 @@ describe("cloud-engine insights module", () => {
     expect(card.items[0].meta).toMatchObject({ ja3: "ja3_res_fp", filters: { ja3: "ja3_res_fp" } });
     expect(card.items[0].meta).not.toHaveProperty("ja4");
     expect((card.items[0].meta as { filters?: Record<string, unknown> }).filters).not.toHaveProperty("ja4");
+  });
+});
+
+const AUTH_PATH_PATTERN = "login|signin|sign-in|log-in|auth|oauth|openid|token|sso|saml|session|account|password|passwd|passwrd|credential|xmlrpc|mfa|otp|2fa|verify"
+  .replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
+
+function optNumCol(columns: ReadonlySet<string> | undefined, col: string): string {
+  return !columns || columns.has(col) ? `"${col}"` : `CAST(NULL AS DOUBLE) AS "${col}"`;
+}
+
+function optStrCol(columns: ReadonlySet<string> | undefined, col: string): string {
+  return !columns || columns.has(col) ? `"${col}"` : `'' AS "${col}"`;
+}
+
+function _old_url_aggregates(
+  tableName = "requests",
+  windowStartIso = "1970-01-01T00:00:00Z",
+  columns?: ReadonlySet<string>,
+): string {
+  const tbl = tableName;
+  const wEsc = String(windowStartIso);
+  const compUrlsQuery = !columns || (columns.has("url") && columns.has("resp_header_content_encoding"))
+    ? `SELECT "url"
+      FROM (SELECT DISTINCT "url" FROM ${tbl} WHERE "url" IS NOT NULL)
+      WHERE regexp_matches("url", '\\.js|\\.css|\\.html|\\.json|\\.svg|\\.xml|\\.txt', 'i')`
+    : `SELECT NULL::VARCHAR AS "url" WHERE FALSE`;
+  const urlWhere = !columns || columns.has("url") ? `"url" IS NOT NULL AND "url" != ''` : "TRUE";
+  return `
+    WITH comp_urls AS (
+      ${compUrlsQuery}
+    ),
+    base AS (
+      SELECT ${optStrCol(columns, "url")}, ${optNumCol(columns, "status")}, ${optStrCol(columns, "cache")},
+        ${optNumCol(columns, "elapsed")}, ${optNumCol(columns, "resp_bytes")}, ${optStrCol(columns, "ua")},
+        ${optNumCol(columns, "ttl")}, ${optNumCol(columns, "hits")}, ${optNumCol(columns, "age")}, ${optNumCol(columns, "oretries")},
+        (NOT regexp_matches(lower(COALESCE(${!columns || columns.has("resp_header_content_encoding") ? `"resp_header_content_encoding"` : "NULL::VARCHAR"}, '')), 'gzip|br|zstd|deflate') AND ${!columns || columns.has("resp_header_content_encoding") ? "TRUE" : "FALSE"}) AS uncompressed,
+        CASE WHEN regexp_matches(lower(COALESCE(${!columns || columns.has("ua") ? `"ua"` : "''"}, '')), 'mobile|android|iphone|ipad') THEN 1.0 ELSE 0.0 END AS is_mobile,
+        (timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
+        (timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
+      FROM ${tbl}
+      WHERE ${urlWhere}
+    )
+    SELECT base."url",
+      COUNT(*) FILTER (WHERE is_w) AS w_total,
+      COUNT(*) FILTER (WHERE is_b) AS b_total,
+      COUNT(elapsed) FILTER (WHERE is_w) AS w_lat_total,
+      COUNT(elapsed) FILTER (WHERE is_b) AS b_lat_total,
+      SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) FILTER (WHERE is_w) AS w_5xx,
+      SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) FILTER (WHERE is_b) AS b_5xx,
+      SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END) FILTER (WHERE is_w) AS w_4xx,
+      regexp_matches(base."url", '${NEW_PROBE_PATTERN}') AS is_probe,
+      ((lower(base."url") LIKE '%.jpg%' OR lower(base."url") LIKE '%.jpeg%' OR lower(base."url") LIKE '%.png%' OR lower(base."url") LIKE '%.gif%')
+        AND lower(base."url") NOT LIKE '%auto=webp%' AND lower(base."url") NOT LIKE '%format=auto%'
+        AND lower(base."url") NOT LIKE '%format=webp%' AND lower(base."url") NOT LIKE '%format=avif%') AS is_img,
+      COUNT(*) FILTER (WHERE is_w AND status = 200) AS img_w_cnt,
+      SUM(resp_bytes) FILTER (WHERE is_w AND status = 200) AS img_w_bytes,
+      AVG(resp_bytes) FILTER (WHERE is_w AND status = 200) AS img_w_avg_bytes,
+      SUM(is_mobile) FILTER (WHERE is_w AND status = 200) AS img_w_mobile,
+      COUNT(*) FILTER (WHERE is_w AND ${cacheOutcomeInSql("cache", ["hit"])}) AS w_hits,
+      COUNT(*) FILTER (WHERE is_b AND ${cacheOutcomeInSql("cache", ["hit"])}) AS b_hits,
+      COUNT(*) FILTER (WHERE is_w AND ${cacheOutcomeInSql("cache", ["miss"])}) AS w_miss,
+      COUNT(*) FILTER (WHERE is_b AND ${cacheOutcomeInSql("cache", ["miss"])}) AS b_miss,
+      COUNT(*) FILTER (WHERE is_w AND ${cacheOutcomeInSql("cache", ["pass"])}) AS w_pass,
+      COUNT(*) FILTER (WHERE is_b AND ${cacheOutcomeInSql("cache", ["pass"])}) AS b_pass,
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL) / 1000.0 AS w_p95,
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_b AND elapsed IS NOT NULL) / 1000.0 AS b_p95,
+      ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL) / 1000.0, 0) AS w_p99,
+      ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL) / 1000.0, 0) AS w_p50,
+      ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL) / NULLIF(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL), 0), 1) AS w_tail_ratio,
+      COUNT(*) FILTER (WHERE is_w AND status = 200 AND resp_bytes >= 1024 AND uncompressed AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_w_uncomp,
+      COUNT(*) FILTER (WHERE is_w AND status = 200 AND resp_bytes >= 1024 AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_w_total,
+      COUNT(*) FILTER (WHERE is_b AND status = 200 AND resp_bytes >= 1024 AND uncompressed AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_b_uncomp,
+      COUNT(*) FILTER (WHERE is_b AND status = 200 AND resp_bytes >= 1024 AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_b_total,
+      COUNT(*) FILTER (WHERE is_w AND "ttl" IS NOT NULL AND "ttl" > 0 AND "hits" IS NOT NULL AND "age" IS NOT NULL) AS ttl_w_cnt,
+      AVG("ttl") FILTER (WHERE is_w AND "ttl" IS NOT NULL AND "ttl" > 0 AND "hits" IS NOT NULL AND "age" IS NOT NULL) AS ttl_w_avg_ttl,
+      AVG("hits") FILTER (WHERE is_w AND "ttl" IS NOT NULL AND "ttl" > 0 AND "hits" IS NOT NULL AND "age" IS NOT NULL) AS ttl_w_avg_hits,
+      AVG("age") FILTER (WHERE is_w AND "ttl" IS NOT NULL AND "ttl" > 0 AND "hits" IS NOT NULL AND "age" IS NOT NULL) AS ttl_w_avg_age,
+      COUNT(*) FILTER (WHERE is_w AND "oretries" > 0) AS oret_w_cnt,
+      AVG("oretries") FILTER (WHERE is_w AND "oretries" > 0) AS oret_w_avg,
+      MAX("oretries") FILTER (WHERE is_w AND "oretries" > 0) AS oret_w_max
+    FROM base
+    GROUP BY base."url"
+    HAVING COUNT(*) FILTER (WHERE is_w) >= 3
+      OR (regexp_matches(base."url", '${NEW_PROBE_PATTERN}') AND COUNT(*) FILTER (WHERE is_w) > 0 AND COUNT(*) FILTER (WHERE is_b) = 0)
+      OR (
+        (lower(base."url") LIKE '%.jpg%' OR lower(base."url") LIKE '%.jpeg%' OR lower(base."url") LIKE '%.png%' OR lower(base."url") LIKE '%.gif%')
+        AND lower(base."url") NOT LIKE '%auto=webp%' AND lower(base."url") NOT LIKE '%format=auto%'
+        AND lower(base."url") NOT LIKE '%format=webp%' AND lower(base."url") NOT LIKE '%format=avif%'
+        AND COALESCE(SUM(resp_bytes) FILTER (WHERE is_w AND status = 200), 0) > 524288
+      )
+  `;
+}
+
+function _old_ip_security_aggregates(
+  tableName = "requests",
+  windowStartIso = "1970-01-01T00:00:00Z",
+  columns?: ReadonlySet<string>,
+  windowOnly = false,
+): string {
+  const tbl = tableName;
+  const wEsc = String(windowStartIso);
+  const hasEdgeSid = !columns || columns.has("edge_sid");
+  const csExpr = hasEdgeSid ? `NULLIF("edge_sid", '') AS cs` : `CAST(NULL AS VARCHAR) AS cs`;
+  const ipWhere = !columns || columns.has("ip") ? `"ip" IS NOT NULL AND "ip" != ''` : "TRUE";
+  const urlExpr = !columns || columns.has("url") ? '"url"' : "''";
+  return `
+    WITH base AS (
+      SELECT ${optStrCol(columns, "ip")}, ${optStrCol(columns, "url")}, ${optNumCol(columns, "status")},
+        ${optStrCol(columns, "referer")},
+        ${optNumCol(columns, "req_header_bytes")},
+        ${optNumCol(columns, "conn_requests")},
+        ${csExpr},
+        (epoch_ms("timestamp") // 1000)::BIGINT AS sec,
+        (${urlExpr} IS NOT NULL AND ${urlExpr} != '' AND regexp_matches(${urlExpr}, '${NEW_PROBE_PATTERN}')) AS is_sensitive,
+        (${urlExpr} IS NOT NULL AND ${urlExpr} != '' AND regexp_matches(${urlExpr}, '${AUTH_PATH_PATTERN}')) AS is_auth,
+        (${urlExpr} IS NOT NULL AND ${urlExpr} LIKE '/%/%/%' AND ${urlExpr} NOT LIKE '%.%') AS is_deep,
+        (timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
+        (timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
+      FROM ${tbl}
+      WHERE ${ipWhere}
+    )
+    SELECT "ip",
+      COUNT(*) FILTER (WHERE is_sensitive) AS ls_hits,
+      COUNT(DISTINCT NULLIF("url", '')) FILTER (WHERE is_sensitive) AS ls_distinct,
+      MIN(sec) FILTER (WHERE is_sensitive) AS ls_min_sec,
+      MAX(sec) FILTER (WHERE is_sensitive) AS ls_max_sec,
+      COUNT(*) FILTER (WHERE is_w AND is_auth AND status IN (401, 403)) AS ce_w_denied,
+      COUNT(*) FILTER (WHERE is_b AND is_auth AND status IN (401, 403)) AS ce_b_denied,
+      COUNT(*) FILTER (WHERE is_w AND is_auth) AS ce_w_attempts,
+      COUNT(DISTINCT NULLIF("url", '')) FILTER (WHERE is_w AND is_auth) AS ce_w_paths,
+      COUNT(*) FILTER (WHERE is_w) AS w_total,
+      COUNT(*) FILTER (WHERE is_b) AS b_total,
+      COUNT(*) FILTER (WHERE is_w AND status = 404) AS cd_w_404,
+      COUNT(*) FILTER (WHERE is_b AND status = 404) AS cd_b_404,
+      COUNT(DISTINCT NULLIF("url", '')) FILTER (WHERE is_w AND status = 404) AS cd_distinct_404,
+      AVG("req_header_bytes") FILTER (WHERE is_w) AS rsa_w_avg,
+      AVG("req_header_bytes") FILTER (WHERE is_b) AS rsa_b_avg,
+      COUNT(*) FILTER (WHERE is_w AND is_deep AND ("referer" IS NULL OR "referer" = '' OR "referer" = '-')) AS odc_w_reqs,
+      COUNT(DISTINCT NULLIF("url", '')) FILTER (WHERE is_w AND is_deep AND ("referer" IS NULL OR "referer" = '' OR "referer" = '-')) AS odc_w_urls,
+      COUNT(*) FILTER (WHERE is_b AND is_deep AND ("referer" IS NULL OR "referer" = '' OR "referer" = '-')) AS odc_b_reqs,
+      COUNT(DISTINCT cs) FILTER (WHERE is_w AND cs IS NOT NULL AND cs != '') AS sh_w_sessions,
+      COUNT(*) FILTER (WHERE is_w AND cs IS NOT NULL AND cs != '') AS sh_w_reqs,
+      COUNT(DISTINCT cs) FILTER (WHERE is_b AND cs IS NOT NULL AND cs != '') AS sh_b_sessions,
+      COUNT(*) FILTER (WHERE is_w AND "conn_requests" > 0) AS ca_w_cnt,
+      MAX("conn_requests") FILTER (WHERE is_w AND "conn_requests" > 0) AS ca_w_max,
+      AVG("conn_requests") FILTER (WHERE is_w AND "conn_requests" > 0) AS ca_w_avg,
+      PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY "conn_requests") FILTER (WHERE is_b AND "conn_requests" > 0) AS ca_b_p95
+    FROM base
+    GROUP BY "ip"
+    HAVING COUNT(*) FILTER (WHERE is_w) >= 5 OR COUNT(*) FILTER (WHERE is_sensitive) >= ${windowOnly ? 1 : 5}
+  `;
+}
+
+function normalizeRows(rows: Record<string, unknown>[], sortKey: string) {
+  return rows
+    .map((r) => {
+      const copy: Record<string, unknown> = { ...r };
+      for (const k of Object.keys(copy)) {
+        if (k.startsWith("pcr_")) copy[k] = Number(copy[k]);
+      }
+      return copy;
+    })
+    .sort((a, b) => String(a[sortKey] ?? "").localeCompare(String(b[sortKey] ?? "")));
+}
+
+describe("Insights SQL Optimization Exact Parity", () => {
+  const engine = getDuckDBEngine();
+
+  it("maintains strict SQL parity on optimized URL and IP aggregations with unicode edge cases and partial columns", async () => {
+    await engine.reset();
+    await engine.executeSql(`
+      DROP VIEW IF EXISTS requests;
+      CREATE TABLE requests AS
+      SELECT
+        CASE
+          WHEN range % 6 = 0 THEN '/auth/login'
+          WHEN range % 6 = 1 THEN '/api/xmlrpc'
+          WHEN range % 6 = 2 THEN '/app/bundle.JS'
+          WHEN range % 6 = 3 THEN '/toKen/Key'
+          WHEN range % 6 = 4 THEN '/paſswd/ſso'
+          ELSE '/images/test.jpg'
+        END AS "url",
+        '192.0.2.' || (range % 10) AS ip,
+        CASE WHEN range % 10 = 0 THEN 401 WHEN range % 10 = 1 THEN 403 ELSE 200 END AS status,
+        CASE WHEN range % 3 = 0 THEN 'gzip' ELSE 'identity' END AS resp_header_content_encoding,
+        'Mozilla/5.0' AS ua,
+        '' AS referer,
+        0 AS req_header_bytes,
+        0 AS conn_requests,
+        10 AS elapsed,
+        1024 AS resp_bytes,
+        'MISS' AS cache,
+        0 AS ttl, 0 AS hits, 0 AS age, 0 AS oretries,
+        '' AS edge_sid,
+        CASE WHEN range % 2 = 0 THEN 1 ELSE 0.5 END AS _sample_weight,
+        epoch_ms(1704067200000 + range) AS "timestamp"
+      FROM range(200)
+    `);
+
+    const colsNoCe = new Set(["url", "ip", "status", "elapsed", "resp_bytes", "cache"]);
+    const colsNoUrl = new Set(["ip", "status", "req_header_bytes"]);
+    const colsNoIp = new Set(["url", "status"]);
+    const colsFull = undefined;
+
+    for (const cols of [colsFull, colsNoCe, colsNoUrl, colsNoIp]) {
+      for (const sampled of [false, true]) {
+        for (const [oldFn, newFn, sortKey] of [
+          [_old_url_aggregates, _coalesced_url_aggregates, "url"] as const,
+          [_old_ip_security_aggregates, _coalesced_ip_security_aggregates, "ip"] as const,
+        ]) {
+          const sqlOld = oldFn("requests", "2024-01-01T00:00:00Z", cols);
+          const sqlNew = newFn("requests", "2024-01-01T00:00:00Z", cols);
+          const qOld = sampled ? weightInsightAggregateSql(sqlOld) : sqlOld;
+          const qNew = sampled ? weightInsightAggregateSql(sqlNew) : sqlNew;
+          const resOld = normalizeRows(await engine.executeSql(qOld), sortKey);
+          const resNew = normalizeRows(await engine.executeSql(qNew), sortKey);
+          expect(resNew).toEqual(resOld);
+        }
+      }
+    }
   });
 });

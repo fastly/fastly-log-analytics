@@ -155,16 +155,11 @@ export function _coalesced_url_aggregates(
   const tbl = requireSafeIdent(tableName, "tableName");
   const wEsc = escapeSqlLiteral(windowStartIso);
   const compUrlsQuery = !columns || (columns.has("url") && columns.has("resp_header_content_encoding"))
-    ? `SELECT "url"
-      FROM (SELECT DISTINCT "url" FROM ${tbl} WHERE "url" IS NOT NULL)
-      WHERE regexp_matches("url", '\\.js|\\.css|\\.html|\\.json|\\.svg|\\.xml|\\.txt', 'i')`
-    : `SELECT NULL::VARCHAR AS "url" WHERE FALSE`;
+    ? `regexp_matches(base."url", '\\.js|\\.css|\\.html|\\.json|\\.svg|\\.xml|\\.txt', 'i')`
+    : `FALSE`;
   const urlWhere = !columns || columns.has("url") ? `"url" IS NOT NULL AND "url" != ''` : "TRUE";
   return `
-    WITH comp_urls AS (
-      ${compUrlsQuery}
-    ),
-    base AS (
+    WITH base AS (
       SELECT ${optStrCol(columns, "url")}, ${optNumCol(columns, "status")}, ${optStrCol(columns, "cache")},
         ${optNumCol(columns, "elapsed")}, ${optNumCol(columns, "resp_bytes")}, ${optStrCol(columns, "ua")},
         ${optNumCol(columns, "ttl")}, ${optNumCol(columns, "hits")}, ${optNumCol(columns, "age")}, ${optNumCol(columns, "oretries")},
@@ -202,10 +197,10 @@ export function _coalesced_url_aggregates(
       ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL) / 1000.0, 0) AS w_p99,
       ROUND(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL) / 1000.0, 0) AS w_p50,
       ROUND(PERCENTILE_CONT(0.99) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL) / NULLIF(PERCENTILE_CONT(0.50) WITHIN GROUP (ORDER BY elapsed) FILTER (WHERE is_w AND elapsed IS NOT NULL), 0), 1) AS w_tail_ratio,
-      COUNT(*) FILTER (WHERE is_w AND status = 200 AND resp_bytes >= 1024 AND uncompressed AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_w_uncomp,
-      COUNT(*) FILTER (WHERE is_w AND status = 200 AND resp_bytes >= 1024 AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_w_total,
-      COUNT(*) FILTER (WHERE is_b AND status = 200 AND resp_bytes >= 1024 AND uncompressed AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_b_uncomp,
-      COUNT(*) FILTER (WHERE is_b AND status = 200 AND resp_bytes >= 1024 AND base."url" IN (SELECT "url" FROM comp_urls)) AS pcr_b_total,
+      CASE WHEN ${compUrlsQuery} THEN COUNT(*) FILTER (WHERE is_w AND status = 200 AND resp_bytes >= 1024 AND uncompressed) ELSE 0 END AS pcr_w_uncomp,
+      CASE WHEN ${compUrlsQuery} THEN COUNT(*) FILTER (WHERE is_w AND status = 200 AND resp_bytes >= 1024) ELSE 0 END AS pcr_w_total,
+      CASE WHEN ${compUrlsQuery} THEN COUNT(*) FILTER (WHERE is_b AND status = 200 AND resp_bytes >= 1024 AND uncompressed) ELSE 0 END AS pcr_b_uncomp,
+      CASE WHEN ${compUrlsQuery} THEN COUNT(*) FILTER (WHERE is_b AND status = 200 AND resp_bytes >= 1024) ELSE 0 END AS pcr_b_total,
       COUNT(*) FILTER (WHERE is_w AND "ttl" IS NOT NULL AND "ttl" > 0 AND "hits" IS NOT NULL AND "age" IS NOT NULL) AS ttl_w_cnt,
       AVG("ttl") FILTER (WHERE is_w AND "ttl" IS NOT NULL AND "ttl" > 0 AND "hits" IS NOT NULL AND "age" IS NOT NULL) AS ttl_w_avg_ttl,
       AVG("hits") FILTER (WHERE is_w AND "ttl" IS NOT NULL AND "ttl" > 0 AND "hits" IS NOT NULL AND "age" IS NOT NULL) AS ttl_w_avg_hits,
@@ -261,24 +256,51 @@ export function _coalesced_ip_security_aggregates(
   const wEsc = escapeSqlLiteral(windowStartIso);
   const hasEdgeSid = !columns || columns.has("edge_sid");
   const csExpr = hasEdgeSid ? `NULLIF("edge_sid", '') AS cs` : `CAST(NULL AS VARCHAR) AS cs`;
-  const ipWhere = !columns || columns.has("ip") ? `"ip" IS NOT NULL AND "ip" != ''` : "TRUE";
-  const urlExpr = !columns || columns.has("url") ? '"url"' : "''";
-  return `
+  const hasIp = !columns || columns.has("ip");
+  const hasUrl = !columns || columns.has("url");
+  const ipWhere = hasIp ? `"ip" IS NOT NULL AND "ip" != ''` : "TRUE";
+  const baseBody = hasUrl
+    ? `
+    WITH distinct_urls AS (
+      SELECT "url",
+        regexp_matches("url", '${NEW_PROBE_PATTERN}') AS is_sensitive,
+        regexp_matches("url", '${AUTH_PATH_PATTERN}') AS is_auth,
+        ("url" LIKE '/%/%/%' AND "url" NOT LIKE '%.%') AS is_deep
+      FROM (SELECT DISTINCT "url" FROM ${tbl} WHERE "url" IS NOT NULL AND "url" != '')
+    ),
+    base AS (
+      SELECT ${hasIp ? 't."ip"' : "'' AS \"ip\""}, t."url", ${optNumCol(columns, "status")},
+        ${optStrCol(columns, "referer")},
+        ${optNumCol(columns, "req_header_bytes")},
+        ${optNumCol(columns, "conn_requests")},
+        ${csExpr.replace(/"edge_sid"/g, 't."edge_sid"')},
+        (epoch_ms(t."timestamp") // 1000)::BIGINT AS sec,
+        COALESCE(u.is_sensitive, FALSE) AS is_sensitive,
+        COALESCE(u.is_auth, FALSE) AS is_auth,
+        COALESCE(u.is_deep, FALSE) AS is_deep,
+        (t.timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
+        (t.timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
+      FROM ${tbl} t
+      LEFT JOIN distinct_urls u ON t."url" = u."url"
+      WHERE ${hasIp ? 't."ip" IS NOT NULL AND t."ip" != \'\'' : "TRUE"}
+    )`
+    : `
     WITH base AS (
-      SELECT ${optStrCol(columns, "ip")}, ${optStrCol(columns, "url")}, ${optNumCol(columns, "status")},
+      SELECT ${optStrCol(columns, "ip")}, '' AS "url", ${optNumCol(columns, "status")},
         ${optStrCol(columns, "referer")},
         ${optNumCol(columns, "req_header_bytes")},
         ${optNumCol(columns, "conn_requests")},
         ${csExpr},
         (epoch_ms("timestamp") // 1000)::BIGINT AS sec,
-        (${urlExpr} IS NOT NULL AND ${urlExpr} != '' AND regexp_matches(${urlExpr}, '${NEW_PROBE_PATTERN}')) AS is_sensitive,
-        (${urlExpr} IS NOT NULL AND ${urlExpr} != '' AND regexp_matches(${urlExpr}, '${AUTH_PATH_PATTERN}')) AS is_auth,
-        (${urlExpr} IS NOT NULL AND ${urlExpr} LIKE '/%/%/%' AND ${urlExpr} NOT LIKE '%.%') AS is_deep,
+        FALSE AS is_sensitive,
+        FALSE AS is_auth,
+        FALSE AS is_deep,
         (timestamp < CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_b,
         (timestamp >= CAST('${wEsc}' AS TIMESTAMPTZ)) AS is_w
       FROM ${tbl}
       WHERE ${ipWhere}
-    )
+    )`;
+  return `${baseBody}
     SELECT "ip",
       COUNT(*) FILTER (WHERE is_sensitive) AS ls_hits,
       COUNT(DISTINCT NULLIF("url", '')) FILTER (WHERE is_sensitive) AS ls_distinct,
