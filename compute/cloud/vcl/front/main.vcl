@@ -22,9 +22,29 @@ sub fla_build_hash {
 }
 #BUILDKEY_END
 
+#STATIC_FOS_BEGIN
+# Release deploys populate the build SHA, non-default encoding exceptions, and static FOS backend.
+sub fla_static_build_sha {
+}
+
+sub fla_static_backend {
+}
+
+table fla_static_variants {
+}
+#STATIC_FOS_END
+
 sub vcl_recv {
   if (!req.is_ssl && req.url.path !~ "^/_tick$|^/_flush$") {
     unset req.http.x-fla-fos-service;
+    unset req.http.x-fla-static-fos;
+    unset req.http.x-fla-static-bucket;
+    unset req.http.x-fla-static-region;
+    unset req.http.x-fla-static-build;
+    unset req.http.x-fla-static-class;
+    unset req.http.x-fla-static-orig-path;
+    unset req.http.x-fla-static-suffix;
+    unset req.http.x-fla-static-rewritten;
     unset req.http.x-fla-api-file;
     unset req.http.x-fla-api-sid;
     unset req.http.x-fla-api-role;
@@ -51,6 +71,14 @@ sub vcl_recv {
     unset req.http.x-fla-fos-service;
     unset req.http.x-fla-fos-bucket;
     unset req.http.x-fla-fos-region;
+    unset req.http.x-fla-static-fos;
+    unset req.http.x-fla-static-bucket;
+    unset req.http.x-fla-static-region;
+    unset req.http.x-fla-static-build;
+    unset req.http.x-fla-static-class;
+    unset req.http.x-fla-static-orig-path;
+    unset req.http.x-fla-static-suffix;
+    unset req.http.x-fla-static-rewritten;
     unset req.http.x-fla-shell;
     unset req.http.X-Freetls-Location;
     if (
@@ -100,12 +128,70 @@ sub vcl_recv {
       }
     }
     #RATELIMIT_END
+    if (
+      req.url.path ~ "^/_next/static/" ||
+      req.url.path ~ "^/duckdb/" ||
+      req.url.path ~ "^/geo/" ||
+      req.url.path ~ "^/maplibre-gl-" ||
+      req.url.path ~ "^/(favicon\.ico|fastly\.svg)$"
+    ) {
+      if (req.method != "GET" && req.method != "HEAD") {
+        error 405 "Method Not Allowed";
+      }
+      if (
+        req.url.path ~ {"(%|\\|\.\.|//)"} ||
+        req.url.path ~ "/\.(/|$)"
+      ) {
+        error 400 "Bad Request";
+      }
+      declare local var.static_bucket STRING;
+      declare local var.static_region STRING;
+      set var.static_bucket = table.lookup(fla_static_fos, "bucket", "");
+      set var.static_region = table.lookup(fla_static_fos, "region", "");
+      if (
+        var.static_bucket !~ "^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$" ||
+        #STATIC_FOS_REGIONS_BEGIN
+        var.static_region !~ "^(us-east-1|us-west|us-central-1|eu-central-1|eu-south-1|eu-west-1|uk-east-1|jp-central-1|au-east-1)$" ||
+        #STATIC_FOS_REGIONS_END
+        table.lookup(fla_static_fos, "ak", "") == "" ||
+        table.lookup(fla_static_fos, "sk", "") == ""
+      ) {
+        error 623 "Static assets not configured";
+      }
+      unset req.http.Cookie;
+      unset req.http.Authorization;
+      unset req.http.x-fla-front-key;
+      unset req.http.x-fastly-key;
+      set req.http.x-fla-static-fos = "1";
+      set req.http.x-fla-static-bucket = var.static_bucket;
+      set req.http.x-fla-static-region = var.static_region;
+      set req.http.x-fla-static-orig-path = req.url.path;
+      set req.url = req.url.path;
+      if (
+        (req.url.path ~ "^/_next/static/" && req.url.path !~ "^/_next/static/fla-static-build/") ||
+        req.url.path ~ "^/duckdb/[^/]+/duckdb-[^/]+$"
+      ) {
+        set req.http.x-fla-static-class = "immutable";
+      } else {
+        call fla_static_build_sha;
+        if (!req.http.x-fla-static-build || req.http.x-fla-static-build == "") {
+          set req.http.x-fla-static-build = table.lookup(fla_static_fos, "build_sha", "");
+        }
+        if (req.http.x-fla-static-build !~ "^[a-f0-9]{40}$") {
+          error 623 "Static assets not configured";
+        }
+        set req.http.x-fla-static-class = "mutable";
+      }
+    }
+    if (!req.http.x-fla-static-fos) {
     # 103 hints only help h2/h3 top-level navigations while the browser waits on Compute.
     if (
       req.method == "GET" &&
       (fastly_info.is_h2 || fastly_info.is_h3) &&
       (req.http.Sec-Fetch-Dest == "document" || (!req.http.Sec-Fetch-Dest && req.http.Accept ~ "text/html")) &&
       req.url.path !~ "^/+(api|auth|fos|_tick|_flush|_next|duckdb|geo)(/|$)" &&
+      req.url.path !~ "^/+maplibre-gl-" &&
+      req.url.path !~ "^/+(favicon\.ico|fastly\.svg)$" &&
       req.url.ext != "parquet"
     ) {
       call fla_early_hints;
@@ -388,6 +474,7 @@ sub vcl_recv {
       set req.url = querystring.filter_except(req.url, "list-type" + querystring.filtersep() + "prefix" + querystring.filtersep() + "delimiter" + querystring.filtersep() + "continuation-token" + querystring.filtersep() + "start-after" + querystring.filtersep() + "max-keys" + querystring.filtersep() + "encoding-type" + querystring.filtersep() + "fetch-owner" + querystring.filtersep() + "marker" + querystring.filtersep() + "versionId" + querystring.filtersep() + "partNumber" + querystring.filtersep() + "response-content-type" + querystring.filtersep() + "response-content-disposition" + querystring.filtersep() + "response-cache-control");
       set req.url = querystring.sort(req.url);
     }
+    }
   }
 
   if (fastly.ff.visits_this_service > 1) {
@@ -426,13 +513,47 @@ sub vcl_recv {
     }
   }
 #FASTLY recv
+  if (req.http.x-fla-static-fos == "1") {
+    if (fastly.ff.visits_this_service == 0 && !req.http.x-fla-static-rewritten) {
+      declare local var.s_br STRING;
+      declare local var.s_gzip STRING;
+      set var.s_br = accept.encoding_lookup("br", "identity", req.http.Fastly-Orig-Accept-Encoding);
+      set var.s_gzip = accept.encoding_lookup("gzip", "identity", req.http.Fastly-Orig-Accept-Encoding);
+      if (var.s_br == "br" && var.s_gzip == "gzip") {
+        set req.http.Accept-Encoding = "br, gzip";
+      } else if (var.s_br == "br") {
+        set req.http.Accept-Encoding = "br";
+      } else if (var.s_gzip == "gzip") {
+        set req.http.Accept-Encoding = "gzip";
+      } else {
+        unset req.http.Accept-Encoding;
+      }
+      unset req.http.x-fla-gzip;
+      set req.http.x-fla-static-suffix = "";
+      if (req.http.x-fla-static-orig-path ~ "(?i)\.(wasm|js|mjs|css|json|geojson|topojson|tsv|svg)$") {
+        declare local var.s_avail STRING;
+        set var.s_avail = table.lookup(fla_static_variants, req.http.x-fla-static-orig-path, "br,gz");
+        if (var.s_br == "br" && var.s_avail ~ "(^|,)br(,|$)") {
+          set req.http.x-fla-static-suffix = ".br";
+        } else if (var.s_gzip == "gzip" && var.s_avail ~ "(^|,)gz(,|$)") {
+          set req.http.x-fla-static-suffix = ".gz";
+        }
+      }
+      if (req.http.x-fla-static-class == "immutable") {
+        set req.url = "/static/immutable" req.http.x-fla-static-orig-path req.http.x-fla-static-suffix;
+      } else {
+        set req.url = "/static/" req.http.x-fla-static-build req.http.x-fla-static-orig-path req.http.x-fla-static-suffix;
+      }
+      set req.http.x-fla-static-rewritten = "1";
+    }
+    call fla_static_backend;
+    return(lookup);
+  }
   if (
-    req.url.path == "/" ||
     #ROUTES_UNAUTH_STATIC_BEGIN
     req.url.path ~ "^/(usage|how-it-works)(/|$)" ||
     #ROUTES_UNAUTH_STATIC_END
-    req.url.path ~ "^/(_next/static|duckdb|geo)/" ||
-    req.url.path ~ "^/maplibre-gl-"
+    req.url.path == "/"
   ) {
     set req.url = req.url.path;
   }
@@ -526,9 +647,6 @@ sub vcl_recv {
     return(pass);
   }
   #ROUTES_END
-  if (req.url.path ~ "^/(_next/static|duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") {
-    unset req.http.Cookie;
-  }
   return(lookup);
 }
 
@@ -565,6 +683,9 @@ sub vcl_hash {
   if (req.http.x-fla-fos-service) {
     set req.hash += req.http.x-fla-fos-bucket;
     set req.hash += req.http.x-fla-fos-region;
+  } else if (req.http.x-fla-static-fos == "1") {
+    set req.hash += req.http.x-fla-static-bucket;
+    set req.hash += req.http.x-fla-static-region;
   } else if (
     req.http.x-fla-tick != "1" &&
     req.url.path !~ "^/(_next/static|duckdb|geo)/" &&
@@ -616,16 +737,55 @@ sub vcl_hit {
 sub vcl_miss {
 #FASTLY miss
   call fla_fos_sign;
+  call fla_static_fos_sign;
   return(fetch);
 }
 
 sub vcl_pass {
 #FASTLY pass
   call fla_fos_sign;
+  call fla_static_fos_sign;
   return(pass);
 }
 
 sub vcl_fetch {
+  if (req.http.x-fla-static-fos == "1") {
+    unset beresp.http.x-amz-id-2;
+    unset beresp.http.x-amz-request-id;
+    unset beresp.http.x-amz-delete-marker;
+    unset beresp.http.x-amz-version-id;
+    unset beresp.http.Set-Cookie;
+    set beresp.gzip = false;
+    if (beresp.status != 200) {
+      set beresp.cacheable = false;
+      return(pass);
+    }
+    if (req.http.x-fla-static-suffix == ".br" && !beresp.http.Content-Encoding) {
+      set beresp.http.Content-Encoding = "br";
+    } else if (req.http.x-fla-static-suffix == ".gz" && !beresp.http.Content-Encoding) {
+      set beresp.http.Content-Encoding = "gzip";
+    }
+    if (!beresp.do_esi && !beresp.gzip && !beresp.brotli) {
+      set beresp.do_stream = true;
+    }
+    if (req.http.x-fla-static-orig-path ~ "(?i)\.(wasm|js|mjs|css|json|geojson|topojson|tsv|svg)$") {
+      if (!beresp.http.Vary) {
+        set beresp.http.Vary = "Accept-Encoding";
+      } else if (beresp.http.Vary !~ "(?i)\bAccept-Encoding\b") {
+        set beresp.http.Vary = beresp.http.Vary ", Accept-Encoding";
+      }
+    }
+    set beresp.http.Surrogate-Key = "fla-static";
+    set beresp.cacheable = true;
+    if (req.http.x-fla-static-class == "immutable") {
+      set beresp.ttl = 31536000s;
+      set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
+    } else {
+      set beresp.ttl = 86400s;
+      set beresp.http.Cache-Control = "public, max-age=86400, must-revalidate";
+    }
+    return(deliver);
+  }
   if (req.http.x-fla-fos-service) {
     unset beresp.http.x-amz-id-2;
     unset beresp.http.x-amz-request-id;
@@ -837,38 +997,6 @@ sub vcl_fetch {
     set beresp.cacheable = false;
     return(pass);
   }
-  if (req.url.path ~ "^/_next/static/" && beresp.status == 200) {
-    unset beresp.http.Set-Cookie;
-    set beresp.cacheable = true;
-    set beresp.ttl = 31536000s;
-    set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
-    set beresp.http.Surrogate-Key = "fla-static";
-    call fla_stream_or_compress;
-    return(deliver);
-  }
-  # DuckDB's worker and wasm live under the npm package version, so their bytes never change.
-  if (req.url.path ~ "^/duckdb/[^/]+/duckdb-[^/]+$" && beresp.status == 200) {
-    unset beresp.http.Set-Cookie;
-    set beresp.cacheable = true;
-    set beresp.ttl = 31536000s;
-    set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
-    set beresp.http.Surrogate-Key = "fla-static";
-    call fla_stream_or_compress;
-    return(deliver);
-  }
-  if ((req.url.path ~ "^/(duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") && beresp.status == 200) {
-    unset beresp.http.Set-Cookie;
-    set beresp.cacheable = true;
-    set beresp.ttl = 86400s;
-    set beresp.http.Cache-Control = "public, max-age=86400, must-revalidate";
-    set beresp.http.Surrogate-Key = "fla-static";
-    call fla_stream_or_compress;
-    return(deliver);
-  }
-  if (req.url.path ~ "^/_next/static/" || req.url.path ~ "^/(duckdb|geo)/" || req.url.path ~ "^/maplibre-gl-") {
-    set beresp.cacheable = false;
-    return(pass);
-  }
   if (beresp.http.Set-Cookie) {
     set beresp.cacheable = false;
     return(pass);
@@ -930,6 +1058,14 @@ sub vcl_deliver {
     unset resp.http.x-fla-fos-bucket;
     unset resp.http.x-fla-fos-region;
     unset resp.http.x-fla-fos-service;
+    unset resp.http.x-fla-static-fos;
+    unset resp.http.x-fla-static-bucket;
+    unset resp.http.x-fla-static-region;
+    unset resp.http.x-fla-static-build;
+    unset resp.http.x-fla-static-class;
+    unset resp.http.x-fla-static-orig-path;
+    unset resp.http.x-fla-static-suffix;
+    unset resp.http.x-fla-static-rewritten;
     unset resp.http.x-fla-tick-ttl;
     unset resp.http.x-fla-worker-key;
     unset resp.http.x-fla-clock-secret;
@@ -940,13 +1076,50 @@ sub vcl_deliver {
       set resp.http.Vary = "Cookie";
     }
     # Same preloads as the 103, for clients that ignore Early Hints (Safari, HTTP/1.1).
-    if (req.method == "GET" && resp.status == 200 && resp.http.Content-Type ~ "^text/html" && !req.http.x-fla-fos-service) {
+    if (req.method == "GET" && resp.status == 200 && resp.http.Content-Type ~ "^text/html" && !req.http.x-fla-fos-service && !req.http.x-fla-static-fos) {
       call fla_hint_links;
     }
   }
   unset resp.http.x-fla-front-key;
   unset resp.http.x-fla-front-rl;
-  if (req.http.x-fla-fos-service) {
+  if (req.http.x-fla-static-fos == "1") {
+    unset resp.http.x-amz-id-2;
+    unset resp.http.x-amz-request-id;
+    unset resp.http.server;
+    if (
+      resp.status == 200 &&
+      (
+        !resp.http.Content-Type ||
+        resp.http.Content-Type ~ "^(?i)(application|binary)/octet-stream(\s*;|$)"
+      )
+    ) {
+      if (req.http.x-fla-static-orig-path ~ "(?i)\.wasm$") {
+        set resp.http.Content-Type = "application/wasm";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.(js|mjs)$") {
+        set resp.http.Content-Type = "application/javascript";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.css$") {
+        set resp.http.Content-Type = "text/css";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.(json|map|geojson|topojson)$") {
+        set resp.http.Content-Type = "application/json";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.tsv$") {
+        set resp.http.Content-Type = "text/tab-separated-values; charset=utf-8";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.svg$") {
+        set resp.http.Content-Type = "image/svg+xml";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.ico$") {
+        set resp.http.Content-Type = "image/x-icon";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.woff2$") {
+        set resp.http.Content-Type = "font/woff2";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.woff$") {
+        set resp.http.Content-Type = "font/woff";
+      } else if (req.http.x-fla-static-orig-path ~ "(?i)\.png$") {
+        set resp.http.Content-Type = "image/png";
+      }
+    }
+    set resp.http.Strict-Transport-Security = "max-age=31536000; includeSubDomains";
+    set resp.http.X-Content-Type-Options = "nosniff";
+    set resp.http.Referrer-Policy = "same-origin";
+    set resp.http.Content-Security-Policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'";
+  } else if (req.http.x-fla-fos-service) {
     if (
       fastly.ff.visits_this_service == 0 &&
       (req.method == "GET" || req.method == "HEAD") &&
@@ -1026,6 +1199,14 @@ sub vcl_deliver {
 sub vcl_error {
   if (obj.status == 801) {
     unset req.http.x-fla-fos-service;
+    unset req.http.x-fla-static-fos;
+    unset req.http.x-fla-static-bucket;
+    unset req.http.x-fla-static-region;
+    unset req.http.x-fla-static-build;
+    unset req.http.x-fla-static-class;
+    unset req.http.x-fla-static-orig-path;
+    unset req.http.x-fla-static-suffix;
+    unset req.http.x-fla-static-rewritten;
     unset req.http.x-fla-api-file;
     unset req.http.x-fla-api-sid;
     unset req.http.x-fla-api-role;
@@ -1144,6 +1325,13 @@ sub vcl_error {
     synthetic {"Front not configured"};
     return(deliver);
   }
+  if (obj.status == 623) {
+    set obj.status = 503;
+    set obj.response = "Service Unavailable";
+    set obj.http.Cache-Control = "private, no-store";
+    synthetic {"Static assets not configured"};
+    return(deliver);
+  }
 #FASTLY error
 }
 
@@ -1174,6 +1362,30 @@ sub fla_stream_or_compress {
       set beresp.do_stream = true;
     }
   }
+}
+
+// @scope: miss, pass
+sub fla_fos_strip_bereq {
+  unset bereq.http.Accept;
+  unset bereq.http.Accept-Language;
+  unset bereq.http.User-Agent;
+  unset bereq.http.Fastly-Client-IP;
+  unset bereq.http.Cookie;
+  unset bereq.http.x-fastly-key;
+  unset bereq.http.x-fla-front-key;
+  unset bereq.http.x-fla-front-rl;
+  unset bereq.http.x-fla-api-file;
+  unset bereq.http.x-fla-fos-service;
+  unset bereq.http.x-fla-fos-bucket;
+  unset bereq.http.x-fla-fos-region;
+  unset bereq.http.x-fla-static-fos;
+  unset bereq.http.x-fla-static-bucket;
+  unset bereq.http.x-fla-static-region;
+  unset bereq.http.x-fla-static-build;
+  unset bereq.http.x-fla-static-class;
+  unset bereq.http.x-fla-static-orig-path;
+  unset bereq.http.x-fla-static-suffix;
+  unset bereq.http.x-fla-static-rewritten;
 }
 
 // @scope: miss, pass
@@ -1217,17 +1429,59 @@ sub fla_fos_sign {
     set var.signature = digest.awsv4_hmac(var.fosSecretKey, var.dateStamp, var.fosRegion, "s3", var.stringToSign);
     set bereq.http.Authorization = "AWS4-HMAC-SHA256 " "Credential=" var.fosAccessKey "/" var.scope ", "
                                    "SignedHeaders=" var.signedHeaders ", " "Signature=" regsub(var.signature, "^0x", "");
-    unset bereq.http.Accept;
-    unset bereq.http.Accept-Language;
-    unset bereq.http.User-Agent;
-    unset bereq.http.Fastly-Client-IP;
-    unset bereq.http.Cookie;
-    unset bereq.http.x-fastly-key;
-    unset bereq.http.x-fla-front-key;
-    unset bereq.http.x-fla-front-rl;
-    unset bereq.http.x-fla-api-file;
-    unset bereq.http.x-fla-fos-service;
-    unset bereq.http.x-fla-fos-bucket;
-    unset bereq.http.x-fla-fos-region;
+    call fla_fos_strip_bereq;
+  }
+}
+
+// @scope: miss, pass
+sub fla_static_fos_sign {
+  if (req.http.x-fla-static-fos == "1" && !req.http.x-fla-fos-service && !req.backend.is_shield) {
+    if (
+      bereq.url.path !~ "^/static/(?:immutable|[a-f0-9]{40})/(?:_next/static/.+|duckdb/.+|geo/.+|maplibre-gl-.+|favicon\.ico|fastly\.svg(?:\.(?:br|gz))?)$" ||
+      bereq.url.path ~ {"(%|\\|\.\.|//)"} ||
+      bereq.url.path ~ "/\.(/|$)"
+    ) {
+      error 400 "Bad Request";
+    }
+    declare local var.sAccessKey STRING;
+    declare local var.sSecretKey STRING;
+    declare local var.sBucket STRING;
+    declare local var.sRegion STRING;
+    declare local var.sCanonicalHeaders STRING;
+    declare local var.sSignedHeaders STRING;
+    declare local var.sCanonicalRequest STRING;
+    declare local var.sCanonicalPath STRING;
+    declare local var.sStringToSign STRING;
+    declare local var.sDateStamp STRING;
+    declare local var.sSignature STRING;
+    declare local var.sScope STRING;
+
+    set var.sAccessKey = table.lookup(fla_static_fos, "ak", "");
+    set var.sSecretKey = table.lookup(fla_static_fos, "sk", "");
+    set var.sBucket = table.lookup(fla_static_fos, "bucket", "");
+    set var.sRegion = table.lookup(fla_static_fos, "region", "");
+    if (var.sAccessKey == "" || var.sSecretKey == "" || var.sBucket == "" || var.sRegion == "") {
+      error 623 "Static assets not configured";
+    }
+    set bereq.http.host = var.sRegion ".object.fastlystorage.app";
+    set bereq.url = "/" var.sBucket bereq.url.path;
+    set bereq.http.x-amz-content-sha256 = digest.hash_sha256("");
+    set bereq.http.x-amz-date = strftime({"%Y%m%dT%H%M00Z"}, now);
+    set var.sCanonicalPath = regsuball(urlencode(urldecode(bereq.url.path)), {"%2F"}, "/");
+    set bereq.url = var.sCanonicalPath;
+    set var.sDateStamp = strftime({"%Y%m%d"}, now);
+    set var.sCanonicalHeaders = "" "host:" bereq.http.host LF "x-amz-content-sha256:" bereq.http.x-amz-content-sha256 LF
+                                "x-amz-date:" bereq.http.x-amz-date LF;
+    set var.sSignedHeaders = "host;x-amz-content-sha256;x-amz-date";
+    set var.sCanonicalRequest = "" req.method LF var.sCanonicalPath LF "" LF var.sCanonicalHeaders LF
+                                var.sSignedHeaders LF digest.hash_sha256("");
+    set var.sScope = var.sDateStamp "/" var.sRegion "/s3/aws4_request";
+    set var.sStringToSign = "" "AWS4-HMAC-SHA256" LF bereq.http.x-amz-date LF var.sScope LF
+                            regsub(digest.hash_sha256(var.sCanonicalRequest), "^0x", "");
+    set var.sSignature = digest.awsv4_hmac(var.sSecretKey, var.sDateStamp, var.sRegion, "s3", var.sStringToSign);
+    set bereq.http.Authorization = "AWS4-HMAC-SHA256 " "Credential=" var.sAccessKey "/" var.sScope ", "
+                                   "SignedHeaders=" var.sSignedHeaders ", " "Signature=" regsub(var.sSignature, "^0x", "");
+    unset bereq.http.Accept-Encoding;
+    call fla_fos_strip_bereq;
   }
 }

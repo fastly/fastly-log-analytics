@@ -8,6 +8,7 @@ import base64
 import datetime
 import getpass
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -80,6 +81,19 @@ DICTIONARIES = {
     "buckets": ("fla_fos_buckets", False),
     "credentials": ("fla_fos_credentials", True),
 }
+STATIC_FOS_DICTIONARY = ("fla_static_fos", True)
+STATIC_FOS_KEY_DESC_PREFIX = "fla-static-ro-"
+STATIC_FOS_UPLOAD_DESC_PREFIX = "fla-static-upload-"
+STATIC_FOS_ADMIN_DESC_PREFIX = "fla-static-admin-"
+STATIC_FOS_UPLOAD_ATTEMPTS = 3
+STATIC_FOS_BUCKET_ATTEMPTS = 5
+STATIC_COMPRESSIBLE_EXTS = frozenset({".wasm", ".js", ".mjs", ".css", ".json", ".geojson", ".topojson", ".tsv", ".svg"})
+_STATIC_KEY_SAFE_RE = re.compile(
+    r"^static/(?:immutable|[a-f0-9]{40})/(?:_next/static/.+|duckdb/.+|geo/.+|maplibre-gl-.+|favicon\.ico|fastly\.svg(?:\.(?:br|gz))?)$"
+)
+_STATIC_VARIANT_PATH_RE = re.compile(
+    r"^/(?:_next/static/[A-Za-z0-9._/@+\-\[\]]+|duckdb/[A-Za-z0-9._/@+\-]+|geo/[A-Za-z0-9._/@+\-]+|maplibre-gl-[A-Za-z0-9._\-]+|favicon\.ico|fastly\.svg)$"
+)
 # The runtime caches these Config Store items as one `fla_config_bundle` item (src/setup.rs
 # CONFIG_KEYS) and only rebuilds it when absent, so every item write must rewrite it.
 CONFIG_BUNDLE_KEY = "fla_config_bundle"
@@ -733,6 +747,7 @@ def initial_secrets(api_token: str) -> dict[str, str]:
 EARLY_HINTS_MAX_BYTES = 4096
 _EARLY_HINTS_BLOCK = re.compile(r"(?ms)^#EARLYHINTS_BEGIN\n.*?^#EARLYHINTS_END\n")
 _BUILD_KEY_BLOCK = re.compile(r"(?ms)^#BUILDKEY_BEGIN\n.*?^#BUILDKEY_END\n")
+_STATIC_FOS_BLOCK = re.compile(r"(?ms)^#STATIC_FOS_BEGIN\n.*?^#STATIC_FOS_END\n")
 _EARLY_HINT_ROUTE = re.compile(r"/(?:[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*)?")
 _EARLY_HINT_LINK = re.compile(r"</(?!/)[A-Za-z0-9._~/%-]+>(?:; [a-z]+(?:=[A-Za-z0-9/._+-]+)?)+")
 _EARLY_HINT_RESERVED = {"api", "auth", "fos", "_tick", "_flush", "_next", "duckdb", "geo"}
@@ -824,18 +839,98 @@ def build_key_vcl(build_sha: str) -> str:
     )
 
 
+def static_fos_variants_from_manifest(manifest: Mapping[str, Any] | None) -> dict[str, str]:
+    """Return only compressible static paths whose available encodings differ from `br,gz`."""
+    if not manifest:
+        return {}
+    assets = manifest.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("Static manifest assets must be a list")
+    overrides: dict[str, str] = {}
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValueError("Invalid static manifest entry")
+        path = asset.get("path")
+        variants = asset.get("variants")
+        if not isinstance(path, str) or not isinstance(variants, dict):
+            raise ValueError("Invalid static manifest entry")
+        ext = Path(path).suffix.lower()
+        if ext not in STATIC_COMPRESSIBLE_EXTS:
+            continue
+        if not _STATIC_VARIANT_PATH_RE.fullmatch(path) or "%" in path or "\\" in path or ".." in path or "//" in path:
+            raise ValueError(f"Unsafe static manifest path: {path!r}")
+        codes = [code for name, code in (("br", "br"), ("gzip", "gz")) if name in variants]
+        encoded = ",".join(codes)
+        if encoded != "br,gz":
+            overrides[path] = encoded
+    return overrides
+
+
+def static_fos_vcl(
+    *,
+    build_sha: str | None = None,
+    region: str | None = None,
+    variants: Mapping[str, str] | None = None,
+) -> str:
+    """Render the static FOS build SHA, backend selector, and encoding-exception table."""
+    build_lines: list[str] = []
+    if build_sha is not None:
+        if not re.fullmatch(r"[a-f0-9]{40}", build_sha):
+            raise ValueError("Static FOS build SHA must be 40 lowercase hex characters")
+        build_lines.append(f'  set req.http.x-fla-static-build = "{build_sha}";')
+    backend_lines: list[str] = []
+    if region is not None:
+        if region not in FOS_REGIONS:
+            raise ValueError(f"Unsupported static FOS region: {region}")
+        backend_lines.append(f"  set req.backend = F_fos_{region.replace('-', '_')};")
+    variant_lines: list[str] = []
+    for path, value in sorted((variants or {}).items()):
+        if not _STATIC_VARIANT_PATH_RE.fullmatch(path) or "%" in path or "\\" in path or ".." in path or "//" in path:
+            raise ValueError(f"Unsafe static variant path: {path!r}")
+        if value not in {"", "br", "gz", "br,gz"}:
+            raise ValueError(f"Invalid static variant encoding: {value!r}")
+        variant_lines.append(f'  "{path}": "{value}",')
+    return "\n".join(
+        [
+            "#STATIC_FOS_BEGIN",
+            "sub fla_static_build_sha {",
+            *build_lines,
+            "}",
+            "",
+            "sub fla_static_backend {",
+            *backend_lines,
+            "}",
+            "",
+            "table fla_static_variants {",
+            *variant_lines,
+            "}",
+            "#STATIC_FOS_END",
+            "",
+        ]
+    )
+
+
 def load_vcl(
     rate_limiting: bool = True,
     *,
     source: str | None = None,
     early_hints: dict[str, Any] | None = None,
     build_sha: str | None = None,
+    static_fos_region: str | None = None,
+    static_manifest: Mapping[str, Any] | None = None,
 ) -> str:
     content = (VCL / "main.vcl").read_text() if source is None else source
     if build_sha:
         # Builds from before edge-cached app shells have no block and never cache them.
         rendered_key = build_key_vcl(build_sha)
         content = _BUILD_KEY_BLOCK.sub(lambda _: rendered_key, content, count=1)
+    if (static_fos_region or static_manifest is not None) and _STATIC_FOS_BLOCK.search(content):
+        rendered_static = static_fos_vcl(
+            build_sha=build_sha,
+            region=static_fos_region,
+            variants=static_fos_variants_from_manifest(static_manifest),
+        )
+        content = _STATIC_FOS_BLOCK.sub(lambda _: rendered_static, content, count=1)
     if early_hints is not None:
         rendered = early_hints_vcl(early_hints)
         content, count = _EARLY_HINTS_BLOCK.subn(lambda _: rendered, content)
@@ -861,16 +956,34 @@ def lint_front(
     source: str | None = None,
     early_hints: dict[str, Any] | None = None,
     build_sha: str | None = None,
+    static_fos_region: str | None = None,
+    static_manifest: Mapping[str, Any] | None = None,
 ) -> None:
     path = VCL / "tests" / f".lint-{uuid.uuid4()}.vcl"
+    prelude = [
+        'table fla_front_auth {\n  "front_key": "test-not-live",\n}',
+        "table fla_fos_buckets {}",
+        "table fla_fos_credentials {}",
+        "table fla_static_fos {}",
+    ]
+    if static_fos_region is not None:
+        fos_backend_name = f"F_fos_{static_fos_region.replace('-', '_')}"
+        prelude.append(
+            f'backend {fos_backend_name} {{\n  .host = "{region_endpoint(static_fos_region)}";\n  .port = "443";\n}}'
+        )
     try:
         path.write_text(
             _cli.VclBuilder.join_lines(
                 (
-                    'table fla_front_auth {\n  "front_key": "test-not-live",\n}',
-                    "table fla_fos_buckets {}",
-                    "table fla_fos_credentials {}",
-                    load_vcl(rate_limiting, source=source, early_hints=early_hints, build_sha=build_sha),
+                    *prelude,
+                    load_vcl(
+                        rate_limiting,
+                        source=source,
+                        early_hints=early_hints,
+                        build_sha=build_sha,
+                        static_fos_region=static_fos_region,
+                        static_manifest=static_manifest,
+                    ),
                 )
             )
         )
@@ -919,6 +1032,481 @@ def admin_reset(api: Any, store_id: str) -> str:
     return code
 
 
+def _sigv4_headers(
+    method: str,
+    host: str,
+    path: str,
+    region: str,
+    access_key: str,
+    secret_key: str,
+    *,
+    body: bytes = b"",
+    extra_headers: Mapping[str, str] | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, str]:
+    """Build AWS SigV4 request headers for Fastly Object Storage using stdlib HMAC-SHA256."""
+    timestamp = now or datetime.datetime.now(datetime.UTC)
+    amz_date = timestamp.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = timestamp.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(body).hexdigest()
+    canonical_uri = urllib.parse.quote(path, safe="/-_.~")
+    headers_to_sign: dict[str, str] = {
+        "host": host,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+    }
+    for key, value in (extra_headers or {}).items():
+        headers_to_sign[key.lower()] = value.strip()
+    sorted_keys = sorted(headers_to_sign)
+    canonical_headers = "".join(f"{key}:{headers_to_sign[key]}\n" for key in sorted_keys)
+    signed_headers = ";".join(sorted_keys)
+    canonical_request = "\n".join([method.upper(), canonical_uri, "", canonical_headers, signed_headers, payload_hash])
+    scope = f"{date_stamp}/{region}/s3/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            "AWS4-HMAC-SHA256",
+            amz_date,
+            scope,
+            hashlib.sha256(canonical_request.encode()).hexdigest(),
+        ]
+    )
+    k_date = hmac.new(f"AWS4{secret_key}".encode(), date_stamp.encode(), hashlib.sha256).digest()
+    k_region = hmac.new(k_date, region.encode(), hashlib.sha256).digest()
+    k_service = hmac.new(k_region, b"s3", hashlib.sha256).digest()
+    k_signing = hmac.new(k_service, b"aws4_request", hashlib.sha256).digest()
+    signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    return {
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+        **{key: value for key, value in (extra_headers or {}).items()},
+    }
+
+
+def _s3_request(
+    method: str,
+    region: str,
+    bucket: str,
+    key: str,
+    *,
+    access_key: str,
+    secret_key: str,
+    body: bytes = b"",
+    content_type: str | None = None,
+    content_encoding: str | None = None,
+    transport: httpx.BaseTransport | None = None,
+    timeout: float = 120.0,
+    attempts: int = 1,
+) -> httpx.Response:
+    if region not in FOS_REGIONS:
+        raise ValueError(f"Unsupported FOS region: {region}")
+    host = region_endpoint(region)
+    clean_key = key.lstrip("/")
+    path = f"/{bucket}" if not clean_key else f"/{bucket}/{clean_key}"
+    extra: dict[str, str] = {}
+    if content_type is not None:
+        extra["Content-Type"] = content_type
+    if content_encoding is not None:
+        extra["Content-Encoding"] = content_encoding
+    url = f"https://{host}{urllib.parse.quote(path, safe='/-_.~')}"
+
+    def _send() -> httpx.Response:
+        headers = _sigv4_headers(
+            method,
+            host,
+            path,
+            region,
+            access_key,
+            secret_key,
+            body=body,
+            extra_headers=extra,
+        )
+        with _http_client(timeout=timeout, transport=transport) as client:
+            resp = client.request(method.upper(), url, content=body if body else None, headers=headers)
+        if resp.status_code == 429 or 500 <= resp.status_code < 600:
+            raise APIError(f"FOS {method.upper()} returned {resp.status_code}", status=resp.status_code)
+        return resp
+
+    def _retryable(exc: BaseException) -> bool:
+        if isinstance(exc, (httpx.TransportError, TimeoutError)):
+            return True
+        return isinstance(exc, APIError) and exc.status is not None and (exc.status == 429 or 500 <= exc.status < 600)
+
+    return retry_call(
+        _send,
+        retry_on=_retryable,
+        attempts=max(1, attempts),
+        base_delay=API_RETRY_BASE_DELAY_S,
+        sleep=time.sleep,
+    )
+
+
+def _list_fos_keys(api: Any) -> list[dict[str, Any]]:
+    response = api.request("GET", "/resources/object-storage/access-keys")
+    items = response.get("data", []) if isinstance(response, dict) else response
+    return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+def _delete_fos_key(api: Any, access_key: str) -> None:
+    try:
+        api.request("DELETE", f"/resources/object-storage/access-keys/{urllib.parse.quote(access_key, safe='')}")
+    except APIError as exc:
+        if exc.status != 404:
+            raise
+
+
+def _create_temp_fos_key(
+    api: Any,
+    *,
+    description: str,
+    permission: str,
+    buckets: list[str] | None = None,
+) -> dict[str, str]:
+    for existing in _list_fos_keys(api):
+        if existing.get("description") == description and existing.get("access_key"):
+            _delete_fos_key(api, str(existing["access_key"]))
+    payload: dict[str, Any] = {"permission": permission, "description": description}
+    if buckets is not None:
+        payload["buckets"] = buckets
+    created = api.request("POST", "/resources/object-storage/access-keys", payload)
+    ak = created.get("access_key") if isinstance(created, dict) else None
+    sk = created.get("secret_key") if isinstance(created, dict) else None
+    if not isinstance(ak, str) or not ak or not isinstance(sk, str) or not sk:
+        raise APIError("FOS access key creation returned incomplete credentials")
+    return {"access_key": ak, "secret_key": sk}
+
+
+def _choose_static_region(api: Any, inventory: Mapping[str, Any]) -> str:
+    existing = inventory.get("static_fos")
+    if isinstance(existing, dict) and existing.get("region") in FOS_REGIONS:
+        return str(existing["region"])
+    front_id = inventory.get("services", {}).get("front", {}).get("id")
+    buckets_id = inventory.get("dictionaries", {}).get("buckets", {}).get("id")
+    if isinstance(front_id, str) and front_id and isinstance(buckets_id, str) and buckets_id:
+        try:
+            items = api.request("GET", f"/service/{front_id}/dictionary/{buckets_id}/items")
+        except APIError:
+            items = []
+        if isinstance(items, list):
+            for item in items:
+                value = item.get("item_value") if isinstance(item, dict) else None
+                if isinstance(value, str) and "|" in value:
+                    _, _, region = value.partition("|")
+                    if region in FOS_REGIONS:
+                        return region
+    return "us-east-1"
+
+
+def _create_static_fos_bucket(
+    api: Any,
+    name: str,
+    region: str,
+    *,
+    transport: httpx.BaseTransport | None = None,
+) -> str:
+    admin_desc = f"{STATIC_FOS_ADMIN_DESC_PREFIX}{name}"
+    temp_key = _create_temp_fos_key(api, description=admin_desc, permission="read-write-admin")
+    try:
+        for attempt in range(STATIC_FOS_BUCKET_ATTEMPTS):
+            candidate = f"{name[:40]}-static-{secrets.token_hex(6)}"
+            body = (
+                b""
+                if region == "us-east-1"
+                else (
+                    '<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2003-03-15/">'
+                    f"<LocationConstraint>{region}</LocationConstraint>"
+                    "</CreateBucketConfiguration>"
+                ).encode()
+            )
+            resp = _s3_request(
+                "PUT",
+                region,
+                candidate,
+                "",
+                access_key=temp_key["access_key"],
+                secret_key=temp_key["secret_key"],
+                body=body,
+                content_type="application/xml" if body else None,
+                transport=transport,
+                attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
+            )
+            if 200 <= resp.status_code < 300:
+                return candidate
+            if resp.status_code in {403, 409} and attempt + 1 < STATIC_FOS_BUCKET_ATTEMPTS:
+                continue
+            raise APIError(f"Static FOS bucket creation failed with status {resp.status_code}", status=resp.status_code)
+    finally:
+        _delete_fos_key(api, temp_key["access_key"])
+    raise APIError("Static FOS bucket name collision exhausted")
+
+
+def ensure_static_fos_backend(api: Any, base: str, region: str) -> None:
+    """Ensure the front draft has the matching regional `fos_<region>` backend and condition."""
+    if region not in FOS_REGIONS:
+        raise ValueError(f"Unsupported static FOS region: {region}")
+    name = f"fos_{region.replace('-', '_')}"
+    condition = f"fla_{name}"
+    host = region_endpoint(region)
+    conditions = _by_name(api.request("GET", base + "/condition"))
+    if condition not in conditions:
+        api.request(
+            "POST",
+            base + "/condition",
+            {
+                "name": condition,
+                "type": "REQUEST",
+                "statement": f'req.http.x-fla-fos-region == "{region}"',
+                "priority": "5",
+            },
+            form=True,
+        )
+    desired = {
+        **backend(name, host, shield=True, first_byte_timeout=FOS_FIRST_BYTE_TIMEOUT_MS),
+        "request_condition": condition,
+    }
+    backends = _by_name(api.request("GET", base + "/backend"))
+    current = backends.get(name)
+    if current is None:
+        api.request("POST", base + "/backend", desired, form=True)
+    elif any(
+        str(current.get(key)) != value
+        for key, value in desired.items()
+        if key in ("address", "override_host", "ssl_sni_hostname", "ssl_cert_hostname")
+    ):
+        raise ValueError("Existing static FOS backend identity differs; refusing replacement")
+    elif str(current.get("first_byte_timeout")) != FOS_FIRST_BYTE_TIMEOUT_MS:
+        api.request("PUT", f"{base}/backend/{name}", desired, form=True)
+
+
+def ensure_static_fos(
+    api: Any,
+    inventory_path: Path,
+    name: str,
+    *,
+    front_version: int,
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, Any]:
+    """Idempotently provision the install-level private static bucket, read-only key, dict, and backend."""
+    inventory = json.loads(inventory_path.read_text())
+    front_id = inventory["services"]["front"]["id"]
+    base = f"/service/{front_id}/version/{front_version}"
+    static_meta = inventory.get("static_fos") if isinstance(inventory.get("static_fos"), dict) else {}
+    region = _choose_static_region(api, inventory)
+    bucket = static_meta.get("bucket")
+    if not isinstance(bucket, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]", bucket):
+        bucket = _create_static_fos_bucket(api, name, region, transport=transport)
+        inventory["static_fos"] = {"bucket": bucket, "region": region}
+        _save(inventory_path, inventory)
+    elif static_meta.get("region") != region:
+        inventory["static_fos"] = {"bucket": bucket, "region": region}
+        _save(inventory_path, inventory)
+
+    dict_name, write_only = STATIC_FOS_DICTIONARY
+    dicts = _by_name(api.request("GET", base + "/dictionary"))
+    created_dict = False
+    if dict_name in dicts:
+        dict_id = str(dicts[dict_name]["id"])
+    else:
+        created = api.request(
+            "POST",
+            base + "/dictionary",
+            {"name": dict_name, "write_only": "true" if write_only else "false"},
+            form=True,
+        )
+        dict_id = str(created["id"])
+        created_dict = True
+    inventory.setdefault("dictionaries", {})["static_fos"] = {"id": dict_id, "name": dict_name}
+    _save(inventory_path, inventory)
+
+    ro_desc = f"{STATIC_FOS_KEY_DESC_PREFIX}{name}"
+    matching = [key for key in _list_fos_keys(api) if key.get("description") == ro_desc]
+    scope_ok = (
+        len(matching) == 1
+        and matching[0].get("permission") == "read-only-objects"
+        and matching[0].get("buckets") == [bucket]
+    )
+    item_count = 0
+    if not created_dict and scope_ok:
+        try:
+            info = api.request("GET", f"{base}/dictionary/{dict_id}/info")
+            if isinstance(info, dict) and isinstance(info.get("item_count"), int):
+                item_count = info["item_count"]
+        except APIError:
+            item_count = 0
+    if created_dict or not scope_ok or item_count < 4:
+        for old_key in matching:
+            if old_key.get("access_key"):
+                _delete_fos_key(api, str(old_key["access_key"]))
+        ro_key = _create_temp_fos_key(
+            api,
+            description=ro_desc,
+            permission="read-only-objects",
+            buckets=[bucket],
+        )
+        for item_key, item_value in (
+            ("bucket", bucket),
+            ("region", region),
+            ("ak", ro_key["access_key"]),
+            ("sk", ro_key["secret_key"]),
+        ):
+            api.request(
+                "PUT",
+                f"/service/{front_id}/dictionary/{dict_id}/item/{item_key}",
+                {"item_value": item_value},
+                form=True,
+            )
+
+    ensure_static_fos_backend(api, base, region)
+    return inventory
+
+
+def _update_static_fos_build_keys(
+    api: Any,
+    inventory: Mapping[str, Any],
+    new_build_sha: str,
+    previous_build_sha: str | None,
+) -> None:
+    if not re.fullmatch(r"[a-f0-9]{40}", new_build_sha):
+        raise ValueError("Static FOS build SHA must be 40 lowercase hex characters")
+    front_id = inventory["services"]["front"]["id"]
+    dict_id = inventory["dictionaries"]["static_fos"]["id"]
+    if previous_build_sha and re.fullmatch(r"[a-f0-9]{40}", previous_build_sha) and previous_build_sha != new_build_sha:
+        api.request(
+            "PUT",
+            f"/service/{front_id}/dictionary/{dict_id}/item/prev_build_sha",
+            {"item_value": previous_build_sha},
+            form=True,
+        )
+    api.request(
+        "PUT",
+        f"/service/{front_id}/dictionary/{dict_id}/item/build_sha",
+        {"item_value": new_build_sha},
+        form=True,
+    )
+
+
+def _validate_static_object_key(key: str, build_sha: str) -> None:
+    if (
+        not _STATIC_KEY_SAFE_RE.fullmatch(key)
+        or "%" in key
+        or "\\" in key
+        or ".." in key
+        or "//" in key
+        or not (key.startswith("static/immutable/") or key.startswith(f"static/{build_sha}/"))
+    ):
+        raise ValueError(f"Unsafe static object key: {key!r}")
+
+
+def upload_static_assets(
+    api: Any,
+    *,
+    name: str,
+    bucket: str,
+    region: str,
+    archive_path: Path,
+    manifest: Mapping[str, Any],
+    transport: httpx.BaseTransport | None = None,
+) -> dict[str, int]:
+    """Upload static assets and variants via SigV4 PUT, skipping objects already present."""
+    if manifest.get("version") != 1:
+        raise ValueError("Static manifest must be version 1")
+    build_sha = manifest.get("build_sha", "")
+    if not isinstance(build_sha, str) or not re.fullmatch(r"[a-f0-9]{40}", build_sha):
+        raise ValueError("Static manifest needs a 40-character lowercase build SHA")
+    assets = manifest.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("Static manifest assets must be a list")
+    upload_desc = f"{STATIC_FOS_UPLOAD_DESC_PREFIX}{name}"
+    temp_key = _create_temp_fos_key(
+        api,
+        description=upload_desc,
+        permission="read-write-objects",
+        buckets=[bucket],
+    )
+    uploaded = 0
+    skipped = 0
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as archive:
+            members = {member.name: member for member in archive.getmembers() if member.isfile()}
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    raise ValueError("Invalid static manifest entry")
+                content_type = asset.get("content_type")
+                variants = asset.get("variants")
+                if not isinstance(content_type, str) or not content_type or not isinstance(variants, dict):
+                    raise ValueError("Invalid static manifest entry")
+                for variant in variants.values():
+                    if not isinstance(variant, dict):
+                        raise ValueError("Invalid static variant entry")
+                    key = variant.get("key")
+                    arcname = variant.get("archive_path")
+                    expected_sha = variant.get("sha256")
+                    expected_size = variant.get("size")
+                    encoding = variant.get("content_encoding")
+                    if (
+                        not isinstance(key, str)
+                        or not isinstance(arcname, str)
+                        or not isinstance(expected_sha, str)
+                        or not isinstance(expected_size, int)
+                        or (encoding is not None and encoding not in {"br", "gzip"})
+                    ):
+                        raise ValueError("Invalid static variant entry")
+                    _validate_static_object_key(key, build_sha)
+                    head_resp = _s3_request(
+                        "HEAD",
+                        region,
+                        bucket,
+                        key,
+                        access_key=temp_key["access_key"],
+                        secret_key=temp_key["secret_key"],
+                        transport=transport,
+                        attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
+                    )
+                    if head_resp.status_code == 200:
+                        raw_len = head_resp.headers.get("content-length")
+                        if raw_len is None or (raw_len.isdigit() and int(raw_len) == expected_size):
+                            skipped += 1
+                            continue
+                    elif head_resp.status_code != 404:
+                        raise APIError(
+                            f"Static FOS HEAD failed with status {head_resp.status_code}",
+                            status=head_resp.status_code,
+                        )
+                    member = members.get(arcname)
+                    if member is None or arcname.startswith("/") or ".." in arcname.split("/"):
+                        raise ValueError(f"Static archive is missing entry {arcname!r}")
+                    stream = archive.extractfile(member)
+                    if stream is None:
+                        raise ValueError(f"Could not read static archive entry {arcname!r}")
+                    data = stream.read()
+                    if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_sha:
+                        raise ValueError(f"Static archive entry {arcname!r} failed integrity check")
+                    put_resp = _s3_request(
+                        "PUT",
+                        region,
+                        bucket,
+                        key,
+                        access_key=temp_key["access_key"],
+                        secret_key=temp_key["secret_key"],
+                        body=data,
+                        content_type=content_type,
+                        content_encoding=encoding,
+                        transport=transport,
+                        attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
+                    )
+                    if not (200 <= put_resp.status_code < 300):
+                        raise APIError(
+                            f"Static FOS PUT failed with status {put_resp.status_code}",
+                            status=put_resp.status_code,
+                        )
+                    uploaded += 1
+    finally:
+        _delete_fos_key(api, temp_key["access_key"])
+    return {"uploaded": uploaded, "skipped": skipped}
+
+
 def prepare_front(
     api: Any,
     inventory_path: Path,
@@ -927,16 +1515,24 @@ def prepare_front(
     frozen_source: str | None = None,
     early_hints: dict[str, Any] | None = None,
     build_sha: str | None = None,
+    static_fos_region: str | None = None,
+    static_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prepare and validate a front draft; activation remains the release wrapper's job."""
     inventory = json.loads(inventory_path.read_text())
     if build_sha is None:
         build_sha = inventory.get("build_sha") or None
+    if static_fos_region is None and isinstance(inventory.get("static_fos"), dict):
+        saved_region = inventory["static_fos"].get("region")
+        if saved_region in FOS_REGIONS:
+            static_fos_region = str(saved_region)
     lint_front(
         inventory["rate_limiting"] if rate_limiting is None else rate_limiting,
         source=frozen_source,
         early_hints=early_hints,
         build_sha=build_sha,
+        static_fos_region=static_fos_region,
+        static_manifest=static_manifest,
     )
     front_service = inventory["services"]["front"]
     service_id = front_service["id"]
@@ -947,7 +1543,14 @@ def prepare_front(
         rate_limiting = account_has_rate_limiting(api, service_id)
         if rate_limiting is None:
             rate_limiting = inventory["rate_limiting"]
-        lint_front(rate_limiting, source=frozen_source, early_hints=early_hints, build_sha=build_sha)
+        lint_front(
+            rate_limiting,
+            source=frozen_source,
+            early_hints=early_hints,
+            build_sha=build_sha,
+            static_fos_region=static_fos_region,
+            static_manifest=static_manifest,
+        )
     versions = api.request("GET", f"/service/{service_id}/version")
     latest = max(versions, key=lambda version: int(version["number"]))
     if latest.get("active") in (True, 1, "1", "true") or latest.get("locked") in (
@@ -964,7 +1567,16 @@ def prepare_front(
     inventory["rate_limiting"] = rate_limiting
     _save(inventory_path, inventory)
     base = f"/service/{service_id}/version/{version}"
-    content = load_vcl(rate_limiting, source=frozen_source, early_hints=early_hints, build_sha=build_sha)
+    content = load_vcl(
+        rate_limiting,
+        source=frozen_source,
+        early_hints=early_hints,
+        build_sha=build_sha,
+        static_fos_region=static_fos_region,
+        static_manifest=static_manifest,
+    )
+    if static_fos_region and _STATIC_FOS_BLOCK.search(content):
+        ensure_static_fos_backend(api, base, static_fos_region)
     api.request(
         "PUT",
         base + "/vcl/main",
@@ -1122,6 +1734,33 @@ def activate_version(api: Any, service_id: str, version: int, attempts: int = 3)
     raise APIError(f"Service {service_id} version {version} is not active after activation")
 
 
+def _resolve_static_inputs(
+    package: Path,
+    provenance: Mapping[str, str],
+    static_assets: Path | None,
+    static_manifest: Path | None,
+) -> tuple[Path | None, dict[str, Any] | None]:
+    if static_assets is None and static_manifest is None and "static_manifest_sha256" not in provenance:
+        return None, None
+    assets_path = static_assets or (package.parent / _wasm_deploy.STATIC_ASSETS_FILE)
+    if not assets_path.is_file():
+        raise ValueError(f"Missing static assets archive: {assets_path}")
+    if "static_assets_sha256" in provenance:
+        if hashlib.sha256(assets_path.read_bytes()).hexdigest() != provenance["static_assets_sha256"]:
+            raise ValueError("Static assets archive changed after the recorded build")
+    if static_manifest is not None:
+        raw_manifest = static_manifest.read_bytes()
+        expected = provenance.get("static_manifest_sha256")
+        if expected is not None and hashlib.sha256(raw_manifest).hexdigest() != expected:
+            raise ValueError("Static manifest changed after the recorded build")
+        manifest = json.loads(raw_manifest)
+    else:
+        manifest = _wasm_deploy.load_static_manifest(package, dict(provenance))
+    if not isinstance(manifest, dict) or manifest.get("build_sha") != provenance.get("build_sha"):
+        raise ValueError("Static manifest build SHA does not match provenance")
+    return assets_path, manifest
+
+
 def deploy(
     api: Any,
     inventory_path: Path,
@@ -1129,13 +1768,18 @@ def deploy(
     name: str,
     *,
     announce: Callable[[str], None] | None = None,
+    static_assets: Path | None = None,
+    static_manifest: Path | None = None,
+    s3_transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
     root = REPO_ROOT
     provenance = verify_provenance(root, package)
+    static_assets_path, loaded_manifest = _resolve_static_inputs(package, provenance, static_assets, static_manifest)
     expected_names = resource_plan(name)["services"]
     inventory = json.loads(inventory_path.read_text())
     if inventory["install_name"] != name:
         raise ValueError("Inventory install name does not match --name")
+    previous_build_sha = inventory.get("build_sha") if isinstance(inventory.get("build_sha"), str) else None
     for role, expected in expected_names.items():
         service = inventory["services"][role]
         remote = api.request("GET", f"/service/{service['id']}")
@@ -1184,12 +1828,39 @@ def deploy(
     subdir = "compute/cloud" if package.resolve().parent.parent.name == "cloud" else "app"
     frozen_front = _git(root, "show", f"{provenance['build_sha']}:{subdir}/vcl/front/main.vcl")
     early_hints = _wasm_deploy.load_early_hints(package, provenance)
+    static_fos_region: str | None = None
+    if loaded_manifest is not None and static_assets_path is not None:
+        front_draft = _ensure_draft_version(api, inventory["services"]["front"]["id"])
+        inventory = ensure_static_fos(api, inventory_path, name, front_version=front_draft, transport=s3_transport)
+        static_meta = inventory["static_fos"]
+        static_fos_region = static_meta["region"]
+        upload_stats = upload_static_assets(
+            api,
+            name=name,
+            bucket=static_meta["bucket"],
+            region=static_meta["region"],
+            archive_path=static_assets_path,
+            manifest=loaded_manifest,
+            transport=s3_transport,
+        )
+        LOG.info(
+            json.dumps(
+                {
+                    "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                    "event": "static_fos.uploaded",
+                    **upload_stats,
+                }
+            )
+        )
+        _update_static_fos_build_keys(api, inventory, provenance["build_sha"], previous_build_sha)
     inventory = prepare_front(
         api,
         inventory_path,
         frozen_source=frozen_front,
         early_hints=early_hints,
         build_sha=provenance["build_sha"],
+        static_fos_region=static_fos_region,
+        static_manifest=loaded_manifest,
     )
     inventory.update(provenance)
     _save(inventory_path, inventory)
@@ -1207,7 +1878,13 @@ def deploy(
             announce(code)
     inventory["activated"] = True
     _save(inventory_path, inventory)
-    return purge_html(api, inventory_path)
+    result = purge_html(api, inventory_path)
+    if loaded_manifest is not None:
+        front_id = result["services"]["front"]["id"]
+        api.request("POST", f"/service/{front_id}/purge/fla-static")
+        result["static_purged"] = True
+        _save(inventory_path, result)
+    return result
 
 
 def _save(path: Path, inventory: dict[str, Any]) -> None:
@@ -2101,8 +2778,18 @@ def main(argv: list[str] | None = None) -> int:
     release = subcommands.add_parser("deploy", help="Deploy a frozen package; call through make")
     release.add_argument("--name", default="fla")
     release.add_argument("--package", type=Path, required=True)
+    release.add_argument("--static-assets", type=Path)
+    release.add_argument("--static-manifest", type=Path)
     release.add_argument("--inventory", type=Path)
     release.add_argument("--dry-run", action="store_true")
+    upload_static = subcommands.add_parser(
+        "upload-static", help="Upload static asset tarball into the install's private static FOS bucket"
+    )
+    upload_static.add_argument("--name", default="fla")
+    upload_static.add_argument("--inventory", type=Path, required=True)
+    upload_static.add_argument("--static-assets", type=Path, required=True)
+    upload_static.add_argument("--static-manifest", type=Path, required=True)
+    upload_static.add_argument("--apply", action="store_true")
     purge = subcommands.add_parser("purge-html", help="Finish only the deployed HTML purge")
     purge.add_argument("--inventory", type=Path, required=True)
     purge.add_argument("--dry-run", action="store_true")
@@ -2229,8 +2916,41 @@ def main(argv: list[str] | None = None) -> int:
                 args.package,
                 args.name,
                 announce=print_setup_code,
+                static_assets=args.static_assets,
+                static_manifest=args.static_manifest,
             )
             print(json.dumps(result, indent=2))
+            return 0
+        if args.command == "upload-static":
+            resource_plan(args.name)
+            if not args.apply:
+                print(
+                    json.dumps(
+                        {
+                            "action": "upload static assets to install static FOS bucket",
+                            "inventory": str(args.inventory),
+                            "static_assets": str(args.static_assets),
+                            "static_manifest": str(args.static_manifest),
+                            "writes": False,
+                        }
+                    )
+                )
+                return 0
+            api = FastlyAPI(_credential("FASTLY_API_TOKEN", "Local deploy token: "))
+            inventory = json.loads(args.inventory.read_text())
+            static_meta = inventory.get("static_fos")
+            if not isinstance(static_meta, dict) or not static_meta.get("bucket") or not static_meta.get("region"):
+                raise ValueError("Inventory has no static_fos bucket/region; run deploy first")
+            manifest = json.loads(args.static_manifest.read_text())
+            stats = upload_static_assets(
+                api,
+                name=args.name,
+                bucket=static_meta["bucket"],
+                region=static_meta["region"],
+                archive_path=args.static_assets,
+                manifest=manifest,
+            )
+            print(json.dumps(stats, indent=2))
             return 0
         if args.command == "recover":
             if args.dry_run and args.apply:

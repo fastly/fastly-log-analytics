@@ -198,9 +198,27 @@ fn excluded_asset(relative: &Path) -> bool {
         || (rel.starts_with("_next/static/media/maplibre-gl-worker.") && rel.ends_with(".mjs"))
 }
 
+fn is_static_bucket_path(rel: &str) -> bool {
+    rel.starts_with("_next/static/")
+        || rel.starts_with("duckdb/")
+        || rel.starts_with("geo/")
+        || rel.starts_with("maplibre-gl-")
+        || matches!(rel, "favicon.ico" | "fastly.svg")
+}
+
+fn is_html_or_rsc(relative: &Path) -> bool {
+    let rel = relative.to_string_lossy().replace('\\', "/");
+    match relative.extension().and_then(|ext| ext.to_str()) {
+        Some("html") => true,
+        Some("txt") => !is_static_bucket_path(&rel),
+        _ => false,
+    }
+}
+
 fn collect(
     root: &Path,
     cache_dir: &Path,
+    embed_all: bool,
     entries: &mut Vec<String>,
     script_hashes: &mut BTreeSet<String>,
 ) {
@@ -212,7 +230,7 @@ fn collect(
     collect_paths(root, &mut paths);
     paths.retain(|path| {
         let relative = path.strip_prefix(root).expect("static export path");
-        !excluded_asset(relative)
+        !excluded_asset(relative) && (embed_all || is_html_or_rsc(relative))
     });
     if paths.is_empty() {
         return;
@@ -263,6 +281,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=FLA_ASSET_CACHE_DIR");
     println!("cargo:rerun-if-env-changed=FLA_WEB_OUT");
     println!("cargo:rerun-if-env-changed=FLA_SCORER_PACKAGE");
+    println!("cargo:rerun-if-env-changed=FLA_EMBED_ALL_ASSETS");
     let out_dir = Path::new(&env::var("OUT_DIR").expect("build output")).to_path_buf();
     let scorer_pkg = env::var_os("FLA_SCORER_PACKAGE")
         .map(PathBuf::from)
@@ -292,12 +311,21 @@ fn main() {
                 PathBuf::from("web/out")
             }
         });
+    let target = env::var("TARGET").expect("build target");
+    // Only non-wasm native test servers may opt in to embedding bucketed static assets.
+    let embed_all =
+        target != "wasm32-wasip1" && env::var("FLA_EMBED_ALL_ASSETS").as_deref() == Ok("1");
     let mut entries = Vec::new();
     let mut script_hashes = BTreeSet::new();
     if root.is_dir() {
-        collect(&root, &cache_dir, &mut entries, &mut script_hashes);
-    } else if env::var("TARGET").expect("build target") == "wasm32-wasip1"
-        && env::var("PROFILE").expect("build profile") == "release"
+        collect(
+            &root,
+            &cache_dir,
+            embed_all,
+            &mut entries,
+            &mut script_hashes,
+        );
+    } else if target == "wasm32-wasip1" && env::var("PROFILE").expect("build profile") == "release"
     {
         panic!("Build the frontend with STATIC_EXPORT=1 before building the Compute package");
     }

@@ -41,6 +41,7 @@ const FORBIDDEN_VCL_IDENTIFIERS: &[&str] = &[
     "session_scoring_secrets",
     "cdn_auth",
     "fla_fos_credentials",
+    "fla_static_fos",
     "fla_front_auth",
     "fla_fos_buckets",
     "auth_fail_rc",

@@ -61,6 +61,7 @@ buildSteps.push([
       ...process.env,
       FLA_WEB_OUT: webOut,
       FLA_ASSET_CACHE_DIR: assetCacheDir,
+      FLA_EMBED_ALL_ASSETS: "1",
     },
   },
 ]);

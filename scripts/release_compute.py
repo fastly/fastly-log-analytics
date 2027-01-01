@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import gzip
 import hashlib
 import io
 import json
@@ -188,7 +189,38 @@ def check_static_assets(out: Path) -> None:
         raise RuntimeError(f"Static export is missing {', '.join(missing)}; map pages cannot load their worker")
 
 
+def _excluded_static_export_file(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    is_dev_mjs = name.endswith(".mjs") and (name.endswith("-dev.mjs") or "-dev." in name)
+    return (
+        is_dev_mjs
+        or name.endswith(".ts")
+        or (rel.startswith("_next/static/media/maplibre-gl-worker.") and rel.endswith(".mjs"))
+    )
+
+
 EARLY_HINTS_FILE = "early-hints.json"
+STATIC_ASSETS_FILE = "static-assets.tar.gz"
+STATIC_MANIFEST_FILE = "static-manifest.json"
+STATIC_COMPRESSIBLE_EXTS = frozenset({".wasm", ".js", ".mjs", ".css", ".json", ".geojson", ".topojson", ".tsv", ".svg"})
+STATIC_CONTENT_TYPES: dict[str, str] = {
+    ".js": "application/javascript",
+    ".mjs": "application/javascript",
+    ".css": "text/css",
+    ".json": "application/json",
+    ".map": "application/json",
+    ".geojson": "application/json",
+    ".topojson": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".txt": "text/plain; charset=utf-8",
+    ".tsv": "text/tab-separated-values; charset=utf-8",
+    ".wasm": "application/wasm",
+}
+_VERSIONED_DUCKDB_CORE = re.compile(r"duckdb/[^/]+/duckdb-[^/]+")
 # Chrome acts on at most a handful of 103 preloads usefully; past ~10 they compete with the HTML.
 EARLY_HINTS_MAX_LINKS = 10
 EARLY_HINTS_MAX_SCRIPTS = 6
@@ -314,6 +346,138 @@ def render_early_hints(web: Path) -> bytes:
     return (json.dumps(hints, indent=2, sort_keys=True) + "\n").encode()
 
 
+def _is_static_bucket_rel(rel: str) -> bool:
+    return (
+        rel.startswith("_next/static/")
+        or rel.startswith("duckdb/")
+        or rel.startswith("geo/")
+        or rel.startswith("maplibre-gl-")
+        or rel in {"favicon.ico", "fastly.svg"}
+    )
+
+
+def classify_static_object_key(rel: str, build_sha: str) -> tuple[str, bool]:
+    """Map a relative `web-out` static asset path to `(s3_key, is_immutable)`."""
+    if not re.fullmatch(r"[a-f0-9]{40}", build_sha):
+        raise ValueError("Static asset classification needs a 40-character lowercase build SHA")
+    if (
+        not rel
+        or rel.startswith("/")
+        or "%" in rel
+        or "\\" in rel
+        or "//" in rel
+        or any(part in {"", ".", ".."} for part in rel.split("/"))
+    ):
+        raise ValueError(f"Unsafe static asset path: {rel!r}")
+    if not _is_static_bucket_rel(rel):
+        raise ValueError(f"Path does not belong in the static bucket: {rel!r}")
+    # next.config.ts hardcodes the static export build ID, so files under it are mutable per build.
+    is_immutable = (rel.startswith("_next/static/") and not rel.startswith("_next/static/fla-static-build/")) or bool(
+        _VERSIONED_DUCKDB_CORE.fullmatch(rel)
+    )
+    prefix = "static/immutable" if is_immutable else f"static/{build_sha}"
+    return f"{prefix}/{rel}", is_immutable
+
+
+def _cached_variant(raw: bytes, digest: str, cache_dir: Path, codec: str) -> bytes | None:
+    target = cache_dir / f"{digest}.{codec}"
+    if target.is_file():
+        encoded = target.read_bytes()
+    else:
+        if codec == "gz":
+            encoded = gzip.compress(raw, compresslevel=9, mtime=0)
+        elif codec == "br":
+            import brotli
+
+            encoded = brotli.compress(raw, quality=11, lgwin=22)
+        else:
+            raise ValueError(f"Unsupported compression codec: {codec}")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+        tmp.write_bytes(encoded)
+        os.replace(tmp, target)
+    return encoded if len(encoded) < len(raw) else None
+
+
+def _add_tar_bytes(archive: tarfile.TarFile, arcname: str, data: bytes) -> None:
+    info = tarfile.TarInfo(name=arcname)
+    info.size = len(data)
+    info.mode = 0o644
+    info.mtime = 0
+    archive.addfile(info, io.BytesIO(data))
+
+
+def package_static_assets(
+    out: Path,
+    build_sha: str,
+    cache_dir: Path,
+    pkg_dir: Path,
+) -> tuple[bytes, bytes]:
+    """Bundle non-HTML/non-RSC `web-out` files and `.br`/`.gz` variants into a tarball and manifest."""
+    if not re.fullmatch(r"[a-f0-9]{40}", build_sha):
+        raise ValueError("Static asset packaging needs a 40-character lowercase build SHA")
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    archive_path = pkg_dir / STATIC_ASSETS_FILE
+    manifest_path = pkg_dir / STATIC_MANIFEST_FILE
+    assets: list[dict[str, Any]] = []
+    seen_archive_paths: set[str] = set()
+    tmp_archive = archive_path.with_name(f"{archive_path.name}.{os.getpid()}.tmp")
+    try:
+        with tarfile.open(tmp_archive, mode="w:gz", compresslevel=1) as archive:
+            for path in sorted(out.rglob("*")):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                rel = path.relative_to(out).as_posix()
+                if not _is_static_bucket_rel(rel) or _excluded_static_export_file(rel):
+                    continue
+                ext = path.suffix.lower()
+                if ext in {".html", ".txt"}:
+                    continue
+                key, immutable = classify_static_object_key(rel, build_sha)
+                raw = path.read_bytes()
+                raw_sha = hashlib.sha256(raw).hexdigest()
+                content_type = STATIC_CONTENT_TYPES.get(ext, "application/octet-stream")
+                variants: dict[str, dict[str, Any]] = {}
+
+                def _record(variant_name: str, obj_key: str, data: bytes, encoding: str | None) -> None:
+                    arcname = f"objects/{obj_key}"
+                    if arcname not in seen_archive_paths:
+                        _add_tar_bytes(archive, arcname, data)
+                        seen_archive_paths.add(arcname)
+                    variants[variant_name] = {
+                        "key": obj_key,
+                        "archive_path": arcname,
+                        "size": len(data),
+                        "sha256": hashlib.sha256(data).hexdigest(),
+                        "content_encoding": encoding,
+                    }
+
+                _record("identity", key, raw, None)
+                if ext in STATIC_COMPRESSIBLE_EXTS:
+                    gz = _cached_variant(raw, raw_sha, cache_dir, "gz")
+                    if gz is not None:
+                        _record("gzip", f"{key}.gz", gz, "gzip")
+                    br = _cached_variant(raw, raw_sha, cache_dir, "br")
+                    if br is not None:
+                        _record("br", f"{key}.br", br, "br")
+                assets.append(
+                    {
+                        "path": f"/{rel}",
+                        "key": key,
+                        "immutable": immutable,
+                        "content_type": content_type,
+                        "variants": variants,
+                    }
+                )
+        os.replace(tmp_archive, archive_path)
+    finally:
+        tmp_archive.unlink(missing_ok=True)
+    manifest = {"version": 1, "build_sha": build_sha, "assets": assets}
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
+    manifest_path.write_bytes(manifest_bytes)
+    return archive_path.read_bytes(), manifest_bytes
+
+
 def restore_node_modules(web: Path, cache_dir: Path) -> None:
     lock_sha = hashlib.sha256((web / "package-lock.json").read_bytes()).hexdigest()
     cached_nm = cache_dir / "node_modules"
@@ -431,6 +595,8 @@ def build(root: Path, crate: str = "cloud") -> str:
     web_out_ready = False
     scorer_pkg_ready = False
     early_hints: bytes | None = None
+    static_archive_bytes: bytes | None = None
+    static_manifest_bytes: bytes | None = None
     try:
         snapshot_sources(root, sha, snapshot)
         mtime_root = snapshot / "compute" if (snapshot / "compute").is_dir() else snapshot / crate_rel
@@ -460,6 +626,12 @@ def build(root: Path, crate: str = "cloud") -> str:
                     web_out_ready = True
             check_static_assets(web / "out")
             early_hints = render_early_hints(web)
+            static_archive_bytes, static_manifest_bytes = package_static_assets(
+                web / "out",
+                sha,
+                asset_cache,
+                package.parent,
+            )
             subprocess.run(
                 ["node", "scripts/check-static-budget.mjs", "out/dashboard.html"],
                 cwd=web,
@@ -509,6 +681,14 @@ def build(root: Path, crate: str = "cloud") -> str:
     else:
         hints_path.write_bytes(early_hints)
         provenance["early_hints_sha256"] = hashlib.sha256(early_hints).hexdigest()
+    static_assets_path = package.parent / STATIC_ASSETS_FILE
+    static_manifest_path = package.parent / STATIC_MANIFEST_FILE
+    if static_archive_bytes is None or static_manifest_bytes is None:
+        static_assets_path.unlink(missing_ok=True)
+        static_manifest_path.unlink(missing_ok=True)
+    else:
+        provenance["static_assets_sha256"] = hashlib.sha256(static_archive_bytes).hexdigest()
+        provenance["static_manifest_sha256"] = hashlib.sha256(static_manifest_bytes).hexdigest()
     (package.parent / "provenance.json").write_text(json.dumps(provenance) + "\n")
     print(json.dumps({"event": "release.built", **provenance}))
     return sha
@@ -565,6 +745,10 @@ def main(file_path: str | None = None) -> None:
                 "--package",
                 str(package),
             ]
+            static_assets = package.parent / STATIC_ASSETS_FILE
+            static_manifest = package.parent / STATIC_MANIFEST_FILE
+            if static_assets.is_file() and static_manifest.is_file():
+                cmd.extend(["--static-assets", str(static_assets), "--static-manifest", str(static_manifest)])
             subprocess.run(
                 cmd,
                 cwd=root / runtime_rel,

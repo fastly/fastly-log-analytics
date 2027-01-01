@@ -144,12 +144,13 @@ sub public_rsc_and_static_asset_queries_share_a_cache_key {
 
   set req.url = "/_next/static/chunks/app.js?v=attacker";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.url, "/_next/static/chunks/app.js");
+  assert.equal(req.url, "/static/immutable/_next/static/chunks/app.js");
+  assert.equal(req.http.x-fla-static-fos, "1");
   assert.state(lookup);
 
   set req.url = "/duckdb/duckdb-eh.wasm?v=attacker";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.url, "/duckdb/duckdb-eh.wasm");
+  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/duckdb/duckdb-eh.wasm");
   assert.state(lookup);
 }
 
@@ -293,7 +294,10 @@ sub flush_success_is_cached_for_the_one_second_bucket_with_zero_grace {
 
 // @scope: fetch
 sub static_has_year_ttl_and_surrogate_key {
-  set req.url = "/_next/static/chunks/abc123.js";
+  set req.url = "/static/immutable/_next/static/chunks/abc123.js";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "immutable";
+  set req.http.x-fla-static-orig-path = "/_next/static/chunks/abc123.js";
   set beresp.status = 200;
   set beresp.http.Set-Cookie = "must-not-cache=1";
   testing.call_subroutine("vcl_fetch");
@@ -651,18 +655,25 @@ sub accept_encoding_prefers_brotli_then_gzip_for_precompressed_assets {
   set req.http.Accept-Encoding = "gzip";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.http.Accept-Encoding, "br, gzip");
-  assert.equal(req.http.x-fla-gzip, "1");
+  assert.equal(req.url, "/static/immutable/_next/static/chunks/abc123.js.br");
+  assert.is_notset(req.http.x-fla-gzip);
   set req.http.Fastly-Orig-Accept-Encoding = "br";
+  set req.url = "/_next/static/chunks/abc123.js";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.http.Accept-Encoding, "br");
+  assert.equal(req.url, "/static/immutable/_next/static/chunks/abc123.js.br");
   set req.http.Fastly-Orig-Accept-Encoding = "gzip, deflate";
+  set req.url = "/_next/static/chunks/abc123.js";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.http.Accept-Encoding, "gzip");
+  assert.equal(req.url, "/static/immutable/_next/static/chunks/abc123.js.gz");
   set req.http.Fastly-Orig-Accept-Encoding = "deflate";
   set req.http.x-fla-gzip = "1";
+  set req.url = "/_next/static/chunks/abc123.js";
   testing.call_subroutine("vcl_recv");
   assert.is_notset(req.http.Accept-Encoding);
   assert.is_notset(req.http.x-fla-gzip);
+  assert.equal(req.url, "/static/immutable/_next/static/chunks/abc123.js");
 }
 
 
@@ -680,7 +691,10 @@ sub fos_reads_keep_the_platform_accept_encoding {
 
 // @scope: fetch
 sub duckdb_versioned_core_is_immutable_for_a_year {
-  set req.url = "/duckdb/1.33.1-dev57.0/duckdb-eh.wasm";
+  set req.url = "/static/immutable/duckdb/1.33.1-dev57.0/duckdb-eh.wasm";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "immutable";
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1-dev57.0/duckdb-eh.wasm";
   set beresp.status = 200;
   set beresp.http.Content-Type = "application/wasm";
   set beresp.http.Set-Cookie = "must-not-cache=1";
@@ -693,7 +707,8 @@ sub duckdb_versioned_core_is_immutable_for_a_year {
   assert.equal(beresp.http.Surrogate-Key, "fla-static");
   assert.state(deliver);
 
-  set req.url = "/duckdb/1.33.1-dev57.0/duckdb-browser-eh.worker.js";
+  set req.url = "/static/immutable/duckdb/1.33.1-dev57.0/duckdb-browser-eh.worker.js";
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1-dev57.0/duckdb-browser-eh.worker.js";
   testing.call_subroutine("vcl_fetch");
   assert.equal(beresp.http.Cache-Control, "public, max-age=31536000, immutable");
 }
@@ -707,12 +722,16 @@ sub duckdb_wasm_requests_prefer_brotli {
   set req.http.Accept-Encoding = "gzip";
   testing.call_subroutine("vcl_recv");
   assert.equal(req.http.Accept-Encoding, "br, gzip");
+  assert.equal(req.url, "/static/immutable/duckdb/1.33.1-dev57.0/duckdb-eh.wasm.br");
 }
 
 
 // @scope: fetch
 sub duckdb_has_day_ttl_and_revalidates {
-  set req.url = "/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm";
+  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm";
   set beresp.status = 200;
   set beresp.http.Set-Cookie = "must-not-cache=1";
   testing.call_subroutine("vcl_fetch");
@@ -730,7 +749,10 @@ sub duckdb_has_day_ttl_and_revalidates {
 
 // @scope: fetch
 sub geo_has_day_ttl_and_revalidates {
-  set req.url = "/geo/world.topo.json";
+  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/geo/world.topo.json";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/geo/world.topo.json";
   set beresp.status = 200;
   set beresp.http.Set-Cookie = "must-not-cache=1";
   testing.call_subroutine("vcl_fetch");
@@ -751,7 +773,7 @@ sub geo_asn_names_strips_cookie_query_and_normalizes_encoding_for_lookup {
   set req.http.Fastly-Orig-Accept-Encoding = "gzip, deflate, br";
   set req.url = "/geo/asn-names.tsv?v=1";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.url, "/geo/asn-names.tsv");
+  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/geo/asn-names.tsv.br");
   assert.is_notset(req.http.Cookie);
   assert.equal(req.http.Accept-Encoding, "br, gzip");
   assert.state(lookup);
@@ -760,7 +782,11 @@ sub geo_asn_names_strips_cookie_query_and_normalizes_encoding_for_lookup {
 
 // @scope: fetch
 sub geo_asn_names_from_compute_is_cached_in_vcl {
-  set req.url = "/geo/asn-names.tsv";
+  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/geo/asn-names.tsv.br";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/geo/asn-names.tsv";
+  set req.http.x-fla-static-suffix = ".br";
   set beresp.status = 200;
   set beresp.http.Content-Type = "text/tab-separated-values; charset=utf-8";
   set beresp.http.Content-Encoding = "br";
@@ -782,7 +808,10 @@ sub geo_asn_names_from_compute_is_cached_in_vcl {
 
 // @scope: fetch
 sub maplibre_worker_has_day_ttl_and_revalidates {
-  set req.url = "/maplibre-gl-worker.mjs";
+  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/maplibre-gl-worker.mjs";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/maplibre-gl-worker.mjs";
   set beresp.status = 200;
   set beresp.http.Set-Cookie = "must-not-cache=1";
   testing.call_subroutine("vcl_fetch");
@@ -1235,14 +1264,18 @@ sub clock_probe_error_restarts_once_on_503 {
 // @scope: fetch
 sub static_asset_non_200_responses_are_not_cached {
   set req.method = "GET";
-  set req.url = "/_next/static/chunks/main.js";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "immutable";
+  set req.url = "/static/immutable/_next/static/chunks/main.js";
+  set req.http.x-fla-static-orig-path = "/_next/static/chunks/main.js";
   set beresp.status = 404;
   set beresp.http.Cache-Control = "public, max-age=60";
   testing.call_subroutine("vcl_fetch");
   assert.false(beresp.cacheable);
   assert.state(pass);
 
-  set req.url = "/duckdb/1.33.1/duckdb-eh.wasm";
+  set req.url = "/static/immutable/duckdb/1.33.1/duckdb-eh.wasm";
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1/duckdb-eh.wasm";
   set beresp.status = 404;
   set beresp.http.Cache-Control = "public, max-age=60";
   testing.call_subroutine("vcl_fetch");

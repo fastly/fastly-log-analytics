@@ -60,6 +60,8 @@ from backend.provision.session_scoring.wasm_deploy import (
 )
 
 EARLY_HINTS_FILE = "early-hints.json"
+STATIC_ASSETS_FILE = "static-assets.tar.gz"
+STATIC_MANIFEST_FILE = "static-manifest.json"
 # Every path `scripts/release_compute.py` snapshots into the Cloud package (it embeds frontend/out,
 # compute/common, catalog_data and backend/static), so a change to any of them makes a build stale.
 CLOUD_RELEASE_INPUTS = ("compute", "frontend", "catalog_data", "backend/static")
@@ -121,6 +123,28 @@ def verify_package_provenance(
         if not hints.is_file() or hashlib.sha256(hints.read_bytes()).hexdigest() != hints_digest:
             raise ValueError("Early hints changed after the recorded build")
         verified["early_hints_sha256"] = hints_digest
+    if "static_manifest_sha256" in provenance:
+        manifest_digest = provenance["static_manifest_sha256"]
+        if not isinstance(manifest_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", manifest_digest):
+            raise ValueError("Invalid frozen build provenance")
+        manifest_path = package.parent / STATIC_MANIFEST_FILE
+        if not manifest_path.is_file():
+            raise ValueError("Static manifest changed after the recorded build")
+        manifest_bytes = manifest_path.read_bytes()
+        if hashlib.sha256(manifest_bytes).hexdigest() != manifest_digest:
+            raise ValueError("Static manifest changed after the recorded build")
+        manifest = json.loads(manifest_bytes)
+        if not isinstance(manifest, dict) or manifest.get("build_sha") != sha:
+            raise ValueError("Static manifest build SHA does not match provenance")
+        verified["static_manifest_sha256"] = manifest_digest
+    if "static_assets_sha256" in provenance:
+        assets_digest = provenance["static_assets_sha256"]
+        if not isinstance(assets_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", assets_digest):
+            raise ValueError("Invalid frozen build provenance")
+        assets_path = package.parent / STATIC_ASSETS_FILE
+        if not assets_path.is_file() or hashlib.sha256(assets_path.read_bytes()).hexdigest() != assets_digest:
+            raise ValueError("Static assets archive changed after the recorded build")
+        verified["static_assets_sha256"] = assets_digest
     return verified
 
 
@@ -133,6 +157,23 @@ def load_early_hints(package: Path, provenance: dict[str, str]) -> dict[str, Any
     if hashlib.sha256(data).hexdigest() != digest:
         raise ValueError("Early hints changed after the recorded build")
     return json.loads(data)
+
+
+def load_static_manifest(package: Path, provenance: dict[str, str]) -> dict[str, Any] | None:
+    """Return the build's static asset manifest only when its bytes match the verified provenance digest."""
+    digest = provenance.get("static_manifest_sha256")
+    if digest is None:
+        return None
+    manifest_path = package.parent / STATIC_MANIFEST_FILE
+    if not manifest_path.is_file():
+        raise ValueError("Static manifest changed after the recorded build")
+    data = manifest_path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("Static manifest changed after the recorded build")
+    manifest = json.loads(data)
+    if not isinstance(manifest, dict) or manifest.get("build_sha") != provenance.get("build_sha"):
+        raise ValueError("Static manifest build SHA does not match provenance")
+    return manifest
 
 
 def upload_wasm_package(
@@ -190,6 +231,8 @@ __all__ = [
     "_remove_scoring_snippets",
     "_scoring_domain",
     "_scoring_service_name",
+    "STATIC_ASSETS_FILE",
+    "STATIC_MANIFEST_FILE",
     "delete_scoring_service",
     "deliver_snippet",
     "enforce_reason_phrase",
@@ -198,6 +241,7 @@ __all__ = [
     "fetch_snippet",
     "generate_scoring_vcl",
     "load_early_hints",
+    "load_static_manifest",
     "miss_snippet",
     "pass_snippet",
     "recv_snippet",

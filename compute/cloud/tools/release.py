@@ -11,13 +11,17 @@ if str(_REPO_ROOT) not in sys.path:
 
 import scripts.release_compute as _release_compute  # noqa: E402
 from scripts.release_compute import (  # noqa: E402, F401
+    STATIC_ASSETS_FILE,
+    STATIC_MANIFEST_FILE,
     app_tree_sha,
     build,
     check_clean_app_tree,
     check_static_assets,
+    classify_static_object_key,
     extract_early_hints,
     frozen_source,
     git,
+    package_static_assets,
     prepare_static_export_tree,
     restore_node_modules,
     restore_scorer_pkg,

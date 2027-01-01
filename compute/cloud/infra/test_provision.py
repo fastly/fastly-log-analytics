@@ -2911,3 +2911,392 @@ def test_wait_for_front_probes_freetls_host_for_global_ssl_domain() -> None:
         transport=httpx.MockTransport(handler),
     )
     assert seen == ["https://team-a.freetls.fastly.net/version"]
+
+
+def _make_static_bundle(tmp_path: Path, build_sha: str) -> tuple[Path, Path, dict[str, Any]]:
+    import io
+    import tarfile
+
+    archive_path = tmp_path / "static-assets.tar.gz"
+    manifest_path = tmp_path / "static-manifest.json"
+    entries = [
+        (
+            "/_next/static/chunks/app.js",
+            "static/immutable/_next/static/chunks/app.js",
+            True,
+            "application/javascript",
+            b"console.log('app');",
+            b"gz-app",
+            b"br-app",
+        ),
+        (
+            "/duckdb/1.33.1/duckdb-eh.wasm",
+            "static/immutable/duckdb/1.33.1/duckdb-eh.wasm",
+            True,
+            "application/wasm",
+            b"\x00asm1234",
+            b"gz-wasm",
+            b"br-wasm",
+        ),
+        (
+            "/_next/static/chunks/tiny.js",
+            "static/immutable/_next/static/chunks/tiny.js",
+            True,
+            "application/javascript",
+            b"1",
+            None,
+            None,
+        ),
+        (
+            "/geo/asn-names.tsv",
+            f"static/{build_sha}/geo/asn-names.tsv",
+            False,
+            "text/tab-separated-values; charset=utf-8",
+            b"1\tFastly\n",
+            None,
+            b"br-tsv",
+        ),
+    ]
+    assets: list[dict[str, Any]] = []
+    with tarfile.open(archive_path, "w:gz") as archive:
+        for path, key, immutable, content_type, raw, gz, br in entries:
+            variants: dict[str, dict[str, Any]] = {}
+            for name, obj_key, data, enc in (
+                ("identity", key, raw, None),
+                ("gzip", f"{key}.gz", gz, "gzip"),
+                ("br", f"{key}.br", br, "br"),
+            ):
+                if data is None:
+                    continue
+                arcname = f"objects/{obj_key}"
+                info = tarfile.TarInfo(arcname)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+                variants[name] = {
+                    "key": obj_key,
+                    "archive_path": arcname,
+                    "size": len(data),
+                    "sha256": hashlib.sha256(data).hexdigest(),
+                    "content_encoding": enc,
+                }
+            assets.append(
+                {
+                    "path": path,
+                    "key": key,
+                    "immutable": immutable,
+                    "content_type": content_type,
+                    "variants": variants,
+                }
+            )
+    manifest = {"version": 1, "build_sha": build_sha, "assets": assets}
+    manifest_path.write_text(json.dumps(manifest))
+    return archive_path, manifest_path, manifest
+
+
+def test_static_fos_vcl_rendering_validation_and_falco_lint() -> None:
+    sha = "d" * 40
+    manifest = {
+        "assets": [
+            {"path": "/_next/static/chunks/app.js", "variants": {"identity": {}, "gzip": {}, "br": {}}},
+            {"path": "/_next/static/chunks/tiny.js", "variants": {"identity": {}}},
+            {"path": "/geo/asn-names.tsv", "variants": {"identity": {}, "br": {}}},
+            {"path": "/_next/static/media/font.woff2", "variants": {"identity": {}}},
+        ]
+    }
+    variants = provision.static_fos_variants_from_manifest(manifest)
+    assert variants == {
+        "/_next/static/chunks/tiny.js": "",
+        "/geo/asn-names.tsv": "br",
+    }
+    rendered = provision.load_vcl(True, build_sha=sha, static_fos_region="eu-central-1", static_manifest=manifest)
+    assert f'set req.http.x-fla-static-build = "{sha}";' in rendered
+    assert "set req.backend = F_fos_eu_central_1;" in rendered
+    assert '"/_next/static/chunks/tiny.js": "",' in rendered
+    assert '"/geo/asn-names.tsv": "br",' in rendered
+    provision.lint_front(True, build_sha=sha, static_fos_region="eu-central-1", static_manifest=manifest)
+    provision.lint_front(False, build_sha=sha, static_fos_region="us-east-1", static_manifest=manifest)
+    with pytest.raises(ValueError, match="Unsafe static"):
+        provision.static_fos_vcl(variants={'/_next/static/a"; error 600; "': ""})
+    with pytest.raises(ValueError, match="Unsupported static FOS region"):
+        provision.static_fos_vcl(region="mars-1")
+
+
+class _SyntheticStaticFOSAPI(SyntheticDeployAPI):
+    def __init__(self) -> None:
+        super().__init__()
+        self.access_keys: list[dict[str, Any]] = []
+        self.dictionaries: dict[str, dict[str, Any]] = {}
+        self.dict_items: dict[str, dict[str, str]] = {}
+        self.conditions: dict[str, dict[str, Any]] = {}
+        self.front_backends: dict[str, dict[str, Any]] = {
+            "fla": {"name": "fla"},
+            "fla_tick": {"name": "fla_tick"},
+            "fla_clock": {"name": "fla_clock"},
+            "fla_flush_clock": {"name": "fla_flush_clock"},
+        }
+        self.front_versions = [{"number": 2, "active": True, "locked": True}]
+        self.key_seq = 0
+
+    def request(self, method, path, payload=None, *, form=False):
+        if path == "/service/front-id/version" and method == "GET":
+            self.calls.append((method, path, payload, form))
+            return list(self.front_versions)
+        if path == "/service/front-id/version/2/clone" and method == "PUT":
+            self.calls.append((method, path, payload, form))
+            draft = {"number": 3, "active": False, "locked": False}
+            self.front_versions.append(draft)
+            return draft
+        if path == "/resources/object-storage/access-keys" and method == "GET":
+            self.calls.append((method, path, payload, form))
+            return {"data": list(self.access_keys)}
+        if path == "/resources/object-storage/access-keys" and method == "POST":
+            self.calls.append((method, path, payload, form))
+            self.key_seq += 1
+            entry = {
+                "access_key": f"ak-{self.key_seq}",
+                "secret_key": f"sk-{self.key_seq}-secret",
+                "description": payload["description"],
+                "permission": payload["permission"],
+                "buckets": payload.get("buckets"),
+            }
+            self.access_keys.append(entry)
+            return entry
+        if path.startswith("/resources/object-storage/access-keys/") and method == "DELETE":
+            self.calls.append((method, path, payload, form))
+            ak = path.rsplit("/", 1)[-1]
+            self.access_keys = [k for k in self.access_keys if k["access_key"] != ak]
+            return None
+        if path.startswith("/service/front-id/version/") and path.endswith("/dictionary") and method == "GET":
+            self.calls.append((method, path, payload, form))
+            return list(self.dictionaries.values())
+        if path.startswith("/service/front-id/version/") and path.endswith("/dictionary") and method == "POST":
+            self.calls.append((method, path, payload, form))
+            d_id = f"dict-{payload['name']}"
+            entry = {"id": d_id, "name": payload["name"], "write_only": payload.get("write_only") == "true"}
+            self.dictionaries[payload["name"]] = entry
+            self.dict_items[d_id] = {}
+            return entry
+        if "/dictionary/" in path and path.endswith("/info") and method == "GET":
+            self.calls.append((method, path, payload, form))
+            d_id = path.split("/dictionary/")[1].split("/")[0]
+            return {"item_count": len(self.dict_items.get(d_id, {}))}
+        if "/dictionary/" in path and "/item/" in path and method == "PUT":
+            self.calls.append((method, path, payload, form))
+            d_id, rest = path.split("/dictionary/")[1].split("/item/")
+            self.dict_items.setdefault(d_id, {})[rest] = payload["item_value"]
+            return {"item_key": rest}
+        if "/dictionary/" in path and path.endswith("/items") and method == "GET":
+            self.calls.append((method, path, payload, form))
+            return []
+        if path.startswith("/service/front-id/version/") and path.endswith("/condition") and method == "GET":
+            self.calls.append((method, path, payload, form))
+            return list(self.conditions.values())
+        if path.startswith("/service/front-id/version/") and path.endswith("/condition") and method == "POST":
+            self.calls.append((method, path, payload, form))
+            self.conditions[payload["name"]] = dict(payload)
+            return dict(payload)
+        if path.startswith("/service/front-id/version/") and path.endswith("/backend") and method == "GET":
+            self.calls.append((method, path, payload, form))
+            return list(self.front_backends.values())
+        if path.startswith("/service/front-id/version/") and path.endswith("/backend") and method == "POST":
+            self.calls.append((method, path, payload, form))
+            self.front_backends[payload["name"]] = dict(payload)
+            return dict(payload)
+        if path.startswith("/service/front-id/version/") and "/backend/" in path and method == "PUT":
+            self.calls.append((method, path, payload, form))
+            name = path.rsplit("/", 1)[-1]
+            self.front_backends[name] = dict(payload)
+            return dict(payload)
+        if path.endswith("/purge/fla-static") and method == "POST":
+            self.calls.append((method, path, payload, form))
+            return {"status": "ok"}
+        return super().request(method, path, payload, form=form)
+
+
+def test_ensure_static_fos_is_idempotent_scopes_ro_key_and_keeps_secrets_out_of_inventory(
+    inventory_path: Path,
+) -> None:
+    _deploy_inventory(inventory_path)
+    api = _SyntheticStaticFOSAPI()
+    s3_calls: list[tuple[str, str, bytes]] = []
+
+    def s3_handler(request: httpx.Request) -> httpx.Response:
+        s3_calls.append((request.method, str(request.url), request.content))
+        assert request.headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=")
+        return httpx.Response(200)
+
+    transport = httpx.MockTransport(s3_handler)
+    inv = provision.ensure_static_fos(api, inventory_path, "team-a", front_version=3, transport=transport)
+    saved_text = inventory_path.read_text()
+    bucket = inv["static_fos"]["bucket"]
+    assert bucket.startswith("team-a-static-")
+    assert inv["static_fos"] == {"bucket": bucket, "region": "us-east-1"}
+    assert "sk-" not in saved_text
+    assert "ak-" not in saved_text
+    assert api.dictionaries["fla_static_fos"]["write_only"] is True
+    assert api.dict_items["dict-fla_static_fos"]["bucket"] == bucket
+    assert api.dict_items["dict-fla_static_fos"]["region"] == "us-east-1"
+    assert api.front_backends["fos_us_east_1"]["first_byte_timeout"] == provision.FOS_FIRST_BYTE_TIMEOUT_MS
+    assert api.front_backends["fos_us_east_1"]["shield"] == "iad-va-us"
+    assert api.front_backends["fos_us_east_1"]["request_condition"] == "fla_fos_us_east_1"
+    assert len(s3_calls) == 1 and s3_calls[0][0] == "PUT" and s3_calls[0][1].endswith(f"/{bucket}")
+    # Temp read-write-admin key deleted; only bucket-scoped read-only-objects key remains.
+    assert len(api.access_keys) == 1
+    assert api.access_keys[0]["permission"] == "read-only-objects"
+    assert api.access_keys[0]["buckets"] == [bucket]
+    ro_ak = api.access_keys[0]["access_key"]
+
+    # Second run is idempotent: no new bucket PUT, no key rotation.
+    s3_calls.clear()
+    provision.ensure_static_fos(api, inventory_path, "team-a", front_version=3, transport=transport)
+    assert s3_calls == []
+    assert [k["access_key"] for k in api.access_keys] == [ro_ak]
+
+
+def test_create_static_fos_bucket_sends_location_constraint_for_non_us_east(
+    inventory_path: Path,
+) -> None:
+    _deploy_inventory(inventory_path)
+    inv = json.loads(inventory_path.read_text())
+    inv["static_fos"] = {"region": "eu-central-1"}
+    inventory_path.write_text(json.dumps(inv))
+    api = _SyntheticStaticFOSAPI()
+    seen_bodies: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_bodies.append(request.content)
+        assert request.url.host == "eu-central-1.object.fastlystorage.app"
+        return httpx.Response(200)
+
+    provision.ensure_static_fos(api, inventory_path, "team-a", front_version=3, transport=httpx.MockTransport(handler))
+    assert b"<LocationConstraint>eu-central-1</LocationConstraint>" in seen_bodies[0]
+    assert api.front_backends["fos_eu_central_1"]["address"] == "eu-central-1.object.fastlystorage.app"
+
+
+def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_temp_key(
+    tmp_path: Path,
+) -> None:
+    sha = "e" * 40
+    archive_path, _manifest_path, manifest = _make_static_bundle(tmp_path, sha)
+    api = _SyntheticStaticFOSAPI()
+    objects: dict[str, tuple[str, str | None, bytes]] = {
+        "static/immutable/duckdb/1.33.1/duckdb-eh.wasm": ("application/wasm", None, b"\x00asm1234"),
+    }
+    puts: list[tuple[str, str, str | None]] = []
+    wasm_br_attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal wasm_br_attempts
+        key = request.url.path.split("/team-a-static-abc/", 1)[1]
+        assert request.headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=")
+        if request.method == "HEAD":
+            if key in objects:
+                return httpx.Response(200, headers={"Content-Length": str(len(objects[key][2]))})
+            return httpx.Response(404)
+        if request.method == "PUT":
+            if key.endswith("duckdb-eh.wasm.br") and wasm_br_attempts == 0:
+                wasm_br_attempts += 1
+                return httpx.Response(503)
+            puts.append((key, request.headers["Content-Type"], request.headers.get("Content-Encoding")))
+            objects[key] = (
+                request.headers["Content-Type"],
+                request.headers.get("Content-Encoding"),
+                request.content,
+            )
+            return httpx.Response(200)
+        raise AssertionError(f"Unexpected S3 method {request.method}")
+
+    stats = provision.upload_static_assets(
+        api,
+        name="team-a",
+        bucket="team-a-static-abc",
+        region="us-east-1",
+        archive_path=archive_path,
+        manifest=manifest,
+        transport=httpx.MockTransport(handler),
+    )
+    assert stats["skipped"] == 1
+    assert stats["uploaded"] == 8
+    assert api.access_keys == []
+    assert ("static/immutable/duckdb/1.33.1/duckdb-eh.wasm.br", "application/wasm", "br") in puts
+    assert ("static/immutable/duckdb/1.33.1/duckdb-eh.wasm.gz", "application/wasm", "gzip") in puts
+    assert (f"static/{sha}/geo/asn-names.tsv.br", "text/tab-separated-values; charset=utf-8", "br") in puts
+    assert ("static/immutable/_next/static/chunks/app.js", "application/javascript", None) in puts
+    assert not any(key.startswith("static/0") for key, _, _ in puts)
+
+    # Second run skips everything when objects already exist.
+    stats2 = provision.upload_static_assets(
+        api,
+        name="team-a",
+        bucket="team-a-static-abc",
+        region="us-east-1",
+        archive_path=archive_path,
+        manifest=manifest,
+        transport=httpx.MockTransport(handler),
+    )
+    assert stats2 == {"uploaded": 0, "skipped": 9}
+
+
+def test_deploy_uploads_static_before_activation_and_purges_after_readiness(
+    package: Path, inventory_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha = "a" * 40
+    archive_path, manifest_path, _manifest = _make_static_bundle(tmp_path, sha)
+    prov_path = package.parent / "provenance.json"
+    prov = json.loads(prov_path.read_text())
+    prov["static_assets_sha256"] = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    prov["static_manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    prov_path.write_text(json.dumps(prov))
+    (package.parent / "static-assets.tar.gz").write_bytes(archive_path.read_bytes())
+    (package.parent / "static-manifest.json").write_bytes(manifest_path.read_bytes())
+
+    _deploy_inventory(inventory_path)
+    inv = json.loads(inventory_path.read_text())
+    inv["build_sha"] = "f" * 40
+    inventory_path.write_text(json.dumps(inv))
+
+    api = _SyntheticStaticFOSAPI()
+    events: list[str] = []
+    orig_request = api.request
+
+    def tracked_request(method, path, payload=None, *, form=False):
+        if path.endswith("/activate"):
+            events.append(f"activate:{path}")
+        elif path.endswith("/purge/fla-html"):
+            events.append("purge:fla-html")
+        elif path.endswith("/purge/fla-static"):
+            events.append("purge:fla-static")
+        return orig_request(method, path, payload, form=form)
+
+    api.request = tracked_request  # type: ignore[method-assign]
+    orig_git = provision._git
+    real_main_vcl = (Path(__file__).parents[1] / "vcl/front/main.vcl").read_text()
+    monkeypatch.setattr(
+        provision,
+        "_git",
+        lambda root, *args: real_main_vcl if args[0] == "show" else orig_git(root, *args),
+    )
+
+    def s3_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "HEAD":
+            return httpx.Response(404)
+        events.append(f"s3:{request.method}")
+        return httpx.Response(200)
+
+    result = provision.deploy(
+        api,
+        inventory_path,
+        package,
+        "team-a",
+        s3_transport=httpx.MockTransport(s3_handler),
+    )
+    assert result["static_purged"] is True
+    assert api.dict_items["dict-fla_static_fos"]["build_sha"] == sha
+    assert api.dict_items["dict-fla_static_fos"]["prev_build_sha"] == "f" * 40
+    first_activate = next(i for i, e in enumerate(events) if e.startswith("activate:"))
+    assert all(i < first_activate for i, e in enumerate(events) if e.startswith("s3:"))
+    assert events[-2:] == ["purge:fla-html", "purge:fla-static"]
+    uploaded_vcl = next(fields["content"] for _, path, fields, _ in api.calls if path.endswith("/vcl/main"))
+    assert f'set req.http.x-fla-static-build = "{sha}";' in uploaded_vcl
+    assert "set req.backend = F_fos_us_east_1;" in uploaded_vcl
+    assert '"/_next/static/chunks/tiny.js": "",' in uploaded_vcl

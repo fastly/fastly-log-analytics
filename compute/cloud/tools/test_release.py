@@ -553,7 +553,12 @@ def test_explicit_build_still_runs_frozen_frontend_and_compute_builds(
     assert (repository / "compute/cloud/pkg/fla.tar.gz").is_file()
     assert not (repository / "target/release-cache/work").exists()
     assert (repository / "compute/cloud/pkg/early-hints.json").is_file()
-    assert "early_hints_sha256" in json.loads((repository / "compute/cloud/pkg/provenance.json").read_text())
+    assert (repository / "compute/cloud/pkg/static-assets.tar.gz").is_file()
+    assert (repository / "compute/cloud/pkg/static-manifest.json").is_file()
+    provenance = json.loads((repository / "compute/cloud/pkg/provenance.json").read_text())
+    assert "early_hints_sha256" in provenance
+    assert "static_manifest_sha256" in provenance
+    assert "static_assets_sha256" in provenance
 
 
 def test_snapshot_sources_includes_catalog_data_for_cloud_layout(tmp_path: Path) -> None:
@@ -690,3 +695,121 @@ def test_cloud_build_caches_scorer_and_stabilizes_compute_common_mtimes(
     git(repository, "commit", "-qm", "Edit common")
     release.build(repository, crate="cloud")
     assert build_cwds == ["scorer", "cloud"]
+
+
+def test_classify_static_object_key_separates_immutable_and_mutable_paths() -> None:
+    sha = "b" * 40
+    assert release.classify_static_object_key("_next/static/chunks/abc123.js", sha) == (
+        "static/immutable/_next/static/chunks/abc123.js",
+        True,
+    )
+    assert release.classify_static_object_key("duckdb/1.33.1/duckdb-eh.wasm", sha) == (
+        "static/immutable/duckdb/1.33.1/duckdb-eh.wasm",
+        True,
+    )
+    for mutable in (
+        "_next/static/fla-static-build/_buildManifest.js",
+        "duckdb/1.33.1/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm",
+        "geo/world.topo.json",
+        "maplibre-gl-worker.mjs",
+        "favicon.ico",
+        "fastly.svg",
+    ):
+        assert release.classify_static_object_key(mutable, sha) == (f"static/{sha}/{mutable}", False)
+    for bad in ("../secret", "_next/static/%2e%2e/x", "geo//world.topo.json", "index.html", "dashboard.txt"):
+        with pytest.raises(ValueError):
+            release.classify_static_object_key(bad, sha)
+
+
+def test_package_static_assets_excludes_html_rsc_and_precompresses_variants(tmp_path: Path) -> None:
+    sha = "c" * 40
+    out = tmp_path / "out"
+    cache_dir = tmp_path / "cache"
+    pkg_dir = tmp_path / "pkg"
+    (out / "_next/static/chunks").mkdir(parents=True)
+    (out / "_next/static/fla-static-build").mkdir(parents=True)
+    (out / "_next/static/media").mkdir(parents=True)
+    (out / "duckdb/1.2.3/extensions/v1/wasm_eh").mkdir(parents=True)
+    (out / "geo").mkdir(parents=True)
+    (out / "index.html").write_text("<html></html>")
+    (out / "dashboard.txt").write_text("rsc")
+    (out / "_next/static/chunks/big.js").write_text("console.log('x');\n" * 400)
+    (out / "_next/static/chunks/tiny.js").write_text("1")
+    (out / "_next/static/fla-static-build/_buildManifest.js").write_text("self.__M={};")
+    (out / "_next/static/media/font.woff2").write_bytes(b"wOF2binary")
+    (out / "duckdb/1.2.3/duckdb-eh.wasm").write_bytes(b"\x00asm" + b"A" * 1024)
+    (out / "duckdb/1.2.3/extensions/v1/wasm_eh/parquet.duckdb_extension.wasm").write_bytes(b"\x00asm" + b"B" * 1024)
+    (out / "geo/asn-names.tsv").write_text("1\tFastly\n" * 100)
+    (out / "maplibre-gl-worker.mjs").write_text("export {};\n" * 100)
+    (out / "maplibre-gl-worker-dev.mjs").write_text("dev")
+    (out / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
+    (out / "fastly.svg").write_text("<svg>" + " " * 200 + "</svg>")
+
+    archive_bytes, manifest_bytes = release.package_static_assets(out, sha, cache_dir, pkg_dir)
+    manifest = json.loads(manifest_bytes)
+    by_path = {entry["path"]: entry for entry in manifest["assets"]}
+
+    assert "/index.html" not in by_path
+    assert "/dashboard.txt" not in by_path
+    assert "/maplibre-gl-worker-dev.mjs" not in by_path
+    assert by_path["/_next/static/chunks/big.js"]["immutable"] is True
+    assert set(by_path["/_next/static/chunks/big.js"]["variants"]) == {"identity", "gzip", "br"}
+    assert set(by_path["/_next/static/chunks/tiny.js"]["variants"]) == {"identity"}
+    assert by_path["/_next/static/fla-static-build/_buildManifest.js"]["immutable"] is False
+    assert set(by_path["/_next/static/media/font.woff2"]["variants"]) == {"identity"}
+    assert by_path["/duckdb/1.2.3/duckdb-eh.wasm"]["content_type"] == "application/wasm"
+    assert by_path["/duckdb/1.2.3/duckdb-eh.wasm"]["immutable"] is True
+    assert by_path["/duckdb/1.2.3/extensions/v1/wasm_eh/parquet.duckdb_extension.wasm"]["immutable"] is False
+    assert by_path["/geo/asn-names.tsv"]["content_type"] == "text/tab-separated-values; charset=utf-8"
+    assert by_path["/maplibre-gl-worker.mjs"]["content_type"] == "application/javascript"
+    assert by_path["/favicon.ico"]["content_type"] == "image/x-icon"
+    assert by_path["/fastly.svg"]["content_type"] == "image/svg+xml"
+
+    with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
+        names = set(archive.getnames())
+    for entry in manifest["assets"]:
+        for variant in entry["variants"].values():
+            assert variant["archive_path"] in names
+
+
+def test_release_deploy_passes_static_artifacts_and_rejects_manifest_tampering(
+    repository: Path, release_cli, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sha = frozen_source(repository)
+    package = write_package(repository, sha)
+    out = repository / "tmp-out"
+    (out / "_next/static/chunks").mkdir(parents=True)
+    (out / "_next/static/chunks/app.js").write_text("console.log(1);\n" * 100)
+    archive_bytes, manifest_bytes = release.package_static_assets(out, sha, repository / "tmp-cache", package.parent)
+    prov_path = package.parent / "provenance.json"
+    prov = json.loads(prov_path.read_text())
+    prov["static_assets_sha256"] = hashlib.sha256(archive_bytes).hexdigest()
+    prov["static_manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
+    prov_path.write_text(json.dumps(prov))
+
+    invoke, commands = release_cli
+    invoke("deploy")
+    assert commands == [
+        [
+            sys.executable,
+            "infra/provision.py",
+            "deploy",
+            "--name",
+            "team-a",
+            "--package",
+            str(package),
+            "--static-assets",
+            str(package.parent / "static-assets.tar.gz"),
+            "--static-manifest",
+            str(package.parent / "static-manifest.json"),
+        ]
+    ]
+
+    (package.parent / "static-manifest.json").write_bytes(manifest_bytes + b" ")
+    with pytest.raises(ValueError, match="Static manifest changed"):
+        invoke("deploy")
+
+    (package.parent / "static-manifest.json").write_bytes(manifest_bytes)
+    (package.parent / "static-assets.tar.gz").write_bytes(archive_bytes + b"tampered")
+    with pytest.raises(ValueError, match="Static assets archive changed"):
+        invoke("deploy")

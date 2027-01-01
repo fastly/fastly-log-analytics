@@ -1,0 +1,238 @@
+// @scope: recv
+sub static_fos_allowlist_strips_auth_and_maps_dual_versions {
+  testing.inject_variable("req.is_ssl", true);
+  set req.http.Cookie = "fla_session=secret; fla_cdn=secret-cdn";
+  set req.http.Authorization = "Bearer secret";
+  set req.http.x-fastly-key = "test-cdn-key-not-a-live-secret";
+  set req.http.x-fla-front-key = "spoofed";
+  set req.http.x-fla-static-fos = "0";
+  set req.http.x-fla-fos-service = "AAAAAAAAAAAAAAAAAAAAAA";
+  set req.url = "/_next/static/chunks/app-abc123.js";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.state(lookup);
+  assert.equal(req.http.x-fla-static-fos, "1");
+  assert.equal(req.http.x-fla-static-class, "immutable");
+  assert.equal(req.http.x-fla-static-bucket, "fos-test-static");
+  assert.equal(req.http.x-fla-static-region, "us-east-1");
+  assert.equal(req.url, "/static/immutable/_next/static/chunks/app-abc123.js");
+  assert.is_notset(req.http.Cookie);
+  assert.is_notset(req.http.Authorization);
+  assert.is_notset(req.http.x-fastly-key);
+  assert.is_notset(req.http.x-fla-front-key);
+  assert.is_notset(req.http.x-fla-fos-service);
+
+  set req.url = "/_next/static/fla-static-build/_buildManifest.js";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.equal(req.http.x-fla-static-class, "mutable");
+  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/_next/static/fla-static-build/_buildManifest.js");
+
+  set req.url = "/favicon.ico";
+  set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.equal(req.http.x-fla-static-class, "mutable");
+  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/favicon.ico");
+
+  set req.url = "/fastly.svg";
+  set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.equal(req.http.x-fla-static-class, "mutable");
+  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/fastly.svg.br");
+
+  set req.url = "/_next/static/media/inter.woff2";
+  set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.equal(req.http.x-fla-static-class, "immutable");
+  assert.equal(req.url, "/static/immutable/_next/static/media/inter.woff2");
+
+  set req.url = "/maplibre-gl-worker.mjs";
+  set req.http.Fastly-Orig-Accept-Encoding = "gzip";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.equal(req.http.x-fla-static-class, "mutable");
+  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/maplibre-gl-worker.mjs.gz");
+}
+
+
+// @scope: recv
+sub static_fos_rejects_writes_and_traversal_attempts {
+  testing.inject_variable("req.is_ssl", true);
+  set req.method = "POST";
+  set req.url = "/_next/static/chunks/app.js";
+  testing.call_subroutine("vcl_recv");
+  assert.error(405);
+
+  set req.method = "GET";
+  set req.url = "/_next/static/../api/secrets";
+  testing.call_subroutine("vcl_recv");
+  assert.error(400);
+
+  set req.url = "/_next/static/%2e%2e/api/secrets";
+  testing.call_subroutine("vcl_recv");
+  assert.error(400);
+
+  set req.url = "/geo/world//secret.json";
+  testing.call_subroutine("vcl_recv");
+  assert.error(400);
+
+  set req.url = "/duckdb/./duckdb-eh.wasm";
+  testing.call_subroutine("vcl_recv");
+  assert.error(400);
+
+  set req.url = {"/maplibre-gl-foo\bar.mjs"};
+  testing.call_subroutine("vcl_recv");
+  assert.error(400);
+}
+
+
+// @scope: recv
+sub static_fos_fails_closed_when_bucket_dict_unconfigured {
+  testing.inject_variable("req.is_ssl", true);
+  testing.table_set(fla_static_fos, "bucket", "");
+  set req.url = "/_next/static/chunks/app.js";
+  testing.call_subroutine("vcl_recv");
+  assert.error(623);
+}
+
+
+// @scope: error
+sub static_fos_unconfigured_error_is_503_no_store {
+  set obj.status = 623;
+  testing.call_subroutine("vcl_error");
+  assert.equal(obj.status, 503);
+  assert.equal(obj.http.Cache-Control, "private, no-store");
+  assert.state(deliver);
+}
+
+
+// @scope: miss
+sub static_fos_signing_uses_static_creds_and_strips_internal_headers {
+  testing.fixed_time("2026-10-29 12:34:56");
+  set req.method = "GET";
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-bucket = "fos-test-static";
+  set req.http.x-fla-static-region = "us-east-1";
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1/duckdb-eh.wasm";
+  set bereq.url = "/static/immutable/duckdb/1.33.1/duckdb-eh.wasm.br";
+  set bereq.http.Cookie = "fla_session=private";
+  set bereq.http.Authorization = "Bearer must-not-reach-fos";
+  set bereq.http.Accept-Encoding = "br, gzip";
+  set bereq.http.x-fla-front-key = "must-not-reach-fos";
+  testing.call_subroutine("vcl_miss");
+  assert.not_error();
+  assert.equal(bereq.url, "/fos-test-static/static/immutable/duckdb/1.33.1/duckdb-eh.wasm.br");
+  assert.equal(bereq.http.host, "us-east-1.object.fastlystorage.app");
+  assert.equal(bereq.http.x-amz-date, "20261029T123400Z");
+  assert.match(bereq.http.Authorization, "^AWS4-HMAC-SHA256 Credential=fixture-static-access/20261029/us-east-1/s3/aws4_request, ");
+  assert.is_notset(bereq.http.Cookie);
+  assert.is_notset(bereq.http.Accept-Encoding);
+  assert.is_notset(bereq.http.x-fla-front-key);
+  assert.is_notset(bereq.http.x-fla-static-fos);
+  assert.is_notset(bereq.http.x-fla-static-bucket);
+}
+
+
+// @scope: miss
+sub static_fos_signing_refuses_paths_outside_static_prefix {
+  set req.method = "GET";
+  set req.http.x-fla-static-fos = "1";
+  set bereq.url = "/processed/request/secret.parquet";
+  testing.call_subroutine("vcl_miss");
+  assert.error(400);
+}
+
+
+// @scope: fetch
+sub static_fos_fetch_preserves_encoding_vary_and_skips_customer_branch {
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-class = "immutable";
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1/duckdb-eh.wasm";
+  set req.http.x-fla-static-suffix = ".br";
+  set req.url = "/static/immutable/duckdb/1.33.1/duckdb-eh.wasm.br";
+  set beresp.status = 200;
+  set beresp.http.Content-Encoding = "br";
+  set beresp.http.Content-Type = "application/wasm";
+  set beresp.http.Vary = "Origin";
+  set beresp.http.x-amz-request-id = "drop-me";
+  testing.call_subroutine("vcl_fetch");
+  assert.true(beresp.cacheable);
+  assert.false(beresp.gzip);
+  assert.equal(beresp.http.Content-Encoding, "br");
+  assert.equal(beresp.http.Vary, "Origin, Accept-Encoding");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.ttl, 31536000s);
+  assert.is_notset(beresp.http.x-amz-request-id);
+  assert.is_notset(beresp.http.x-fla-fos-cache);
+  assert.state(deliver);
+}
+
+
+// @scope: deliver
+sub static_fos_deliver_sets_mime_fallback_and_csp_security_headers {
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1/duckdb-eh.wasm";
+  set resp.status = 200;
+  set resp.http.Content-Type = "application/octet-stream";
+  set resp.http.x-amz-id-2 = "drop-me";
+  set resp.http.server = "FastlyStorage";
+  set resp.http.x-fla-static-bucket = "drop-me";
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.http.Content-Type, "application/wasm");
+  assert.equal(resp.http.Strict-Transport-Security, "max-age=31536000; includeSubDomains");
+  assert.equal(resp.http.X-Content-Type-Options, "nosniff");
+  assert.equal(resp.http.Referrer-Policy, "same-origin");
+  assert.equal(
+    resp.http.Content-Security-Policy,
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+  );
+  assert.is_notset(resp.http.Cross-Origin-Opener-Policy);
+  assert.is_notset(resp.http.Cross-Origin-Embedder-Policy);
+  assert.is_notset(resp.http.x-amz-id-2);
+  assert.is_notset(resp.http.server);
+  assert.is_notset(resp.http.x-fla-static-bucket);
+  assert.is_notset(resp.http.x-fla-fos-cache);
+
+  set req.http.x-fla-static-orig-path = "/maplibre-gl-worker.mjs";
+  set resp.http.Content-Type = "binary/octet-stream";
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.http.Content-Type, "application/javascript");
+
+  set req.http.x-fla-static-orig-path = "/duckdb/1.33.1/duckdb-eh.wasm";
+  set resp.status = 404;
+  set resp.http.Content-Type = "application/xml";
+  testing.call_subroutine("vcl_deliver");
+  assert.equal(resp.http.Content-Type, "application/xml");
+}
+
+
+// @scope: hash
+sub mock_static_build_hash {
+  set req.http.x-test-build-hash = "called";
+}
+
+
+// @scope: hash
+sub static_fos_hash_skips_build_hash_and_includes_bucket_region {
+  testing.mock("fla_build_hash", "mock_static_build_hash");
+  set req.http.x-fla-static-fos = "1";
+  set req.http.x-fla-static-bucket = "fos-test-static";
+  set req.http.x-fla-static-region = "us-east-1";
+  set req.url = "/static/immutable/_next/static/chunks/app.js.br";
+  testing.call_subroutine("vcl_hash");
+  assert.is_notset(req.http.x-test-build-hash);
+  declare local var.first_hash STRING;
+  set var.first_hash = req.hash;
+
+  set req.http.x-fla-static-bucket = "fos-other-static";
+  testing.call_subroutine("vcl_hash");
+  assert.not_equal(req.hash, var.first_hash);
+
+  set req.http.x-fla-static-bucket = "fos-test-static";
+  set req.http.x-fla-static-region = "eu-central-1";
+  testing.call_subroutine("vcl_hash");
+  assert.not_equal(req.hash, var.first_hash);
+}
