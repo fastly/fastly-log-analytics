@@ -1366,6 +1366,18 @@ impl<R: Runtime> Ctx<'_, '_, R> {
         let mut existing: BTreeMap<(u8, usize), (SubName, String)> = BTreeMap::new();
         let mut all_sub_keys: BTreeSet<String> = partials.iter().cloned().collect();
         let mut sub_sizes: BTreeMap<String, u64> = partial_sizes.clone();
+        let mut all_sub_part_counts: BTreeMap<String, u32> = BTreeMap::new();
+        for key in &all_sub_keys {
+            super::partial_io::for_each_part_head(key, |head| {
+                *all_sub_part_counts.entry(head.to_owned()).or_insert(0) += 1;
+            });
+        }
+        let mut sub_size_part_heads: BTreeSet<String> = BTreeSet::new();
+        for key in sub_sizes.keys() {
+            super::partial_io::for_each_part_head(key, |head| {
+                sub_size_part_heads.insert(head.to_owned());
+            });
+        }
         for key in &partials {
             let Some(sub) = parse_sub_name(key) else {
                 continue;
@@ -1491,14 +1503,13 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                 }
                 let (_, c, rows, ref key) = tail[folded_nodes];
                 let node_calls = if level > 0 {
-                    let extra_parts =
-                        all_sub_keys.iter().filter(|k| is_part_key(key, k)).count() as u32;
+                    let extra_parts = all_sub_part_counts.get(key).copied().unwrap_or(0);
                     if extra_parts > 0 {
                         1 + extra_parts
                     } else if sub_sizes
                         .get(key)
                         .is_some_and(|&size| size > 0 && size < PARTIAL_PART_LIMIT as u64)
-                        && !sub_sizes.keys().any(|k| is_part_key(key, k))
+                        && !sub_size_part_heads.contains(key)
                     {
                         1
                     } else {
@@ -1960,11 +1971,27 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             let head_size = body.len() as u64;
             self.store.put_verified(&key, body)?;
             for (part_key, size) in part_keys.into_iter().zip(written_part_sizes) {
-                sub_sizes.insert(part_key.clone(), size);
-                all_sub_keys.insert(part_key);
+                if sub_sizes.insert(part_key.clone(), size).is_none() {
+                    super::partial_io::for_each_part_head(&part_key, |head| {
+                        sub_size_part_heads.insert(head.to_owned());
+                    });
+                }
+                if all_sub_keys.insert(part_key.clone()) {
+                    super::partial_io::for_each_part_head(&part_key, |head| {
+                        *all_sub_part_counts.entry(head.to_owned()).or_insert(0) += 1;
+                    });
+                }
             }
-            sub_sizes.insert(key.clone(), head_size);
-            all_sub_keys.insert(key.clone());
+            if sub_sizes.insert(key.clone(), head_size).is_none() {
+                super::partial_io::for_each_part_head(&key, |head| {
+                    sub_size_part_heads.insert(head.to_owned());
+                });
+            }
+            if all_sub_keys.insert(key.clone()) {
+                super::partial_io::for_each_part_head(&key, |head| {
+                    *all_sub_part_counts.entry(head.to_owned()).or_insert(0) += 1;
+                });
+            }
             if cache_partials && !partials_vanished {
                 if let Some(map) = cached_partials.as_deref_mut() {
                     map.insert(

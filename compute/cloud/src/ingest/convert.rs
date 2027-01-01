@@ -1971,14 +1971,31 @@ fn sort_rows(
     batches: &[&RecordBatch],
     sort: &[usize],
 ) -> Result<Option<RecordBatch>, String> {
-    let mut order: Vec<(usize, usize)> = batches
-        .iter()
-        .enumerate()
-        .flat_map(|(b, batch)| (0..batch.num_rows()).map(move |i| (b, i)))
-        .collect();
-    if order.is_empty() {
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    if total_rows == 0 {
         return Ok(None);
     }
+    let single = {
+        let mut non_empty = batches.iter().copied().filter(|b| b.num_rows() > 0);
+        match (non_empty.next(), non_empty.next()) {
+            (None, _) => return Ok(None),
+            (Some(only), None) => Some(only),
+            (Some(_), Some(_)) => None,
+        }
+    };
+    if let Some(only) = single {
+        if only.num_rows() == 1 {
+            return Ok(Some(only.clone()));
+        }
+    }
+    let single_buf;
+    let batches = match single {
+        Some(only) => {
+            single_buf = [only];
+            &single_buf[..]
+        }
+        None => batches,
+    };
     let cols: Vec<SortCol<'_>> = sort
         .iter()
         .filter_map(|&c| match schema.field(c).data_type() {
@@ -2000,6 +2017,24 @@ fn sort_rows(
             _ => None,
         })
         .collect();
+    if let Some(only) = single {
+        let already_sorted = (1..total_rows).all(|i| {
+            for col in &cols {
+                let ord = col.cmp((0, i - 1), (0, i));
+                if ord != std::cmp::Ordering::Equal {
+                    return ord == std::cmp::Ordering::Less;
+                }
+            }
+            true
+        });
+        if already_sorted {
+            return Ok(Some(only.clone()));
+        }
+    }
+    let mut order: Vec<(usize, usize)> = Vec::with_capacity(total_rows);
+    for (b, batch) in batches.iter().enumerate() {
+        order.extend((0..batch.num_rows()).map(|i| (b, i)));
+    }
     order.sort_by(|&a, &b| {
         for col in &cols {
             let ord = col.cmp(a, b);
@@ -2451,6 +2486,54 @@ mod tests {
         let read: Vec<RecordBatch> = reader.build().unwrap().map(|b| b.unwrap()).collect();
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].columns(), batch.columns());
+    }
+
+    #[test]
+    fn sort_rows_skips_copy_for_single_row_or_already_sorted_batch() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, true),
+            Field::new("k", DataType::Utf8, true),
+        ]));
+        let make = |ts: Vec<Option<i64>>, k: Vec<Option<&str>>| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ts)) as ArrayRef,
+                    Arc::new(StringArray::from(k)) as ArrayRef,
+                ],
+            )
+            .unwrap()
+        };
+        let empty = make(vec![], vec![]);
+        let single = make(vec![Some(10)], vec![Some("a")]);
+        let sorted = make(
+            vec![Some(1), Some(1), Some(2), None],
+            vec![Some("a"), Some("b"), Some("a"), Some("z")],
+        );
+        let unsorted = make(vec![Some(2), Some(1)], vec![Some("b"), Some("a")]);
+
+        let out_single = sort_rows(&schema, &[&empty, &single], &[0, 1])
+            .unwrap()
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            out_single.column(0),
+            single.column(0)
+        ));
+
+        let out_sorted = sort_rows(&schema, &[&empty, &sorted], &[0, 1])
+            .unwrap()
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            out_sorted.column(0),
+            sorted.column(0)
+        ));
+
+        let out_unsorted = sort_rows(&schema, &[&unsorted], &[0, 1]).unwrap().unwrap();
+        assert_eq!(
+            out_unsorted.column(0).as_primitive::<Int64Type>().values(),
+            &[1, 2]
+        );
+        assert!(sort_rows(&schema, &[&empty], &[0, 1]).unwrap().is_none());
     }
 
     #[test]

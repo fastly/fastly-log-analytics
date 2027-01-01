@@ -185,6 +185,19 @@ fn collect_paths(directory: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+fn excluded_asset(relative: &Path) -> bool {
+    let rel = relative.to_string_lossy().replace('\\', "/");
+    let file_name = relative
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let is_dev_mjs = file_name.ends_with(".mjs")
+        && (file_name.ends_with("-dev.mjs") || file_name.contains("-dev."));
+    is_dev_mjs
+        || file_name.ends_with(".ts")
+        || (rel.starts_with("_next/static/media/maplibre-gl-worker.") && rel.ends_with(".mjs"))
+}
+
 fn collect(
     root: &Path,
     cache_dir: &Path,
@@ -197,6 +210,10 @@ fn collect(
         .expect("precompressed asset dir absolute path");
     let mut paths = Vec::new();
     collect_paths(root, &mut paths);
+    paths.retain(|path| {
+        let relative = path.strip_prefix(root).expect("static export path");
+        !excluded_asset(relative)
+    });
     if paths.is_empty() {
         return;
     }
