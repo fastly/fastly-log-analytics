@@ -6503,7 +6503,8 @@ fn claim_412_recovers_via_fresh_cursor_without_looping_busy() {
                 cron_line(&format!("f{i}")),
             );
         }
-        rt.cache_ops.set(51);
+        // Leaves room for cursor read, audit probe, claim/commit, and 2 outbox deletes within 54 ops.
+        rt.cache_ops.set(46);
         (rt, stale_val)
     };
     let (rt1, stale_val1) = make_outbox_rt();
@@ -7131,7 +7132,7 @@ fn auth_prefetch_batches_lazily_defers_errors_and_handles_missing_and_cache_cap(
         11
     );
 
-    // 4. cache_cap == 0 falls back to batch size 1 to avoid deadlock.
+    // 4. Exhausted cache budget defers the audit probe cleanly without reading or batching.
     let rt4 = seed();
     rt4.inner.cache_ops.set(CACHE_OP_BUDGET);
     let mut kept4 = Kept::default();
@@ -7146,9 +7147,10 @@ fn auth_prefetch_batches_lazily_defers_errors_and_handles_missing_and_cache_cap(
         NOW_S,
     )
     .unwrap();
-    assert_eq!(c4.txn.auth_keys.len(), 12);
-    assert!(rt4.batches.borrow().iter().all(|b| b.len() == 1));
-    assert_eq!(rt4.batches.borrow().len(), 9);
+    assert!(c4.txn.auth_keys.is_empty());
+    assert!(c4.txn.left);
+    assert!(c4.audit_keys.is_none());
+    assert!(rt4.batches.borrow().is_empty());
 
     // 5. kv_cap == 0 stops auth class without issuing admin_get_many.
     let rt5 = seed();
@@ -7317,13 +7319,13 @@ fn outbox_burst_scales_with_headroom_and_cache_ops_guard() {
     assert_eq!(c_burst.txn.outbox_keys.len(), MAX_OUTBOX_BATCH_BURST);
     assert!(c_burst.txn.left);
 
-    // 2. Tight cache_ops (below FLUSH_CACHE_RESERVE + 2*(8+1)) caps at MAX_OUTBOX_BATCH (8) without starving.
+    // 2. Tight cache_ops (FLUSH_CACHE_RESERVE + 20 remaining) caps at MAX_OUTBOX_BATCH (8),
+    // and even tighter headroom (FLUSH_CACHE_RESERVE + 10) defers cleanly at 3 keys.
     let (rt_cache, keys_cache) = make_outbox(false);
-    // CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 10) leaves FLUSH_CACHE_RESERVE + 10 remaining (< 28).
     rt_cache
         .inner
         .cache_ops
-        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 10));
+        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 20));
     let mut kept = Kept::default();
     let c_cache = collect(
         &rt_cache,
@@ -7332,12 +7334,32 @@ fn outbox_burst_scales_with_headroom_and_cache_ops_guard() {
         &skip,
         0,
         &mut kept,
-        Some(keys_cache),
+        Some(keys_cache.clone()),
         NOW_S,
     )
     .unwrap();
     assert_eq!(c_cache.txn.outbox_keys.len(), MAX_OUTBOX_BATCH);
     assert!(c_cache.txn.left);
+
+    let (rt_tight, keys_tight) = make_outbox(false);
+    rt_tight
+        .inner
+        .cache_ops
+        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 10));
+    let mut kept = Kept::default();
+    let c_tight = collect(
+        &rt_tight,
+        SID,
+        &cursor,
+        &skip,
+        0,
+        &mut kept,
+        Some(keys_tight),
+        NOW_S,
+    )
+    .unwrap();
+    assert_eq!(c_tight.txn.outbox_keys.len(), 3);
+    assert!(c_tight.txn.left);
 
     // 3. Tight kv_spare (< 10 at deletes == 8) caps at MAX_OUTBOX_BATCH (8).
     let (rt_kv, keys_kv) = make_outbox(false);
@@ -7382,11 +7404,26 @@ fn outbox_burst_scales_with_headroom_and_cache_ops_guard() {
 fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
     struct CoordRt {
         inner: Rt,
+        coord_mem: RefCell<BTreeSet<String>>,
     }
     impl CoordRt {
-        fn charge_coord(&self) {
+        fn charge_coord_put(&self) {
             if self.inner.cache_ops.get() + 2 < CACHE_OP_BUDGET {
                 self.inner.cache_ops.set(self.inner.cache_ops.get() + 1);
+            }
+        }
+        fn charge_coord_get(&self, key: &str) {
+            if !crate::shell::is_cacheable_kv_key(key)
+                && self.coord_mem.borrow_mut().insert(key.into())
+            {
+                self.charge_coord_put();
+            }
+        }
+        fn charge_cache_invalidate(&self, key: &str) {
+            if crate::shell::is_cacheable_kv_key(key)
+                && self.inner.cache_ops.get() + 8 < CACHE_OP_BUDGET
+            {
+                self.inner.cache_ops.set(self.inner.cache_ops.get() + 2);
             }
         }
     }
@@ -7427,7 +7464,15 @@ fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
             self.inner.compute_service_version()
         }
         fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
-            self.inner.admin_get(key)
+            let res = self.inner.admin_get(key)?;
+            self.charge_coord_get(key);
+            Ok(res)
+        }
+        fn admin_get_many(&self, keys: &[&str]) -> Vec<Result<Option<Record>, String>> {
+            keys.iter().map(|key| self.admin_get(key)).collect()
+        }
+        fn admin_get_raw(&self, key: &str) -> Result<Option<crate::admin::RawRecord>, String> {
+            self.inner.admin_get_raw(key)
         }
         fn admin_cas(
             &self,
@@ -7435,9 +7480,14 @@ fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
             generation: Option<&str>,
             value: &Value,
         ) -> Result<bool, String> {
+            self.charge_coord_get(key);
             let ok = self.inner.admin_cas(key, generation, value)?;
             if ok {
-                self.charge_coord();
+                if crate::shell::is_cacheable_kv_key(key) {
+                    self.charge_cache_invalidate(key);
+                } else {
+                    self.charge_coord_put();
+                }
             }
             Ok(ok)
         }
@@ -7447,9 +7497,14 @@ fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
             generation: Option<&str>,
             value: &Value,
         ) -> Result<(bool, Option<String>), String> {
+            self.charge_coord_get(key);
             let res = self.inner.admin_cas_gen(key, generation, value)?;
             if res.0 {
-                self.charge_coord();
+                if crate::shell::is_cacheable_kv_key(key) {
+                    self.charge_cache_invalidate(key);
+                } else {
+                    self.charge_coord_put();
+                }
             }
             Ok(res)
         }
@@ -7489,15 +7544,19 @@ fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
             self.inner.kv_list(prefix, cursor, limit)
         }
         fn kv_delete(&self, key: &str) -> Result<(), String> {
+            self.charge_coord_get(key);
             self.inner.kv_delete(key)?;
-            self.charge_coord();
+            self.charge_coord_put();
             Ok(())
         }
     }
 
-    let rt = CoordRt { inner: Rt::new() };
+    let rt = CoordRt {
+        inner: Rt::new(),
+        coord_mem: RefCell::new(BTreeSet::new()),
+    };
     let closed_bucket_s = outbox_bucket_start(NOW_S).saturating_sub(4 * OUTBOX_BUCKET_S);
-    for i in 0..3u64 {
+    for i in 0..8u64 {
         let key = outbox_key(SID, closed_bucket_s - i * OUTBOX_BUCKET_S, None);
         let line = json!({
             "kind": "cron_runs",
@@ -7507,6 +7566,12 @@ fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
         .to_string();
         rt.inner
             .put_kv(&key, json!({"ndjson": format!("{line}\n")}));
+    }
+    for seq in 0..6u64 {
+        rt.inner.put_kv(
+            &format!("audit:{seq:020}"),
+            json!({"actor": "a", "at": NOW_S - 60, "event": format!("ev{seq}")}),
+        );
     }
     let entries: Vec<Value> = (0..80u64)
         .map(|i| {
@@ -7535,9 +7600,202 @@ fn due_flush_stays_under_soft_cache_budget_with_kv_coord_writes() {
     .unwrap();
     assert_eq!(rep.status, FlushStatus::Committed);
     assert!(
-        rt.cache_ops() <= CACHE_OP_BUDGET - 8,
-        "flush with kv_coord writes used {} cache ops (> {})",
-        rt.cache_ops(),
-        CACHE_OP_BUDGET - 8
+        rep.behind,
+        "deferred sources must leave behind=true (more_pending)"
     );
+    assert!(
+        rt.cache_ops() <= CACHE_OP_BUDGET - FLUSH_CACHE_RESERVE,
+        "flush with kv_coord reads/writes used {} cache ops (> {})",
+        rt.cache_ops(),
+        CACHE_OP_BUDGET - FLUSH_CACHE_RESERVE
+    );
+
+    // Also verify with ops_before = 4 (caller overhead): stage_cache_ops <= 50 and total <= 54.
+    let rt_caller = CoordRt {
+        inner: Rt::new(),
+        coord_mem: RefCell::new(BTreeSet::new()),
+    };
+    rt_caller.inner.cache_ops.set(4);
+    for i in 0..8u64 {
+        let key = outbox_key(SID, closed_bucket_s - i * OUTBOX_BUCKET_S, None);
+        let line = json!({
+            "kind": "cron_runs",
+            "timestamp": ((NOW_S - 60) * 1000) as i64,
+            "stage": format!("c{i}"),
+        })
+        .to_string();
+        rt_caller
+            .inner
+            .put_kv(&key, json!({"ndjson": format!("{line}\n")}));
+    }
+    for seq in 0..6u64 {
+        rt_caller.inner.put_kv(
+            &format!("audit:{seq:020}"),
+            json!({"actor": "a", "at": NOW_S - 60, "event": format!("ev{seq}")}),
+        );
+    }
+    rt_caller.inner.put_kv(
+        &format!("svc:{SID}"),
+        json!({"_audit_outbox_base": 0, "_audit_outbox": (0..60).map(|i| json!({"at": NOW_S - 60, "event": format!("s{i}"), "actor": "a"})).collect::<Vec<_>>()}),
+    );
+    let entries_c: Vec<Value> = (0..80u64)
+        .map(|i| {
+            let minute = NOW_MIN - 200 + i;
+            seed_api(&rt_caller.inner, minute, &[&format!("rc{i}")]);
+            json!(["api_telemetry", minute, 0, 1, SID])
+        })
+        .collect();
+    rt_caller.inner.put_kv(
+        "logs:cursor:svc1",
+        json!({"scan_min": NOW_MIN - 2, "cache_min": NOW_MIN - 200, "global_end": 0,
+               "purge_due": purge_due,
+               "pending": {"rows": 80, "oldest_min": NOW_MIN - 200, "nonempty": entries_c}}),
+    );
+    let rep_c = log_flush(
+        &rt_caller,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep_c.status, FlushStatus::Committed);
+    assert!(rep_c.behind);
+    assert!(rt_caller.cache_ops() <= CACHE_OP_BUDGET - FLUSH_CACHE_RESERVE);
+    assert!(
+        rt_caller.cache_ops() - 4 <= 50,
+        "stage_cache_ops {} exceeded 50",
+        rt_caller.cache_ops() - 4
+    );
+}
+
+#[test]
+fn cache_budget_guards_defer_probe_gc_audit_gc_and_resumed_txn() {
+    // 1. audit: burst probe defers when cache_ops_remaining <= FLUSH_CACHE_RESERVE + 2.
+    let rt_probe = Rt::new();
+    for seq in 0..4u64 {
+        rt_probe.put_kv(
+            &format!("audit:{seq:020}"),
+            json!({"actor": "a", "at": NOW_S - 60, "event": format!("ev{seq}")}),
+        );
+    }
+    rt_probe
+        .cache_ops
+        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 2));
+    let mut kept = Kept::default();
+    let collected = collect(
+        &rt_probe,
+        SID,
+        &Cursor::default(),
+        &BTreeSet::new(),
+        0,
+        &mut kept,
+        Some(vec![]),
+        NOW_S,
+    )
+    .unwrap();
+    assert!(collected.txn.auth_keys.is_empty());
+    assert!(collected.txn.left);
+    assert!(collected.audit_keys.is_none());
+    assert_eq!(
+        rt_probe.cache_ops.get(),
+        CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 2)
+    );
+
+    // 2. gc() defers remaining outbox deletes when cache_ops_remaining <= FLUSH_CACHE_RESERVE + 2.
+    let rt_gc = Rt::new();
+    let base_bucket = outbox_bucket_start(NOW_S) - 2 * OUTBOX_BUCKET_S;
+    let outbox_keys: Vec<String> = (0..2u64)
+        .map(|i| {
+            let k = outbox_key(SID, base_bucket - i * OUTBOX_BUCKET_S, None);
+            rt_gc.put_kv(&k, cron_line(&format!("g{i}")));
+            k
+        })
+        .collect();
+    rt_gc
+        .cache_ops
+        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 2));
+    let mut base_cursor = Cursor {
+        active_txn: Some(PendingTxn {
+            outbox_keys: outbox_keys.clone(),
+            ..PendingTxn::default()
+        }),
+        ..Cursor::default()
+    };
+    let mut gc_txn = base_cursor.active_txn.clone().unwrap();
+    let lease = Lease::new(&rt_gc, NOW_S + 60, "own".into(), Some("1".into()));
+    let done = gc(
+        &rt_gc,
+        SID,
+        &mut base_cursor,
+        &mut gc_txn,
+        0,
+        &lease,
+        Instant::now(),
+    )
+    .unwrap();
+    assert!(!done);
+    assert_eq!(gc_txn.gc_next, 0);
+    assert!(rt_gc.get_kv(&outbox_keys[0]).is_some());
+
+    // 3. audit_key_gc_leased() stops before reading/deleting when cache_ops_remaining <= FLUSH_CACHE_RESERVE + 1.
+    let rt_agc = Rt::new();
+    let mut keys = Vec::new();
+    for seq in 0..(AUDIT_KEEP as u64 + 3) {
+        let k = format!("audit:{seq:020}");
+        rt_agc.put_kv(&k, json!({"time": NOW_S - 400 * 86_400}));
+        keys.push(k);
+    }
+    rt_agc
+        .cache_ops
+        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 1));
+    let deleted = audit_key_gc_leased(
+        &rt_agc,
+        Some(AUDIT_KEEP as u64 + 2),
+        365,
+        0,
+        None,
+        None,
+        Some(keys.clone()),
+    )
+    .unwrap();
+    assert_eq!(deleted, 0);
+    assert!(rt_agc.get_kv(&keys[0]).is_some());
+
+    // 4. Resumed active_txn defers cleanly when read_txn_rows_with hits cache_ops_remaining <= FLUSH_CACHE_RESERVE + 1.
+    let rt_resume = Rt::new();
+    seed_api(&rt_resume, NOW_MIN - 10, &["r0"]);
+    let missing_out = format!("{PREFIX}api_telemetry/missing.parquet");
+    let txn = PendingTxn {
+        txn_id: "resumed-1".into(),
+        start_min: NOW_MIN - 10,
+        buckets: vec![("api_telemetry".into(), NOW_MIN - 10, 0, 1, SID.into())],
+        outputs: vec![missing_out],
+        ..PendingTxn::default()
+    };
+    rt_resume.put_kv(
+        &cursor_key(SID),
+        json!({
+            "scan_min": NOW_MIN - 2,
+            "cache_min": NOW_MIN - 10,
+            "active_txn": txn,
+        }),
+    );
+    rt_resume
+        .cache_ops
+        .set(CACHE_OP_BUDGET - (FLUSH_CACHE_RESERVE + 1));
+    let rep_res = log_flush(
+        &rt_resume,
+        SID,
+        Some(&target()),
+        &OperationalLogSettings::default(),
+        false,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(rep_res.status, FlushStatus::Deferred);
+    assert!(rep_res.next_due_at.is_some());
+    assert!(rt_resume.cursor().active_txn.is_some());
+    assert!(rt_resume.cache_ops.get() <= CACHE_OP_BUDGET - FLUSH_CACHE_RESERVE);
 }

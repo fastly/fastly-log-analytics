@@ -57,7 +57,7 @@ const SVC_TRIM_CALLS: u32 = 2;
 const SCAN_KEEP_BYTES: usize = 16 << 20;
 /// Core Cache operations a flush leaves for its caller: up to four telemetry bucket replaces,
 /// the status-cache purge and the schedule release, plus headroom so `sdk.rs`'s `kv_coord_put`
-/// guard (`cache_ops + 8 < CACHE_OP_BUDGET`) still persists `logs:cursor:` dead generations and
+/// guard (`cache_ops + 2 < CACHE_OP_BUDGET`) still persists `logs:cursor:` dead generations and
 /// `cron:state` coordination within the 56-op soft budget (hard limit 64).
 pub const FLUSH_CACHE_RESERVE: u32 = 10;
 /// Bucket reads a scan leaves for `collect` when nothing looks due yet.
@@ -1246,15 +1246,26 @@ fn txn_sources(txn: &PendingTxn) -> Vec<SourceId> {
     sources
 }
 
+/// Claim + commit/release cursor writes, `kv_coord_get`/`kv_coord_put` per outbox delete, and
+/// `kv_core_cache_invalidate` (put + purge) when trimming `svc:`.
+fn post_collect_cache_ops(deletes: usize, has_svc: bool) -> u32 {
+    2 + 2 * deletes as u32 + 2 * u32::from(has_svc)
+}
+
 fn read_txn_rows_with(
     runtime: &impl Runtime,
     sid: &str,
     txn: &PendingTxn,
     verified_svc: Option<&Value>,
-) -> Result<Vec<LogRow>, String> {
+) -> Result<Option<Vec<LogRow>>, String> {
     let mut rows = note_rows(sid, txn);
     let mut kept = Kept::default();
     for source in txn_sources(txn) {
+        if matches!(source, SourceId::Bucket(_) | SourceId::Auth(_))
+            && cache_ops_remaining(runtime) <= FLUSH_CACHE_RESERVE + 1
+        {
+            return Ok(None);
+        }
         rows.extend(read_source_with(
             runtime,
             sid,
@@ -1264,7 +1275,7 @@ fn read_txn_rows_with(
             txn.svc_virtual_base,
         )?);
     }
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 struct Collected {
@@ -1328,7 +1339,9 @@ fn collect(
                     let Some(seq) = start_seq.checked_add(offset) else {
                         break;
                     };
-                    if offset > 0 && runtime.admin_remaining_calls() <= after(0, 0, false) + 1 {
+                    if (offset > 0 && runtime.admin_remaining_calls() <= after(0, 0, false) + 1)
+                        || cache_ops_remaining(runtime) <= FLUSH_CACHE_RESERVE + 2
+                    {
                         all_keys = None;
                         auth_list_deferred = true;
                         break;
@@ -1487,12 +1500,11 @@ fn collect(
             };
             let auth_prefetched =
                 matches!(&source, SourceId::Auth(key) if prefetched_auth.contains_key(key));
-            let post_collect_cache_ops = 2 + deletes as u32 + u32::from(has_svc);
+            let post_ops = post_collect_cache_ops(deletes, has_svc);
             let fits = match &source {
                 SourceId::Bucket(_) => {
                     in_kept
-                        || (cache_ops_remaining(runtime)
-                            > FLUSH_CACHE_RESERVE + post_collect_cache_ops
+                        || (cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE + post_ops
                             && unkept_lookups < COLLECT_DUE_OPS)
                 }
                 // The read and the key's later delete; a new group is checked once read.
@@ -1505,23 +1517,23 @@ fn collect(
                     } else {
                         MAX_OUTBOX_BATCH
                     };
-                    // Keep `cache_ops <= 56` (`CACHE_OP_BUDGET - 8`) after claim/delete/commit `kv_coord_put`s.
-                    let soft_reserve = 8u32;
-                    let cache_ok = cache_ops_remaining(runtime)
-                        > soft_reserve + post_collect_cache_ops
-                        && (deletes < MAX_OUTBOX_BATCH
-                            || cache_ops_remaining(runtime)
-                                >= FLUSH_CACHE_RESERVE + 2 * (deletes as u32 + 1));
+                    let outbox_post_ops = post_collect_cache_ops(deletes + 1, has_svc);
+                    let cache_ok =
+                        cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE + outbox_post_ops;
                     deletes < outbox_cap
                         && cache_ok
                         && spare(groups.len(), deletes, has_svc) >= 2
                         && kv_spare(deletes, has_svc) >= 2
                 }
-                SourceId::Svc(..) => spare(groups.len(), deletes, has_svc) >= 1,
+                SourceId::Svc(..) => {
+                    spare(groups.len(), deletes, has_svc) >= 1
+                        && cache_ops_remaining(runtime) >= FLUSH_CACHE_RESERVE + post_ops
+                }
                 SourceId::Auth(_) => {
                     auth_prefetched
                         || (spare(groups.len(), deletes, has_svc) >= 2
-                            && kv_spare(deletes, has_svc) >= 2)
+                            && kv_spare(deletes, has_svc) >= 2
+                            && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE + post_ops)
                 }
             };
             let mut take = fits;
@@ -1536,13 +1548,10 @@ fn collect(
                             spare(groups.len(), deletes, has_svc).saturating_sub(1) as usize;
                         let kv_cap = kv_spare(deletes, has_svc).saturating_sub(1) as usize;
                         let cache_cap = cache_ops_remaining(runtime)
-                            .saturating_sub(FLUSH_CACHE_RESERVE)
+                            .saturating_sub(FLUSH_CACHE_RESERVE + post_ops)
                             as usize;
-                        let cache_batch = if cache_cap == 0 { 1 } else { cache_cap };
-                        let batch_cap = AUTH_PREFETCH_BATCH
-                            .min(call_cap)
-                            .min(kv_cap)
-                            .min(cache_batch);
+                        let batch_cap =
+                            AUTH_PREFETCH_BATCH.min(call_cap).min(kv_cap).min(cache_cap);
                         let mut batch_keys = vec![key.clone()];
                         for next_src in &queues[class] {
                             if batch_keys.len() >= batch_cap {
@@ -1802,7 +1811,10 @@ fn gc<R: Runtime>(
     // `admin_cas_gen` did not return a generation.
     let tail = if lease.known_gen().is_some() { 1 } else { 2 } + reserve;
     while txn.gc_next < txn.outbox_keys.len() {
-        if !lease.can_mutate(started) || runtime.admin_remaining_calls() < 1 + trim + tail {
+        if !lease.can_mutate(started)
+            || runtime.admin_remaining_calls() < 1 + trim + tail
+            || cache_ops_remaining(runtime) <= FLUSH_CACHE_RESERVE + 2
+        {
             break;
         }
         runtime.kv_delete(&txn.outbox_keys[txn.gc_next])?;
@@ -1814,6 +1826,7 @@ fn gc<R: Runtime>(
     if done && trim > 0 {
         done = lease.can_mutate(started)
             && runtime.admin_remaining_calls() >= trim + tail
+            && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE + 2
             && trim_svc_outbox(runtime, sid, txn)?;
     }
     if done {
@@ -1966,7 +1979,11 @@ fn audit_key_gc_leased<R: Runtime>(
         .saturating_sub(u64::from(retention_days) * 86_400);
     let mut deleted = 0;
     for (seq, key) in seqs.into_iter().take(candidates) {
-        if seq > archived || !can_mutate() || runtime.admin_remaining_calls() < 7 + reserve {
+        if seq > archived
+            || !can_mutate()
+            || runtime.admin_remaining_calls() < 7 + reserve
+            || cache_ops_remaining(runtime) <= FLUSH_CACHE_RESERVE + 1
+        {
             break;
         }
         let Some(record) = runtime.admin_get(&key)? else {
@@ -2363,6 +2380,15 @@ pub fn log_flush_reserving(
                 if !all_present {
                     let mut verified_svc: Option<Value> = None;
                     let stale_svc = if live_txn.svc_range.0 < live_txn.svc_range.1 {
+                        if cache_ops_remaining(runtime) <= FLUSH_CACHE_RESERVE + 2 {
+                            report.status = FlushStatus::Deferred;
+                            report.next_due_at = Some(
+                                runtime
+                                    .now()
+                                    .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+                            );
+                            return Ok(false);
+                        }
                         let svc_rec = runtime.admin_get(&format!("svc:{sid}"))?;
                         if txn_svc_matches(&live_txn, svc_rec.as_ref().map(|r| &r.value)) {
                             verified_svc = svc_rec.map(|r| r.value);
@@ -2413,12 +2439,23 @@ pub fn log_flush_reserving(
                             }
                         }
                     }
+                    let Some(rows) =
+                        read_txn_rows_with(runtime, sid, &live_txn, verified_svc.as_ref())?
+                    else {
+                        report.status = FlushStatus::Deferred;
+                        report.next_due_at = Some(
+                            runtime
+                                .now()
+                                .saturating_add(crate::admin::schedule::BUSY_RETRY_S),
+                        );
+                        return Ok(false);
+                    };
                     let files = build_files(
                         target.ops_prefix,
                         live_txn.start_min,
                         &live_txn.txn_id,
                         live_txn.keep_idle,
-                        read_txn_rows_with(runtime, sid, &live_txn, verified_svc.as_ref())?,
+                        rows,
                     );
                     if !put_txn_files(
                         runtime,
@@ -2519,6 +2556,54 @@ pub fn log_flush_reserving(
             return Ok(report);
         }
 
+        let pre_due = check_due(&cursor, &[], sid, now, settings, manual);
+        let hint_eligible = !manual
+            && !cursor.behind
+            && !fresh
+            && cursor.pending.rows < u64::from(settings.flush_max_rows)
+            && settings.flush_max_age_s > 0
+            && !pre_due.due;
+        let mut hint_checked = false;
+        let cached_hint = if attempt == 0
+            && hint_eligible
+            && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
+        {
+            hint_checked = true;
+            read_outbox_hint(runtime, sid).filter(|hint| {
+                let age_ok = match hint.oldest_s {
+                    Some(oldest) => {
+                        now.saturating_sub(oldest) < u64::from(settings.flush_max_age_s)
+                    }
+                    None => hint.depth == 0,
+                };
+                let poll_s = outbox_poll_s(hint.depth).min(u64::from(settings.flush_max_age_s));
+                hint.depth < OUTBOX_DUE_BATCH as u64
+                    && cursor.pending.rows.saturating_add(hint.depth)
+                        < u64::from(settings.flush_max_rows)
+                    && age_ok
+                    && now >= hint.listed_at
+                    && now.saturating_sub(hint.listed_at) < poll_s
+            })
+        } else {
+            None
+        };
+        let (listed, outbox_page, more, outbox_depth, hint_oldest_s) =
+            if let Some(hint) = cached_hint {
+                (None, Vec::new(), false, hint.depth, Some(hint.oldest_s))
+            } else {
+                let (raw_listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
+                let outbox_page = closed_outbox(raw_listed.clone(), sid, now, &skip);
+                let depth = outbox_page.len() as u64;
+                // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
+                (
+                    (!more).then_some(raw_listed),
+                    outbox_page,
+                    more,
+                    depth,
+                    None,
+                )
+            };
+
         let mut kept = Kept::default();
         let scanned = if did_scan {
             Scanned {
@@ -2528,11 +2613,19 @@ pub fn log_flush_reserving(
             }
         } else {
             // Buckets the scan finds are kept in memory, so only already-pending ones cost a second
-            // lookup; a due flush reserves just those, the scan takes the rest.
-            let collect_ops = if check_due(&cursor, &[], sid, now, settings, manual).due {
-                (cursor.pending.nonempty.len() as u32).clamp(COLLECT_MIN_OPS, COLLECT_DUE_OPS)
+            // lookup; reserve for closed outbox keys too so backlog scans cannot starve outbox drains.
+            let outbox_reserve_n = outbox_page.len().min(MAX_OUTBOX_BATCH);
+            let outbox_ops = if outbox_reserve_n >= OUTBOX_DUE_BATCH {
+                post_collect_cache_ops(outbox_reserve_n, false) + 2
             } else {
-                COLLECT_MIN_OPS
+                0
+            };
+            let min_collect_ops = COLLECT_MIN_OPS.saturating_sub(u32::from(hint_checked));
+            let collect_ops = if pre_due.due || outbox_reserve_n >= OUTBOX_DUE_BATCH {
+                (cursor.pending.nonempty.len() as u32 + outbox_ops)
+                    .clamp(min_collect_ops, COLLECT_DUE_OPS)
+            } else {
+                min_collect_ops
             };
             let scan_budget = cache_ops_remaining(runtime)
                 .saturating_sub(FLUSH_CACHE_RESERVE)
@@ -2555,46 +2648,15 @@ pub fn log_flush_reserving(
             report.scanned_minutes = scanned.minutes;
             scanned
         };
-        let hint_eligible = !manual
-            && !cursor.behind
-            && !fresh
-            && cursor.pending.rows < u64::from(settings.flush_max_rows)
-            && settings.flush_max_age_s > 0
-            && !check_due(&cursor, &[], sid, now, settings, manual).due;
-        let cached_hint = if attempt == 0
-            && hint_eligible
-            && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
-        {
-            read_outbox_hint(runtime, sid).filter(|hint| {
-                let age_ok = match hint.oldest_s {
-                    Some(oldest) => {
-                        now.saturating_sub(oldest) < u64::from(settings.flush_max_age_s)
-                    }
-                    None => hint.depth == 0,
-                };
-                let poll_s = outbox_poll_s(hint.depth).min(u64::from(settings.flush_max_age_s));
-                hint.depth < OUTBOX_DUE_BATCH as u64
-                    && cursor.pending.rows.saturating_add(hint.depth)
-                        < u64::from(settings.flush_max_rows)
-                    && age_ok
-                    && now >= hint.listed_at
-                    && now.saturating_sub(hint.listed_at) < poll_s
-            })
-        } else {
-            None
-        };
-        let (listed, due, outbox_depth) = if let Some(hint) = cached_hint {
+        let due = if let Some(hint_oldest) = hint_oldest_s {
             let mut due = check_due(&cursor, &[], sid, now, settings, manual);
-            due.oldest_s = due.oldest_s.into_iter().chain(hint.oldest_s).min();
-            (None, due, hint.depth)
+            due.oldest_s = due.oldest_s.into_iter().chain(hint_oldest).min();
+            due
         } else {
-            let (listed, more) = list_keys(runtime, &outbox_stem(sid), 1)?;
-            let outbox_page = closed_outbox(listed.clone(), sid, now, &skip);
-            let depth = outbox_page.len() as u64;
             let due = check_due(&cursor, &outbox_page, sid, now, settings, manual);
             if !due.due
                 && !more
-                && depth < OUTBOX_DUE_BATCH as u64
+                && outbox_depth < OUTBOX_DUE_BATCH as u64
                 && cache_ops_remaining(runtime) > FLUSH_CACHE_RESERVE
             {
                 let outbox_oldest_s = outbox_page
@@ -2606,14 +2668,13 @@ pub fn log_flush_reserving(
                     sid,
                     &OutboxHint {
                         listed_at: now,
-                        depth,
+                        depth: outbox_depth,
                         oldest_s: outbox_oldest_s,
                     },
                     settings.flush_max_age_s,
                 );
             }
-            // A complete first page is the whole outbox; `collect` reuses it instead of listing again.
-            ((!more).then_some(listed), due, depth)
+            due
         };
         report.oldest_pending_s = due.oldest_s;
         report.outbox_depth = outbox_depth;
@@ -2684,10 +2745,8 @@ pub fn log_flush_reserving(
         );
         txn.outputs = prepared.iter().map(|(key, _, _)| key.clone()).collect();
         // Step 2: purge only hours already past the previously committed `cache_min`.
-        let post_collect_cache_ops =
-            2 + txn.outbox_keys.len() as u32 + u32::from(txn.svc_range.1 > 0);
-        report.purged +=
-            purge_ready_up_to(runtime, &mut cursor, old_cache_min, post_collect_cache_ops);
+        let post_ops = post_collect_cache_ops(txn.outbox_keys.len(), txn.svc_range.1 > 0);
+        report.purged += purge_ready_up_to(runtime, &mut cursor, old_cache_min, post_ops);
         let committed_scan_min = cursor.scan_min;
         let timed_out = over_wall_time(runtime, started);
         let lease_now = runtime.now();
