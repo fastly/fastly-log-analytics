@@ -226,6 +226,241 @@ _baseline_sample_stride = baseline_sample_stride
 _window_sample_stride = window_sample_stride
 
 
+def _json_array_wire_bytes(values: Sequence[Any]) -> int:
+    total = 2
+    for idx, val in enumerate(values):
+        if idx:
+            total += 1
+        total += len(_parameter(json_compat.dumps(val).decode("utf-8")).encode("utf-8"))
+    return total
+
+
+def _json_zip_wire_bytes(rows: Sequence[tuple[Any, ...]]) -> int:
+    if not rows:
+        return 0
+    total = 2 * len(rows[0])
+    for idx, row in enumerate(rows):
+        for val in row:
+            if idx:
+                total += 1
+            total += len(_parameter(json_compat.dumps(val).decode("utf-8")).encode("utf-8"))
+    return total
+
+
+def _single_window_branches(
+    *,
+    table: str,
+    rollup_shape: str,
+    filter_clause: str,
+    w_spans: list[tuple[datetime, datetime]],
+    window_settled_hours: Sequence[tuple[int, int]] | None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None,
+    uncovered_window_rows: float | None,
+    w_stride: int,
+    window_start: datetime,
+    window_end: datetime,
+    raw_select: str,
+    rollup_select: str,
+    rollup_columns: Sequence[str],
+    raw_extra_where: str = "",
+    rollup_extra_where: str = "",
+) -> tuple[list[tuple[str, Literal["raw", "w_rollup"]]], QuerySource]:
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    use_w_rollup = bool(w_spans and not filter_clause)
+    if not use_w_rollup:
+        w_sample_clause = build_pk_time_sample_clause(
+            w_stride=w_stride,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+        )
+        w_weight = (
+            f"(toFloat64({w_stride})) * ({_sample_weight_sql(table)})" if w_stride > 1 else _sample_weight_sql(table)
+        )
+        where_parts = (
+            ([batch_fence] if batch_fence else [])
+            + ([f"({filter_clause})"] if filter_clause else [])
+            + ([raw_extra_where] if raw_extra_where else [])
+        )
+        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        raw = (
+            f"SELECT {raw_select}, {w_weight} AS n FROM {table} PREWHERE {pk_scope} "
+            "AND event_timestamp >= {window_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_sample_clause}{where_sql}"
+        )
+        return [(raw, "raw")], "fact"
+
+    w_ts = to_utc_epoch_s(window_start)
+    e_ts = to_utc_epoch_s(window_end)
+    w_spans_sec = [(to_utc_epoch_s(s), to_utc_epoch_s(e)) for s, e in w_spans]
+    w_uncovered_spans = _uncovered_spans(w_ts, e_ts, None, exclude_spans=w_spans)
+    eff_w_sample = w_stride
+    uncovered_w_s = sum(hi - lo for lo, hi in w_uncovered_spans)
+    # Match _base_cte's partial-boundary rule so uncovered window rows use identical sampling.
+    if uncovered_w_s <= 7200 and (
+        uncovered_window_rows is None or uncovered_window_rows <= UNCOVERED_WINDOW_EXACT_MAX_ROWS
+    ):
+        eff_w_sample = 1
+    w_extra_pre = (
+        f" AND {_pk_range_or_expr(w_spans_sec, column='bucket_start')}"
+        if len(w_spans_sec) > 1 and not window_settled_hours
+        else ""
+    )
+    w_settled_sql, w_unsettled_sql, _ = _scoped_effective_rollup_branches(
+        rollup_shape,
+        "w_rollup_start",
+        "w_rollup_end",
+        columns=rollup_columns,
+        extra_prewhere=w_extra_pre,
+        extra_where=rollup_extra_where,
+        settled_hours=window_settled_hours,
+        unsettled_spans=window_unsettled_spans,
+        include_batch_fence=True,
+    )
+    branches: list[tuple[str, Literal["raw", "w_rollup"]]] = []
+    if w_uncovered_spans:
+        w_sample_clause = build_pk_time_sample_clause(
+            w_stride=eff_w_sample,
+            window_only=True,
+            window_start=window_start,
+            window_end=window_end,
+            window_rollup_span=w_spans[0] if len(w_spans) == 1 else None,
+            window_rollup_spans=w_spans if len(w_spans) > 1 else None,
+        )
+        w_weight = (
+            f"(toFloat64({eff_w_sample})) * ({_sample_weight_sql(table)})"
+            if eff_w_sample > 1
+            else _sample_weight_sql(table)
+        )
+        raw_where_parts = ([batch_fence] if batch_fence else []) + ([raw_extra_where] if raw_extra_where else [])
+        raw_where_sql = f" WHERE {' AND '.join(raw_where_parts)}" if raw_where_parts else ""
+        branches.append(
+            (
+                f"SELECT {raw_select}, {w_weight} AS n FROM {table} PREWHERE {pk_scope} "
+                "AND event_timestamp >= {window_start:DateTime64(3)} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_sample_clause}{raw_where_sql}",
+                "raw",
+            )
+        )
+    if w_unsettled_sql:
+        branches.append((f"SELECT {rollup_select}, request_count AS n FROM ({w_unsettled_sql}) AS eff", "w_rollup"))
+    if w_settled_sql:
+        branches.append((f"SELECT {rollup_select}, request_count AS n FROM ({w_settled_sql}) AS eff", "w_rollup"))
+    return branches, "mixed"
+
+
+def _baseline_only_branches(
+    *,
+    table: str,
+    rollup_shape: str,
+    filter_clause: str,
+    rollup_span: tuple[datetime, datetime] | None,
+    b_spans: list[tuple[datetime, datetime]],
+    settled_hours: Sequence[tuple[int, int]] | None,
+    unsettled_spans: Sequence[tuple[int, int]] | None,
+    b_stride: int,
+    baseline_start: datetime,
+    window_start: datetime,
+    baseline_sample_plan: BaselineSamplePlan | None,
+    raw_select: str,
+    rollup_select: str,
+    rollup_columns: Sequence[str],
+    raw_key_prewhere: str,
+    rollup_key_prewhere: str,
+    raw_extra_where: str = "",
+    rollup_extra_where: str = "",
+) -> tuple[list[tuple[str, Literal["raw", "b_rollup"]]], QuerySource]:
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
+    use_b_rollup = bool(b_spans and not filter_clause)
+    eff_b_plan = baseline_sample_plan
+    b_sample = b_stride if eff_b_plan is None else 1
+    b_weight = eff_b_plan[1] if eff_b_plan is not None else float(b_sample)
+    raw_n = (
+        f"(toFloat64({_format_sample_weight_num(b_weight)})) * ({_sample_weight_sql(table)})"
+        if b_weight > 1.0
+        else _sample_weight_sql(table)
+    )
+    if not use_b_rollup:
+        b_sample_clause = build_pk_time_sample_clause(
+            b_stride=b_stride,
+            w_stride=1,
+            window_only=False,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_start,
+            baseline_sample_plan=eff_b_plan,
+        )
+        where_parts = (
+            ([batch_fence] if batch_fence else [])
+            + ([f"({filter_clause})"] if filter_clause else [])
+            + ([raw_extra_where] if raw_extra_where else [])
+        )
+        where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        raw = (
+            f"SELECT {raw_select}, {raw_n} AS n FROM {table} PREWHERE {pk_scope} "
+            "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+            f"AND event_timestamp < {{window_start:DateTime64(3)}}{b_sample_clause} "
+            f"AND ({raw_key_prewhere}){where_sql}"
+        )
+        return [(raw, "raw")], "fact"
+
+    b_ts = to_utc_epoch_s(baseline_start)
+    w_ts = to_utc_epoch_s(window_start)
+    b_spans_sec = [(to_utc_epoch_s(s), to_utc_epoch_s(e)) for s, e in b_spans]
+    b_uncovered_spans = _uncovered_spans(b_ts, w_ts, None, exclude_spans=b_spans)
+    b_extra_pre = (
+        f" AND {_pk_range_or_expr(b_spans_sec, column='bucket_start')}"
+        if len(b_spans_sec) > 1 and not settled_hours
+        else ""
+    )
+    b_settled_sql, b_unsettled_sql, _ = _scoped_effective_rollup_branches(
+        rollup_shape,
+        "rollup_start",
+        "rollup_end",
+        columns=rollup_columns,
+        extra_prewhere=b_extra_pre,
+        table_extra_prewhere=f" AND {rollup_key_prewhere}",
+        extra_where=rollup_extra_where,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        include_batch_fence=True,
+    )
+    branches: list[tuple[str, Literal["raw", "b_rollup"]]] = []
+    if b_uncovered_spans and not (eff_b_plan is not None and not eff_b_plan[0]):
+        exclude_clause = (
+            f" AND NOT ({_pk_range_or_expr(b_spans_sec)})"
+            if len(b_spans_sec) > 1
+            else " AND (event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)})"
+        )
+        b_sample_clause = build_pk_time_sample_clause(
+            b_stride=b_stride,
+            w_stride=1,
+            window_only=False,
+            baseline_start=baseline_start,
+            window_start=window_start,
+            window_end=window_start,
+            rollup_span=rollup_span if len(b_spans) <= 1 else None,
+            rollup_spans=b_spans if len(b_spans) > 1 else None,
+            baseline_sample_plan=eff_b_plan,
+        )
+        raw_where_parts = ([batch_fence] if batch_fence else []) + ([raw_extra_where] if raw_extra_where else [])
+        raw_where_sql = f" WHERE {' AND '.join(raw_where_parts)}" if raw_where_parts else ""
+        branches.append(
+            (
+                f"SELECT {raw_select}, {raw_n} AS n FROM {table} PREWHERE {pk_scope} "
+                "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+                f"AND event_timestamp < {{window_start:DateTime64(3)}}{exclude_clause}{b_sample_clause} "
+                f"AND ({raw_key_prewhere}){raw_where_sql}",
+                "raw",
+            )
+        )
+    if b_unsettled_sql:
+        branches.append((f"SELECT {rollup_select}, request_count AS n FROM ({b_unsettled_sql}) AS eff", "b_rollup"))
+    if b_settled_sql:
+        branches.append((f"SELECT {rollup_select}, request_count AS n FROM ({b_settled_sql}) AS eff", "b_rollup"))
+    return branches, "mixed"
+
+
 def _chunked_json_array_sql(
     values: list[Any],
     prefix: str,
@@ -1037,6 +1272,352 @@ def _extract_misc(
     return out
 
 
+def _geo_city_bound_sql(active: set[str]) -> str:
+    if "new_city_traffic" in active:
+        return "w_cnt >= 4.5"
+    parts: list[str] = []
+    if "city_error_spikes" in active:
+        parts.append("(w_cnt >= 9.5 AND w_err >= w_cnt * (0.10 - 1e-9))")
+    if "city_surges" in active:
+        parts.append("w_cnt >= 19.5")
+    return " OR ".join(parts) if parts else "0 = 1"
+
+
+def _geo_city_survives(active: set[str], w_cnt: float, w_err: float) -> bool:
+    if "new_city_traffic" in active and w_cnt >= 4.5:
+        return True
+    if "city_error_spikes" in active and w_cnt >= 9.5 and w_err >= w_cnt * (0.10 - 1e-9):
+        return True
+    return "city_surges" in active and w_cnt >= 19.5
+
+
+def _build_geo_window(
+    active: set[str],
+    *,
+    filter_clause: str,
+    window_hours: float = 0.0,
+    window_start: datetime,
+    window_end: datetime,
+    row_sample_stride: int = 1,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    uncovered_window_rows: float | None = None,
+) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    has_country = "new_country_traffic" in active
+    city_ids = active & {"city_surges", "city_error_spikes", "new_city_traffic"}
+    has_err = "city_error_spikes" in active
+    group_cols = "country, city, region" if city_ids else "country"
+    raw_parts = [f"{COLUMNS['country']} AS country"]
+    rollup_parts = ["country"]
+    rollup_cols = ["country", "request_count"]
+    if city_ids:
+        raw_parts.extend([f"{COLUMNS['city']} AS city", f"{COLUMNS['region']} AS region"])
+        rollup_parts.extend(["cf_city AS city", "cf_region AS region"])
+        rollup_cols.extend(["cf_city", "cf_region"])
+    if has_err:
+        raw_parts.append(f"{_column_expr('status', table)} AS status")
+        rollup_parts.append(f"{_to_rollup(COLUMNS['status'])} AS status")
+        rollup_cols.append("cf_status")
+
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
+    w_spans = (
+        list(window_rollup_spans)
+        if window_rollup_spans
+        else ([window_rollup_span] if window_rollup_span is not None else [])
+    )
+    branches, source = _single_window_branches(
+        table=table,
+        rollup_shape="geo",
+        filter_clause=filter_clause,
+        w_spans=w_spans,
+        window_settled_hours=window_settled_hours,
+        window_unsettled_spans=window_unsettled_spans,
+        uncovered_window_rows=uncovered_window_rows,
+        w_stride=w_stride,
+        window_start=window_start,
+        window_end=window_end,
+        raw_select=", ".join(raw_parts),
+        rollup_select=", ".join(rollup_parts),
+        rollup_columns=rollup_cols,
+        raw_extra_where=f"{COLUMNS['city']} != ''" if (city_ids and not has_country) else "",
+        rollup_extra_where="cf_city != ''" if (city_ids and not has_country) else "",
+    )
+    use_sets = has_country and bool(city_ids)
+    g_city = "grouping(city)" if use_sets else ("toUInt8(0)" if city_ids else "toUInt8(1)")
+    city_sel = "city, region" if city_ids else "'' AS city, '' AS region"
+    group_by = (
+        "GROUP BY GROUPING SETS ((country), (city, region, country))"
+        if use_sets
+        else ("GROUP BY city, region, country" if city_ids else "GROUP BY country")
+    )
+    having_parts: list[str] = []
+    if has_country:
+        having_parts.append("(g_city = 1 AND country != '' AND w_cnt >= 2.5)")
+    if city_ids:
+        having_parts.append(f"(g_city = 0 AND city != '' AND ({_geo_city_bound_sql(active)}))")
+    having_sql = " OR ".join(having_parts) if having_parts else "0 = 1"
+
+    if len(branches) == 1:
+        err_agg = "sumIf(n, status >= 400) AS w_err" if has_err else "toFloat64(0) AS w_err"
+        return (
+            f"/* insight:batch_geo_window */ SELECT {g_city} AS g_city, country, {city_sel}, "
+            f"sum(n) AS w_cnt, {err_agg} "
+            f"FROM ({branches[0][0]}) {group_by} HAVING {having_sql}",
+            source,
+        )
+
+    err_inner = ", sumIf(n, status >= 400) AS w_err" if has_err else ""
+    err_outer = "sum(w_err) AS w_err" if has_err else "toFloat64(0) AS w_err"
+    wrapped = [
+        f"SELECT {group_cols}, sum(n) AS w_cnt{err_inner} FROM ({b_sql}) GROUP BY {group_cols}" for b_sql, _ in branches
+    ]
+    return (
+        f"/* insight:batch_geo_window */ SELECT {g_city} AS g_city, country, {city_sel}, "
+        f"sum(w_cnt) AS w_cnt, {err_outer} "
+        f"FROM ({' UNION ALL '.join(wrapped)}) {group_by} HAVING {having_sql}",
+        source,
+    )
+
+
+def _build_geo_baseline(
+    active: set[str],
+    win_rows: list[dict[str, Any]],
+    *,
+    rollup_span: tuple[datetime, datetime] | None = None,
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[tuple[str, dict[str, Any], QuerySource] | None, bool]:
+    has_country = "new_country_traffic" in active
+    city_ids = active & {"city_surges", "city_error_spikes", "new_city_traffic"}
+    has_err = "city_error_spikes" in active
+    countries: list[str] = []
+    cities: list[tuple[str, str, str]] = []
+    need_err = False
+    for r in win_rows:
+        g_city = _int(r.get("g_city"))
+        country = str(r.get("country") or "")
+        w_cnt = _float(r.get("w_cnt"))
+        w_err = _float(r.get("w_err"))
+        if g_city == 1:
+            if has_country and country and w_cnt >= 2.5:
+                countries.append(country)
+        elif city_ids:
+            city = str(r.get("city") or "")
+            region = str(r.get("region") or "")
+            if city and _geo_city_survives(active, w_cnt, w_err):
+                cities.append((country, city, region))
+                if has_err and w_cnt >= 9.5 and w_err >= w_cnt * (0.10 - 1e-9):
+                    need_err = True
+    countries = list(dict.fromkeys(countries))
+    cities = list(dict.fromkeys(cities))
+    if not countries and not cities:
+        return None, False
+    if baseline_start is None or window_start is None:
+        return None, True
+    if baseline_hours <= 0:
+        return None, False
+
+    all_countries = list(dict.fromkeys([*countries, *(co for co, _, _ in cities)]))
+    if _json_array_wire_bytes(all_countries) > _CANDIDATE_JSON_MAX_WIRE_BYTES or (
+        cities and _json_zip_wire_bytes(cities) > _CANDIDATE_JSON_MAX_WIRE_BYTES
+    ):
+        return None, True
+
+    want_country = bool(countries)
+    want_city = bool(cities)
+    table = request_facts_read_table()
+    params: dict[str, Any] = {}
+    country_in = _candidate_in_clause(COLUMNS["country"], all_countries, "geo_b_ctry", params)
+    city_zip = (
+        _chunked_json_zip_sql(cities, "geo_b_city", params, ch_types=("String", "String", "String"))
+        if want_city
+        else ""
+    )
+    raw_parts = [f"{COLUMNS['country']} AS country"]
+    rollup_parts = ["country"]
+    rollup_cols = ["country", "request_count"]
+    if want_city:
+        raw_parts.extend([f"{COLUMNS['city']} AS city", f"{COLUMNS['region']} AS region"])
+        rollup_parts.extend(["cf_city AS city", "cf_region AS region"])
+        rollup_cols.extend(["cf_city", "cf_region"])
+    if need_err:
+        raw_parts.append(f"{_column_expr('status', table)} AS status")
+        rollup_parts.append(f"{_to_rollup(COLUMNS['status'])} AS status")
+        rollup_cols.append("cf_status")
+
+    raw_extra_where = ""
+    rollup_extra_where = ""
+    if want_city and not want_country:
+        raw_extra_where = (
+            f"{COLUMNS['city']} != '' AND "
+            f"({COLUMNS['country']}, {COLUMNS['city']}, {COLUMNS['region']}) IN (SELECT arrayJoin({city_zip}))"
+        )
+        rollup_extra_where = f"cf_city != '' AND (country, cf_city, cf_region) IN (SELECT arrayJoin({city_zip}))"
+
+    b_spans = list(rollup_spans) if rollup_spans else ([rollup_span] if rollup_span is not None else [])
+    branches, source = _baseline_only_branches(
+        table=table,
+        rollup_shape="geo",
+        filter_clause=filter_clause,
+        rollup_span=rollup_span,
+        b_spans=b_spans,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        b_stride=_baseline_sample_stride(baseline_hours),
+        baseline_start=baseline_start,
+        window_start=window_start,
+        baseline_sample_plan=baseline_sample_plan,
+        raw_select=", ".join(raw_parts),
+        rollup_select=", ".join(rollup_parts),
+        rollup_columns=rollup_cols,
+        raw_key_prewhere=country_in,
+        rollup_key_prewhere=country_in,
+        raw_extra_where=raw_extra_where,
+        rollup_extra_where=rollup_extra_where,
+    )
+    if not branches:
+        return None, False
+
+    if want_country and want_city:
+        city_match = f"(country, city, region) IN (SELECT arrayJoin({city_zip}))"
+        if len(branches) == 1:
+            err_outer = "sumIf(n, status >= 400) AS b_err" if need_err else "toFloat64(0) AS b_err"
+            err_col = ", status" if need_err else ""
+            sql = (
+                "/* insight:batch_geo_baseline */ SELECT grouping(city) AS g_city, country, city, region, "
+                f"sum(n) AS b_cnt, {err_outer} "
+                f"FROM (SELECT country, if(_m, city, '') AS city, if(_m, region, '') AS region, n{err_col} "
+                f"FROM (SELECT country, city, region, ({city_match}) AS _m, n{err_col} FROM ({branches[0][0]}))) "
+                "GROUP BY GROUPING SETS ((country), (city, region, country)) "
+                "HAVING (g_city = 1 AND country != '' AND b_cnt > 0) OR (g_city = 0 AND city != '' AND b_cnt > 0)"
+            )
+            return (sql, params, source), False
+        err_inner = ", sumIf(n, status >= 400) AS b_err" if need_err else ""
+        err_outer = "sum(b_err) AS b_err" if need_err else "toFloat64(0) AS b_err"
+        err_col = ", status" if need_err else ""
+        wrapped = [
+            f"SELECT country, _mc AS city, _mr AS region, b_cnt{', b_err' if need_err else ''} FROM ("
+            "SELECT country, if(_m, city, '') AS _mc, if(_m, region, '') AS _mr, "
+            f"sum(n) AS b_cnt{err_inner} "
+            f"FROM (SELECT country, city, region, ({city_match}) AS _m, n{err_col} FROM ({b_sql})) "
+            "GROUP BY country, _mc, _mr)"
+            for b_sql, _ in branches
+        ]
+        sql = (
+            "/* insight:batch_geo_baseline */ SELECT grouping(city) AS g_city, country, city, region, "
+            f"sum(b_cnt) AS b_cnt, {err_outer} "
+            f"FROM ({' UNION ALL '.join(wrapped)}) "
+            "GROUP BY GROUPING SETS ((country), (city, region, country)) "
+            "HAVING (g_city = 1 AND country != '' AND b_cnt > 0) OR (g_city = 0 AND city != '' AND b_cnt > 0)"
+        )
+        return (sql, params, source), False
+
+    group_cols = "city, region, country" if want_city else "country"
+    g_city_expr = "toUInt8(0)" if want_city else "toUInt8(1)"
+    city_sel = "city, region" if want_city else "'' AS city, '' AS region"
+    if len(branches) == 1:
+        err_outer = "sumIf(n, status >= 400) AS b_err" if need_err else "toFloat64(0) AS b_err"
+        sql = (
+            f"/* insight:batch_geo_baseline */ SELECT {g_city_expr} AS g_city, country, {city_sel}, "
+            f"sum(n) AS b_cnt, {err_outer} FROM ({branches[0][0]}) GROUP BY {group_cols} HAVING b_cnt > 0"
+        )
+        return (sql, params, source), False
+    err_inner = ", sumIf(n, status >= 400) AS b_err" if need_err else ""
+    err_outer = "sum(b_err) AS b_err" if need_err else "toFloat64(0) AS b_err"
+    wrapped = [
+        f"SELECT {group_cols}, sum(n) AS b_cnt{err_inner} FROM ({b_sql}) GROUP BY {group_cols}" for b_sql, _ in branches
+    ]
+    sql = (
+        f"/* insight:batch_geo_baseline */ SELECT {g_city_expr} AS g_city, country, {city_sel}, "
+        f"sum(b_cnt) AS b_cnt, {err_outer} FROM ({' UNION ALL '.join(wrapped)}) GROUP BY {group_cols} HAVING b_cnt > 0"
+    )
+    return (sql, params, source), False
+
+
+def _merge_geo_phase2(
+    active: set[str],
+    win_rows: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+    *,
+    window_hours: float,
+    baseline_hours: float,
+) -> list[dict[str, Any]]:
+    base_country: dict[str, dict[str, Any]] = {}
+    base_city: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for r in base_rows:
+        if _int(r.get("g_city")) == 1:
+            base_country[str(r.get("country") or "")] = r
+        else:
+            base_city[(str(r.get("country") or ""), str(r.get("city") or ""), str(r.get("region") or ""))] = r
+    b_scale = max(baseline_hours, 1.0)
+    merged: list[dict[str, Any]] = []
+    for w in win_rows:
+        g_city = _int(w.get("g_city"))
+        country = str(w.get("country") or "")
+        w_cnt = _float(w.get("w_cnt"))
+        w_err = _float(w.get("w_err"))
+        if g_city == 1:
+            if "new_country_traffic" in active and country and w_cnt >= 3:
+                b = base_country.get(country)
+                b_cnt = _float(b.get("b_cnt")) if b is not None else 0.0
+                if b_cnt == 0:
+                    merged.append(
+                        {
+                            "g_city": 1,
+                            "country": country,
+                            "city": "",
+                            "region": "",
+                            "w_cnt": w_cnt,
+                            "b_cnt": b_cnt,
+                            "w_err": w_err,
+                            "b_err": 0.0,
+                        }
+                    )
+            continue
+        city = str(w.get("city") or "")
+        region = str(w.get("region") or "")
+        if not city:
+            continue
+        b = base_city.get((country, city, region))
+        b_cnt = _float(b.get("b_cnt")) if b is not None else 0.0
+        b_err = _float(b.get("b_err")) if b is not None else 0.0
+        hit = False
+        if "new_city_traffic" in active and w_cnt >= 5 and b_cnt == 0:
+            hit = True
+        if "city_surges" in active and w_cnt >= 20 and w_cnt > b_cnt / b_scale * window_hours * 3:
+            hit = True
+        if (
+            "city_error_spikes" in active
+            and w_cnt >= 10
+            and (w_err / w_cnt) >= 0.10
+            and (b_cnt < 50 or (w_err / w_cnt) >= (b_err / b_cnt) * 3 + 0.05)
+        ):
+            hit = True
+        if hit:
+            merged.append(
+                {
+                    "g_city": 0,
+                    "country": country,
+                    "city": city,
+                    "region": region,
+                    "w_cnt": w_cnt,
+                    "b_cnt": b_cnt,
+                    "w_err": w_err,
+                    "b_err": b_err,
+                }
+            )
+    return merged
+
+
 def _build_geo(
     active: set[str],
     *,
@@ -1385,6 +1966,215 @@ def _extract_asn(
     if "asn_hosting_shift" in active:
         out["asn_hosting_shift"] = sorted(hosting, key=lambda x: x[1], reverse=True)[:15]
     return out
+
+
+def _build_url_cache_window(
+    active: set[str],
+    *,
+    filter_clause: str,
+    window_hours: float = 0.0,
+    window_start: datetime,
+    window_end: datetime,
+    row_sample_stride: int = 1,
+    window_rollup_span: tuple[datetime, datetime] | None = None,
+    window_rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
+    window_settled_hours: Sequence[tuple[int, int]] | None = None,
+    window_unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    uncovered_window_rows: float | None = None,
+) -> tuple[str, QuerySource]:
+    table = request_facts_read_table()
+    w_stride = max(_window_sample_stride(window_hours), max(1, row_sample_stride))
+    w_spans = (
+        list(window_rollup_spans)
+        if window_rollup_spans
+        else ([window_rollup_span] if window_rollup_span is not None else [])
+    )
+    branches, source = _single_window_branches(
+        table=table,
+        rollup_shape="url_cache",
+        filter_clause=filter_clause,
+        w_spans=w_spans,
+        window_settled_hours=window_settled_hours,
+        window_unsettled_spans=window_unsettled_spans,
+        uncovered_window_rows=uncovered_window_rows,
+        w_stride=w_stride,
+        window_start=window_start,
+        window_end=window_end,
+        raw_select=f"{COLUMNS['url']} AS url, {COLUMNS['cache']} AS cache",
+        rollup_select="url, cf_cache AS cache",
+        rollup_columns=("url", "cf_cache", "request_count"),
+    )
+    having_parts: list[str] = []
+    if "cache_collapse" in active:
+        having_parts.append("(c_w_total >= 4.5 AND c_w_hit <= c_w_total * (0.6 + 1e-9))")
+    if "cacheability_regression" in active:
+        having_parts.append("(p_w_total >= 9.5 AND p_w_pass >= p_w_total * (0.5 - 1e-9))")
+    having_sql = " OR ".join(having_parts) if having_parts else "0 = 1"
+    aggs = (
+        "sumIf(n, _cs = 1) AS c_w_hit, "
+        "sumIf(n, _cs IN (1, 2)) AS c_w_total, "
+        "sumIf(n, _cs = 3) AS p_w_pass, "
+        "sum(n) AS p_w_total"
+    )
+    if len(branches) == 1:
+        return (
+            f"/* insight:batch_url_cache_window */ SELECT url, {aggs} "
+            f"FROM (SELECT url, n, {_URL_CACHE_CLASS_SQL} AS _cs FROM ({branches[0][0]})) "
+            f"GROUP BY url HAVING {having_sql}",
+            source,
+        )
+    wrapped = [
+        f"SELECT url, {aggs} FROM (SELECT url, n, {_URL_CACHE_CLASS_SQL} AS _cs FROM ({b_sql})) GROUP BY url"
+        for b_sql, _ in branches
+    ]
+    return (
+        "/* insight:batch_url_cache_window */ SELECT url, "
+        "sum(c_w_hit) AS c_w_hit, sum(c_w_total) AS c_w_total, "
+        "sum(p_w_pass) AS p_w_pass, sum(p_w_total) AS p_w_total "
+        f"FROM ({' UNION ALL '.join(wrapped)}) "
+        f"GROUP BY url HAVING {having_sql}",
+        source,
+    )
+
+
+def _build_url_cache_baseline(
+    active: set[str],
+    win_rows: list[dict[str, Any]],
+    *,
+    rollup_span: tuple[datetime, datetime] | None = None,
+    filter_clause: str,
+    baseline_hours: float = 0.0,
+    baseline_start: datetime | None = None,
+    window_start: datetime | None = None,
+    rollup_spans: Sequence[tuple[datetime, datetime]] | None = None,
+    settled_hours: Sequence[tuple[int, int]] | None = None,
+    unsettled_spans: Sequence[tuple[int, int]] | None = None,
+    baseline_sample_plan: BaselineSamplePlan | None = None,
+) -> tuple[tuple[str, dict[str, Any], QuerySource] | None, bool]:
+    urls = list(dict.fromkeys(str(r["url"]) for r in win_rows if r.get("url") is not None))
+    if not urls:
+        return None, False
+    if baseline_start is None or window_start is None:
+        return None, True
+    if baseline_hours <= 0:
+        return None, False
+    if _json_array_wire_bytes(urls) > _CANDIDATE_JSON_MAX_WIRE_BYTES:
+        return None, True
+
+    table = request_facts_read_table()
+    params: dict[str, Any] = {}
+    url_in = _candidate_in_clause(COLUMNS["url"], urls, "uc_b_url", params)
+    b_spans = list(rollup_spans) if rollup_spans else ([rollup_span] if rollup_span is not None else [])
+    branches, source = _baseline_only_branches(
+        table=table,
+        rollup_shape="url_cache",
+        filter_clause=filter_clause,
+        rollup_span=rollup_span,
+        b_spans=b_spans,
+        settled_hours=settled_hours,
+        unsettled_spans=unsettled_spans,
+        b_stride=_baseline_sample_stride(baseline_hours),
+        baseline_start=baseline_start,
+        window_start=window_start,
+        baseline_sample_plan=baseline_sample_plan,
+        raw_select=f"{COLUMNS['url']} AS url, {COLUMNS['cache']} AS cache",
+        rollup_select="url, cf_cache AS cache",
+        rollup_columns=("url", "cf_cache", "request_count"),
+        raw_key_prewhere=url_in,
+        rollup_key_prewhere=url_in,
+    )
+    if not branches:
+        return None, False
+    having_parts: list[str] = []
+    if "cache_collapse" in active:
+        having_parts.append("c_b_total >= 20")
+    if "cacheability_regression" in active:
+        having_parts.append("p_b_total >= 50")
+    having_sql = " OR ".join(having_parts) if having_parts else "0 = 1"
+    aggs = (
+        "sumIf(n, _cs = 1) AS c_b_hit, "
+        "sumIf(n, _cs IN (1, 2)) AS c_b_total, "
+        "sumIf(n, _cs = 3) AS p_b_pass, "
+        "sum(n) AS p_b_total"
+    )
+    if len(branches) == 1:
+        sql = (
+            f"/* insight:batch_url_cache_baseline */ SELECT url, {aggs} "
+            f"FROM (SELECT url, n, {_URL_CACHE_CLASS_SQL} AS _cs FROM ({branches[0][0]})) "
+            f"GROUP BY url HAVING {having_sql}"
+        )
+        return (sql, params, source), False
+    wrapped = [
+        f"SELECT url, {aggs} FROM (SELECT url, n, {_URL_CACHE_CLASS_SQL} AS _cs FROM ({b_sql})) GROUP BY url"
+        for b_sql, _ in branches
+    ]
+    sql = (
+        "/* insight:batch_url_cache_baseline */ SELECT url, "
+        "sum(c_b_hit) AS c_b_hit, sum(c_b_total) AS c_b_total, "
+        "sum(p_b_pass) AS p_b_pass, sum(p_b_total) AS p_b_total "
+        f"FROM ({' UNION ALL '.join(wrapped)}) "
+        f"GROUP BY url HAVING {having_sql}"
+    )
+    return (sql, params, source), False
+
+
+def _merge_url_cache_phase2(
+    active: set[str],
+    win_rows: list[dict[str, Any]],
+    base_rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    base_by_url = {str(r["url"]): r for r in base_rows if r.get("url") is not None}
+    merged: list[dict[str, Any]] = []
+    for w in win_rows:
+        if w.get("url") is None:
+            continue
+        url = str(w["url"])
+        b = base_by_url.get(url)
+        if b is None:
+            continue
+        c_w_hit, c_w_total = _float(w.get("c_w_hit")), _float(w.get("c_w_total"))
+        p_w_pass, p_w_total = _float(w.get("p_w_pass")), _float(w.get("p_w_total"))
+        c_b_hit, c_b_total = _float(b.get("c_b_hit")), _float(b.get("c_b_total"))
+        p_b_pass, p_b_total = _float(b.get("p_b_pass")), _float(b.get("p_b_total"))
+        c_w_rate = (c_w_hit / c_w_total) if c_w_total > 0 else None
+        c_b_rate = (c_b_hit / c_b_total) if c_b_total > 0 else None
+        p_w_rate = (p_w_pass / p_w_total) if p_w_total > 0 else None
+        p_b_rate = (p_b_pass / p_b_total) if p_b_total > 0 else None
+        is_collapse = (
+            "cache_collapse" in active
+            and c_w_total >= 5
+            and c_b_total >= 20
+            and c_b_rate is not None
+            and c_w_rate is not None
+            and c_b_rate >= 0.40
+            and c_w_rate <= c_b_rate - 0.20
+            and c_w_rate <= c_b_rate * 0.6
+        )
+        is_pass = (
+            "cacheability_regression" in active
+            and p_w_total >= 10
+            and p_b_total >= 50
+            and p_b_rate is not None
+            and p_w_rate is not None
+            and p_b_rate <= 0.20
+            and p_w_rate >= 0.50
+            and p_w_rate >= p_b_rate + 0.30
+        )
+        if is_collapse or is_pass:
+            merged.append(
+                {
+                    "url": url,
+                    "c_w_rate": c_w_rate,
+                    "c_b_rate": c_b_rate,
+                    "c_w_total": c_w_total,
+                    "c_b_total": c_b_total,
+                    "p_w_rate": p_w_rate,
+                    "p_b_rate": p_b_rate,
+                    "p_w_total": p_w_total,
+                    "p_b_total": p_b_total,
+                }
+            )
+    return merged
 
 
 def _build_url_cache(
