@@ -182,21 +182,23 @@ def test_security_bot_efficiency_and_proxies_optimize_prewhere_and_string_filter
     result = security.security_aggregates(_service(client), req, start_s, end_s, sections={"bot_efficiency", "proxies"})
 
     bot_sql = next(sql for sql, _ in client.calls if "/* hs_security:bot_efficiency */" in sql)
-    assert bot_sql.count("FROM request_facts") == 1
-    assert "GROUP BY GROUPING SETS ((ua), (ref_stem))" in bot_sql
+    assert bot_sql.count("FROM request_facts") == 2
+    assert "UNION ALL" in bot_sql
+    assert "GROUP BY GROUPING SETS" not in bot_sql
     assert "ARRAY JOIN" not in bot_sql
     assert "concat(" not in bot_sql
-    assert "grouping(ua) AS g_ua" in bot_sql
-    assert "grouping(ref_stem) AS g_ref" in bot_sql
-    assert "HAVING g_ua = 0 OR (g_ref = 0 AND ref_stem != '')" in bot_sql
-    assert "sumIf(raw_cnt, g_ua = 0) OVER ()" in bot_sql
-    assert "ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0.0)" in bot_sql
-    assert "toFloat64(uniqCombined64If(ip, ref_stem != '')) AS ref_ips" in bot_sql
+    assert "sum(raw_cnt) OVER () AS site_cnt" in bot_sql
+    assert "ifNull(sum(raw_resp_bytes) OVER (), 0.0) AS site_resp_bytes" in bot_sql
+    assert "ORDER BY resp_bytes DESC, cnt DESC" in bot_sql
+    assert "LIMIT 2000" in bot_sql
+    assert "toFloat64(uniqCombined64(ip)) AS cnt" in bot_sql
+    assert "WHERE ref_stem != ''" in bot_sql
     assert bot_sql.count("extract(lower(ua),") == 1
     assert bot_sql.count("extract(lower(referer),") == 1
+    assert "multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])" in bot_sql
     assert "multiSearchAnyCaseInsensitive(ua, ['bot', 'crawler', 'spider'" in bot_sql
-    assert "if(has_ip AND (ua = '' OR is_not_bot)," in bot_sql
-    assert "if(ua_stem != '', ua_stem, ref_stem_raw)" in bot_sql
+    assert "WHERE client_ip != ''" in bot_sql
+    assert "if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref," in bot_sql
     assert "(?i)" not in bot_sql
     assert "NOT match(lower(ua)" not in bot_sql
     assert "FROM request_facts PREWHERE " in bot_sql
@@ -523,7 +525,8 @@ def test_security_bot_efficiency_single_pass_chdb_parity(
 
         assert len(captured) == 1
         bot_sql, bot_params = captured[0]
-        assert bot_sql.count("FROM request_facts") == 1
+        assert bot_sql.count("FROM request_facts") == 2
+        assert "UNION ALL" in bot_sql
         assert ("PREWHERE " in bot_sql) is is_real_ch
 
         rendered_fused = _ch_params_to_sql(bot_sql, bot_params)
@@ -533,7 +536,7 @@ def test_security_bot_efficiency_single_pass_chdb_parity(
             if line.strip()
         ]
         explain_fused = db.query(f"EXPLAIN indexes = 1 {rendered_fused}").bytes().decode("utf-8")
-        assert explain_fused.count("ReadFromMergeTree") == 1
+        assert explain_fused.count("ReadFromMergeTree") == 2
 
         where_kw = "PREWHERE" if is_real_ch else "WHERE"
         uniq_fn = "uniqCombined64" if is_real_ch else "uniqExact"

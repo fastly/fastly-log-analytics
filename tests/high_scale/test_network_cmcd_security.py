@@ -716,16 +716,18 @@ def test_security_24h_sampling_and_bot_efficiency_pk_sampling(
 
     assert not any("/* hs_security:overview_5in1 */" in q for q, _, _ in client_24h.calls)
     tls_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:tls_and_ips */" in q)
-    assert "UNION ALL" not in tls_sql
+    assert "UNION ALL" in tls_sql
+    assert "GROUP BY k ORDER BY v1 DESC LIMIT 10" in tls_sql
     assert "line_ordinal %" not in tls_sql
-    assert tls_sql.count("FROM request_facts PREWHERE") == 1
-    assert 1 <= len(_RANGE_RE.findall(tls_sql)) <= 16
+    assert tls_sql.count("FROM request_facts PREWHERE") == 2
+    assert 2 <= len(_RANGE_RE.findall(tls_sql)) <= 32
     ipv6_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:ipv6_adoption */" in q)
     assert "request_aggregates" in ipv6_sql and "request_facts" not in ipv6_sql
 
     bot_sql = next(q for q, _, _ in client_24h.calls if "/* hs_security:bot_efficiency */" in q)
-    assert bot_sql.count("FROM request_facts") == 1
-    assert 1 <= len(_RANGE_RE.findall(bot_sql)) <= 16
+    assert bot_sql.count("FROM request_facts") == 2
+    assert "UNION ALL" in bot_sql
+    assert 2 <= len(_RANGE_RE.findall(bot_sql)) <= 32
 
     assert res_24h["req_size_dist"] == [{"bucket": "0-256B", "count": 400}]
     assert res_24h["tls_fingerprints"] == [{"fingerprint": "sha-1", "ip_count": 4, "request_count": 200}]

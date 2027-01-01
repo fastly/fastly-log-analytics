@@ -34,6 +34,7 @@ from backend.core.clickhouse.constants import REQUEST_FACTS_TABLE, REQUEST_FACTS
 from backend.core.request_telemetry import HighScaleSections
 from backend.core.sql_validator import escape_sql_literal
 from backend.high_scale._common import (
+    _LN_600K,
     _TIMESERIES_METRICS,
     HIST_BOUNDS_SQL,
     RELATIVE_ERROR,
@@ -355,7 +356,7 @@ def _sample_weight_expr(table: str | None = None) -> str:
 def _sk_slot_expr(val_expr: str, bounds_name: str = "_hist_bounds") -> str:
     """Map any finite Float64 value onto a strictly monotonic, invertible Int32 672-bucket log-grid slot."""
     mag = f"abs({val_expr})"
-    raw_s = f"toInt32(floor(log(greatest(1e-300, {mag}) / 100.0) / log(600000.0) * 672.0))"
+    raw_s = f"toInt32(floor(log(greatest(1e-300, {mag}) / 100.0) / {_LN_600K!r} * 672.0))"
     s0 = f"greatest(0, least(671, {raw_s}))"
     s_in = (
         f"if({s0} + 1 < 672 AND {mag} >= {bounds_name}[{s0} + 2], {s0} + 1, "
@@ -1016,7 +1017,7 @@ def _legacy_facts_scope(
 def _centroid_expr(col: str, bounds_name: str = "_hist_bounds") -> str:
     """ClickHouse expression matching ``_common._centroid`` for a non-null finite Float64 ``col``."""
     mag = f"abs({col})"
-    raw_s = f"toInt32(floor(log(greatest(1e-300, {mag}) / 100.0) / log(600000.0) * 672.0))"
+    raw_s = f"toInt32(floor(log(greatest(1e-300, {mag}) / 100.0) / {_LN_600K!r} * 672.0))"
     s0 = f"greatest(0, least(671, {raw_s}))"
     b_idx = (
         f"if({s0} + 1 < 672 AND {mag} >= {bounds_name}[{s0} + 2], {s0} + 2, "

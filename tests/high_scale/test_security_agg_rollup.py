@@ -1034,3 +1034,39 @@ def test_security_aggregates_defers_agg_rollup_when_stride_known_or_long_span(
         assert res_hdr_1h["_approx"] is False
     finally:
         hs_dashboard._header_metrics_cache._cache.clear()
+
+
+def test_sec_agg_rollup_cache_split_hits_proj_hour_totals_without_alias_shadowing() -> None:
+    chdb = pytest.importorskip("chdb.session")
+    with chdb.Session() as db:
+        db.query(
+            "CREATE TABLE request_aggregates_1h_v2 ("
+            "service_id LowCardinality(String), bucket_start DateTime('UTC'), "
+            "dimension LowCardinality(String), value String, request_count UInt64, "
+            "generation UInt64, w_request_count Float64 DEFAULT 0, "
+            "PROJECTION proj_hour_totals ("
+            "SELECT service_id, dimension, bucket_start, generation, "
+            "sum(if(w_request_count > 0, w_request_count, toFloat64(request_count))) "
+            "GROUP BY service_id, dimension, bucket_start, generation)"
+            ") ENGINE = MergeTree ORDER BY (service_id, dimension, bucket_start, generation, value)"
+        )
+        db.query(
+            "INSERT INTO request_aggregates_1h_v2 VALUES "
+            "('svc-proj', '2026-12-20 00:00:00', 'cache', 'HIT', 5, 1, 5.0), "
+            "('svc-proj', '2026-12-20 00:00:00', 'cache', 'MISS', 3, 1, 3.0), "
+            "('svc-proj', '2026-12-20 00:00:00', 'tls_ciphers_sha', 'abc', 2, 1, 2.0), "
+            "('svc-proj', '2026-12-20 00:00:00', 'p_type', 'vpn', 9, 1, 9.0)"
+        )
+        sql = (
+            "SELECT dimension, toUInt64(0) AS bucket_ts, '' AS key, "
+            "sum(if(w_request_count > 0, w_request_count, toFloat64(request_count))) AS cnt, toFloat64(0) AS cnt2 "
+            "FROM request_aggregates_1h_v2 "
+            "PREWHERE service_id='svc-proj' AND dimension = 'cache' "
+            "AND bucket_start >= toDateTime('2026-12-20 00:00:00', 'UTC') "
+            "AND bucket_start < toDateTime('2026-12-20 01:00:00', 'UTC') "
+            "WHERE generation = toUInt64(1) GROUP BY dimension"
+        )
+        explain = str(db.query(f"EXPLAIN projections = 1 {sql}"))
+        assert "proj_hour_totals" in explain
+        rows = [json.loads(line) for line in str(db.query(sql, "JSONEachRow")).splitlines() if line.strip()]
+        assert rows == [{"dimension": "cache", "bucket_ts": 0, "key": "", "cnt": 8, "cnt2": 0}]

@@ -97,9 +97,11 @@ _POP_COORDS = tuple((code, lat, lon) for code, (lat, lon) in sorted(_effective_p
 _POP_DEFAULT = (38.0, -97.0)
 _IS_IPV6 = "lower(custom_fields['is_ipv6']) IN ('1', 'true', 't', 'yes')"
 _IPV6_OBSERVED = "lower(custom_fields['is_ipv6']) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
-_IS_IPV6_VALUE = "lower(value) IN ('1', 'true', 't', 'yes')"
-_IPV6_OBSERVED_VALUE = "lower(value) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
-_VB_PREFIX_PRED = "startsWith(lower(value), 'verified-bot.') AND length(value) > length('VERIFIED-BOT.')"
+_IS_IPV6_VALUE = "lower(if(dimension = 'is_ipv6', value, '')) IN ('1', 'true', 't', 'yes')"
+_IPV6_OBSERVED_VALUE = (
+    "lower(if(dimension = 'is_ipv6', value, '')) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
+)
+_VB_PREFIX_PRED = "positionCaseInsensitive(value, 'VERIFIED-BOT.') = 1 AND length(value) > 13"
 _IS_BOT = "lower(custom_fields['is_bot']) IN ('1', 'true', 't', 'yes')"
 _BOT_OBSERVED = "lower(custom_fields['is_bot']) IN ('1', 'true', 't', 'yes', '0', 'false', 'f', 'no')"
 
@@ -444,7 +446,7 @@ def _sec_agg_raw_edge_branches(
             f"substring(tag, length('VERIFIED-BOT.') + 1) AS key, sum({w}) AS cnt, toFloat64(0) AS cnt2 "
             f"FROM {scope.table} ARRAY JOIN arrayMap(x -> trim(x), splitByChar(',', {waf_col})) AS tag "
             f"WHERE {base_where} AND positionCaseInsensitive({waf_col}, 'VERIFIED-BOT.') > 0 "
-            "AND startsWith(lower(tag), 'verified-bot.') AND length(tag) > length('VERIFIED-BOT.') "
+            "AND positionCaseInsensitive(tag, 'VERIFIED-BOT.') = 1 AND length(tag) > 13 "
             "GROUP BY bucket_ts, key"
         )
     return branches
@@ -463,10 +465,11 @@ def _query_sec_agg_rollup(
     tag: str = "security_agg_rollup",
     include_total_rows: bool = False,
 ) -> dict[str, Any]:
+    from backend.high_scale._common import visible_rollup_publication_fence_sql
     from backend.high_scale.aggregate_query import (
-        _CLEAN_PAIRS_REF,
+        _HOURLY_ROLLUP_HOURS_SQL,
         _hourly_rollup_plan_cte,
-        _hourly_rollup_v2_sql,
+        _pinned_clean_pairs_predicate_sql,
         _resolve_hourly_rollup_plan,
         can_use_hourly_rollup,
         hourly_rollup_params,
@@ -481,26 +484,35 @@ def _query_sec_agg_rollup(
 
     dims: list[str] = []
     pred_parts: list[str] = []
+    non_cache_dims: list[str] = []
+    non_cache_preds: list[str] = []
     if want_fp:
         dims.extend(("cache", "tls_ciphers_sha"))
         pred_parts.append("dimension = 'cache'")
         pred_parts.append("(dimension = 'tls_ciphers_sha' AND value != '')")
+        non_cache_dims.append("tls_ciphers_sha")
+        non_cache_preds.append("(dimension = 'tls_ciphers_sha' AND value != '')")
     if want_proxy:
         dims.append("p_type")
         pred_parts.append("(dimension = 'p_type' AND value != '')")
+        non_cache_dims.append("p_type")
+        non_cache_preds.append("(dimension = 'p_type' AND value != '')")
     if want_ipv6:
         dims.append("is_ipv6")
         pred_parts.append("dimension = 'is_ipv6'")
+        non_cache_dims.append("is_ipv6")
+        non_cache_preds.append("dimension = 'is_ipv6'")
     if want_vb:
         dims.append("waf_sig_ind")
-        pred_parts.append(f"(dimension = 'waf_sig_ind' AND {_VB_PREFIX_PRED})")
+        vb_pred = f"(dimension = 'waf_sig_ind' AND {_VB_PREFIX_PRED})"
+        pred_parts.append(vb_pred)
+        non_cache_dims.append("waf_sig_ind")
+        non_cache_preds.append(vb_pred)
 
     dim_list = ", ".join(f"'{d}'" for d in dims)
-    where_filter = (
-        f"dimension IN ({dim_list}) AND ({' OR '.join(pred_parts)})"
-        if (want_fp or want_proxy or want_vb)
-        else f"dimension IN ({dim_list})"
-    )
+    has_value_pred = want_fp or want_proxy or want_vb
+    pred_only = " OR ".join(pred_parts)
+    where_filter = f"dimension IN ({dim_list}) AND ({pred_only})" if has_value_pred else f"dimension IN ({dim_list})"
 
     bucket_arms: list[str] = []
     if want_ipv6:
@@ -548,39 +560,87 @@ def _query_sec_agg_rollup(
             query_tag=f"hs_security:{tag}_plan",
         )
         cte_prefix = _hourly_rollup_plan_cte(plan) if plan is not None else ""
-        union_sql = (
-            _hourly_rollup_v2_sql(
-                select=select_sql,
-                where=where_filter,
-                group_by="dimension, bucket_ts, key",
-                plan=plan,
-                clean_pairs_sql=_CLEAN_PAIRS_REF if plan.clean_pairs else None,
-            )
-            if plan is not None
-            else hourly_rollup_sql(
+        if plan is not None:
+            branches: list[str] = []
+            if plan.clean_pairs:
+                direct_pred = _pinned_clean_pairs_predicate_sql(plan.clean_pairs)
+                pairs_pred = (
+                    direct_pred
+                    if direct_pred is not None
+                    else "(bucket_start, generation) IN (SELECT bucket_start, max_generation FROM _clean_pairs)"
+                )
+                if want_fp:
+                    # Match proj_hour_totals on request_aggregates_1h_v2 (no value predicate on cache totals).
+                    branches.append(
+                        "SELECT dimension, toUInt64(0) AS bucket_ts, '' AS key, "
+                        f"sum({_REQUEST_AGG_WEIGHT}) AS cnt, toFloat64(0) AS cnt2 "
+                        "FROM request_aggregates_1h_v2 "
+                        f"PREWHERE service_id={{service_id:String}} AND dimension = 'cache' AND {_HOURLY_ROLLUP_HOURS_SQL} "
+                        f"WHERE {pairs_pred} "
+                        "GROUP BY dimension"
+                    )
+                    if non_cache_dims:
+                        rem_dim_list = ", ".join(f"'{d}'" for d in non_cache_dims)
+                        rem_pred = " OR ".join(non_cache_preds)
+                        branches.append(
+                            f"SELECT {select_sql} FROM request_aggregates_1h_v2 "
+                            f"PREWHERE service_id={{service_id:String}} AND dimension IN ({rem_dim_list}) "
+                            f"AND {_HOURLY_ROLLUP_HOURS_SQL} "
+                            f"WHERE ({rem_pred}) AND {pairs_pred} "
+                            "GROUP BY dimension, bucket_ts, key"
+                        )
+                else:
+                    clean_where = f"({pred_only}) AND {pairs_pred}" if has_value_pred else pairs_pred
+                    branches.append(
+                        f"SELECT {select_sql} FROM request_aggregates_1h_v2 "
+                        f"PREWHERE service_id={{service_id:String}} AND dimension IN ({dim_list}) "
+                        f"AND {_HOURLY_ROLLUP_HOURS_SQL} "
+                        f"WHERE {clean_where} "
+                        "GROUP BY dimension, bucket_ts, key"
+                    )
+            if plan.dirty_spans:
+                dirty_fence = visible_rollup_publication_fence_sql("request_aggregate")
+                time_pred = (
+                    pk_range_or_expr(plan.dirty_spans, column="bucket_start")
+                    if plan.clean_pairs
+                    else _HOURLY_ROLLUP_HOURS_SQL
+                )
+                dirty_where = f"({pred_only}) AND {dirty_fence}" if has_value_pred else dirty_fence
+                branches.append(
+                    f"SELECT {select_sql} FROM ("
+                    "SELECT service_id, toStartOfHour(bucket_start) AS bucket_start, dimension, value, request_count, w_request_count "
+                    f"FROM {agg_table} "
+                    f"PREWHERE service_id={{service_id:String}} AND dimension IN ({dim_list}) AND {time_pred} "
+                    f"WHERE {dirty_where}) GROUP BY dimension, bucket_ts, key"
+                )
+            union_sql = " UNION ALL ".join(branches)
+        else:
+            union_sql = hourly_rollup_sql(
                 service.client,
                 service.service_id,
                 select=select_sql,
                 where=where_filter,
                 group_by="dimension, bucket_ts, key",
             )
-        )
         if agg_edge_clause is not None:
+            edge_agg_where = f"({pred_only}) AND {agg_fence}" if has_value_pred else agg_fence
             union_sql += (
                 f" UNION ALL SELECT {select_sql} FROM {agg_table} "
-                f"WHERE service_id={{service_id:String}} AND {where_filter} "
-                f"AND {agg_edge_clause} AND {agg_fence} "
+                f"PREWHERE service_id={{service_id:String}} AND dimension IN ({dim_list}) "
+                f"AND {agg_edge_clause} "
+                f"WHERE {edge_agg_where} "
                 "GROUP BY dimension, bucket_ts, key"
             )
         extra_params.update(hourly_rollup_params(h_start, h_end))
     else:
         extra_params["int_start"] = int_start
         extra_params["int_end"] = int_end
+        min_where = f"({pred_only}) AND {agg_fence}" if has_value_pred else agg_fence
         union_sql = (
             f"SELECT {select_sql} FROM {agg_table} "
-            f"WHERE service_id={{service_id:String}} AND {where_filter} "
+            f"PREWHERE service_id={{service_id:String}} AND dimension IN ({dim_list}) "
             "AND bucket_start >= {int_start:DateTime64(3)} AND bucket_start < {int_end:DateTime64(3)} "
-            f"AND {agg_fence} GROUP BY dimension, bucket_ts, key"
+            f"WHERE {min_where} GROUP BY dimension, bucket_ts, key"
         )
     if edges:
         fact_fence = visible_publication_fence_sql(
@@ -1321,96 +1381,23 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
     pk_sample = _security_pk_sample_clause(scope, stride) if (is_real_ch and stride > 1) else ""
 
     is_v2 = _is_v2_table(scope.table)
+    ua_col = "`_cf_ua`" if is_v2 else "custom_fields['ua']"
+    ref_col = "`_cf_referer`" if is_v2 else "custom_fields['referer']"
     ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
+    ip_filter_kw = "WHERE" if is_real_ch else "AND"
     # ref_stem != '' already implies non-empty client_ip, so hashing native IPv6 skips per-row formatting.
     ip_sel = "client_ip AS ip"
     rb_expr = "ifNull(toInt64(`_cf_resp_bytes`), 0)" if is_v2 else "toInt64OrZero(custom_fields['resp_bytes'])"
 
     def _build_bot_eff_sql(sample_clause: str) -> str:
-        if is_real_ch and is_v2:
+        ua_extract_expr = "extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)')"
+        ref_extract_expr = "extract(lower(referer), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')"
+        if is_real_ch:
+            has_ref_ua_expr = "multiSearchAnyCaseInsensitive(ua, ['-user', '-externalfetcher'])"
             not_bot_expr = (
                 "NOT multiSearchAnyCaseInsensitive(ua, "
                 "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', 'headless'])"
             )
-            ua_extract_expr = "extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)')"
-            ref_extract_expr = "extract(lower(referer), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')"
-            inner_sql = f"""
-            SELECT
-                ua,
-                rb,
-                ip,
-                _w,
-                if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, {ref_extract_expr}, '')) AS ref_stem
-            FROM (
-                SELECT
-                    ua,
-                    rb,
-                    ip,
-                    _w,
-                    referer,
-                    has_ref,
-                    is_ref_cand,
-                    if(is_ref_cand AND has_ref_ua, {ua_extract_expr}, '') AS ua_stem
-                FROM (
-                    SELECT
-                        ua,
-                        rb,
-                        ip,
-                        _w,
-                        referer,
-                        has_ref,
-                        has_ref_ua,
-                        if(has_ip AND (has_ref OR has_ref_ua), if(ua = '', toUInt8(1), toUInt8({not_bot_expr})), toUInt8(0)) AS is_ref_cand
-                    FROM (
-                        SELECT
-                            custom_fields['ua'] AS ua,
-                            {rb_expr} AS rb,
-                            {ip_sel},
-                            {_request_weight_expr(scope.table)} AS _w,
-                            custom_fields['referer'] AS referer,
-                            {ip_non_empty} AS has_ip,
-                            (custom_fields['referer'] != '' AND custom_fields['referer'] != '-') AS has_ref,
-                            (positionCaseInsensitive(custom_fields['ua'], '-user') > 0
-                             OR positionCaseInsensitive(custom_fields['ua'], '-externalfetcher') > 0) AS has_ref_ua
-                        FROM {scope.table} {where_kw} __WHERE__{sample_clause}
-                    )
-                )
-            )"""
-        elif is_real_ch:
-            not_bot_expr = (
-                "NOT multiSearchAnyCaseInsensitive(ua, "
-                "['bot', 'crawler', 'spider', 'slurp', 'archiver', 'scraper', 'externalagent', 'extended', 'headless'])"
-            )
-            ua_extract_expr = "extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)')"
-            ref_extract_expr = "extract(lower(referer), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')"
-            inner_sql = f"""
-            SELECT
-                ua,
-                rb,
-                ip,
-                _w,
-                if(has_ip AND (ua = '' OR is_not_bot), if(ua_stem != '', ua_stem, ref_stem_raw), '') AS ref_stem
-            FROM (
-                SELECT
-                    ua,
-                    rb,
-                    ip,
-                    _w,
-                    has_ip,
-                    {not_bot_expr} AS is_not_bot,
-                    {ua_extract_expr} AS ua_stem,
-                    {ref_extract_expr} AS ref_stem_raw
-                FROM (
-                    SELECT
-                        custom_fields['ua'] AS ua,
-                        {rb_expr} AS rb,
-                        {ip_sel},
-                        {_request_weight_expr(scope.table)} AS _w,
-                        custom_fields['referer'] AS referer,
-                        {ip_non_empty} AS has_ip
-                    FROM {scope.table} {where_kw} __WHERE__{sample_clause}
-                )
-            )"""
         else:
             has_ref_ua_expr = (
                 "toUInt8(positionCaseInsensitive(ua, '-user') > 0 "
@@ -1419,21 +1406,13 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
             not_bot_expr = (
                 "NOT match(lower(ua), '(bot|crawler|spider|slurp|archiver|scraper|externalagent|extended|headless)')"
             )
-            ua_extract_expr = "extract(lower(ua), '([a-z0-9]+)-(?:user|externalfetcher)')"
-            ref_extract_expr = "extract(lower(referer), 'https?://(?:www\\\\.)?([^/.:;\\\\s]+)')"
-            inner_sql = f"""
+        ref_inner_sql = f"""
             SELECT
-                ua,
-                rb,
                 ip,
-                _w,
                 if(ua_stem != '', ua_stem, if(is_ref_cand AND has_ref, {ref_extract_expr}, '')) AS ref_stem
             FROM (
                 SELECT
-                    ua,
-                    rb,
                     ip,
-                    _w,
                     referer,
                     has_ref,
                     is_ref_cand,
@@ -1441,33 +1420,25 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
                 FROM (
                     SELECT
                         ua,
-                        rb,
                         ip,
-                        _w,
                         referer,
                         has_ref,
                         has_ref_ua,
-                        if(has_ip AND (has_ref OR has_ref_ua), if(ua != '', {not_bot_expr}, toUInt8(1)), toUInt8(0)) AS is_ref_cand
+                        if(has_ref OR has_ref_ua, if(ua = '', toUInt8(1), toUInt8({not_bot_expr})), toUInt8(0)) AS is_ref_cand
                     FROM (
                         SELECT
                             ua,
-                            rb,
                             ip,
-                            _w,
                             referer,
-                            has_ip,
-                            has_ref,
-                            if(has_ip AND ua != '', {has_ref_ua_expr}, toUInt8(0)) AS has_ref_ua
+                            (referer != '' AND referer != '-') AS has_ref,
+                            if(ua != '', toUInt8({has_ref_ua_expr}), toUInt8(0)) AS has_ref_ua
                         FROM (
                             SELECT
-                                custom_fields['ua'] AS ua,
-                                {rb_expr} AS rb,
+                                {ua_col} AS ua,
                                 {ip_sel},
-                                {_request_weight_expr(scope.table)} AS _w,
-                                custom_fields['referer'] AS referer,
-                                {ip_non_empty} AS has_ip,
-                                (custom_fields['referer'] != '' AND custom_fields['referer'] != '-') AS has_ref
+                                {ref_col} AS referer
                             FROM {scope.table} {where_kw} __WHERE__{sample_clause}
+                            {ip_filter_kw} {ip_non_empty}
                         )
                     )
                 )
@@ -1476,29 +1447,50 @@ def _bot_efficiency(service: HighScaleService, scope: _Scope, *, stride: int = 1
     SELECT kind, key, cnt, resp_bytes, site_cnt, site_resp_bytes
     FROM (
         SELECT
-            if(g_ua = 0, 'ua', 'ref') AS kind,
-            if(g_ua = 0, ua, ref_stem) AS key,
-            if(g_ua = 0, raw_cnt, ref_ips) AS cnt,
-            if(g_ua = 0, raw_resp_bytes, 0.0) AS resp_bytes,
-            if(g_ua = 0, sumIf(raw_cnt, g_ua = 0) OVER (), 0.0) AS site_cnt,
-            if(g_ua = 0, ifNull(sumIf(raw_resp_bytes, g_ua = 0) OVER (), 0.0), 0.0) AS site_resp_bytes,
-            row_number() OVER (PARTITION BY g_ua = 0, if(g_ua = 0, ua, ref_stem) != '' ORDER BY raw_resp_bytes DESC, raw_cnt DESC) AS rn
+            'ua' AS kind,
+            key,
+            cnt,
+            resp_bytes,
+            site_cnt,
+            site_resp_bytes
         FROM (
             SELECT
-                grouping(ua) AS g_ua,
-                grouping(ref_stem) AS g_ref,
-                ua,
-                ref_stem,
-                sum(_w) AS raw_cnt,
-                ifNull(sum(rb * _w), 0.0) AS raw_resp_bytes,
-                toFloat64({uniq_fn}If(ip, ref_stem != '')) AS ref_ips
-            FROM ({inner_sql}
+                toString(ua) AS key,
+                raw_cnt AS cnt,
+                raw_resp_bytes AS resp_bytes,
+                sum(raw_cnt) OVER () AS site_cnt,
+                ifNull(sum(raw_resp_bytes) OVER (), 0.0) AS site_resp_bytes
+            FROM (
+                SELECT
+                    ua,
+                    sum(_w) AS raw_cnt,
+                    ifNull(sum(rb * _w), 0.0) AS raw_resp_bytes
+                FROM (
+                    SELECT
+                        {ua_col} AS ua,
+                        {rb_expr} AS rb,
+                        {_request_weight_expr(scope.table)} AS _w
+                    FROM {scope.table} {where_kw} __WHERE__{sample_clause}
+                )
+                GROUP BY ua
             )
-            GROUP BY GROUPING SETS ((ua), (ref_stem))
-            HAVING g_ua = 0 OR (g_ref = 0 AND ref_stem != '')
         )
+        WHERE key != ''
+        ORDER BY resp_bytes DESC, cnt DESC
+        LIMIT 2000
     )
-    WHERE kind = 'ref' OR (key != '' AND rn <= 2000)
+    UNION ALL
+    SELECT
+        'ref' AS kind,
+        ref_stem AS key,
+        toFloat64({uniq_fn}(ip)) AS cnt,
+        toFloat64(0) AS resp_bytes,
+        toFloat64(0) AS site_cnt,
+        toFloat64(0) AS site_resp_bytes
+    FROM ({ref_inner_sql}
+    )
+    WHERE ref_stem != ''
+    GROUP BY ref_stem
     """
 
     rows = _run(service, scope, "bot_efficiency", _build_bot_eff_sql(pk_sample))
@@ -2036,119 +2028,78 @@ def _sec_combined_tls_ips(
         v3_outer = ", v3" if share_tags else ""
         order_tie = f", if(kind IN ({', '.join(asc_tags)}), k, '') ASC" if asc_tags else ""
         ov_cols = ", ".join([*(a for a, _ in h_aliases), *(a for a, _ in c_aliases), "unenriched_vb"])
-        if is_v2:
-            # Keep client_ip typed inside GROUPING SETS and format IPv6 strings only on the top-10 rows.
-            g_sets = ", ".join([*(f"(_d_{i})" for i in range(len(specs))), "(_ip_k)", "()"])
-            kind_arms = ", ".join(
-                [*(f"g_d_{i} = 0, '{spec.kind_tag}'" for i, spec in enumerate(specs)), "g_ip = 0, 'ip'"]
-            )
-            k_arms = ", ".join(f"g_d_{i} = 0, _d_{i}" for i in range(len(specs)))
-            v1_arms = ", ".join(
-                [
-                    *(
-                        f"g_d_{i} = 0, "
-                        + (
-                            f"toUInt64(ifNull(uniqCombined64If(_ip, _d_{i} != ''), 0)) + toUInt64(maxIf(1, _d_{i} != '' AND NOT _has_ip))"
-                            if spec.include_uniq_ip
-                            else "toUInt64(0)"
-                        )
-                        for i, spec in enumerate(specs)
-                    ),
-                    "g_ip = 0, toUInt64(ifNull(maxIf(_h, isNotNull(_ip_k)), 0))",
-                ]
-            )
-            having_parts = [
-                f"({all_g_d_one} AND g_ip = 1)",
-                "(g_ip = 0 AND isNotNull(_ip_k))",
-                *(f"(g_d_{i} = 0 AND _d_{i} != '')" for i in range(len(specs))),
+        v3_zero = ", toFloat64(0) AS v3" if share_tags else ""
+        zero_ov_cols = ", ".join(
+            [
+                *(f"toFloat64(0) AS {a}" for a, _ in h_aliases),
+                *(f"toFloat64(0) AS {a}" for a, _ in c_aliases),
+                "toUInt64(0) AS unenriched_vb",
             ]
-            limit_where = " OR ".join(
-                [
-                    "kind = 'ov'",
-                    "(kind = 'ip' AND rn <= 10)",
-                    *(f"(kind = '{spec.kind_tag}' AND rn <= {spec.limit})" for spec in specs),
-                ]
+        )
+        g_sets = ", ".join([*(f"(_d_{i})" for i in range(len(specs))), "()"])
+        kind_arms = ", ".join(f"g_d_{i} = 0, '{spec.kind_tag}'" for i, spec in enumerate(specs))
+        k_arms = ", ".join(f"g_d_{i} = 0, _d_{i}" for i in range(len(specs)))
+        having_parts = [f"({all_g_d_one})", *(f"(g_d_{i} = 0 AND _d_{i} != '')" for i in range(len(specs)))]
+        limit_where = " OR ".join(
+            ["kind = 'ov'", *(f"(kind = '{spec.kind_tag}' AND rn <= {spec.limit})" for spec in specs)]
+        )
+        any_uniq_ip = any(spec.include_uniq_ip for spec in specs)
+        if is_v2:
+            v1_arms = ", ".join(
+                f"g_d_{i} = 0, "
+                + (
+                    f"toUInt64(ifNull(uniqCombined64If(_ip, _d_{i} != ''), 0)) + toUInt64(maxIf(1, _d_{i} != '' AND NOT _has_ip))"
+                    if spec.include_uniq_ip
+                    else "toUInt64(0)"
+                )
+                for i, spec in enumerate(specs)
             )
-            sql = (
-                f"SELECT kind, if(kind = 'ip', {_format_v2_client_ip_sql('_ip_k')}, k) AS k, "
-                f"v1, v2{v3_outer}, {ov_cols} FROM ("
-                f"SELECT kind, k, _ip_k, v1, v2, {v3_window}"
-                f"row_number() OVER (PARTITION BY kind ORDER BY if(kind = 'ip', toFloat64(v1), toFloat64(v2)) DESC{order_tie}) AS rn, "
-                f"{ov_cols} FROM ("
-                f"SELECT {g_dim_selects}, grouping(_ip_k) AS g_ip, _ip_k, "
-                f"multiIf({kind_arms}, 'ov') AS kind, "
-                f"multiIf({k_arms}, '') AS k, "
-                f"multiIf({v1_arms}, toUInt64(0)) AS v1, "
-                f"if(g_ip = 0 OR ({all_g_d_one}), 0.0, sum(_w)) AS v2, "
-                f"{h_countifs}, {c_countifs}, {unenriched_select} "
-                "FROM ("
-                f"SELECT _ip, _has_ip, _h, _c, _w, "
-                f"if(_has_ip AND isNotNull(_h), _ip, CAST(NULL, 'Nullable(IPv6)')) AS _ip_k, {dim_pass}"
-                f"{', _has_unenriched_vb' if include_unenriched_vb else ''} FROM ("
-                f"SELECT client_ip AS _ip, isNotNull(client_ip) AS _has_ip, "
-                f"{_req_header_bytes_expr(scope.table)} AS _h, "
-                f"{_conn_requests_expr(scope.table)} AS _c, "
-                f"{_request_weight_expr(scope.table)} AS _w, "
-                f"{dim_inner}{unenriched_inner} "
-                f"FROM {scope.table} PREWHERE __WHERE__{pk_sample})) "
-                f"GROUP BY GROUPING SETS ({g_sets}) "
-                f"HAVING {' OR '.join(having_parts)})) "
-                f"WHERE {limit_where}"
+            ip_sel_inner = "client_ip AS _ip, isNotNull(client_ip) AS _has_ip, " if any_uniq_ip else ""
+            # Isolate (_ip_k) in its own scan so unique client IPs never allocate uniqCombined64If or bucket states.
+            ip_branch_sql = (
+                f"SELECT 'ip' AS kind, {_format_v2_client_ip_sql('_ip_k')} AS k, v1, toFloat64(0) AS v2{v3_zero}, {zero_ov_cols} FROM ("
+                "SELECT client_ip AS _ip_k, toUInt64(ifNull(max(`_cf_req_header_bytes`), 0)) AS v1 "
+                f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} "
+                "WHERE isNotNull(client_ip) AND isNotNull(`_cf_req_header_bytes`) "
+                "GROUP BY _ip_k ORDER BY v1 DESC LIMIT 10)"
             )
         else:
-            ip_expr = "client_ip"
-            ip_non_empty = "client_ip != ''"
-            g_sets = ", ".join([*(f"(_d_{i})" for i in range(len(specs))), "(_ip_k)", "()"])
-            kind_arms = ", ".join(
-                [*(f"g_d_{i} = 0, '{spec.kind_tag}'" for i, spec in enumerate(specs)), "g_ip = 0, 'ip'"]
-            )
-            k_arms = ", ".join([*(f"g_d_{i} = 0, _d_{i}" for i in range(len(specs))), "g_ip = 0, _ip_k"])
             v1_arms = ", ".join(
-                [
-                    *(
-                        f"g_d_{i} = 0, "
-                        + (f"toUInt64(uniqCombined64If(_ip, _d_{i} != ''))" if spec.include_uniq_ip else "toUInt64(0)")
-                        for i, spec in enumerate(specs)
-                    ),
-                    "g_ip = 0, toUInt64(ifNull(maxIf(_h, _ip_k != ''), 0))",
-                ]
+                f"g_d_{i} = 0, "
+                + (f"toUInt64(uniqCombined64If(_ip, _d_{i} != ''))" if spec.include_uniq_ip else "toUInt64(0)")
+                for i, spec in enumerate(specs)
             )
-            having_parts = [
-                f"({all_g_d_one} AND g_ip = 1)",
-                "(g_ip = 0 AND _ip_k != '')",
-                *(f"(g_d_{i} = 0 AND _d_{i} != '')" for i in range(len(specs))),
-            ]
-            limit_where = " OR ".join(
-                [
-                    "kind = 'ov'",
-                    "(kind = 'ip' AND rn <= 10)",
-                    *(f"(kind = '{spec.kind_tag}' AND rn <= {spec.limit})" for spec in specs),
-                ]
+            ip_sel_inner = "client_ip AS _ip, " if any_uniq_ip else ""
+            ip_branch_sql = (
+                f"SELECT 'ip' AS kind, k, v1, toFloat64(0) AS v2{v3_zero}, {zero_ov_cols} FROM ("
+                "SELECT client_ip AS k, toUInt64(ifNull(max(h), 0)) AS v1 FROM ("
+                "SELECT client_ip, toUInt64OrNull(custom_fields['req_header_bytes']) AS h "
+                f"FROM {scope.table} PREWHERE __WHERE__{pk_sample} AND client_ip != '' AND custom_fields['req_header_bytes'] != ''"
+                ") WHERE isNotNull(h) GROUP BY k ORDER BY v1 DESC LIMIT 10)"
             )
-            sql = (
-                f"SELECT kind, k, v1, v2{v3_outer}, {ov_cols} FROM ("
-                f"SELECT kind, k, v1, v2, {v3_window}"
-                f"row_number() OVER (PARTITION BY kind ORDER BY if(kind = 'ip', toFloat64(v1), toFloat64(v2)) DESC{order_tie}) AS rn, "
-                f"{ov_cols} FROM ("
-                f"SELECT {g_dim_selects}, grouping(_ip_k) AS g_ip, "
-                f"multiIf({kind_arms}, 'ov') AS kind, "
-                f"multiIf({k_arms}, '') AS k, "
-                f"multiIf({v1_arms}, toUInt64(0)) AS v1, "
-                f"if(g_ip = 0 OR ({all_g_d_one}), 0.0, sum(_w)) AS v2, "
-                f"{h_countifs}, {c_countifs}, {unenriched_select} "
-                "FROM ("
-                f"SELECT _ip, _h, _c, _w, if(_has_ip AND isNotNull(_h), _ip, '') AS _ip_k, {dim_pass}"
-                f"{', _has_unenriched_vb' if include_unenriched_vb else ''} FROM ("
-                f"SELECT {ip_expr} AS _ip, {ip_non_empty} AS _has_ip, "
-                f"{_req_header_bytes_expr(scope.table)} AS _h, "
-                f"{_conn_requests_expr(scope.table)} AS _c, "
-                f"{_request_weight_expr(scope.table)} AS _w, "
-                f"{dim_inner}{unenriched_inner} "
-                f"FROM {scope.table} PREWHERE __WHERE__{pk_sample})) "
-                f"GROUP BY GROUPING SETS ({g_sets}) "
-                f"HAVING {' OR '.join(having_parts)})) "
-                f"WHERE {limit_where}"
-            )
+        dims_ov_sql = (
+            f"SELECT kind, k, v1, v2{v3_outer}, {ov_cols} FROM ("
+            f"SELECT kind, k, v1, v2, {v3_window}"
+            f"row_number() OVER (PARTITION BY kind ORDER BY toFloat64(v2) DESC{order_tie}) AS rn, "
+            f"{ov_cols} FROM ("
+            f"SELECT {g_dim_selects}, "
+            f"multiIf({kind_arms}, 'ov') AS kind, "
+            f"multiIf({k_arms}, '') AS k, "
+            f"multiIf({v1_arms}, toUInt64(0)) AS v1, "
+            f"if({all_g_d_one}, 0.0, sum(_w)) AS v2, "
+            f"{h_countifs}, {c_countifs}, {unenriched_select} "
+            "FROM ("
+            f"SELECT {ip_sel_inner}"
+            f"{_req_header_bytes_expr(scope.table)} AS _h, "
+            f"{_conn_requests_expr(scope.table)} AS _c, "
+            f"{_request_weight_expr(scope.table)} AS _w, "
+            f"{dim_inner}{unenriched_inner} "
+            f"FROM {scope.table} PREWHERE __WHERE__{pk_sample}) "
+            f"GROUP BY GROUPING SETS ({g_sets}) "
+            f"HAVING {' OR '.join(having_parts)})) "
+            f"WHERE {limit_where}"
+        )
+        sql = f"{dims_ov_sql} UNION ALL {ip_branch_sql}"
         rows = _run(service, scope, "tls_and_ips", sql)
         ips = [
             shape_security_top_ip_header_row(r["k"], r["v1"], mask_ips=mask_ips)
