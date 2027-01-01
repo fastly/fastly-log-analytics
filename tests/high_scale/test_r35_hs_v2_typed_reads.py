@@ -504,6 +504,11 @@ def test_group_fact_baseline_fused_pairs_chdb_parity(
             constant_sample_weight=constant_sw,
             table=table,
         )
+        fused_a_pre, fused_a_where = fused_a.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in fused_a_pre and "high_scale_batch_publications" not in fused_a_pre
+        assert "batch_id" in fused_a_where
+        assert "uniqExactIf(" in fused_a
+        assert "uniqCombinedIf(" not in fused_a
         assert _ch_read_count(db, fused_a, params, analyzer=analyzer) == 1
         fe_ref = _ch_exec(db, fe_sql, params, analyzer=analyzer)
         rfd_ref = _ch_exec(db, rfd_sql, params, analyzer=analyzer)

@@ -1838,8 +1838,8 @@ def apply_error_spikes_urls(sql: str, err_in_sql: str, url_count: int) -> str:
         if pushed != base_sql:
             return pushed
         pushed = re.sub(
-            r" WHERE \((.+?)\) AND url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
-            rf" AND url IN {err_in_sql} WHERE (\1)",
+            r" WHERE (.+?) AND url IN \(SELECT url FROM err_w_urls\)(?=\s*\))",
+            rf" AND url IN {err_in_sql} WHERE \1",
             base_sql,
             count=1,
         )
@@ -2043,18 +2043,20 @@ def _base_sql(
             f"AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
         )
     elif insight_id == "error_spikes":
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
         lead_cte = (
             f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
             f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
         )
+        where_parts = [p for p in (batch_fence, f"({row_filter_sql})" if row_filter_sql else "") if p]
         where_clause = (
-            f" WHERE ({row_filter_sql}) AND url IN (SELECT url FROM err_w_urls)"
-            if row_filter_sql
+            f" WHERE {' AND '.join(where_parts)} AND url IN (SELECT url FROM err_w_urls)"
+            if where_parts
             else " WHERE url IN (SELECT url FROM err_w_urls)"
         )
         from_clause = (
-            f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
+            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
         )
     elif prewhere_sql:
@@ -2086,6 +2088,7 @@ def _base_sql(
                 f"{pre_order}{where_filter}"
             )
         elif insight_id == "low_and_slow":
+            pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
             ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
             ls_hash_ip = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
             entity_sample = (
@@ -2098,12 +2101,13 @@ def _base_sql(
                 window_end=window_end,
                 est_window_rows=est_window_rows,
             )
+            ls_where = f"({prewhere_sql}) AND {batch_fence}" if batch_fence else f"({prewhere_sql})"
             # Filter scope, window bounds, non-empty IP, and client_ip hash in PREWHERE before ZSTD url scanning.
             from_clause = (
-                f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
+                f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{ls_sub_clause}"
                 f"{probe_col_pre} AND {ip_non_empty}{entity_sample}"
-                f" WHERE ({prewhere_sql})"
+                f" WHERE {ls_where}"
             )
         elif insight_id == "vary_fragmentation":
             pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
@@ -2122,9 +2126,11 @@ def _base_sql(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{row_filter}"
             )
     else:
-        where_clause = f" WHERE ({row_filter_sql})" if row_filter_sql else ""
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+        where_parts = [p for p in (f"({row_filter_sql})" if row_filter_sql else "", batch_fence) if p]
+        where_clause = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
         from_clause = (
-            f"FROM {target} PREWHERE {scope} AND event_timestamp >= {lower} "
+            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{where_clause}"
         )
     det_sql = _detection_sql_for_table(insight_id, detection.sql, target)
@@ -2486,7 +2492,8 @@ def low_and_slow_candidates_sql(
     """Phase 1: window-only candidate IPs meeting hit and time-span floors without reading ``url``."""
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
     ip_col = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
     ip_non_empty = "isNotNull(client_ip)" if is_v2 else "client_ip != ''"
     probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
@@ -2503,10 +2510,10 @@ def low_and_slow_candidates_sql(
         sql = (
             "/* insight:low_and_slow_candidates */ "
             f"SELECT {_v2_format_non_null_ip_sql('_ip')} AS ip FROM ("
-            f"SELECT {ip_col} AS _ip FROM {target} PREWHERE {scope} "
+            f"SELECT {ip_col} AS _ip FROM {target} PREWHERE {pk_scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
-            f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
+            f"{probe_col_pre} AND {ip_non_empty}{entity_sample}{fence_where} "
             f"GROUP BY _ip HAVING {hits_expr} >= 5 "
             "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
             f"LIMIT {_LOW_AND_SLOW_CANDIDATE_LIMIT + 1})"
@@ -2514,10 +2521,10 @@ def low_and_slow_candidates_sql(
     else:
         sql = (
             "/* insight:low_and_slow_candidates */ "
-            f"SELECT {ip_col} AS ip FROM {target} PREWHERE {scope} "
+            f"SELECT {ip_col} AS ip FROM {target} PREWHERE {pk_scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
-            f"{probe_col_pre} AND {ip_non_empty}{entity_sample} "
+            f"{probe_col_pre} AND {ip_non_empty}{entity_sample}{fence_where} "
             f"GROUP BY ip HAVING {hits_expr} >= 5 "
             "AND toInt64(toUnixTimestamp(max(event_timestamp)) - toUnixTimestamp(min(event_timestamp))) >= 600 "
             f"LIMIT {_LOW_AND_SLOW_CANDIDATE_LIMIT + 1}"
@@ -2542,7 +2549,7 @@ def low_and_slow_sql(
     """Phase 2: probe-filtered low-and-slow scan restricted to candidate IPs."""
     target = request_facts_read_table() if table is None else table
     is_v2 = target == REQUEST_FACTS_V2_TABLE
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     ip_col = "assumeNotNull(client_ip)" if is_v2 else _column_expr("ip", target)
     url_col = _column_expr("url", target)
     probe_col_pre = f" AND {_URL_IS_PROBE_PREWHERE}" if is_v2 and has_url_is_probe else ""
@@ -2552,7 +2559,7 @@ def low_and_slow_sql(
         window_end=window_end,
         est_window_rows=est_window_rows,
     )
-    probe_where = f" WHERE ({_PROBE_PREWHERE})"
+    probe_where = f" WHERE ({_PROBE_PREWHERE}) AND {batch_fence}" if batch_fence else f" WHERE ({_PROBE_PREWHERE})"
     entity_sample = f" AND cityHash64({ip_col}) % {max(1, row_sample_stride)} = 0" if row_sample_stride > 1 else ""
     weighted = weight_counts and not constant_sample_weight
     weight_proj = f", {_sample_weight_sql(target)} AS _sample_weight" if weighted else ""
@@ -2562,7 +2569,7 @@ def low_and_slow_sql(
         sql = (
             "/* insight:low_and_slow */ WITH base AS ("
             f"SELECT {ip_col} AS _ip, {url_col} AS url, event_timestamp{weight_proj} "
-            f"FROM {target} PREWHERE {scope} "
+            f"FROM {target} PREWHERE {pk_scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
             f"{probe_col_pre} AND isNotNull(client_ip) AND {ip_in_sql}{entity_sample}{probe_where}) "
@@ -2578,7 +2585,7 @@ def low_and_slow_sql(
         sql = (
             "/* insight:low_and_slow */ WITH base AS ("
             f"SELECT {ip_col} AS ip, {url_col} AS url, event_timestamp{weight_proj} "
-            f"FROM {target} PREWHERE {scope} "
+            f"FROM {target} PREWHERE {pk_scope} "
             "AND event_timestamp >= {window_start:DateTime64(3)} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{ls_sub_clause}"
             f"{probe_col_pre} AND {ip_in_sql}{entity_sample}{probe_where}) "
@@ -3069,13 +3076,14 @@ def fused_fastly_error_and_rfd_sql(
 ) -> str:
     """Single-pass fusion of ``fastly_error_spike`` and ``residential_fingerprint_dispersion``."""
     target = request_facts_read_table() if table is None else table
-    scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     weighted = weight_counts and not constant_sample_weight
     sw_select = f"{_sample_weight_sql(target)} AS _sw, " if weighted else ""
     fe_w_expr = "sumIf(_sw, _is_fe AND is_w)" if weighted else "countIf(_is_fe AND is_w)"
     fe_b_expr = "sumIf(_sw, _is_fe AND is_b)" if weighted else "countIf(_is_fe AND is_b)"
     rfd_w_reqs_expr = "sumIf(_sw, _is_rfd AND is_w)" if weighted else "countIf(_is_rfd AND is_w)"
     filter_pred = f" AND ({filter_clause})" if filter_clause else ""
+    fence_where = f" WHERE {batch_fence}" if batch_fence else ""
     fe_limit = insight_result_limit("fastly_error_spike")
     sql = (
         "SELECT _q, _r FROM ("
@@ -3108,11 +3116,12 @@ def fused_fastly_error_and_rfd_sql(
         "(custom_fields['ja4'] != '' AND custom_fields['p_type'] != 'hosting') AS _is_rfd, "
         "if(custom_fields['fastly_error'] != '', custom_fields['fastly_error'], '') AS _fe_k, "
         "if(custom_fields['ja4'] != '' AND custom_fields['p_type'] != 'hosting', custom_fields['ja4'], '') AS _rfd_k "
-        f"FROM {target} PREWHERE {scope} "
+        f"FROM {target} PREWHERE {pk_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{filter_pred} "
         "AND (custom_fields['fastly_error'] != '' "
         "OR (custom_fields['ja4'] != '' AND custom_fields['p_type'] != 'hosting'))"
+        f"{fence_where}"
         ") "
         "GROUP BY GROUPING SETS ((_fe_k), (_rfd_k)) "
         "HAVING (_g_fe = 0 AND _fe_k != '' AND _fe_w >= 5 "
