@@ -12,7 +12,7 @@ use super::{
         PAIRING_VCPU_STOP_MS, PARTIAL_CAP_DROP_VCPU_MS, QUARTER_S, RETIRE_GRACE_S,
         REVISIT_INTERVAL_S, REVISIT_S, RUM_OPEN_BUNDLE_MIN, RUM_STATE_KEY, RUM_TABLE,
         SMALL_MAX_SOURCES, SMALL_OPEN_BUNDLE_MAX_NEW, STAGE_CALL_RESERVE, STAGE_VCPU_RESERVE_MS,
-        STATE_KEY, SUB_MIN_WINDOWS, TABLE, TREE_FINISH_VCPU_STOP_MS,
+        STATE_KEY, SUB_MIN_WINDOWS, TABLE, TREE_ENCODE_HARD_VCPU_STOP_MS, TREE_FINISH_VCPU_STOP_MS,
         TREE_FOLD_SWITCH_PARTIAL_BYTES, VCPU_STOP_MS, WALL_STOP, WORKER_CALL_RESERVE,
         WRITE_VCPU_STOP_MS,
     },
@@ -1513,11 +1513,11 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         fold_ms = self.vcpu_seen.saturating_sub(from);
                     }
                     // Above level 0 one node alone is only copied up a level, forever, so a merge
-                    // that has started always takes a second; on non-fresh turns, never bypass the
-                    // stop past PAIRING_VCPU_STOP_MS (a fresh worker turn retries with full budget).
+                    // that has started always takes a second; on non-fresh turns, stay under
+                    // WRITE_VCPU_STOP_MS so inline passes yield cleanly to a fresh worker.
                     let pairing = level > 0
                         && folded_nodes == 1
-                        && (!prior_spent || self.vcpu_seen + fold_ms < PAIRING_VCPU_STOP_MS);
+                        && (!prior_spent || self.vcpu_seen + fold_ms < WRITE_VCPU_STOP_MS);
                     if (!pairing && self.node_stop(unit, level, fold_ms))
                         || !self.room(write_reserve + node_calls)
                     {
@@ -1924,7 +1924,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     file_name(&key)
                 ));
             }
-            if prior_spent && self.vcpu() >= PAIRING_VCPU_STOP_MS {
+            if prior_spent && self.vcpu() >= TREE_ENCODE_HARD_VCPU_STOP_MS {
                 self.report.stopped.get_or_insert("vcpu");
                 let vcpu = self.vcpu();
                 self.report.stop_detail.get_or_insert_with(|| {
@@ -17972,6 +17972,78 @@ mod tests {
                 .is_some_and(|d| d.starts_with("day:tree:L1:s0:")),
             "unexpected stop_detail: {:?}",
             ctx_parts.report.stop_detail
+        );
+
+        // Inline STAGE_CALL_RESERVE pass (STAGE_VCPU_RESERVE_MS = 200) with 180ms/node:
+        // after node 0, vcpu_seen (380) + fold_ms (180) = 560 >= WRITE_VCPU_STOP_MS (420),
+        // so inline pairing yields cleanly before wasting a second node decode.
+        let rt_pair_inline = TimedDecodeRt::new((DAY + DAY_S) as u64, 32);
+        rt_pair_inline
+            .inner
+            .objects
+            .borrow_mut()
+            .insert(n0.clone(), body0.clone());
+        rt_pair_inline
+            .inner
+            .objects
+            .borrow_mut()
+            .insert(n1.clone(), body1.clone());
+        rt_pair_inline.decode_ms.set(180);
+        let store_pair_inline = Store {
+            runtime: &rt_pair_inline,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx_pair_inline =
+            livelock_ctx(&store_pair_inline, STAGE_CALL_RESERVE, DAY + DAY_S, 0);
+        let step_pair_inline = ctx_pair_inline
+            .build_tree::<LivelockTreeFold>(
+                Unit::Day,
+                &final_key,
+                &day_folder,
+                DAY,
+                vec![n0.clone(), n1.clone()],
+                &BTreeMap::from([
+                    (n0.clone(), body0.len() as u64),
+                    (n1.clone(), body1.len() as u64),
+                ]),
+                &BTreeMap::new(),
+                None,
+                &sources,
+                &names,
+                &layout,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(step_pair_inline, Step::Pending));
+        assert_eq!(ctx_pair_inline.report.sources, 1);
+        assert!(
+            ctx_pair_inline
+                .report
+                .stop_detail
+                .as_deref()
+                .is_some_and(|d| d.contains(":tree:L")),
+            "expected inline pairing yield stop_detail, got {:?}",
+            ctx_pair_inline.report.stop_detail
+        );
+        assert!(
+            !rt_pair_inline
+                .inner
+                .objects
+                .borrow()
+                .keys()
+                .any(|k| k != &n0 && k != &n1 && file_name(k).starts_with("partial=")),
+            "inline yield must not write a single-node partial"
         );
     }
 
