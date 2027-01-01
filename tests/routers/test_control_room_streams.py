@@ -318,3 +318,79 @@ def test_fetch_seed_ticks_uses_limit_60_caches_coalesces_and_isolates_services(m
     assert cr_mod._fetch_seed_ticks("svc-c", count=60)[0]["v"] == 7
     assert fail_calls == 2
     cr_mod.clear_seed_cache()
+
+
+def test_recent_high_scale_errors_sql_v2_defers_ip_and_event_id_past_limit_20(tmp_path: object) -> None:
+    from pathlib import Path
+
+    from backend.repositories.control_room import recent_high_scale_errors_sql
+
+    chdb_session = pytest.importorskip("chdb.session")
+    sql = recent_high_scale_errors_sql("request_facts_v2")
+    outer_sel, inner = sql.split("FROM (", 1)
+    assert "toString(event_id) AS event_id" in outer_sel
+    assert "replaceRegexpOne(" in outer_sel
+    assert "toString(event_id)" not in inner
+    assert "replaceRegexpOne(" not in inner
+    inner_pre, inner_where = inner.split("PREWHERE ", 1)[1].split("WHERE ", 1)
+    assert "high_scale_batch_publications" not in inner_pre
+    assert "batch_id" not in inner_pre
+    assert "high_scale_batch_publications" in inner_where
+    assert "ORDER BY event_timestamp DESC, event_id DESC" in inner_where
+    assert "LIMIT 20" in inner_where
+
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+    db_path = Path(str(tmp_path)) / "cr_v2"
+    with chdb_session.Session(path=str(db_path)) as db:
+        db.query("SET session_timezone='UTC'; SET max_threads=1")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc-1', 'request', 1, '{b_vis}', 'visible', 1), "
+            f"('svc-1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        db.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_id UUID, event_timestamp DateTime64(3, 'UTC'), "
+            "batch_id UUID, url String, custom_fields Map(String, String), "
+            "`_cf_status` Nullable(UInt16), client_ip Nullable(IPv6)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+        )
+        rows_sql: list[str] = []
+        for idx in range(1, 26):
+            eid = f"00000000-0000-0000-0000-{idx:012d}"
+            ip_sql = (
+                "NULL" if idx == 25 else "toIPv6('2001:db8::9')" if idx == 24 else f"toIPv6('::ffff:198.51.100.{idx}')"
+            )
+            rows_sql.append(
+                f"('svc-1', '{eid}', now64(3) - toIntervalSecond({300 - idx}), '{b_vis}', "
+                f"'/err/{idx}', map('pop', 'SJC'), {400 if idx % 2 == 0 else 503}, {ip_sql})"
+            )
+        rows_sql.append(
+            f"('svc-1', '00000000-0000-0000-0000-000000000099', now64(3), '{b_pend}', "
+            "'/pend', map('pop', 'SJC'), 503, toIPv6('::ffff:192.0.2.1'))"
+        )
+        rows_sql.append(
+            f"('svc-1', '00000000-0000-0000-0000-000000000098', now64(3), '{b_vis}', "
+            "'/ok', map('pop', 'SJC'), 399, toIPv6('::ffff:192.0.2.2'))"
+        )
+        rows_sql.append(
+            f"('svc-1', '00000000-0000-0000-0000-000000000097', now64(3), '{b_vis}', "
+            "'/high', map('pop', 'SJC'), 600, toIPv6('::ffff:192.0.2.3'))"
+        )
+        db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(rows_sql))
+        out = json.loads(str(db.query(sql, "JSON", params={"service_id": "svc-1"})))["data"]
+        assert len(out) == 20
+        assert out[0]["event_id"] == "00000000-0000-0000-0000-000000000025"
+        assert out[0]["client_ip"] == ""
+        assert out[1]["event_id"] == "00000000-0000-0000-0000-000000000024"
+        assert out[1]["client_ip"] == "2001:db8::9"
+        assert out[2]["event_id"] == "00000000-0000-0000-0000-000000000023"
+        assert out[2]["client_ip"] == "198.51.100.23"
+        assert out[-1]["event_id"] == "00000000-0000-0000-0000-000000000006"

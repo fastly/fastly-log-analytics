@@ -1049,13 +1049,17 @@ def test_migration_repair_hours_chunks_1h_and_batches_source_checksums() -> None
     changed = worker._repair_hours("svc-1", hours, guard, store.wm)
     assert changed == 1
 
-    # 10 hours chunked into 1h slices -> 10 rollup chunk reads.
+    # 10 hours chunked into 1h slices + 1 post-repair Stage 1 verification chunk read.
     chunk_spans = [
         (params["range_end"] - params["range_start"]) // timedelta(hours=1)
         for sql, params in zip(client.calls, client.call_params, strict=True)
         if "range_start" in params and "FROM request_insight_hourly_v2" in sql
     ]
-    assert chunk_spans == [1] * 10
+    assert chunk_spans == [1] * 11
+    last_marker_idx = max(
+        i for i, sql in enumerate(client.calls) if "INSERT INTO request_insight_hourly_v2_repair_marker" in sql
+    )
+    assert all("sipHash64" not in sql for sql in client.calls[last_marker_idx + 1 :])
 
     # Batched source_batch_checksums uses IN (...) twice (before insert + before marker), never singular batch_id=.
     batched_checksum_reads = [
@@ -1069,11 +1073,15 @@ def test_migration_repair_hours_chunks_1h_and_batches_source_checksums() -> None
     assert len(batched_checksum_reads) == 2
     assert singular_checksum_reads == []
 
-    # Post-apply verification uses plan_hour without the effective view.
+    # Post-apply verification uses plan_hours Stage 1 fast path without the effective view or sipHash64.
     verify_reads = [
         sql
-        for sql, params in zip(client.calls, client.call_params, strict=True)
-        if "hour_start" in params and "FROM request_insight_hourly_v2" in sql
+        for sql, params in zip(
+            client.calls[last_marker_idx + 1 :],
+            client.call_params[last_marker_idx + 1 :],
+            strict=True,
+        )
+        if "range_start" in params and "FROM request_insight_hourly_v2" in sql
     ]
     assert len(verify_reads) == 1
     assert "request_insight_hourly_v2_effective" not in verify_reads[0]

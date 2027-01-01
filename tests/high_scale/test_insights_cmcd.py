@@ -103,7 +103,7 @@ def test_multiplex_groups_disabled_and_queries_run_individually() -> None:
         "waf_signal_spikes",
     } <= markers
     combined_sql = "\n".join(insight_sqls)
-    assert "'batch_window_url' AS _q" in combined_sql
+    assert "'batch_window_url_candidates' AS _q" in combined_sql
     assert "'batch_beaconing' AS _q" in combined_sql
     assert len(resp.insights) > 0
 

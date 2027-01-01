@@ -189,6 +189,7 @@ _MULTIPLEX_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
                 "batch_network_asn_candidates",
                 "batch_fingerprint_spread_candidates",
                 "batch_latency_dim_window",
+                "batch_window_url_candidates",
                 "crawler_disparity_candidates",
             }
         ),
@@ -3268,6 +3269,24 @@ def _evaluate(
                     parsed = batch.parse_candidates(active_ids, cand_rows) if batch.parse_candidates else None
                     if parsed is None:
                         return _finish_batch_with_meta([])
+                    if batch.name == "window_url" and ("tl_urls" in parsed or "img_urls" in parsed):
+                        from .batches import _merge_window_url_phase2
+
+                        tl_urls = parsed.get("tl_urls")
+                        img_urls = parsed.get("img_urls")
+                        if tl_urls == [] and img_urls == []:
+                            return _finish(_merge_window_url_phase2(cand_rows, [])), None
+                        wu_params: dict[str, Any] = {}
+                        wu_sql, wu_src = batch.build_sql(
+                            active_ids,
+                            **build_kwargs,
+                            candidates=parsed,
+                            candidate_params=wu_params,
+                        )
+                        wu_merged = {**query_params, **wu_params}
+                        wu_sql = rewrite_materialized_cf(wu_sql, wu_merged, use_cf=use_cf, table=table)
+                        wu_rows = trace.run("batch_window_url", lambda: _exec(wu_sql, wu_merged), source=wu_src)
+                        return _finish(_merge_window_url_phase2(cand_rows, wu_rows)), None
                     if (
                         batch.name == "fingerprint_spread"
                         and any("w_ips" in r for r in cand_rows)

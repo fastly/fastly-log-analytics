@@ -4977,7 +4977,7 @@ def test_insufficient_history_and_missing_fields_or_pop_coords(monkeypatch: pyte
         "history",
         "history_prior",
         "batch_beaconing",
-        "batch_window_url",
+        "batch_window_url_candidates",
         "origin_ip_failure",
         "impossible_distance",
         "low_and_slow",

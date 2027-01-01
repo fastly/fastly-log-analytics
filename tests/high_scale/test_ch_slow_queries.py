@@ -107,7 +107,7 @@ def test_insights_multiplex_groups_bound_raw_fact_branches() -> None:
         seen.update(members)
     assert len(by_name["group_fact_window"]) <= 4
     assert len(by_name["group_fact_baseline"]) <= 6
-    assert len(by_name["group_candidates"]) <= 8
+    assert len(by_name["group_candidates"]) <= 9
 
 
 def test_insights_batches_use_prewhere_uniq_combined_and_single_pass_quantiles() -> None:
