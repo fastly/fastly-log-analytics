@@ -215,6 +215,7 @@ class _Scope:
     params: dict[str, Any]
     filtered: bool
     table: str = REQUEST_FACTS_TABLE
+    fence_where: str = ""
 
 
 def _scope(service: HighScaleService, req: Any, start_time: str | None, end_time: str | None) -> _Scope:
@@ -239,6 +240,7 @@ def _scope(service: HighScaleService, req: Any, start_time: str | None, end_time
         params={"service_id": service.service_id, "start": start, "end": end, **filter_params},
         filtered=filter_sql != "1=1",
         table=table,
+        fence_where=f"{fence_sql} AND {filter_sql}",
     )
 
 
@@ -916,13 +918,21 @@ def _resolve_unenriched_ngwaf_bots(
     waf_req_id_col = "`_cf_waf_req_id`" if is_v2 else "custom_fields['waf_req_id']"
     ngwaf_bot_col = "`_cf_ngwaf_bot`" if is_v2 else "custom_fields['ngwaf_bot']"
     waf_sig_col = "`_cf_waf_sig`" if is_v2 else "custom_fields['waf_sig']"
+    if scope.fence_where and "start" in scope.params and "end" in scope.params:
+        filter_clause = (
+            "PREWHERE service_id={service_id:String} "
+            "AND event_timestamp >= {start:DateTime64(3)} AND event_timestamp < {end:DateTime64(3)} "
+            f"AND {ngwaf_bot_col} = '' AND position({waf_sig_col}, 'VERIFIED-BOT') > 0 "
+            f"WHERE {scope.fence_where}"
+        )
+    else:
+        filter_clause = f"WHERE __WHERE__ AND {ngwaf_bot_col} = '' AND position({waf_sig_col}, 'VERIFIED-BOT') > 0"
     unenriched_sql = (
         f"SELECT intDiv(toUnixTimestamp(event_timestamp), {int(bucket_seconds)}) * {int(bucket_seconds)} AS bucket_ts, "
         f"{waf_req_id_col} AS waf_req_id, sum({_request_weight_expr(scope.table)}) AS cnt, "
         "min(toUnixTimestamp(event_timestamp)) AS min_epoch, "
         "max(toUnixTimestamp(event_timestamp)) AS max_epoch "
-        f"FROM {scope.table} WHERE __WHERE__ AND {ngwaf_bot_col} = '' "
-        f"AND position({waf_sig_col}, 'VERIFIED-BOT') > 0 "
+        f"FROM {scope.table} {filter_clause} "
         "GROUP BY bucket_ts, waf_req_id"
     )
     unenriched = _run(service, scope, "ngwaf_unenriched", unenriched_sql)
