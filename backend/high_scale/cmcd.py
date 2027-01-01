@@ -779,8 +779,6 @@ def _fetch_raw_gap_summary(
     include_quantiles: bool,
     include_overview_mtp: bool = False,
 ) -> dict[str, Any]:
-    from backend.high_scale.cmcd_rollup import _exact_hist_cdf_sql
-
     from_table, asn_expr, prewhere_clause, where, params, use_mat = _raw_span_scope(
         service, req, spans, live_ch=live_ch
     )
@@ -823,6 +821,7 @@ def _fetch_raw_gap_summary(
             "toFloat64(sumIf(sample_w, br IS NOT NULL AND tb IS NOT NULL AND tb > 0)) AS util_cnt_all",
         ]
     outer_q_exprs: list[str] = []
+    empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
     if include_quantiles and req_ts.get("buffer_health_ts"):
         bl_cond = (
             f"{_VIDEO} AND bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
@@ -830,8 +829,7 @@ def _fetch_raw_gap_summary(
             else "bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
         )
         sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('bl')}], [sample_w], {bl_cond}) AS _bl_m")
-        q_alias = "_bl_q" if has_video_filter else "_bl_q_all"
-        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95), is_tuple=True)} AS {q_alias}")
+        outer_q_exprs.append(f"if(is_overall = 0, CAST(_bl_m, 'Map(UInt16, Float64)'), {empty_map_sql}) AS _bl_gap_m")
     mtp_cond = (
         f"{_VIDEO} AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
         if has_video_filter
@@ -841,14 +839,11 @@ def _fetch_raw_gap_summary(
     if include_quantiles and req_ts.get("throughput_ts"):
         sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('mtp')}], [sample_w], {mtp_cond}) AS _mtp_m")
         has_mtp_sel = True
-        q_alias = "_mtp_q" if has_video_filter else "_mtp_q_all"
-        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99), is_tuple=True)} AS {q_alias}")
+        outer_q_exprs.append(f"if(is_overall = 0, CAST(_mtp_m, 'Map(UInt16, Float64)'), {empty_map_sql}) AS _mtp_gap_m")
     if include_overview_mtp:
         if not has_mtp_sel:
             sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('mtp')}], [sample_w], {mtp_cond}) AS _mtp_m")
-        outer_q_exprs.append(
-            "if(is_overall = 1, CAST(_mtp_m, 'Map(UInt16, Float64)'), CAST(map(), 'Map(UInt16, Float64)')) AS _ov_mtp_m"
-        )
+        outer_q_exprs.append(f"if(is_overall = 1, CAST(_mtp_m, 'Map(UInt16, Float64)'), {empty_map_sql}) AS _ov_mtp_m")
     if need_ts_group and want_overview:
         group_sql = "GROUP BY GROUPING SETS ((bucket_ts), ()) ORDER BY is_overall, bucket_ts"
     elif need_ts_group:
@@ -874,61 +869,6 @@ def _fetch_raw_gap_summary(
     overall = next((r for r in rows if int(r.get("is_overall") or 0) == 1), {})
     ts_rows = [r for r in rows if int(r.get("is_overall") or 0) == 0] if need_ts_group else []
     return {"_gap_summary_overall": overall, "_gap_summary_ts": ts_rows}
-
-
-def _fetch_raw_gap_quantiles(
-    service: HighScaleService,
-    req: CmcdRequest,
-    spans: tuple[tuple[datetime, datetime], ...],
-    *,
-    live_ch: bool,
-    has_video_filter: bool,
-    req_ts: Mapping[str, bool],
-    bucket_seconds: int,
-) -> list[dict[str, Any]]:
-    from backend.high_scale.cmcd_rollup import _exact_hist_cdf_sql
-
-    from_table, asn_expr, prewhere_clause, where, params, use_mat = _raw_span_scope(
-        service, req, spans, live_ch=live_ch
-    )
-    params = {**params, "bucket_seconds": int(bucket_seconds)}
-    cols = ["ts", "ot", "sample_w"]
-    sel = ["toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts"]
-    outer_q_exprs: list[str] = []
-    if req_ts.get("buffer_health_ts"):
-        cols.append("bl")
-        bl_cond = (
-            f"{_VIDEO} AND bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
-            if has_video_filter
-            else "bl IS NOT NULL AND isFinite(ifNull(bl, 0.0))"
-        )
-        sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('bl')}], [sample_w], {bl_cond}) AS _bl_m")
-        q_alias = "_bl_q" if has_video_filter else "_bl_q_all"
-        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95), is_tuple=True)} AS {q_alias}")
-    if req_ts.get("throughput_ts"):
-        cols.append("mtp")
-        mtp_cond = (
-            f"{_VIDEO} AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
-            if has_video_filter
-            else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
-        )
-        sel.append(f"sumMapIf([{_cmcd_hist_slot_sql('mtp')}], [sample_w], {mtp_cond}) AS _mtp_m")
-        q_alias = "_mtp_q" if has_video_filter else "_mtp_q_all"
-        outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99), is_tuple=True)} AS {q_alias}")
-    events_sql = _events_sql(
-        cols,
-        from_table=from_table,
-        asn_expr=asn_expr,
-        prewhere_clause=prewhere_clause,
-        where=where,
-        use_mat=use_mat,
-    )
-    sql = (
-        f"/* cmcd_rollup:gap_quantiles */ SELECT bucket_ts, {', '.join(outer_q_exprs)} FROM ("
-        f"SELECT {', '.join(sel)} FROM ({events_sql}) GROUP BY bucket_ts"
-        ") ORDER BY bucket_ts"
-    )
-    return list(service.client.execute(sql, params))
 
 
 def _fetch_raw_gap_dims(
@@ -1109,15 +1049,6 @@ def _cmcd_aggregates_compute(
                 ),
                 raw_gap_probe_fn=lambda spans: _fetch_raw_gap_probe(service, req, spans, live_ch=live_ch),
                 raw_gap_summary_fn=_gap_summary,
-                raw_gap_quantiles_fn=lambda spans, has_video_filter, req_ts, bs: _fetch_raw_gap_quantiles(
-                    service,
-                    req,
-                    spans,
-                    live_ch=live_ch,
-                    has_video_filter=has_video_filter,
-                    req_ts=req_ts,
-                    bucket_seconds=bs,
-                ),
                 raw_gap_dims_fn=lambda spans, dim_names: _fetch_raw_gap_dims(
                     service,
                     req,
