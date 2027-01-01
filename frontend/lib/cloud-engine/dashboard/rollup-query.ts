@@ -2480,7 +2480,7 @@ function intervalsCoveredByRaw(
 const DECODED_LIMIT = 4096;
 const IDLE_WRITE_LIMIT = 8192;
 const MERGED_LIMIT = 32;
-const RESIDUAL_READ_CONCURRENCY = 4;
+const RESIDUAL_READ_CONCURRENCY = 8;
 let rollupEpoch = 0;
 
 export function rollupCacheEpoch(): number {
@@ -4246,8 +4246,11 @@ async function readPatchGroupFiles(
   telemetry?: RollupTelemetryCollector,
 ): Promise<void> {
   let added = Promise.resolve();
+  let hasDecodeError = false;
+  let firstDecodeError: unknown;
   let next = 0;
   const worker = async () => {
+    let prevAdd: Promise<void> = Promise.resolve();
     while (next < filePlans.length) {
       const plan = filePlans[next++];
       assertActive();
@@ -4300,8 +4303,11 @@ async function readPatchGroupFiles(
         if (telemetry) recordInterval(telemetry.fetchIntervals, fetchStart, perfNow());
       }
       assertActive();
+      await prevAdd;
+      if (hasDecodeError) throw firstDecodeError;
       // Decoding one file at a time bounds the decoded columns held at once.
       const add = added.then(async () => {
+        if (hasDecodeError) return;
         assertActive();
         const decodeStart = telemetry ? perfNow() : 0;
         try {
@@ -4317,16 +4323,23 @@ async function readPatchGroupFiles(
         } finally {
           if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
         }
+      }).catch((err) => {
+        if (!hasDecodeError) {
+          hasDecodeError = true;
+          firstDecodeError = err;
+        }
       });
       added = add;
-      await add;
+      prevAdd = add;
       assertActive();
     }
   };
   await Promise.all(
     Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, filePlans.length) }, worker),
   );
+  await added;
   assertActive();
+  if (hasDecodeError) throw firstDecodeError;
 }
 
 /**
@@ -4379,8 +4392,11 @@ async function readResidualIntervals(
     ? new Map<string, ReturnType<RollupResidual["accumulate"]>>()
     : null;
   let added = Promise.resolve();
+  let hasDecodeError = false;
+  let firstDecodeError: unknown;
   let next = 0;
   const worker = async () => {
+    let prevAdd: Promise<void> = Promise.resolve();
     while (next < files.length) {
       const file = files[next++];
       assertActive();
@@ -4425,8 +4441,11 @@ async function readResidualIntervals(
         if (telemetry) recordInterval(telemetry.fetchIntervals, fetchStart, perfNow());
       }
       assertActive();
+      await prevAdd;
+      if (hasDecodeError) throw firstDecodeError;
       // Decoding one file at a time bounds the decoded columns held at once.
       const add = added.then(async () => {
+        if (hasDecodeError) return;
         assertActive();
         const decodeStart = telemetry ? perfNow() : 0;
         try {
@@ -4446,9 +4465,14 @@ async function readResidualIntervals(
         } finally {
           if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
         }
+      }).catch((err) => {
+        if (!hasDecodeError) {
+          hasDecodeError = true;
+          firstDecodeError = err;
+        }
       });
       added = add;
-      await add;
+      prevAdd = add;
       assertActive();
     }
   };
@@ -4458,7 +4482,9 @@ async function readResidualIntervals(
       worker,
     ),
   );
+  await added;
   assertActive();
+  if (hasDecodeError) throw firstDecodeError;
   const mergeStart = telemetry ? perfNow() : 0;
   try {
     if (wholeInto) {

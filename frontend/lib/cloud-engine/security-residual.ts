@@ -38,7 +38,7 @@ const FILTERED_SEC_GROUP_KEYS = [
   "filtered_sec/status:tls_cipher_ip",
   "filtered_sec/status:ref_stem_ip",
 ] as const;
-const RESIDUAL_READ_CONCURRENCY = 4;
+const RESIDUAL_READ_CONCURRENCY = 8;
 
 async function fetchResidualFile(
   source: SummaryProjectionSource,
@@ -556,6 +556,8 @@ async function executeReadSecurityResidual(
   };
 
   let added = Promise.resolve();
+  let hasDecodeError = false;
+  let firstDecodeError: unknown;
   let next = 0;
   let fileSeq = 0;
 
@@ -788,6 +790,7 @@ async function executeReadSecurityResidual(
   };
 
   const worker = async () => {
+    let prevAdd: Promise<void> = Promise.resolve();
     while (next < files.length) {
       const file = files[next++];
       const seq = fileSeq++;
@@ -810,12 +813,20 @@ async function executeReadSecurityResidual(
         bytes = await fetchResidualFile(source, file, signal, assertActive);
       }
       assertActive();
+      await prevAdd;
+      if (hasDecodeError) throw firstDecodeError;
       const add = added.then(() => {
+        if (hasDecodeError) return;
         assertActive();
         return accumulate(bytes, seq, intervals, file);
+      }).catch((err) => {
+        if (!hasDecodeError) {
+          hasDecodeError = true;
+          firstDecodeError = err;
+        }
       });
       added = add;
-      await add;
+      prevAdd = add;
       assertActive();
     }
   };
@@ -823,7 +834,9 @@ async function executeReadSecurityResidual(
   await Promise.all(
     Array.from({ length: Math.min(RESIDUAL_READ_CONCURRENCY, files.length) }, worker),
   );
+  await added;
   assertActive();
+  if (hasDecodeError) throw firstDecodeError;
 
   return [...byHour.entries()]
     .sort(([a], [b]) => a - b)
