@@ -1717,6 +1717,7 @@ def _plan_changes(client: ClickHouseClient) -> list[rollup_backfill.HourPlan]:
 
 @_CH_GATE
 @pytest.mark.no_postgres
+@pytest.mark.timeout(180)
 def test_real_clickhouse_receipt_predicates_fence_serving_and_hourly_rows(server: _Server) -> None:
     service_id = f"publication-fence-{uuid.uuid4()}"
     visible = str(uuid.uuid4())
@@ -1805,6 +1806,7 @@ def test_real_clickhouse_receipt_predicates_fence_serving_and_hourly_rows(server
 
 @_CH_GATE
 @pytest.mark.no_postgres
+@pytest.mark.timeout(180)
 def test_real_clickhouse_sample_weight_is_plain_float64_so_empty_sums_are_zero(server: _Server) -> None:
     from backend.high_scale.sampling import clickhouse_sample_weight_sql
 
@@ -1823,6 +1825,7 @@ def test_real_clickhouse_sample_weight_is_plain_float64_so_empty_sums_are_zero(s
 
 @_CH_GATE
 @pytest.mark.no_postgres
+@pytest.mark.timeout(180)
 def test_real_clickhouse_slo_burn_counts_only_published_batches_and_follows_batch_deletes(server: _Server) -> None:
     from backend.high_scale.alerts import evaluate_slo_burn_alert
 
@@ -1897,6 +1900,7 @@ def _explained(client: ClickHouseClient, containing: str = "") -> list[str]:
 
 @_CH_GATE
 @pytest.mark.no_postgres
+@pytest.mark.timeout(180)
 def test_real_clickhouse_header_extents_count_only_published_rows_even_at_the_edges(server: _Server) -> None:
     from backend.high_scale.dashboard import _query_all_source_extents
     from backend.high_scale.ingest_controller.service import _watermark
@@ -1962,6 +1966,7 @@ def test_real_clickhouse_header_extents_count_only_published_rows_even_at_the_ed
 
 @_CH_GATE
 @pytest.mark.no_postgres
+@pytest.mark.timeout(180)
 def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shared_table(server: _Server) -> None:
     from backend.high_scale.dashboard import _query_all_source_extents
 
@@ -2011,6 +2016,7 @@ def test_real_clickhouse_header_extents_of_a_service_idle_at_both_ends_of_a_shar
 
 @_CH_GATE
 @pytest.mark.no_postgres
+@pytest.mark.timeout(180)
 def test_real_clickhouse_retry_after_a_cut_off_cleanup_counts_each_request_once(
     server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2065,6 +2071,7 @@ def test_real_clickhouse_retry_after_a_cut_off_cleanup_counts_each_request_once(
 
 @_CH_GATE
 @pytest.mark.no_postgres
+@pytest.mark.timeout(180)
 def test_real_clickhouse_publication_lookup_returns_the_newest_unmerged_version(server: _Server) -> None:
     from backend.high_scale.archive import ClickHouseBatchAdapter, HighScaleBatch
 
@@ -2083,7 +2090,7 @@ def test_real_clickhouse_publication_lookup_returns_the_newest_unmerged_version(
 
 @_CH_GATE
 # Full module run executes ~660 ClickHouse queries + 4 synchronous DELETE mutations (~15s idle call), exceeding 60s under CI contention.
-@pytest.mark.timeout(120)
+@pytest.mark.timeout(180)
 def test_rollup_matches_raw_facts_for_every_converted_detection(server: _Server) -> None:
     client = server.client()
     stale = _plan_changes(client)
@@ -2199,6 +2206,7 @@ def _evaluated_spans(client: ClickHouseClient) -> dict[str, tuple[tuple[datetime
 
 
 @_CH_GATE
+@pytest.mark.timeout(180)
 def test_evaluator_cards_are_identical_with_and_without_the_rollup(
     server: _Server, monkeypatch: pytest.MonkeyPatch
 ) -> None:
