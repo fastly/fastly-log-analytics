@@ -585,6 +585,7 @@ def _base_cte(
     else:
         stride_weight = "toFloat64(1)"
     raw_weight = f"({stride_weight}) * ({_sample_weight_sql(target)}) AS n"
+    prewhere_extra = f" AND ({prewhere_clause})" if prewhere_clause else ""
     if use_mixed_rollup:
         r_projections = rollup_projections if rollup_projections is not None else projections
         rollup_proj = ", ".join(f"{_to_rollup(expr)} AS {alias}" for alias, expr in r_projections)
@@ -646,6 +647,7 @@ def _base_cte(
                 "w_rollup_end",
                 columns=needed_cols,
                 extra_prewhere=w_extra_pre,
+                extra_where=rollup_extra_where,
                 settled_hours=window_settled_hours,
                 unsettled_spans=window_unsettled_spans,
                 include_batch_fence=False,
@@ -659,7 +661,7 @@ def _base_cte(
                 f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight}, batch_id "
                 f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
                 "AND event_timestamp < {window_end:DateTime64(3)}"
-                f"{''.join(exclude_clauses)}{baseline_sample}"
+                f"{''.join(exclude_clauses)}{baseline_sample}{prewhere_extra}"
                 f"{mixed_raw_where}"
             )
             fenced_branches = [raw]
@@ -685,7 +687,7 @@ def _base_cte(
                 f"event_timestamp >= {{window_start:DateTime64(3)}} AS is_w, {raw_weight} "
                 f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
                 "AND event_timestamp < {window_end:DateTime64(3)}"
-                f"{''.join(exclude_clauses)}{baseline_sample}"
+                f"{''.join(exclude_clauses)}{baseline_sample}{prewhere_extra}"
                 f"{mixed_raw_where}"
             )
             branches = [branch_wrapper(raw, "raw") if branch_wrapper is not None else raw]
@@ -725,7 +727,6 @@ def _base_cte(
 
     lower = "{window_start:DateTime64(3)}" if window_only else "{baseline_start:DateTime64(3)}"
     weight_col = f", {raw_weight}" if (weighted or rollup_shape) else ""
-    prewhere_extra = f" AND ({prewhere_clause})" if prewhere_clause else ""
     if prewhere_first and prewhere_clause:
         first_where_parts = [
             f"{fact_scope} AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{baseline_sample}",
