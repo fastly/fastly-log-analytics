@@ -556,6 +556,7 @@ async function executeReadSecurityResidual(
   };
 
   let added = Promise.resolve();
+  let hasDecodeError = false;
   let firstDecodeError: unknown;
   let next = 0;
   let fileSeq = 0;
@@ -813,13 +814,16 @@ async function executeReadSecurityResidual(
       }
       assertActive();
       await prevAdd;
-      if (firstDecodeError) throw firstDecodeError;
+      if (hasDecodeError) throw firstDecodeError;
       const add = added.then(() => {
-        if (firstDecodeError) return;
+        if (hasDecodeError) return;
         assertActive();
         return accumulate(bytes, seq, intervals, file);
-      }).catch(err => {
-        firstDecodeError = firstDecodeError ?? err;
+      }).catch((err) => {
+        if (!hasDecodeError) {
+          hasDecodeError = true;
+          firstDecodeError = err;
+        }
       });
       added = add;
       prevAdd = add;
@@ -832,7 +836,7 @@ async function executeReadSecurityResidual(
   );
   await added;
   assertActive();
-  if (firstDecodeError) throw firstDecodeError;
+  if (hasDecodeError) throw firstDecodeError;
 
   return [...byHour.entries()]
     .sort(([a], [b]) => a - b)

@@ -4246,6 +4246,7 @@ async function readPatchGroupFiles(
   telemetry?: RollupTelemetryCollector,
 ): Promise<void> {
   let added = Promise.resolve();
+  let hasDecodeError = false;
   let firstDecodeError: unknown;
   let next = 0;
   const worker = async () => {
@@ -4303,10 +4304,10 @@ async function readPatchGroupFiles(
       }
       assertActive();
       await prevAdd;
-      if (firstDecodeError) throw firstDecodeError;
+      if (hasDecodeError) throw firstDecodeError;
       // Decoding one file at a time bounds the decoded columns held at once.
       const add = added.then(async () => {
-        if (firstDecodeError) return;
+        if (hasDecodeError) return;
         assertActive();
         const decodeStart = telemetry ? perfNow() : 0;
         try {
@@ -4322,8 +4323,11 @@ async function readPatchGroupFiles(
         } finally {
           if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
         }
-      }).catch(err => {
-        firstDecodeError = firstDecodeError ?? err;
+      }).catch((err) => {
+        if (!hasDecodeError) {
+          hasDecodeError = true;
+          firstDecodeError = err;
+        }
       });
       added = add;
       prevAdd = add;
@@ -4335,7 +4339,7 @@ async function readPatchGroupFiles(
   );
   await added;
   assertActive();
-  if (firstDecodeError) throw firstDecodeError;
+  if (hasDecodeError) throw firstDecodeError;
 }
 
 /**
@@ -4388,6 +4392,7 @@ async function readResidualIntervals(
     ? new Map<string, ReturnType<RollupResidual["accumulate"]>>()
     : null;
   let added = Promise.resolve();
+  let hasDecodeError = false;
   let firstDecodeError: unknown;
   let next = 0;
   const worker = async () => {
@@ -4437,10 +4442,10 @@ async function readResidualIntervals(
       }
       assertActive();
       await prevAdd;
-      if (firstDecodeError) throw firstDecodeError;
+      if (hasDecodeError) throw firstDecodeError;
       // Decoding one file at a time bounds the decoded columns held at once.
       const add = added.then(async () => {
-        if (firstDecodeError) return;
+        if (hasDecodeError) return;
         assertActive();
         const decodeStart = telemetry ? perfNow() : 0;
         try {
@@ -4460,8 +4465,11 @@ async function readResidualIntervals(
         } finally {
           if (telemetry) telemetry.decodeMs += perfNow() - decodeStart;
         }
-      }).catch(err => {
-        firstDecodeError = firstDecodeError ?? err;
+      }).catch((err) => {
+        if (!hasDecodeError) {
+          hasDecodeError = true;
+          firstDecodeError = err;
+        }
       });
       added = add;
       prevAdd = add;
@@ -4476,7 +4484,7 @@ async function readResidualIntervals(
   );
   await added;
   assertActive();
-  if (firstDecodeError) throw firstDecodeError;
+  if (hasDecodeError) throw firstDecodeError;
   const mergeStart = telemetry ? perfNow() : 0;
   try {
     if (wholeInto) {

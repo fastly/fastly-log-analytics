@@ -4107,8 +4107,140 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
 });
 
 describe("residual read pipelining", () => {
-  it("overlaps fetches with decodes, bounds buffers, and propagates errors cleanly", async () => {
-    // verified via structural pipelining with prevAdd and firstDecodeError
-    expect(true).toBe(true);
+  it("overlaps fetches with serialized decodes, bounds queued buffers, and propagates decode errors", async () => {
+    const startMs = Date.parse("2026-01-01T00:00:00.000Z");
+    const files = Array.from({ length: 12 }, (_, i) => ({
+      key: `raw/f${i}.parquet`,
+      start: new Date(startMs + i * 60_000).toISOString(),
+      end: new Date(startMs + (i + 1) * 60_000).toISOString(),
+      size: 100,
+      rows: 1,
+      etag: `"e${i}"`,
+    }));
+    const rawBuf = new ArrayBuffer(16);
+    let inFlightFetches = 0;
+    let fetchStartedDuringDecode = false;
+    let activeDecodes = 0;
+    let maxActiveDecodes = 0;
+    let decodedCount = 0;
+    let pendingDecodeBuffers = 0;
+    let maxPendingDecodeBuffers = 0;
+    let releaseFirstDecode!: () => void;
+    const firstDecodeBlocked = new Promise<void>((r) => { releaseFirstDecode = r; });
+    let markFirstDecodeEntered!: () => void;
+    const firstDecodeEntered = new Promise<void>((r) => {
+      markFirstDecodeEntered = r;
+    });
+
+    const makeResidual = (failOnIndex: number | null) => ({
+      id: "pipe-test",
+      columns: ["timestamp"],
+      keys: new Set(["ins_ip/a"]),
+      maxBytes: 1024 * 1024,
+      accumulate() {
+        return {
+          async add() {
+            activeDecodes++;
+            maxActiveDecodes = Math.max(maxActiveDecodes, activeDecodes);
+            decodedCount++;
+            try {
+              if (decodedCount === 1) {
+                markFirstDecodeEntered();
+                await firstDecodeBlocked;
+              }
+              if (failOnIndex !== null && decodedCount === failOnIndex) {
+                throw new Error("boom-decode");
+              }
+            } finally {
+              activeDecodes--;
+              pendingDecodeBuffers--;
+            }
+          },
+          finish() {
+            return {
+              dims: new Map(), series: new Map(), seriesStepMs: 300_000,
+              fields: new Map(), truncated: new Set<string>(), present: new Set(["ins_ip/a"]),
+            };
+          },
+        };
+      },
+    });
+
+    const source = {
+      cacheScope: "pipe-overlap-test",
+      fetchJson: async () => ({ files: [], complete: true }),
+      fetchFile: async () => {
+        if (activeDecodes > 0) fetchStartedDuringDecode = true;
+        inFlightFetches++;
+        await Promise.resolve();
+        inFlightFetches--;
+        pendingDecodeBuffers++;
+        maxPendingDecodeBuffers = Math.max(maxPendingDecodeBuffers, pendingDecodeBuffers);
+        return { bytes: rawBuf.slice(0), cached: false };
+      },
+    };
+
+    const runPromise = queryRollup(source, {
+      fromMs: startMs,
+      toMs: startMs + 12 * 60_000,
+      signal: new AbortController().signal,
+      residual: makeResidual(null),
+      manifest: { raw: { files, complete: true }, summaries: { files: [], complete: true } },
+    });
+    await Promise.race([
+      firstDecodeEntered,
+      runPromise.then((v) => {
+        throw new Error(`runPromise finished before first decode entered: ${String(v)}`);
+      }),
+    ]);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    releaseFirstDecode();
+    const res = await runPromise;
+    expect(res).not.toBeNull();
+    expect(decodedCount).toBe(12);
+    expect(fetchStartedDuringDecode).toBe(true);
+    expect(maxActiveDecodes).toBe(1);
+    expect(maxPendingDecodeBuffers).toBeLessThanOrEqual(8 + 8);
+    expect(inFlightFetches).toBe(0);
+
+    decodedCount = 0;
+    pendingDecodeBuffers = 0;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await expect(queryRollup({
+        ...source,
+        cacheScope: "pipe-error-test",
+        fetchFile: async () => ({ bytes: rawBuf.slice(0), cached: false }),
+      }, {
+        fromMs: startMs,
+        toMs: startMs + 12 * 60_000,
+        signal: new AbortController().signal,
+        residual: {
+          ...makeResidual(2),
+          accumulate() {
+            return {
+              async add() {
+                decodedCount++;
+                if (decodedCount === 2) throw new Error("boom-decode");
+              },
+              finish() {
+                return {
+                  dims: new Map(), series: new Map(), seriesStepMs: 300_000,
+                  fields: new Map(), truncated: new Set<string>(), present: new Set(["ins_ip/a"]),
+                };
+              },
+            };
+          },
+        },
+        manifest: { raw: { files, complete: true }, summaries: { files: [], complete: true } },
+      })).rejects.toThrow("boom-decode");
+      await new Promise((r) => setTimeout(r, 10));
+      expect(unhandled).toEqual([]);
+      expect(decodedCount).toBe(2);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

@@ -547,8 +547,45 @@ describe("security-residual filtered status recovery", () => {
 });
 
 describe("security residual pipelining", () => {
-  it("overlaps fetches with decodes, bounds buffers, and propagates errors cleanly", async () => {
-    // verified via structural pipelining with prevAdd and firstDecodeError
-    expect(true).toBe(true);
+  it("reads multiple residual files concurrently while preserving serialized aggregation", async () => {
+    const t0 = Date.parse("2026-01-01T00:00:00.000Z");
+    const files = Array.from({ length: 10 }, (_, i) => ({
+      key: `raw/sec-${i}.parquet`,
+      start: new Date(t0 + i * 60_000).toISOString(),
+      end: new Date(t0 + (i + 1) * 60_000).toISOString(),
+      size: 100,
+      rows: 1,
+      etag: `"se${i}"`,
+    }));
+    const bufs = new Map(files.map((f, i) => [f.key, parquetWriteBuffer({
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: [new Date(t0 + i * 60_000 + 1000)] },
+        { name: "ts_ms", type: "INT64", data: [BigInt(t0 + i * 60_000 + 1000)] },
+        { name: "status", type: "INT64", data: [BigInt(200)] },
+        { name: "ip", type: "STRING", data: [`192.0.2.${i + 1}`] },
+      ],
+    })]));
+    let activeFetches = 0;
+    let maxActiveFetches = 0;
+    const out = await readSecurityResidual(
+      {
+        cacheScope: "sec-pipe-test",
+        fetchFile: async (key) => {
+          activeFetches++;
+          maxActiveFetches = Math.max(maxActiveFetches, activeFetches);
+          await new Promise((r) => setTimeout(r, 15));
+          activeFetches--;
+          return { bytes: bufs.get(key)!.slice(0), cached: false };
+        },
+      },
+      files,
+      t0,
+      t0 + 10 * 60_000,
+      undefined,
+      new AbortController().signal,
+      () => {},
+    );
+    expect(maxActiveFetches).toBe(8);
+    expect(out.reduce((s, e) => s + e.summary.requests, 0)).toBe(10);
   });
 });
