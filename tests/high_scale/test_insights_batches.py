@@ -1336,27 +1336,39 @@ def test_background_insights_refresh_caps_concurrency_and_uses_tdigest(monkeypat
 
 
 def test_impossible_distance_uses_selective_prewhere_and_prunes_impossible_rtt() -> None:
-    from backend.high_scale.insights.sql_queries import _base_sql, impossible_distance
+    from backend.high_scale.insights.sql_queries import _base_sql, impossible_distance, split_visible_fact_clauses
 
-    pops = {"SJC": (37.36, -121.93)}
+    pops = {"SJC": (37.36, -121.93), "BAD95": (95.0, 0.0), "BADNAN": (float("nan"), 0.0)}
     det_edge = impossible_distance(pops, "ja4", edge_only=True)
     assert det_edge.prewhere
     assert "{window_start" not in det_edge.prewhere and "{window_end" not in det_edge.prewhere
     assert "lower(" not in det_edge.prewhere
     assert "lower(" not in det_edge.row_filter
 
+    pk_v1, fence_v1 = split_visible_fact_clauses("request", table="request_facts")
     sql_plain = _base_sql(det_edge, "impossible_distance")
-    pre_plain = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql_plain)
+    pre_plain = re.search(r"FROM request_facts PREWHERE (.*?) WHERE (.*?)\)\s*,\s*grouped AS", sql_plain)
     assert pre_plain, sql_plain
-    pre_clause = pre_plain.group(1)
-    assert "custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')" in pre_clause
+    pre_clause, where_clause = pre_plain.group(1), pre_plain.group(2)
+    assert pre_clause.startswith(pk_v1)
+    assert "batch_id" not in pre_clause and "high_scale_batch_publications" not in pre_clause
+    assert fence_v1 in where_clause
+    assert (
+        pre_clause.index("service_id={service_id:String}")
+        < pre_clause.index("event_timestamp >= {window_start:DateTime64(3)}")
+        < pre_clause.index("event_timestamp < {window_end:DateTime64(3)}")
+        < pre_clause.index("custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')")
+    )
     assert "custom_fields['ja4'] != ''" in pre_clause
-    assert "custom_fields['pop'] != ''" in pre_clause
+    assert "custom_fields['pop'] IN ('SJC')" in pre_clause
+    assert "BAD95" not in pre_clause and "BADNAN" not in pre_clause
     assert "custom_fields['tcp_rtt'] != ''" in pre_clause
     assert "custom_fields['lat'] != ''" in pre_clause
     assert "custom_fields['lon'] != ''" in pre_clause
     assert "(toFloat64OrNull(custom_fields['tcp_rtt']) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100" in pre_clause
-    assert pre_clause.count("toFloat64OrNull(") == 1
+    assert "toFloat64OrNull(custom_fields['lat']) BETWEEN -90 AND 90" in pre_clause
+    assert "toFloat64OrNull(custom_fields['lon']) BETWEEN -180 AND 180" in pre_clause
+    assert pre_clause.count("toFloat64OrNull(") == 3
     assert "`_cf_" not in sql_plain
 
     sql_cf = _base_sql(det_edge, "impossible_distance", use_cf=True)
@@ -1365,14 +1377,247 @@ def test_impossible_distance_uses_selective_prewhere_and_prunes_impossible_rtt()
     assert pre_cf, sql_cf
     for col in ("`_cf_edge`", "`_cf_ja4`", "`_cf_pop`", "`_cf_tcp_rtt`", "`_cf_lat`", "`_cf_lon`"):
         assert col in pre_cf.group(1)
+    assert "`_cf_pop` IN ('SJC')" in pre_cf.group(1)
     assert "(toFloat64OrNull(`_cf_tcp_rtt`) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100" in pre_cf.group(1)
-    assert pre_cf.group(1).count("toFloat64OrNull(") == 1
+    assert "toFloat64OrNull(`_cf_lat`) BETWEEN -90 AND 90" in pre_cf.group(1)
+    assert "toFloat64OrNull(`_cf_lon`) BETWEEN -180 AND 180" in pre_cf.group(1)
+    assert pre_cf.group(1).count("toFloat64OrNull(") == 3
     for col in ("`_cf_pop`", "`_cf_city`", "`_cf_ja4`", "`_cf_edge`"):
         assert col in sql_cf
+
+    pk_v2, fence_v2 = split_visible_fact_clauses("request", table="request_facts_v2")
+    sql_v2 = _base_sql(det_edge, "impossible_distance", use_cf=True, table="request_facts_v2")
+    pre_v2_m = re.search(r"FROM request_facts_v2 PREWHERE (.*?) WHERE (.*?)\)\s*,\s*grouped AS", sql_v2)
+    assert pre_v2_m, sql_v2
+    pre_v2, where_v2 = pre_v2_m.group(1), pre_v2_m.group(2)
+    assert pre_v2.startswith(pk_v2)
+    assert "batch_id" not in pre_v2 and "high_scale_batch_publications" not in pre_v2
+    assert fence_v2 == where_v2
+    assert "isNotNull(`_cf_tcp_rtt`)" not in pre_v2
+    assert "isNotNull(`_cf_lat`)" not in pre_v2
+    assert "isNotNull(`_cf_lon`)" not in pre_v2
+    assert "`_cf_edge` = 1" in pre_v2
+    assert "`_cf_pop` IN ('SJC')" in pre_v2
+    assert "`_cf_tcp_rtt` > 0 AND `_cf_tcp_rtt` <= 100100" in pre_v2
+    assert "`_cf_lat` BETWEEN -90 AND 90" in pre_v2
+    assert "`_cf_lon` BETWEEN -180 AND 180" in pre_v2
+    assert "multiIf" not in where_v2
+
+    det_all_bad = impossible_distance({"BAD95": (95.0, 0.0), "BADNAN": (float("nan"), 0.0)}, "ja4", edge_only=True)
+    assert "0 = 1" in det_all_bad.prewhere
 
     det_no_edge = impossible_distance(pops, "ja3", edge_only=False)
     assert "edge" not in det_no_edge.prewhere
     assert "custom_fields['ja3'] != ''" in det_no_edge.prewhere
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("edge_only", [True, False], ids=["edge", "all"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["an0", "an1"])
+def test_r73_impossible_distance_pk_prewhere_and_bounds_chdb_parity(
+    use_v2: bool, edge_only: bool, analyzer: int
+) -> None:
+    import json
+
+    from chdb.session import Session
+
+    from backend.high_scale.insights.sql_queries import _base_sql, impossible_distance
+
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    w_start = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+    pops = {
+        "SJC": (37.36, -121.93),
+        "NP": (90.0, 0.0),
+        "SP": (-90.0, -180.0),
+        "BAD95": (95.0, 0.0),
+        "BADNAN": (float("nan"), 0.0),
+    }
+    det = impossible_distance(pops, "ja4", edge_only=edge_only)
+    new_sql = _base_sql(
+        det,
+        "impossible_distance",
+        use_cf=use_v2,
+        window_hours=1.0,
+        window_start=w_start,
+        window_end=w_end,
+        weight_counts=True,
+        table=table,
+    )
+    lat_expr = "`_cf_lat`" if use_v2 else "toFloat64OrNull(custom_fields['lat'])"
+    lon_expr = "`_cf_lon`" if use_v2 else "toFloat64OrNull(custom_fields['lon'])"
+    rtt_expr = "toFloat64(`_cf_tcp_rtt`)" if use_v2 else "toFloat64OrNull(custom_fields['tcp_rtt'])"
+    pop_expr = "`_cf_pop`" if use_v2 else "custom_fields['pop']"
+    fp_expr = "`_cf_ja4`" if use_v2 else "custom_fields['ja4']"
+    edge_filter = (
+        (" AND `_cf_edge` = 1" if use_v2 else " AND custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')")
+        if edge_only
+        else ""
+    )
+    vis_filter = "" if use_v2 else " AND publication_state='visible'"
+    ref_sql = (
+        f"WITH base AS (SELECT {fp_expr} AS fp, {pop_expr} AS pop, {lat_expr} AS lat, {lon_expr} AS lon, "
+        f"{rtt_expr} AS tcp_rtt FROM {table} "
+        f"WHERE service_id={{service_id:String}}{vis_filter} "
+        "AND batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+        "WHERE service_id={service_id:String} AND domain='request' AND publication_state='visible') "
+        "AND event_timestamp >= {window_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)} "
+        "AND lat IS NOT NULL AND lon IS NOT NULL AND lat BETWEEN -90 AND 90 AND lon BETWEEN -180 AND 180 "
+        f"AND tcp_rtt IS NOT NULL AND tcp_rtt > 0 AND tcp_rtt <= 100100 AND fp != ''{edge_filter}), "
+        "wp AS (SELECT fp, pop, lat, lon, tcp_rtt, "
+        "transform(pop, ['BAD95', 'BADNAN', 'NP', 'SJC', 'SP'], [95.0, nan, 90.0, 37.36, -90.0], 999.0) AS pop_lat, "
+        "transform(pop, ['BAD95', 'BADNAN', 'NP', 'SJC', 'SP'], [0.0, 0.0, 0.0, -121.93, -180.0], 999.0) AS pop_lon, "
+        "round((tcp_rtt / 2.0 / 1e6) * 200000 * 2, 1) AS max_km FROM base WHERE pop_lat <= 90.0), "
+        "d AS (SELECT fp, max_km, round(2 * 6371 * asin(sqrt("
+        "pow(sin(radians(lat - pop_lat) / 2), 2) + cos(radians(lat)) * cos(radians(pop_lat)) "
+        "* pow(sin(radians(lon - pop_lon) / 2), 2))), 1) AS distance_km FROM wp) "
+        "SELECT fp, count() AS hits FROM d WHERE distance_km > max_km GROUP BY fp HAVING hits >= 2 ORDER BY fp"
+    )
+
+    with Session() as db:
+        db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{b_vis}', 'visible', 1), ('svc1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "client_ip Nullable(IPv6), country LowCardinality(String), custom_fields Map(String, String), "
+                "`_cf_edge` Nullable(UInt8), `_cf_tcp_rtt` Nullable(UInt32), `_cf_lat` Nullable(Float64), "
+                "`_cf_lon` Nullable(Float64), `_cf_sample_prob` Nullable(Float64), `_cf_ja4` LowCardinality(String), "
+                "`_cf_pop` LowCardinality(String), `_cf_city` LowCardinality(String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), client_ip String, "
+                "country LowCardinality(String), custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+
+        rows: list[str] = []
+        sec = 0
+
+        def _add(
+            fp: str,
+            pop: str,
+            lat: str | None,
+            lon: str | None,
+            rtt: str | None,
+            edge: str | None,
+            *,
+            bid: str = b_vis,
+            svc: str = "svc1",
+            ts_off: int = 0,
+        ) -> None:
+            nonlocal sec
+            for _ in range(2):
+                ts = (w_start + timedelta(seconds=ts_off + sec)).strftime("%Y-%m-%d %H:%M:%S.000")
+                sec += 1
+                if use_v2:
+                    e2 = "1" if edge in ("1", "true", "True", "TRUE") else ("0" if edge in ("0", "false") else "NULL")
+
+                    def _f2(v: str | None) -> str:
+                        if v is None or v == "":
+                            return "NULL"
+                        if v in ("NaN", "inf", "-inf"):
+                            return "nan" if v == "NaN" else v
+                        try:
+                            float(v)
+                            return v
+                        except ValueError:
+                            return "NULL"
+
+                    r2 = rtt if (rtt is not None and rtt.isdigit()) else "NULL"
+                    rows.append(
+                        f"('{svc}', '{ts}', '{bid}', toIPv6('::ffff:203.0.113.5'), 'GB', map(), "
+                        f"{e2}, {r2}, {_f2(lat)}, {_f2(lon)}, NULL, '{fp}', '{pop}', 'C')"
+                    )
+                else:
+                    pub = "visible" if bid == b_vis else "pending"
+                    cf = [f"'ja4', '{fp}'", f"'pop', '{pop}'", "'city', 'C'"]
+                    if lat is not None:
+                        cf.append(f"'lat', '{lat}'")
+                    if lon is not None:
+                        cf.append(f"'lon', '{lon}'")
+                    if rtt is not None:
+                        cf.append(f"'tcp_rtt', '{rtt}'")
+                    if edge is not None:
+                        cf.append(f"'edge', '{edge}'")
+                    rows.append(f"('{svc}', '{ts}', '{bid}', '{pub}', '203.0.113.5', 'GB', map({', '.join(cf)}))")
+
+        _add("ok_edge", "SJC", "51.5", "-0.1", "1000", "1")
+        _add("shield_0", "SJC", "51.5", "-0.1", "1000", "0")
+        _add("edge_null", "SJC", "51.5", "-0.1", "1000", None)
+        _add("lat_np", "SJC", "90.0", "180.0", "1000", "1")
+        _add("lat_sp", "SJC", "-90.0", "-180.0", "1000", "1")
+        _add("lat_hi", "SJC", "90.0001", "0.0", "1000", "1")
+        _add("lon_lo", "SJC", "0.0", "-180.0001", "1000", "1")
+        _add("lat_nan", "SJC", "NaN", "0.0", "1000", "1")
+        _add("lon_inf", "SJC", "0.0", "inf", "1000", "1")
+        _add("lat_null", "SJC", None, "0.0", "1000", "1")
+        _add("rtt_null", "SJC", "51.5", "-0.1", None, "1")
+        _add("rtt_zero", "SJC", "51.5", "-0.1", "0", "1")
+        _add("rtt_over", "SJC", "51.5", "-0.1", "100101", "1")
+        _add("pop_np", "NP", "-37.0", "0.0", "1000", "1")
+        _add("pop_sp", "SP", "37.0", "0.0", "1000", "1")
+        _add("pop_bad95", "BAD95", "0.0", "0.0", "1000", "1")
+        _add("pop_badnan", "BADNAN", "0.0", "0.0", "1000", "1")
+        _add("pop_unk", "UNK", "51.5", "-0.1", "1000", "1")
+        _add("pop_empty", "", "51.5", "-0.1", "1000", "1")
+        _add("pend_batch", "SJC", "51.5", "-0.1", "1000", "1", bid=b_pend)
+        _add("other_svc", "SJC", "51.5", "-0.1", "1000", "1", svc="svc2")
+        _add("outside_win", "SJC", "51.5", "-0.1", "1000", "1", ts_off=-7200)
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(rows))
+
+        bound = {
+            "service_id": "svc1",
+            "window_start": f"{w_start.timestamp():.3f}",
+            "window_end": f"{w_end.timestamp():.3f}",
+        }
+        got = {
+            (r["fp"], int(float(r["hits"]))) for r in json.loads(str(db.query(new_sql, "JSON", params=bound)))["data"]
+        }
+        ref = {
+            (r["fp"], int(float(r["hits"]))) for r in json.loads(str(db.query(ref_sql, "JSON", params=bound)))["data"]
+        }
+        assert got == ref
+        expected_fps = {"ok_edge", "lat_np", "lat_sp", "pop_np", "pop_sp"}
+        if not edge_only:
+            expected_fps |= {"shield_0", "edge_null"}
+        assert {fp for fp, _ in got} == expected_fps
+
+        plan = str(db.query(f"EXPLAIN actions=1 {new_sql}", "TabSeparated", params=bound)).replace("\\'", "'")
+        pre_lines = [ln for ln in plan.splitlines() if "Prewhere filter column:" in ln]
+        assert any(
+            "service_id = 'svc1'" in ln and "event_timestamp >=" in ln and "batch_id" not in ln for ln in pre_lines
+        )
+        assert any("IN ('NP', 'SJC', 'SP')" in ln for ln in pre_lines)
+
+        bad_det = impossible_distance({"BAD95": (95.0, 0.0), "BADNAN": (float("nan"), 0.0)}, "ja4", edge_only=edge_only)
+        bad_sql = _base_sql(
+            bad_det,
+            "impossible_distance",
+            use_cf=use_v2,
+            window_hours=1.0,
+            window_start=w_start,
+            window_end=w_end,
+            weight_counts=True,
+            table=table,
+        )
+        assert json.loads(str(db.query(bad_sql, "JSON", params=bound)))["data"] == []
 
 
 def test_impossible_distance_and_repeated_patterns_prewhere_chdb_parity() -> None:
