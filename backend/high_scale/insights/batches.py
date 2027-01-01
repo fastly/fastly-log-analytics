@@ -2465,7 +2465,8 @@ def _build_latency_dim_baseline(
             )
             where_parts.append(city_where)
         where_parts.append(elapsed_non_empty)
-        where_parts.append("elapsed IS NOT NULL")
+        if not is_v2:
+            where_parts.append("elapsed IS NOT NULL")
         base_sql = (
             f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
             "AND event_timestamp >= {baseline_start:DateTime64(3)} "
@@ -2489,29 +2490,33 @@ def _build_latency_dim_baseline(
         )
         return (sql, params), overflow
 
-    sets: list[str] = []
-    having_parts: list[str] = []
+    dim_inner_col = {0: "_pop", 1: "_reg", 2: "_city"}
     if pops:
-        raw_cols.append(f"if(in_pop, {COLUMNS['pop']}, '') AS pop_k")
-        sets.append("(pop_k)")
-        having_parts.append("(grouping(pop_k) = 0 AND pop_k != '' AND b_total >= 50)")
+        raw_cols.append(f"{COLUMNS['pop']} AS _pop")
     if regs:
-        raw_cols.append(f"if(in_reg, {COLUMNS['server_region']}, '') AS reg_k")
-        sets.append("(reg_k)")
-        having_parts.append("(grouping(reg_k) = 0 AND reg_k != '' AND b_total >= 50)")
+        raw_cols.append(f"{COLUMNS['server_region']} AS _reg")
     if cities:
         raw_cols.extend(
             [
-                f"if(in_city, {COLUMNS['city']}, '') AS city_k",
-                f"if(in_city, {COLUMNS['region']}, '') AS region_k",
-                f"if(in_city, {COLUMNS['country']}, '') AS country_k",
+                f"{COLUMNS['city']} AS _city",
+                f"{COLUMNS['region']} AS _creg",
+                f"{COLUMNS['country']} AS _ctry",
             ]
         )
-        sets.append("(city_k, region_k, country_k)")
-        having_parts.append("(grouping(city_k) = 0 AND city_k != '' AND b_total >= 50)")
+    dim_codes = ", ".join(f"toUInt8({code})" for code, _ in match_flags)
+    if len(match_flags) == 2:
+        (c0, f0), (c1, f1) = match_flags
+        dim_pred = f"if(_d = {c0}, {f0}, {f1})"
+        k1_expr = f"if(d = {c0}, {dim_inner_col[c0]}, {dim_inner_col[c1]}) AS k1"
+    else:
+        (c0, f0), (c1, f1), (_, f2) = match_flags
+        dim_pred = f"multiIf(_d = {c0}, {f0}, _d = {c1}, {f1}, {f2})"
+        k1_expr = "multiIf(d = 0, _pop, d = 1, _reg, _city) AS k1"
+    raw_cols.append(f"arrayFilter(_d -> {dim_pred}, [{dim_codes}]) AS _dims")
 
     where_parts.append(elapsed_non_empty)
-    where_parts.append("elapsed IS NOT NULL")
+    if not is_v2:
+        where_parts.append("elapsed IS NOT NULL")
     base_sql = (
         f"SELECT {', '.join(raw_cols)} FROM {table} PREWHERE {pk_scope} "
         "AND event_timestamp >= {baseline_start:DateTime64(3)} "
@@ -2519,26 +2524,26 @@ def _build_latency_dim_baseline(
         f"AND ({' OR '.join(pre_flags)}) "
         f"WHERE {' AND '.join(where_parts)}"
     )
-    g_pop = "grouping(pop_k)" if pops else "toUInt8(1)"
-    g_reg = "grouping(reg_k)" if regs else "toUInt8(1)"
-    g_city = "grouping(city_k)" if cities else "toUInt8(1)"
-    pop_col = "if(grouping(pop_k) = 0, pop_k, '') AS pop" if pops else "'' AS pop"
-    reg_col = "if(grouping(reg_k) = 0, reg_k, '') AS server_region" if regs else "'' AS server_region"
+    g_pop = "toUInt8(d != 0)" if pops else "toUInt8(1)"
+    g_reg = "toUInt8(d != 1)" if regs else "toUInt8(1)"
+    g_city = "toUInt8(d != 2)" if cities else "toUInt8(1)"
+    pop_col = "if(d = 0, k1, '') AS pop" if pops else "'' AS pop"
+    reg_col = "if(d = 1, k1, '') AS server_region" if regs else "'' AS server_region"
     city_cols = (
-        "if(grouping(city_k) = 0, city_k, '') AS city, "
-        "if(grouping(city_k) = 0, region_k, '') AS region, "
-        "if(grouping(city_k) = 0, country_k, '') AS country"
+        "if(d = 2, k1, '') AS city, if(d = 2, k2, '') AS region, if(d = 2, k3, '') AS country"
         if cities
         else "'' AS city, '' AS region, '' AS country"
     )
+    group_cols = f"d, {k1_expr}, if(d = 2, _creg, '') AS k2, if(d = 2, _ctry, '') AS k3" if cities else f"d, {k1_expr}"
     sql = (
         f"/* insight:batch_latency_dim_baseline */ SELECT {g_pop} AS g_pop, {g_reg} AS g_reg, {g_city} AS g_city, "
         f"{pop_col}, {reg_col}, {city_cols}, "
         "quantile(0.95)(assumeNotNull(elapsed)) / 1000.0 AS b_p95, "
         f"count(){b_scale} AS b_total "
         f"FROM ({base_sql}) "
-        f"GROUP BY GROUPING SETS ({', '.join(sets)}) "
-        f"HAVING {' OR '.join(having_parts)}"
+        "ARRAY JOIN _dims AS d "
+        f"GROUP BY {group_cols} "
+        "HAVING b_total >= 50"
     )
     return (sql, params), overflow
 
@@ -4978,6 +4983,9 @@ def _build_network_asn_phase2_specs(
                     "jitter_gate": jitter_gate,
                     "retrans_gate": retrans_gate,
                     "id_type": nah_id_type,
+                    "pre_asns": [v for a in nah_asns if (v := _parse_int(a)) is not None and 0 <= v <= 0xFFFFFFFF]
+                    if is_v2
+                    else [],
                 }
 
     if "asn_metro_performance" in active and amp_rows:
@@ -5080,6 +5088,7 @@ def _build_network_asn_phase2_specs(
                     "params": amp_params,
                     "thresh_info": amp_thresh_info,
                     "single_pair": (amp_zip_rows[0][0], amp_zip_rows[0][1]) if len(amp_zip_rows) == 1 else None,
+                    "pre_pairs": [(int(a), int(m)) for a, m, _ in amp_zip_rows] if is_v2 else [],
                 }
 
     if "metro_delivery_degradation" in active and mdd_rows:
@@ -5172,6 +5181,7 @@ def _build_network_asn_phase2_specs(
                     "params": mdd_params,
                     "thresh_info": mdd_thresh_info,
                     "id_type": mdd_id_type,
+                    "pre_metros": [int(m) for m, _ in mdd_zip_rows] if is_v2 else [],
                 }
 
     if not enabled:
@@ -5363,26 +5373,65 @@ def _build_network_asn_phase2_specs(
     combined_params: dict[str, Any] = {}
     # Inline batch_fence so client.py's _PUB_FENCE_RE rewrites it to the cached deny-list + delta subquery.
     inner_where_sql = f" WHERE {' AND '.join(where_base)}" if where_base else ""
-    zero_asn = "toUInt32(0)" if is_v2 else "''"
-    zero_metro = "toUInt32(0)" if is_v2 else "''"
     inner_cols: list[str] = []
-    match_flags: list[str] = []
-    grouping_sets: list[str] = []
-    having_arms: list[str] = []
-    d_arms: list[str] = []
-    asn_arms: list[str] = []
-    metro_arms: list[str] = []
-    total_arms: list[str] = []
-    pre_arm_guards: list[str] = []
+    active_arms: list[tuple[int, str]] = []
     pre_flag_exprs: list[str] = []
+    key_pre_parts: list[str] = []
 
     if is_v2:
-        if has_nah and (has_amp or has_mdd):
-            presence_pre = "(isNotNull(`_cf_asn`) OR isNotNull(`_cf_metro`))"
-        elif has_nah:
-            presence_pre = "isNotNull(`_cf_asn`)"
-        else:
-            presence_pre = "isNotNull(`_cf_metro`)"
+        if has_nah:
+            nah_pre_asns: list[int] = enabled["network_asn_health"]["pre_asns"]
+            nah_pre_in = _uint_candidate_in_clause(
+                "assumeNotNull(`_cf_asn`)",
+                [str(v) for v in nah_pre_asns],
+                "nasn_pre_nah",
+                combined_params,
+                ch_type="UInt32",
+                max_val=0xFFFFFFFF,
+            )
+            key_pre_parts.append(f"(isNotNull(`_cf_asn`) AND ({nah_pre_in}))")
+        if has_mdd:
+            mdd_pre_metros: list[int] = enabled["metro_delivery_degradation"]["pre_metros"]
+            mdd_pre_in = _uint_candidate_in_clause(
+                "assumeNotNull(`_cf_metro`)",
+                [str(v) for v in mdd_pre_metros],
+                "nasn_pre_mdd",
+                combined_params,
+                ch_type="UInt32",
+                max_val=0xFFFFFFFF,
+            )
+            key_pre_parts.append(f"(isNotNull(`_cf_metro`) AND ({mdd_pre_in}))")
+        if has_amp:
+            nah_set = set(enabled["network_asn_health"]["pre_asns"]) if has_nah else set()
+            mdd_set = set(enabled["metro_delivery_degradation"]["pre_metros"]) if has_mdd else set()
+            uncov_amp = [
+                (a, m)
+                for a, m in enabled["asn_metro_performance"]["pre_pairs"]
+                if a not in nah_set and m not in mdd_set
+            ]
+            if uncov_amp:
+                u_asns = list(dict.fromkeys(str(a) for a, _ in uncov_amp))
+                u_metros = list(dict.fromkeys(str(m) for _, m in uncov_amp))
+                amp_pre_a = _uint_candidate_in_clause(
+                    "assumeNotNull(`_cf_asn`)",
+                    u_asns,
+                    "nasn_pre_amp_a",
+                    combined_params,
+                    ch_type="UInt32",
+                    max_val=0xFFFFFFFF,
+                )
+                amp_pre_m = _uint_candidate_in_clause(
+                    "assumeNotNull(`_cf_metro`)",
+                    u_metros,
+                    "nasn_pre_amp_m",
+                    combined_params,
+                    ch_type="UInt32",
+                    max_val=0xFFFFFFFF,
+                )
+                key_pre_parts.append(
+                    f"(isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) AND ({amp_pre_a}) AND ({amp_pre_m}))"
+                )
+        presence_pre = ""
     else:
         if has_nah and (has_amp or has_mdd):
             presence_pre = "(custom_fields['asn'] != '' OR custom_fields['metro'] != '')"
@@ -5391,11 +5440,20 @@ def _build_network_asn_phase2_specs(
         else:
             presence_pre = "custom_fields['metro'] != ''"
 
+    amp_single_pair: tuple[Any, Any] | None = None
+    if is_v2 and (has_nah or (has_amp and enabled["asn_metro_performance"]["single_pair"] is None)):
+        inner_cols.append("ifNull(`_cf_asn`, toUInt32(0)) AS _asn_k")
+    if is_v2 and (has_mdd or (has_amp and enabled["asn_metro_performance"]["single_pair"] is None)):
+        inner_cols.append("ifNull(`_cf_metro`, toUInt32(0)) AS _metro_k")
+
     need_ploss = False
     need_jitter = False
     need_retrans = False
+    nah_id_type = ""
+    nah_out_asn = ""
     if has_nah:
         nah_info = enabled["network_asn_health"]
+        nah_id_type = nah_info["id_type"]
         combined_params.update(nah_info["params"])
         need_ploss = nah_info["need_ploss"]
         need_jitter = nah_info["need_jitter"]
@@ -5404,60 +5462,43 @@ def _build_network_asn_phase2_specs(
         jitter_gate = nah_info["jitter_gate"]
         retrans_gate = nah_info["retrans_gate"]
         if is_v2:
-            pre_arm_guards.append("isNotNull(`_cf_asn`)")
             nah_asn_in = nah_info["pred"].removeprefix("isNotNull(`_cf_asn`) AND ")
-            pre_flag_exprs.append(f"(toUInt8(if(isNotNull(`_cf_asn`), {nah_asn_in}, 0)) AS is_nah)")
-            inner_cols.extend(["is_nah", "ifNull(`_cf_asn`, toUInt32(0)) AS nah_k"])
+            inner_cols.append(f"toUInt8(if(isNotNull(`_cf_asn`), {nah_asn_in}, 0)) AS is_nah")
             if need_ploss:
-                inner_cols.append(
-                    f"if({ploss_gate}, `_cf_ploss`, NULL) AS ploss" if ploss_gate else "`_cf_ploss` AS ploss"
-                )
+                p_cond = f"({ploss_gate})" if ploss_gate else "is_nah = 1"
+                inner_cols.append(f"if({p_cond}, `_cf_ploss`, NULL) AS ploss")
             if need_jitter:
-                inner_cols.append(
-                    f"if({jitter_gate}, `_cf_rtt_var`, NULL) AS rtt_var" if jitter_gate else "`_cf_rtt_var` AS rtt_var"
-                )
+                j_cond = f"({jitter_gate})" if jitter_gate else "is_nah = 1"
+                inner_cols.append(f"if({j_cond}, `_cf_rtt_var`, NULL) AS rtt_var")
             if need_retrans:
-                inner_cols.append(
-                    f"if({retrans_gate}, `_cf_retrans`, NULL) AS retrans"
-                    if retrans_gate
-                    else "`_cf_retrans` AS retrans"
-                )
-            nah_out_asn = "nah_k"
+                r_cond = f"({retrans_gate})" if retrans_gate else "is_nah = 1"
+                inner_cols.append(f"if({r_cond}, `_cf_retrans`, NULL) AS retrans")
+            nah_out_asn = "_asn_k"
         else:
             if use_v1_nah_ids:
                 pre_flag_exprs.append(
-                    f"toUInt8((if(custom_fields['asn'] != '', {nah_info['pred']}, to{nah_info['id_type']}(0)) AS nah_k) > 0)"
+                    f"toUInt8((if(custom_fields['asn'] != '', {nah_info['pred']}, to{nah_id_type}(0)) AS nah_k) > 0)"
                 )
                 inner_cols.extend(["nah_k", "toUInt8(nah_k > 0) AS is_nah"])
-                nah_out_asn = "_nah_keys[nah_k]"
+                nah_out_asn = "_nah_keys[nah_gk]"
             else:
                 pre_flag_exprs.append(f"(toUInt8(if(custom_fields['asn'] != '', {nah_info['pred']}, 0)) AS is_nah)")
                 inner_cols.extend(["is_nah", "custom_fields['asn'] AS nah_k"])
-                nah_out_asn = "nah_k"
+                nah_out_asn = "nah_gk"
             if need_ploss:
-                inner_cols.append(
-                    f"if(({ploss_gate}) AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss"
-                    if ploss_gate
-                    else f"if(custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss"
-                )
+                p_cond = f"({ploss_gate})" if ploss_gate else "is_nah = 1"
+                inner_cols.append(f"if({p_cond} AND custom_fields['ploss'] != '', {COLUMNS['ploss']}, NULL) AS ploss")
             if need_jitter:
+                j_cond = f"({jitter_gate})" if jitter_gate else "is_nah = 1"
                 inner_cols.append(
-                    f"if(({jitter_gate}) AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var"
-                    if jitter_gate
-                    else f"if(custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var"
+                    f"if({j_cond} AND custom_fields['rtt_var'] != '', {COLUMNS['rtt_var']}, NULL) AS rtt_var"
                 )
             if need_retrans:
+                r_cond = f"({retrans_gate})" if retrans_gate else "is_nah = 1"
                 inner_cols.append(
-                    f"if(({retrans_gate}) AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans"
-                    if retrans_gate
-                    else f"if(custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans"
+                    f"if({r_cond} AND custom_fields['retrans'] != '', {COLUMNS['retrans']}, NULL) AS retrans"
                 )
-        match_flags.append("is_nah")
-        grouping_sets.append("(is_nah, nah_k)")
-        having_arms.append("(grouping(is_nah) = 0 AND is_nah = 1 AND b_total >= 100)")
-        d_arms.append("grouping(is_nah) = 0, toUInt8(0)")
-        asn_arms.append("grouping(is_nah) = 0, nah_out")
-        total_arms.append("grouping(is_nah) = 0, countIf(is_nah = 1)")
+        active_arms.append((0, "is_nah"))
 
     if has_amp:
         amp_info = enabled["asn_metro_performance"]
@@ -5469,33 +5510,25 @@ def _build_network_asn_phase2_specs(
                 f"{COLUMNS['country']} = 'US' AND isNotNull(`_cf_asn`) AND isNotNull(`_cf_metro`) "
                 "AND isNotNull(`_cf_tcp_rtt`) AND `_cf_tcp_rtt` > 0"
             )
-            pre_arm_guards.append(f"({amp_guard})")
-            amp_asn_key = "ifNull(`_cf_asn`, toUInt32(0))"
-            amp_metro_key = "ifNull(`_cf_metro`, toUInt32(0))"
             amp_rtt = "ifNull(`_cf_tcp_rtt`, toUInt32(0))"
             if amp_single_pair is not None:
-                a0, m0 = amp_single_pair
-                pre_flag_exprs.append(
-                    f"(toUInt8({amp_guard} AND {amp_asn_key} = {{amp_b_p_a_0:UInt32}} "
-                    f"AND {amp_metro_key} = {{amp_b_p_m_0:UInt32}}) AS is_amp)"
+                inner_cols.append(
+                    f"toUInt8({amp_guard} AND ifNull(`_cf_asn`, toUInt32(0)) = {{amp_b_p_a_0:UInt32}} "
+                    f"AND ifNull(`_cf_metro`, toUInt32(0)) = {{amp_b_p_m_0:UInt32}}) AS is_amp"
                 )
-                inner_cols.append("is_amp")
                 if amp_t_kind == "scalar_int":
                     inner_cols.append(f"toUInt8({amp_rtt} <= {amp_t_ref}) AS amp_hit")
                 else:
                     inner_cols.append(f"toUInt8(toFloat64({amp_rtt}) <= {amp_t_ref}) AS amp_hit")
             else:
-                inner_cols.extend([f"{amp_asn_key} AS amp_asn", f"{amp_metro_key} AS amp_metro", "is_amp"])
                 amp_tf = amp_info["pred"].split(" AND ", 3)[3]
                 if amp_t_kind == "prewhere_int":
                     tf_expr = amp_tf.removeprefix("((").removesuffix(" AS _amp_t) > 0)")
-                    pre_flag_exprs.append(
-                        f"(toUInt8((if({amp_guard}, {tf_expr}, toInt64(0)) AS _amp_t) > 0) AS is_amp)"
-                    )
+                    inner_cols.append(f"toUInt8((if({amp_guard}, {tf_expr}, toInt64(0)) AS _amp_t) > 0) AS is_amp")
                     inner_cols.append(f"toUInt8({amp_rtt} < _amp_t) AS amp_hit")
                 else:
                     tf_expr = amp_tf.removeprefix("((").removesuffix(" AS _amp_t) > 0.0)")
-                    pre_flag_exprs.append(f"(toUInt8((if({amp_guard}, {tf_expr}, 0.0) AS _amp_t) > 0.0) AS is_amp)")
+                    inner_cols.append(f"toUInt8((if({amp_guard}, {tf_expr}, 0.0) AS _amp_t) > 0.0) AS is_amp")
                     inner_cols.append(f"toUInt8(toFloat64({amp_rtt}) <= _amp_t) AS amp_hit")
         else:
             amp_pre_guard = (
@@ -5503,7 +5536,6 @@ def _build_network_asn_phase2_specs(
             )
             inner_cols.append(f"if(custom_fields['tcp_rtt'] != '', {COLUMNS['tcp_rtt']}, NULL) AS tcp_rtt")
             if amp_single_pair is not None:
-                a0, m0 = amp_single_pair
                 pre_flag_exprs.append(
                     f"(toUInt8({amp_pre_guard} AND custom_fields['asn'] = {{amp_b_p_a_0:String}} "
                     f"AND custom_fields['metro'] = {{amp_b_p_m_0:String}}) AS _amp_cand)"
@@ -5523,51 +5555,31 @@ def _build_network_asn_phase2_specs(
                         "toUInt8(ifNull(tcp_rtt <= _amp_t, 0)) AS amp_hit",
                     ]
                 )
-        if amp_single_pair is not None:
-            a0, m0 = amp_single_pair
-            amp_asn_out = f"toUInt32({a0})" if is_v2 else clickhouse_string_literal(str(a0))
-            amp_metro_out = f"toUInt32({m0})" if is_v2 else clickhouse_string_literal(str(m0))
-            grouping_sets.append("(is_amp)")
-        else:
-            amp_asn_out = "amp_asn"
-            amp_metro_out = "amp_metro"
-            grouping_sets.append("(is_amp, amp_asn, amp_metro)")
-        match_flags.append("is_amp")
-        having_arms.append("(grouping(is_amp) = 0 AND is_amp = 1 AND b_total >= 50)")
-        d_arms.append("grouping(is_amp) = 0, toUInt8(1)")
-        asn_arms.append(f"grouping(is_amp) = 0, {amp_asn_out}")
-        metro_arms.append(f"grouping(is_amp) = 0, {amp_metro_out}")
-        total_arms.append("grouping(is_amp) = 0, countIf(is_amp = 1)")
+        active_arms.append((1, "is_amp"))
 
+    mdd_id_type = ""
     if has_mdd:
         mdd_info = enabled["metro_delivery_degradation"]
+        mdd_id_type = mdd_info["id_type"]
         mdd_t_kind, mdd_t_ref = mdd_info["thresh_info"]
         combined_params.update(mdd_info["params"])
         if is_v2:
             mdd_guard = "isNotNull(`_cf_metro`) AND isNotNull(`_cf_delivery_rate`) AND `_cf_delivery_rate` > 0"
-            pre_arm_guards.append(f"({mdd_guard})")
-            mdd_metro_key = "ifNull(`_cf_metro`, toUInt32(0))"
             mdd_dr = "ifNull(`_cf_delivery_rate`, toUInt64(0))"
-            inner_cols.extend([f"{mdd_metro_key} AS mdd_m", "is_mdd"])
             if mdd_t_kind == "scalar_int":
-                pre_flag_exprs.append(
-                    f"(toUInt8({mdd_guard} AND {mdd_metro_key} = {{mdd_b_metro_0:UInt32}}) AS is_mdd)"
-                )
+                inner_cols.append(f"toUInt8({mdd_guard} AND _metro_k = {{mdd_b_metro_0:UInt32}}) AS is_mdd")
                 inner_cols.append(f"toUInt8({mdd_dr} >= {mdd_t_ref}) AS mdd_hit")
             elif mdd_t_kind == "scalar":
-                pre_flag_exprs.append(
-                    f"(toUInt8({mdd_guard} AND {mdd_metro_key} = {{mdd_b_metro_0:UInt32}}) AS is_mdd)"
-                )
+                inner_cols.append(f"toUInt8({mdd_guard} AND _metro_k = {{mdd_b_metro_0:UInt32}}) AS is_mdd")
                 inner_cols.append(f"toUInt8(toFloat64({mdd_dr}) >= {mdd_t_ref}) AS mdd_hit")
             elif mdd_t_kind == "prewhere_int":
                 tf_expr = mdd_info["pred"].split(" AND ", 1)[1].removeprefix("((").removesuffix(" AS _mdd_t) > 0)")
-                pre_flag_exprs.append(f"(toUInt8((if({mdd_guard}, {tf_expr}, toInt64(0)) AS _mdd_t) > 0) AS is_mdd)")
+                inner_cols.append(f"toUInt8((if({mdd_guard}, {tf_expr}, toInt64(0)) AS _mdd_t) > 0) AS is_mdd")
                 inner_cols.append(f"toUInt8({mdd_dr} >= _mdd_t) AS mdd_hit")
             else:
                 tf_expr = mdd_info["pred"].split(" AND ", 1)[1].removeprefix("((").removesuffix(" AS _mdd_t) > 0.0)")
-                pre_flag_exprs.append(f"(toUInt8((if({mdd_guard}, {tf_expr}, 0.0) AS _mdd_t) > 0.0) AS is_mdd)")
+                inner_cols.append(f"toUInt8((if({mdd_guard}, {tf_expr}, 0.0) AS _mdd_t) > 0.0) AS is_mdd")
                 inner_cols.append(f"toUInt8(toFloat64({mdd_dr}) >= _mdd_t) AS mdd_hit")
-            mdd_out_metro = "mdd_m"
         elif use_v1_mdd_ids:
             mdd_dr_expr = (
                 "toUInt64OrZero(custom_fields['delivery_rate'])"
@@ -5577,19 +5589,18 @@ def _build_network_asn_phase2_specs(
             mdd_guard = "custom_fields['metro'] != '' AND custom_fields['delivery_rate'] != '' AND delivery_rate > 0"
             mdd_tf = mdd_info["pred"].removeprefix("((").removesuffix(" AS _mdd_raw_id) > 0)")
             pre_flag_exprs.append(
-                f"toUInt8((if(custom_fields['metro'] != '', {mdd_tf}, to{mdd_info['id_type']}(0)) AS _mdd_raw_id) > 0)"
+                f"toUInt8((if(custom_fields['metro'] != '', {mdd_tf}, to{mdd_id_type}(0)) AS _mdd_raw_id) > 0)"
             )
             inner_cols.extend(
                 [
                     f"{mdd_dr_expr} AS delivery_rate",
-                    f"if({mdd_guard}, _mdd_raw_id, to{mdd_info['id_type']}(0)) AS mdd_m",
+                    f"if({mdd_guard}, _mdd_raw_id, to{mdd_id_type}(0)) AS mdd_m",
                     "toUInt8(mdd_m > 0) AS is_mdd",
                     "toUInt8(delivery_rate >= _mdd_vals[mdd_m]) AS mdd_hit"
                     if mdd_t_kind == "v1_id_int"
                     else "toUInt8(ifNull(delivery_rate >= _mdd_vals[mdd_m], 0)) AS mdd_hit",
                 ]
             )
-            mdd_out_metro = "_mdd_keys[mdd_m]"
         else:
             mdd_dr_expr = (
                 "toUInt64OrZero(custom_fields['delivery_rate'])"
@@ -5609,68 +5620,128 @@ def _build_network_asn_phase2_specs(
                     else f"toUInt8(ifNull(delivery_rate >= {mdd_t_ref}, 0)) AS mdd_hit",
                 ]
             )
-            mdd_out_metro = "mdd_m"
-        match_flags.append("is_mdd")
-        grouping_sets.append("(is_mdd, mdd_m)")
-        having_arms.append("(grouping(is_mdd) = 0 AND is_mdd = 1 AND b_total >= 50)")
-        d_arms.append("grouping(is_mdd) = 0, toUInt8(2)")
-        metro_arms.append(f"grouping(is_mdd) = 0, {mdd_out_metro}")
-        total_arms.append("grouping(is_mdd) = 0, countIf(is_mdd = 1)")
+        active_arms.append((2, "is_mdd"))
 
-    if has_nah:
-        asn_expr_sql = (
-            f"multiIf({', '.join(a.replace('nah_out', nah_out_asn) for a in asn_arms)}, {zero_asn})"
-            if len(asn_arms) > 1 or has_amp
-            else f"if(grouping(is_nah) = 0, {nah_out_asn}, {zero_asn})"
-        )
-    elif has_amp:
-        asn_expr_sql = asn_arms[0].split(", ", 1)[1] if not has_mdd else f"if({asn_arms[0]}, {zero_asn})"
+    dim_codes = ", ".join(f"toUInt8({c})" for c, _ in active_arms)
+    if len(active_arms) == 2:
+        (c0, f0), (_, f1) = active_arms
+        dim_pred = f"if(_d = {c0}, {f0}, {f1})"
     else:
-        asn_expr_sql = zero_asn
+        (c0, f0), (c1, f1), (_, f2) = active_arms
+        dim_pred = f"multiIf(_d = {c0}, {f0}, _d = {c1}, {f1}, {f2})"
+    inner_cols.append(f"arrayFilter(_d -> {dim_pred}, [{dim_codes}]) AS _dims")
 
-    if metro_arms:
-        metro_expr_sql = f"multiIf({', '.join(metro_arms)}, {zero_metro})"
+    group_cols: list[str] = ["d"]
+    if is_v2:
+        has_amp_multi = has_amp and amp_single_pair is None
+        if has_nah or has_amp_multi:
+            if has_nah and not has_amp_multi:
+                asn_k_expr = "if(d = 0, _asn_k, toUInt32(0)) AS asn_k"
+            elif has_mdd:
+                asn_k_expr = "if(d = 2, toUInt32(0), _asn_k) AS asn_k"
+            else:
+                asn_k_expr = "_asn_k AS asn_k"
+            group_cols.append(asn_k_expr)
+            if has_amp and amp_single_pair is not None:
+                asn_expr_sql = f"if(d = 1, toUInt32({amp_single_pair[0]}), asn_k)"
+            else:
+                asn_expr_sql = "asn_k"
+        elif has_amp and amp_single_pair is not None:
+            asn_expr_sql = f"if(d = 1, toUInt32({amp_single_pair[0]}), toUInt32(0))"
+        else:
+            asn_expr_sql = "toUInt32(0)"
+
+        if has_mdd or has_amp_multi:
+            if has_amp_multi:
+                metro_k_expr = "if(d = 0, toUInt32(0), _metro_k) AS metro_k" if has_nah else "_metro_k AS metro_k"
+            else:
+                metro_k_expr = "if(d = 2, _metro_k, toUInt32(0)) AS metro_k"
+            group_cols.append(metro_k_expr)
+            if has_amp and amp_single_pair is not None:
+                metro_expr_sql = f"if(d = 1, toUInt32({amp_single_pair[1]}), metro_k)"
+            else:
+                metro_expr_sql = "metro_k"
+        elif has_amp and amp_single_pair is not None:
+            metro_expr_sql = f"if(d = 1, toUInt32({amp_single_pair[1]}), toUInt32(0))"
+        else:
+            metro_expr_sql = "toUInt32(0)"
     else:
-        metro_expr_sql = zero_metro
+        if has_nah:
+            group_cols.append(
+                f"if(d = 0, nah_k, to{nah_id_type}(0)) AS nah_gk"
+                if use_v1_nah_ids
+                else "if(d = 0, nah_k, '') AS nah_gk"
+            )
+        if has_amp and amp_single_pair is None:
+            group_cols.extend(["if(d = 1, amp_asn, '') AS amp_ga", "if(d = 1, amp_metro, '') AS amp_gm"])
+        if has_mdd:
+            group_cols.append(
+                f"if(d = 2, mdd_m, to{mdd_id_type}(0)) AS mdd_gm"
+                if use_v1_mdd_ids
+                else "if(d = 2, mdd_m, '') AS mdd_gm"
+            )
+        if has_amp:
+            amp_asn_out = (
+                clickhouse_string_literal(str(amp_single_pair[0])) if amp_single_pair is not None else "amp_ga"
+            )
+            amp_metro_out = (
+                clickhouse_string_literal(str(amp_single_pair[1])) if amp_single_pair is not None else "amp_gm"
+            )
+        else:
+            amp_asn_out = ""
+            amp_metro_out = ""
+        mdd_metro_out = "_mdd_keys[mdd_gm]" if use_v1_mdd_ids else "mdd_gm"
 
-    d_expr_sql = f"multiIf({', '.join(d_arms[:-1])}, {d_arms[-1].split(', ', 1)[1]})"
-    total_expr_sql = f"multiIf({', '.join(total_arms[:-1])}, {total_arms[-1].split(', ', 1)[1]}){b_scale}"
+        if has_nah and has_amp and has_mdd:
+            asn_expr_sql = f"multiIf(d = 0, {nah_out_asn}, d = 1, {amp_asn_out}, '')"
+        elif has_nah and has_amp:
+            asn_expr_sql = f"if(d = 0, {nah_out_asn}, {amp_asn_out})"
+        elif has_nah:
+            asn_expr_sql = f"if(d = 0, {nah_out_asn}, '')"
+        elif has_amp:
+            asn_expr_sql = f"if(d = 1, {amp_asn_out}, '')"
+        else:
+            asn_expr_sql = "''"
+
+        if has_amp and has_mdd:
+            metro_expr_sql = f"multiIf(d = 1, {amp_metro_out}, d = 2, {mdd_metro_out}, '')"
+        elif has_amp:
+            metro_expr_sql = f"if(d = 1, {amp_metro_out}, '')"
+        else:
+            metro_expr_sql = f"if(d = 2, {mdd_metro_out}, '')"
 
     outer_sel = [
-        f"{d_expr_sql} AS d",
+        "d",
         f"{asn_expr_sql} AS asn_str",
         f"{metro_expr_sql} AS metro",
-        "if(grouping(is_nah) = 0, avgIf(ploss, is_nah = 1), NULL) AS b_ploss"
+        "if(d = 0, avg(ploss), NULL) AS b_ploss"
         if (has_nah and need_ploss)
         else "CAST(NULL AS Nullable(Float64)) AS b_ploss",
-        "if(grouping(is_nah) = 0, quantileIf(0.95)(rtt_var, is_nah = 1 AND rtt_var IS NOT NULL), NULL) AS b_jitter"
+        "if(d = 0, quantileIf(0.95)(rtt_var, rtt_var IS NOT NULL), NULL) AS b_jitter"
         if (has_nah and need_jitter)
         else "CAST(NULL AS Nullable(Float64)) AS b_jitter",
-        "if(grouping(is_nah) = 0, avgIf(retrans, is_nah = 1), NULL) AS b_retrans"
+        "if(d = 0, avg(retrans), NULL) AS b_retrans"
         if (has_nah and need_retrans)
         else "CAST(NULL AS Nullable(Float64)) AS b_retrans",
-        "if(grouping(is_amp) = 0, countIf(is_amp = 1 AND amp_hit), toUInt64(0)) AS amp_b_le"
-        if has_amp
-        else "toUInt64(0) AS amp_b_le",
-        "if(grouping(is_mdd) = 0, countIf(is_mdd = 1 AND mdd_hit), toUInt64(0)) AS mdd_b_ge"
-        if has_mdd
-        else "toUInt64(0) AS mdd_b_ge",
-        f"{total_expr_sql} AS b_total",
+        "if(d = 1, countIf(amp_hit), toUInt64(0)) AS amp_b_le" if has_amp else "toUInt64(0) AS amp_b_le",
+        "if(d = 2, countIf(mdd_hit), toUInt64(0)) AS mdd_b_ge" if has_mdd else "toUInt64(0) AS mdd_b_ge",
+        f"count(){b_scale} AS b_total",
     ]
-    pre_sql = f"{base_range} AND {presence_pre}"
-    if is_v2 and pre_arm_guards:
-        pre_sql += f" AND ({' OR '.join(pre_arm_guards)})"
-    if pre_flag_exprs:
-        pre_sql += f" AND ({' + '.join(pre_flag_exprs)}) > 0"
-    outer_where_sql = "" if is_v2 else f"WHERE {' OR '.join(match_flags)} "
+    if is_v2:
+        pre_sql = f"{base_range} AND ({' OR '.join(key_pre_parts)})"
+    else:
+        pre_sql = f"{base_range} AND {presence_pre}"
+        if pre_flag_exprs:
+            pre_sql += f" AND ({' + '.join(pre_flag_exprs)}) > 0"
+    having_sql = "(d = 0 AND b_total >= 100) OR (d != 0 AND b_total >= 50)" if has_nah else "b_total >= 50"
     with_sql = f"WITH {', '.join(with_defs)} " if with_defs else ""
     sql = (
         f"/* insight:batch_network_asn_baseline */ {with_sql}"
         f"SELECT {', '.join(outer_sel)} "
         f"FROM (SELECT {', '.join(inner_cols)} FROM {table} {pre_sql}{inner_where_sql}) "
-        f"{outer_where_sql}"
-        f"GROUP BY GROUPING SETS ({', '.join(grouping_sets)}) "
-        f"HAVING {' OR '.join(having_arms)}"
+        "ARRAY JOIN _dims AS d "
+        f"GROUP BY {', '.join(group_cols)} "
+        f"HAVING {having_sql}"
     )
     specs["combined"] = (sql, combined_params)
     return specs, overflow
