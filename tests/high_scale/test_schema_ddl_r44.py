@@ -474,6 +474,43 @@ def test_an_older_install_ends_up_with_the_table_settings_of_a_new_one(monkeypat
         assert _table_settings(db, db_name) == fresh
 
 
+def test_r79_declared_merge_and_wide_part_settings_match_upgrade_map() -> None:
+    declared = clickhouse_batch._declared_table_settings()
+    merge_base_tables = (
+        "high_scale_batch_publications",
+        "request_aggregates",
+        "origin_minute_summary",
+        "performance_minute_dimensions",
+        "performance_minute_summary",
+        "performance_scatter_samples",
+        "security_minute_dimensions",
+        "value_minute_summary",
+        "assets_minute_dims",
+        "assets_minute_hotspots",
+        "cmcd_minute_summary",
+        "cmcd_minute_dims",
+        "rum_vitals_facts",
+        "rum_error_facts",
+        "rum_vitals_aggregates",
+        "rum_error_aggregates",
+    )
+    wide_part_tables = (
+        "value_minute_summary",
+        "network_minute_dimensions",
+        "origin_minute_summary",
+        "origin_minute_dimensions",
+        "cmcd_session_minute",
+        "cmcd_minute_summary",
+        "performance_minute_summary",
+        "performance_minute_dimensions_v2",
+    )
+    for table in merge_base_tables:
+        assert declared[table]["merge_selector_base"] == "8", table
+    assert "ttl_only_drop_parts" not in declared["high_scale_batch_publications"]
+    for table in wide_part_tables:
+        assert declared[table]["min_bytes_for_wide_part"] == "67108864", table
+
+
 def test_a_whole_batch_of_facts_lands_as_one_compact_part_once_the_table_allows_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

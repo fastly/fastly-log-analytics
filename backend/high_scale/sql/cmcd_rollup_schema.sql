@@ -38,7 +38,9 @@ ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_minute_
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, ot, semantic_version, batch_id, publication_state)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         min_bytes_for_wide_part = 67108864,
+         merge_selector_base = 8;
 
 CREATE TABLE IF NOT EXISTS cmcd_minute_dims
 (
@@ -63,7 +65,8 @@ ENGINE = ReplicatedAggregatingMergeTree('/clickhouse/tables/{shard}/cmcd_minute_
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, semantic_version, batch_id, publication_state)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;
 
 CREATE TABLE IF NOT EXISTS cmcd_session_minute
 (
@@ -112,6 +115,7 @@ PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, sid_h, cid, country, asn, sf, st, semantic_version, batch_id, publication_state)
 TTL bucket_start + INTERVAL 30 DAY
 SETTINGS ttl_only_drop_parts = 1,
+         min_bytes_for_wide_part = 67108864,
          merge_selector_base = 8;
 
 -- Batch-free split CMCD session rollups populated by rebuilding settled v1/v2 hours from visible

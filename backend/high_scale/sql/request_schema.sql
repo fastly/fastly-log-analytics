@@ -168,7 +168,8 @@ ENGINE = ReplicatedMergeTree('/clickhouse/tables/{shard}/request_aggregates', '{
 PARTITION BY toYYYYMMDD(bucket_start)
 ORDER BY (service_id, bucket_start, dimension, value, batch_id)
 TTL bucket_start + INTERVAL 30 DAY
-SETTINGS ttl_only_drop_parts = 1;
+SETTINGS ttl_only_drop_parts = 1,
+         merge_selector_base = 8;
 
 -- Replacement for request_aggregates without the duplicate proj_by_dimension projection.
 -- Leading dimension in ORDER BY serves dimension-scoped reads directly, and idx_batch_id

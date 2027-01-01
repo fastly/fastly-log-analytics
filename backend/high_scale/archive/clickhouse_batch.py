@@ -2395,6 +2395,7 @@ class BaseClickHouseBatchAdapter:
         before_visible: Callable[[], None] | None = None,
         required_batch_ids: frozenset[str] = frozenset(),
         errors_by_batch_id: dict[str, BaseException] | None = None,
+        new_pending_ids: frozenset[str] = frozenset(),
     ) -> list[InsertReceipt]:
         if not batches:
             return []
@@ -2405,6 +2406,7 @@ class BaseClickHouseBatchAdapter:
             and before_visible is None
             and not required_batch_ids
             and errors_by_batch_id is None
+            and not new_pending_ids
         ):
             single_receipts = [self.insert(batches[0])]
             if on_visible is not None:
@@ -2453,9 +2455,10 @@ class BaseClickHouseBatchAdapter:
                     receipts.append(r)
                 return receipts
             service_id, generation = next(iter(scope))
-            existing_map = self._existing_publications(
-                service_id, generation, [(p.batch.domain, p.batch_uuid) for _, p in prepared_entries]
-            )
+            lookup_keys = [
+                (p.batch.domain, p.batch_uuid) for _, p in prepared_entries if p.batch.batch_id not in new_pending_ids
+            ]
+            existing_map = self._existing_publications(service_id, generation, lookup_keys) if lookup_keys else {}
             receipts_by_idx: dict[int, InsertReceipt] = {}
             pending_to_insert: list[tuple[HighScaleBatch, str, int, str, int, str, int]] = []
             work_items: list[
@@ -4192,6 +4195,14 @@ class ClickHousePublication:
             insert_kwargs["required_batch_ids"] = required_batch_ids
         if errors_by_batch_id is not None:
             insert_kwargs["errors_by_batch_id"] = errors_by_batch_id
+        new_pending_ids = frozenset(
+            manifest.batch_id
+            for store_key, manifests in new_pending_by_store.items()
+            if store_key[0] == "pg"
+            for manifest in manifests
+        )
+        if new_pending_ids:
+            insert_kwargs["new_pending_ids"] = new_pending_ids
 
         insert_error: BaseException | None = None
         try:

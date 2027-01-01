@@ -592,6 +592,7 @@ def test_real_postgres_batch_manifests_round_trip_conflicts_and_tx_count(
                 *,
                 max_workers: int = 1,
                 on_visible: Callable[[InsertReceipt], None] | None = None,
+                new_pending_ids: frozenset[str] = frozenset(),
             ) -> list[InsertReceipt]:
                 receipts = [InsertReceipt(b.batch_id, len(b.rows), b.digest) for b in batches_in]
                 if on_visible is not None:

@@ -17,7 +17,8 @@ CREATE TABLE IF NOT EXISTS high_scale_batch_publications
 ENGINE = ReplicatedReplacingMergeTree(manifest_version)
 ('/clickhouse/tables/{shard}/high_scale_batch_publications', '{replica}')
 ORDER BY (service_id, domain, generation, batch_id)
-TTL toDateTime(updated_at) + INTERVAL 60 DAY;
+TTL toDateTime(updated_at) + INTERVAL 60 DAY
+SETTINGS merge_selector_base = 8;
 
 -- Fact and aggregate readers must join or filter against the latest
 -- publication row and require publication_state = 'visible'. Every table that
