@@ -404,7 +404,10 @@ def test_r47_error_spikes_prewhere_new_probe_urls_and_fp_spread_24h(monkeypatch:
         table="request_facts_v2",
         has_url_is_probe=True,
     )
-    assert "PREWHERE url_is_probe = 1 AND url IN (SELECT url FROM probe_w_urls)" in probe_sql
+    assert (
+        "PREWHERE url_is_probe = 1 AND service_id = {service_id:String} AND url IN (SELECT url FROM probe_w_urls)"
+        in probe_sql
+    )
 
     probe_mixed = rollup.rollup_base_sql(
         probe_det,

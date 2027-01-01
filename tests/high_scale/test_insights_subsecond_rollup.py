@@ -380,7 +380,10 @@ def test_new_probe_urls_prunes_recurring_urls_and_url_cache_samples_rollup_hours
         assert "HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0" in sql
         assert "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0" in sql
         base_part = sql.split(", base AS (", 1)[1]
-        assert "PREWHERE url IN (SELECT url FROM probe_w_urls)" in base_part
+        if is_rollup:
+            assert "PREWHERE url IN (SELECT url FROM probe_w_urls)" in base_part
+        else:
+            assert "AND url IN (SELECT url FROM probe_w_urls)" in base_part
         if is_rollup:
             assert not re.search(r"\bcount(If)?\(", sql)
 

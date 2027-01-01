@@ -1741,7 +1741,7 @@ def test_ip_abuse_candidates_prefilter_materialized_columns_and_stride_long_wind
         window_end=end,
     )
     rewritten = rewrite_materialized_cf_sql(sql)
-    prewhere = re.search(r"\bPREWHERE\b(.*?) WHERE \(?client_ip != ''", rewritten)
+    prewhere = re.search(r"\bPREWHERE\b(.*?) WHERE ", rewritten)
     assert prewhere is not None
     assert "`_cf_status` IN ('404', '401', '403')" in prewhere.group(1)
     assert "`_cf_edge_sid` != ''" in prewhere.group(1)

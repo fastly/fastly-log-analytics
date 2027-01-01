@@ -772,7 +772,7 @@ def _window_from(
 ) -> str:
     """Window-only FROM/PREWHERE clause so IN-subquery pre-filters prune baseline partitions."""
     target = request_facts_read_table() if table is None else table
-    fact_scope = " AND ".join(visible_fact_clauses("request", table=target))
+    pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
     sample_clause = build_pk_time_sample_clause(
         w_stride=sample_stride,
         window_only=True,
@@ -781,13 +781,15 @@ def _window_from(
     )
     prewhere_extra = f" AND ({prewhere_clause})" if prewhere_clause else ""
     extra: list[str] = []
+    if batch_fence:
+        extra.append(f"({batch_fence})")
     if filter_clause:
         extra.append(f"({filter_clause})")
     if row_filter:
         extra.append(f"({row_filter})")
     where = f" WHERE {' AND '.join(extra)}" if extra else ""
     return (
-        f"FROM {target} PREWHERE {fact_scope} "
+        f"FROM {target} PREWHERE {pk_scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} "
         f"AND event_timestamp < {{window_end:DateTime64(3)}}{sample_clause}{prewhere_extra}{where}"
     )

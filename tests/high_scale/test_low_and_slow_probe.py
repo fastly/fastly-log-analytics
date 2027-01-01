@@ -203,7 +203,7 @@ def test_sql_builder_gates_url_is_probe_to_v2_with_column_ready(insight_id: str)
     else:
         pre_match = re.search(rf"FROM {REQUEST_FACTS_V2_TABLE} PREWHERE (.*?) WHERE ", v2_new)
         assert pre_match is not None
-        assert pre_match.group(1) == "url_is_probe = 1"
+        assert pre_match.group(1) == "url_is_probe = 1 AND service_id={service_id:String}"
         lead_where = v2_new.split(" WHERE ", 1)[1].split("GROUP BY url", 1)[0]
         assert sq._PROBE_PREWHERE in lead_where
         assert "match(url, {probe_regex:String})" in lead_where
