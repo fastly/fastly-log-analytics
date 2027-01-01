@@ -921,6 +921,23 @@ export async function readSummaryProjection(
   let persistInsSource = false;
   let insSourcePersisted = false;
   let persistedRanges = file.etag ? parsePersistedRangeDir(rangeDirEntry?.meta, file.size) : [];
+  let persistedRangeDirDirty = false;
+  let rangeDirBatchDepth = 0;
+  const flushPersistedRangeDir = () => {
+    if (!persistedRangeDirDirty) return;
+    persistedRangeDirDirty = false;
+    if (!file.etag || entryStoreEpoch !== currentStoreMetaEpoch()) return;
+    void writeDerivedFile(file.key, rangeDirId, new ArrayBuffer(0), JSON.stringify(persistedRanges)).catch(() => {});
+  };
+  const withRangeDirBatch = async <T>(work: () => Promise<T>): Promise<T> => {
+    rangeDirBatchDepth += 1;
+    try {
+      return await work();
+    } finally {
+      rangeDirBatchDepth -= 1;
+      if (rangeDirBatchDepth === 0) flushPersistedRangeDir();
+    }
+  };
   const persistedLoads = new Map<string, Promise<ArrayBuffer | null>>();
   const recordPersistedRange = (rangeStart: number, rangeEnd: number, bytes: ArrayBuffer) => {
     if (
@@ -937,7 +954,8 @@ export async function readSummaryProjection(
     persistedRanges = next.length > MAX_PERSISTED_SUMMARY_RANGES
       ? next.slice(next.length - MAX_PERSISTED_SUMMARY_RANGES)
       : next;
-    void writeDerivedFile(file.key, rangeDirId, new ArrayBuffer(0), JSON.stringify(persistedRanges)).catch(() => {});
+    persistedRangeDirDirty = true;
+    if (rangeDirBatchDepth === 0) flushPersistedRangeDir();
   };
   const loadPersistedRange = (pStart: number, pEnd: number, cacheEpoch: number): Promise<ArrayBuffer | null> => {
     const key = `${pStart}\0${pEnd}`;
@@ -1036,7 +1054,9 @@ export async function readSummaryProjection(
           },
         });
         assertProjectionActive();
-        const bytes = sharedBytes.slice(rangeStart - covering.start, rangeEnd - covering.start);
+        const bytes = rangeStart === covering.start && rangeEnd === covering.end
+          ? sharedBytes
+          : sharedBytes.slice(rangeStart - covering.start, rangeEnd - covering.start);
         maybePersistInsSource(rangeStart, rangeEnd, bytes);
         return bytes;
       }
@@ -1102,7 +1122,7 @@ export async function readSummaryProjection(
       assertProjectionActive();
       downloadedBytes += sharedBytes.byteLength;
       maybePersistInsSource(rangeStart, rangeEnd, sharedBytes);
-      return sharedBytes.slice(0);
+      return sharedBytes;
     };
     // Untracked revisions without a strong ETag bypass the shared byte-range cache.
     if (!file.etag) return fetchUncached(start, end, false, false);
@@ -1150,7 +1170,7 @@ export async function readSummaryProjection(
       touchCachedRange(part.entry);
       return part.entry.bytes.slice(part.start - part.entry.start, part.end - part.entry.start);
     });
-    const resolved = await Promise.all(parts.map(async (part, index) => {
+    const resolved = await withRangeDirBatch(() => Promise.all(parts.map(async (part, index) => {
       const snap = snapshots[index];
       if (snap) return snap;
       const buf = await fetchUncached(part.start, part.end, !stitchCacheable, persistResult && !stitchCacheable);
@@ -1162,7 +1182,7 @@ export async function readSummaryProjection(
         throw new Error(`Range read of ${file.key} [${part.start}, ${part.end}) returned ${buf.byteLength} bytes, not ${expected}`);
       }
       return buf;
-    }));
+    })));
     assertProjectionActive();
     const out = new Uint8Array(length);
     for (let i = 0; i < parts.length; i++) {
@@ -1219,7 +1239,7 @@ export async function readSummaryProjection(
     }
   } else if (indexedPlan?.kind === "ranges" && !hasUsableCachedFooter) {
     const tailCoalesced = indexedPlan.tailCoalesced;
-    const [rangeBufs, separateFooterBuf] = await Promise.all([
+    const [rangeBufs, separateFooterBuf] = await withRangeDirBatch(() => Promise.all([
       Promise.all(indexedPlan.ranges.map((range) => read(range.start, range.end))),
       tailCoalesced
         ? Promise.resolve(null)
@@ -1227,7 +1247,7 @@ export async function readSummaryProjection(
             assertProjectionActive();
             return fetchRange(file, indexedPlan.tailStart, file.size, signal, "high");
           }),
-    ]);
+    ]));
     assertProjectionActive();
     const lastRange = indexedPlan.ranges[indexedPlan.ranges.length - 1];
     const lastBuf = rangeBufs[rangeBufs.length - 1];
@@ -1376,7 +1396,7 @@ export async function readSummaryProjection(
             preloadedRanges!.map((pr) => pr.bytes),
           ),
         )
-      : (await fetchCoalescedProjectedRanges(plan.plans, read, plan.coalesceOptions)).map(
+      : (await withRangeDirBatch(() => fetchCoalescedProjectedRanges(plan.plans, read, plan.coalesceOptions))).map(
           (rangeBytes, index) => assembleProjectedParquet(plan.plans[index], rangeBytes),
         );
   if (

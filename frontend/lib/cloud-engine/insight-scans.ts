@@ -2,6 +2,7 @@ import { GENERATED_INSIGHT_SUMMARY_CONTRACT, GENERATED_VIRTUAL_CSV_COLUMNS } fro
 import { cacheOutcomeInSql } from "./cache-state";
 import { compileFiltersToSql, duckSqlString, getDuckDBEngine, type DuckDBReadContext } from "./dashboard/duckdb";
 import type { DashboardFilter } from "./dashboard/filters";
+import { mapLimit } from "./dashboard/sources";
 import {
   _coalesced_url_aggregates,
   _coalesced_ip_security_aggregates,
@@ -71,6 +72,8 @@ export function weightInsightAggregateSql(sql: string): string {
       "(SUM($1 * _sample_weight) FILTER (WHERE $2) / NULLIF(SUM(_sample_weight) FILTER (WHERE ($2) AND $1 IS NOT NULL), 0))",
     );
 }
+
+const INSIGHT_SCAN_CONCURRENCY = 4;
 
 /** Every request column `/api/insights/cache-collapse-detail` reads (`P3-8`). */
 export const CACHE_COLLAPSE_COLUMNS = [
@@ -647,41 +650,57 @@ export async function queryCloudInsights(
         options.signal,
       )
       : Promise.resolve([]);
+  const scanTasks: readonly (() => Promise<Record<string, unknown>[]>)[] = [
+    () => scan(INSIGHT_SCANS.url),
+    () => needsRun(INSIGHT_SCANS.ip.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_ip_security_aggregates("cloud_insight_scope", windowStart, colArg, Boolean(options.baseline)))})`, [], options.signal)
+      : Promise.resolve([]),
+    () => INSIGHT_SCANS.fp.ids.some((id) => selectedInputs[id] !== "ja3" && needsRun([id]))
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
+      : Promise.resolve([]),
+    () => scan(INSIGHT_SCANS.waf, false),
+    () => scan(INSIGHT_SCANS.ost, false),
+    () => scan(INSIGHT_SCANS.oip, false),
+    () => scan(INSIGHT_SCANS.shield, false),
+    () => scan(INSIGHT_SCANS.city, false),
+    () => scan(INSIGHT_SCANS.dimension),
+    () => scan(INSIGHT_SCANS.asn),
+    () => scan(INSIGHT_SCANS.geo),
+    () => scan(INSIGHT_SCANS.scalar),
+    () => needsRun(INSIGHT_SCANS.asnMetro.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_asn_metro_aggregates("cloud_insight_scope", windowStart, colArg, Boolean(options.baseline)))})`, [], options.signal)
+      : Promise.resolve([]),
+    () => scan(INSIGHT_SCANS.staleBrowser),
+    () => scan(INSIGHT_SCANS.crawlerDisparity),
+    () => needsRun(INSIGHT_SCANS.impossibleDistance.ids)
+      ? engine.executeSql(`${baseScope} SELECT * FROM (${_coalesced_impossible_distance_aggregates("cloud_insight_scope", windowStart, selectedInputs.impossible_distance ?? fpCol, colArg)})`, [], options.signal)
+      : Promise.resolve([]),
+    () => scan(INSIGHT_SCANS.repeatedPatterns),
+    () => needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, selectedInputs.repeated_patterns_fp ?? fpCol, colArg), INSIGHT_SCANS.repeatedPatternsFp.ids)})`, [], options.signal)
+      : Promise.resolve([]),
+    () => scan(INSIGHT_SCANS.varyFragmentation, false),
+    () => scan(INSIGHT_SCANS.ddosDetectionEvents, false),
+    () => scan(INSIGHT_SCANS.fastlyErrorSpike, false),
+    () => INSIGHT_SCANS.fp.ids.some((id) => selectedInputs[id] && selectedInputs[id] !== fpCol && needsRun([id]))
+      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, "ja3", colArg))})`, [], options.signal)
+      : Promise.resolve([]),
+  ];
+  let scanFailed = false;
   const [
     urlRows, ipRows, fpRows, wafRows, ostRows, oipRows, shieldRows, cityRows, dimensionRows, asnRows, geoRows, scalarRows,
     asnMetroRows, staleBrowserRows, crawlerDisparityRows, impossibleDistanceRows, repeatedPatternsRows, repeatedPatternsFpRows,
     varyFragmentationRows, ddosDetectionEventsRows, fastlyErrorRows,
     alternativeFpRows,
-  ] = await Promise.all([
-    scan(INSIGHT_SCANS.url),
-    needsRun(INSIGHT_SCANS.ip.ids)
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_ip_security_aggregates("cloud_insight_scope", windowStart, colArg, Boolean(options.baseline)))})`, [], options.signal)
-      : Promise.resolve([]),
-    INSIGHT_SCANS.fp.ids.some((id) => selectedInputs[id] !== "ja3" && needsRun([id]))
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, fpCol, colArg))})`, [], options.signal)
-      : Promise.resolve([]),
-    scan(INSIGHT_SCANS.waf, false), scan(INSIGHT_SCANS.ost, false), scan(INSIGHT_SCANS.oip, false), scan(INSIGHT_SCANS.shield, false),
-    scan(INSIGHT_SCANS.city, false), scan(INSIGHT_SCANS.dimension),
-    scan(INSIGHT_SCANS.asn), scan(INSIGHT_SCANS.geo), scan(INSIGHT_SCANS.scalar),
-    needsRun(INSIGHT_SCANS.asnMetro.ids)
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_asn_metro_aggregates("cloud_insight_scope", windowStart, colArg, Boolean(options.baseline)))})`, [], options.signal)
-      : Promise.resolve([]),
-    scan(INSIGHT_SCANS.staleBrowser),
-    scan(INSIGHT_SCANS.crawlerDisparity),
-    needsRun(INSIGHT_SCANS.impossibleDistance.ids)
-      ? engine.executeSql(`${baseScope} SELECT * FROM (${_coalesced_impossible_distance_aggregates("cloud_insight_scope", windowStart, selectedInputs.impossible_distance ?? fpCol, colArg)})`, [], options.signal)
-      : Promise.resolve([]),
-    scan(INSIGHT_SCANS.repeatedPatterns),
-    needsRun(INSIGHT_SCANS.repeatedPatternsFp.ids)
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_cadence_aggregates("cloud_insight_scope", windowStart, selectedInputs.repeated_patterns_fp ?? fpCol, colArg), INSIGHT_SCANS.repeatedPatternsFp.ids)})`, [], options.signal)
-      : Promise.resolve([]),
-    scan(INSIGHT_SCANS.varyFragmentation, false),
-    scan(INSIGHT_SCANS.ddosDetectionEvents, false),
-    scan(INSIGHT_SCANS.fastlyErrorSpike, false),
-    INSIGHT_SCANS.fp.ids.some((id) => selectedInputs[id] && selectedInputs[id] !== fpCol && needsRun([id]))
-      ? engine.executeSql(`${scope} SELECT * FROM (${weightedSql(_coalesced_fp_aggregates("cloud_insight_scope", windowStart, "ja3", colArg))})`, [], options.signal)
-      : Promise.resolve([]),
-  ]);
+  ] = await mapLimit(scanTasks, INSIGHT_SCAN_CONCURRENCY, async (run) => {
+    if (scanFailed) return [];
+    try {
+      return await run();
+    } catch (error) {
+      scanFailed = true;
+      throw error;
+    }
+  });
   const summarized = options.baseline && rollupInsightsBaseline(options.baseline, {
     url: urlRows, ip: ipRows, fp: fpRows, waf: wafRows, ost: ostRows, oip: oipRows, shield: shieldRows,
     city: cityRows, dimension: dimensionRows, asn: asnRows, geo: geoRows, scalar: scalarRows,

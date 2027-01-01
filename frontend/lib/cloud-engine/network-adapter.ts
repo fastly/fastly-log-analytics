@@ -39,6 +39,7 @@ import type { RowGroupFilterPredicate } from "./dashboard/parquet-projection";
 export { networkScanColumns, networkScans };
 
 const SHIELDING_CACHE_MAX = 16;
+const SHIELDING_RID_CHUNK_SIZE = 5000;
 const shieldingCache = new Map<string, Record<string, unknown>>();
 
 export function resetShieldingCache(): void {
@@ -432,6 +433,12 @@ export async function cloudNetworkShielding(
 
       if (shieldByPrid.size > 0) {
         if (!edgeIntervals.length) edgeIntervals.push({ startMs, endMs: Date.parse(scanEnd) });
+        const ridKeys = [...shieldByPrid.keys()];
+        const ridChunkFilters: string[] = [];
+        for (let i = 0; i < ridKeys.length; i += SHIELDING_RID_CHUNK_SIZE) {
+          const chunk = ridKeys.slice(i, i + SHIELDING_RID_CHUNK_SIZE);
+          ridChunkFilters.push(` AND "rid" IN (${chunk.map(duckSqlString).join(", ")})`);
+        }
         for (const { startMs: edgeFromMs, endMs: edgeToMs } of mergeTimeIntervals(edgeIntervals)) {
           const filterCols = extractFilterFieldNames(params.filters, params.custom_filters);
           const whereCols: string[] = [];
@@ -446,9 +453,6 @@ export async function cloudNetworkShielding(
               : [...new Set([...SHIELDING_PHASE2_BASE_COLUMNS, ...whereCols, ...filterCols])];
           activeCols = phase2Cols;
           const rowGroupFilters = deps.extractRowGroupFilters(params);
-          const ridFilterSql = shieldByPrid.size <= 5000
-            ? ` AND "rid" IN (${[...shieldByPrid.keys()].map(duckSqlString).join(", ")})`
-            : "";
 
           await streamCloudRange(
             new Date(edgeFromMs).toISOString(),
@@ -491,52 +495,56 @@ export async function cloudNetworkShielding(
                   : present.has("ttfb")
                     ? '("ttfb" * 1000000.0)'
                     : 'NULL::DOUBLE';
-              const sql = `SELECT "rid", ${popExpr} AS pop, ${ottfbUsExpr} AS ottfb_us
-               FROM requests
-               WHERE ${edgeWhere} AND "edge" = true AND "rid" IS NOT NULL AND "rid" != ''${ridFilterSql}`;
-              await loaded.forEachRow(sql, r => {
-                rowsScanned += 1;
-                const rid = typeof r.rid === "string" ? r.rid : String(r.rid ?? "");
-                if (!rid) return;
-                const shields = shieldByPrid.get(rid);
-                if (!shields) return;
-                const edgePop = r.pop == null ? "" : String(r.pop).toUpperCase();
-                const eOttfbRaw = r.ottfb_us != null ? Number(r.ottfb_us) : NaN;
-                const eOttfbUs = Number.isFinite(eOttfbRaw) ? eOttfbRaw : null;
-                for (const shield of shields) {
-                  if (mixed) {
-                    const agg = getOrCreateAgg(mixed, JSON.stringify([edgePop, shield.pop]));
-                    agg.requests++;
-                    if (eOttfbUs !== null && shield.ottfbUs !== null) {
-                      (agg.hists.overhead ??= new Histogram()).add(Math.round(eOttfbUs - shield.ottfbUs));
-                    }
-                    continue;
-                  }
-                  const routeKey = `${edgePop}\0${shield.pop}`;
-                  let entry = routeAcc.get(routeKey);
-                  if (!entry) {
-                    entry = { edgePop, shieldPop: shield.pop, requests: 0, samples: [], digest: null };
-                    routeAcc.set(routeKey, entry);
-                  }
-                  entry.requests += 1;
-                  if (eOttfbUs !== null && shield.ottfbUs !== null) {
-                    const overheadMs = (eOttfbUs - shield.ottfbUs) / 1000.0;
-                    if (entry.samples !== null) {
-                      if (entry.samples.length < SHIELDING_EXACT_LIMIT) {
-                        entry.samples.push(overheadMs);
-                      } else {
-                        const td = new TDigest();
-                        for (const sample of entry.samples) td.add(sample);
-                        td.add(overheadMs);
-                        entry.digest = td;
-                        entry.samples = null;
+              for (const ridFilterSql of ridChunkFilters) {
+                loaded.assertCurrent();
+                deps.assertAdapterEpoch(request, entryMetaEpoch);
+                const sql = `SELECT "rid", ${popExpr} AS pop, ${ottfbUsExpr} AS ottfb_us
+                 FROM requests
+                 WHERE ${edgeWhere} AND "edge" = true AND "rid" IS NOT NULL AND "rid" != ''${ridFilterSql}`;
+                await loaded.forEachRow(sql, r => {
+                  rowsScanned += 1;
+                  const rid = typeof r.rid === "string" ? r.rid : String(r.rid ?? "");
+                  if (!rid) return;
+                  const shields = shieldByPrid.get(rid);
+                  if (!shields) return;
+                  const edgePop = r.pop == null ? "" : String(r.pop).toUpperCase();
+                  const eOttfbRaw = r.ottfb_us != null ? Number(r.ottfb_us) : NaN;
+                  const eOttfbUs = Number.isFinite(eOttfbRaw) ? eOttfbRaw : null;
+                  for (const shield of shields) {
+                    if (mixed) {
+                      const agg = getOrCreateAgg(mixed, JSON.stringify([edgePop, shield.pop]));
+                      agg.requests++;
+                      if (eOttfbUs !== null && shield.ottfbUs !== null) {
+                        (agg.hists.overhead ??= new Histogram()).add(Math.round(eOttfbUs - shield.ottfbUs));
                       }
-                    } else {
-                      entry.digest!.add(overheadMs);
+                      continue;
+                    }
+                    const routeKey = `${edgePop}\0${shield.pop}`;
+                    let entry = routeAcc.get(routeKey);
+                    if (!entry) {
+                      entry = { edgePop, shieldPop: shield.pop, requests: 0, samples: [], digest: null };
+                      routeAcc.set(routeKey, entry);
+                    }
+                    entry.requests += 1;
+                    if (eOttfbUs !== null && shield.ottfbUs !== null) {
+                      const overheadMs = (eOttfbUs - shield.ottfbUs) / 1000.0;
+                      if (entry.samples !== null) {
+                        if (entry.samples.length < SHIELDING_EXACT_LIMIT) {
+                          entry.samples.push(overheadMs);
+                        } else {
+                          const td = new TDigest();
+                          for (const sample of entry.samples) td.add(sample);
+                          td.add(overheadMs);
+                          entry.digest = td;
+                          entry.samples = null;
+                        }
+                      } else {
+                        entry.digest!.add(overheadMs);
+                      }
                     }
                   }
-                }
-              }, request.signal);
+                }, request.signal);
+              }
             },
           );
         }
