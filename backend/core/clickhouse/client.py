@@ -859,10 +859,6 @@ class ClickHouseClient:
                         f"now() - INTERVAL {effective_stale_s} SECOND) AS is_stale "
                         "FROM high_scale_batch_publications "
                         f"PREWHERE service_id = {{service_id:String}}{dom_cond} "
-                        "WHERE batch_id IN ("
-                        "SELECT batch_id FROM high_scale_batch_publications "
-                        f"PREWHERE service_id = {{service_id:String}} AND publication_state = 'pending'{dom_cond}"
-                        ") "
                         "GROUP BY domain, generation, batch_id "
                         "HAVING argMax(publication_state, manifest_version) = 'pending'"
                     ),
