@@ -152,7 +152,7 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
                     }
                 ]
                 if "AS rtt_quants" in sql
-                and "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql
+                and "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in sql
                 and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND)" not in sql
                 and "line_ordinal" not in sql
                 else []
@@ -169,13 +169,13 @@ def test_network_endpoints_use_pk_range_sampling_for_30d_and_clean_fallback(
     hm_sampled = [
         s
         for s, _, _ in nh_client.calls
-        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s
+        if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in s
         and "toStartOfInterval(event_timestamp, INTERVAL 18 SECOND) IN (" in s
     ]
     hm_wider_fallback = [
         s
         for s, _, _ in nh_client.calls
-        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s
+        if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in s
         and "toStartOfInterval(" not in s
         and _RANGE_RE.search(s)
         and "line_ordinal" not in s
@@ -261,7 +261,7 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
     def _map_only_empty(sql: str, _p: dict) -> list[dict]:
         if "FROM request_aggregates" in sql:
             return [{"asn": 13335, "cnt": 1000}]
-        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+        if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in sql:
             return [hm_row]
         if "AS lat" in sql and _RANGE_RE.search(sql):
             return [map_row]
@@ -275,7 +275,7 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
         start_30d.isoformat(),
         end.isoformat(),
     )
-    hm_calls = [s for s, _, _ in c1.calls if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s]
+    hm_calls = [s for s, _, _ in c1.calls if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in s]
     map_calls = [s for s, _, _ in c1.calls if "AS lat" in s]
     assert len(hm_calls) == 1
     assert len(map_calls) == 2
@@ -303,7 +303,7 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
         start_30d.isoformat(),
         end.isoformat(),
     )
-    hm_calls2 = [s for s, _, _ in c2.calls if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s]
+    hm_calls2 = [s for s, _, _ in c2.calls if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in s]
     map_calls2 = [s for s, _, _ in c2.calls if "AS lat" in s]
     assert len(map_calls2) == 1
     assert len(hm_calls2) == 2
@@ -318,7 +318,7 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
     def _metro_only_empty(sql: str, _p: dict) -> list[dict]:
         if "FROM request_aggregates" in sql:
             return [{"asn": 13335, "cnt": 1000}]
-        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+        if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in sql:
             return [hm_row]
         if "AS lat" in sql:
             return [map_row]
@@ -335,7 +335,7 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
         end.isoformat(),
     )
     metro_calls3 = [s for s, _, _ in c3.calls if "AS total_reqs" in s]
-    hm_calls3 = [s for s, _, _ in c3.calls if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in s]
+    hm_calls3 = [s for s, _, _ in c3.calls if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in s]
     map_calls3 = [s for s, _, _ in c3.calls if "AS lat" in s]
     assert len(hm_calls3) == 1
     assert len(map_calls3) == 1
@@ -353,7 +353,7 @@ def test_network_health_per_section_ordinal_and_exact_fallback(
             return [{"asn": 13335, "cnt": 1000}]
         if "toStartOfInterval(" in sql or "line_ordinal" in sql or _RANGE_RE.search(sql):
             return []
-        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+        if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in sql:
             return [hm_row]
         if "AS lat" in sql:
             return [map_row]

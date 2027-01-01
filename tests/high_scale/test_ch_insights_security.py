@@ -566,7 +566,7 @@ def test_network_health_uses_whole_window_asn_percentiles_and_score() -> None:
     def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
         if "FROM request_aggregates" in sql:
             return [{"asn": 16628, "cnt": 200}]
-        if "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn))" in sql:
+        if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in sql:
             return [
                 {
                     "is_whole": 1,

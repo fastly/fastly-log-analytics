@@ -3163,7 +3163,7 @@ def network_health(
             if (is_real_ch and not filter_sql and map_asn == "all" and bs >= 60 and bs % 60 == 0)
             else _NetworkV2Plan("unavailable")
         )
-        use_v2_health = health_v2_plan.status == "v2"
+        use_v2_health = health_v2_plan.can_stitch_v2
         v2_truncated_notes: list[str] = []
         if use_v2_health:
             v3_only = not health_v2_plan.has_pre_v3
@@ -3173,14 +3173,13 @@ def network_health(
             bucket_expr_dim = (
                 "toUnixTimestamp(bucket_start)" if bs == 60 else f"intDiv(toUnixTimestamp(bucket_start), {bs}) * {bs}"
             )
-            raw_spans = health_v2_plan.raw_spans
-            v2_gap_excl = _network_v2_gap_exclude_sql(health_v2_plan.gap_spans)
+            gap_spans = health_v2_plan.stitch_gap_spans
+            raw_spans = health_v2_plan.stitch_raw_spans
+            v2_gap_excl = _network_v2_gap_exclude_sql(gap_spans)
             health_hourly_plan = (
-                hourly_plan_fn(health_v2_plan.gap_spans)
+                hourly_plan_fn(gap_spans)
                 if hourly_plan_fn is not None
-                else _resolve_network_hourly_plan(
-                    service.client, service.service_id, start, end, health_v2_plan.gap_spans
-                )
+                else _resolve_network_hourly_plan(service.client, service.service_id, start, end, gap_spans)
             )
             hourly_for_buckets = health_hourly_plan is not None and bs >= 3600 and bs % 3600 == 0
             split_whole_hourly = health_hourly_plan is not None and not hourly_for_buckets
@@ -4626,7 +4625,7 @@ def network_health(
                     "quantilesTDigestState(0.1, 0.5)(_rtt) AS rtt_st, "
                     f"sum(_pl) AS pl_sum, count(_pl) AS pl_cnt, countIf({status_expr} >= 500) AS err_cnt, count() AS n "
                     f"FROM {table} PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
-                    "WHERE _rtt > 0 "
+                    f"{'' if is_v2 else 'WHERE _rtt > 0 '}"
                     "GROUP BY country, city, region, metro, bucket_ts"
                     ") "
                     "GROUP BY GROUPING SETS ((country, city, region, metro, bucket_ts), (country, city, region, metro)) "
@@ -4644,7 +4643,7 @@ def network_health(
                     "quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
                     f"avg({ploss_expr}) AS avg_ploss, {err_pct_expr}, count() AS reqs "
                     f"FROM {table} PREWHERE {rtt_prewhere} AND country != ''{map_asn_sql} "
-                    "WHERE _rtt > 0 "
+                    f"{'' if is_v2 else 'WHERE _rtt > 0 '}"
                     "GROUP BY country, city, region, metro, bucket_ts "
                     "ORDER BY bucket_ts ASC, reqs DESC LIMIT 100 BY bucket_ts LIMIT 20000"
                 )
@@ -4655,7 +4654,7 @@ def network_health(
                 f"quantilesTDigest(0.1, 0.5)(_rtt) AS rtt_quants, "
                 f"avg({ploss_expr}) AS avg_ploss, {err_pct_expr}, count() AS total_reqs "
                 f"FROM {table} PREWHERE {rtt_prewhere} AND country != '' "
-                f"WHERE _rtt > 0 AND {_VALID_METRO} "
+                f"WHERE {'' if is_v2 else '_rtt > 0 AND '}{_VALID_METRO} "
                 "GROUP BY country, city, region, metro ORDER BY total_reqs DESC LIMIT 200"
             )
 
@@ -4744,7 +4743,7 @@ def network_health(
                     speed_sql = (
                         f"SELECT {asn_expr} AS asn, custom_fields['c_speed'] AS c_speed, count() AS cnt "
                         f"FROM {table} PREWHERE {rtt_prewhere} AND {asn_non_empty} "
-                        f"WHERE {asn_expr} > 0 AND {rtt_expr} > 0 GROUP BY asn, c_speed ORDER BY cnt DESC LIMIT {top_n * 20}"
+                        f"WHERE {asn_expr} > 0{'' if is_v2 else f' AND {rtt_expr} > 0'} GROUP BY asn, c_speed ORDER BY cnt DESC LIMIT {top_n * 20}"
                     )
                     local_speed_rows = trace.run(
                         "speed", lambda: service.client.execute(speed_sql, params), source="fact"
@@ -4764,16 +4763,16 @@ def network_health(
                     asn_str_in = ", ".join(repr(str(a)) for a in local_top_asns)
                     asn_in_filter = f" AND custom_fields['asn'] IN ({asn_str_in})" if local_top_asns else " AND 1=0"
                 h_sql = (
-                    "SELECT grouping(bucket_ts) AS is_whole, asn, bucket_ts, sum(n) AS reqs, "
-                    "quantileTDigestMerge(0.5)(tp_st) AS throughput_bps, "
+                    "SELECT _iw AS is_whole, asn, _bkt AS bucket_ts, sum(n) AS reqs, "
+                    "quantileTDigestMergeIf(0.5)(tp_st, _iw = 0) AS throughput_bps, "
                     "sum(rtt_sum) / nullIf(sum(rtt_cnt), 0) AS rtt_avg_us, "
                     "quantilesTDigestMerge(0.1, 0.5, 0.95, 0.99)(rtt_st) AS rtt_quants, "
                     "quantileTDigestMerge(0.5)(rmin_st) AS rtt_baseline_us, "
-                    "quantileTDigestMerge(0.5)(rcong_st) AS rtt_congestion_us, "
+                    "quantileTDigestMergeIf(0.5)(rcong_st, _iw = 0) AS rtt_congestion_us, "
                     "sum(pl_sum) / nullIf(sum(pl_cnt), 0) AS avg_ploss, "
-                    "quantileTDigestMerge(0.5)(rvar_st) AS rtt_jitter_us, "
+                    "quantileTDigestMergeIf(0.5)(rvar_st, _iw = 0) AS rtt_jitter_us, "
                     "sum(err_cnt) * 100.0 / sum(n) AS error_pct, "
-                    "sumMap(speed_map_st.1, speed_map_st.2) AS speed_map "
+                    "sumMapIf(speed_map_st.1, speed_map_st.2, _iw = 0) AS speed_map "
                     "FROM ("
                     f"WITH {rtt_expr} AS _rtt, {rtt_min_expr} AS _rtt_min, {rtt_var_expr} AS _rtt_var, "
                     f"{elapsed_expr} AS _elapsed, {ploss_expr} AS _pl, custom_fields['c_speed'] AS _c_speed "
@@ -4789,10 +4788,12 @@ def network_health(
                     f"countIf({status_expr} >= 500) AS err_cnt, "
                     "sumMapIf([_c_speed], [toUInt64(1)], _c_speed != '') AS speed_map_st "
                     f"FROM {table} PREWHERE {rtt_prewhere}{asn_in_filter} "
-                    "WHERE _rtt > 0 "
+                    f"{'' if is_v2 else 'WHERE _rtt > 0 '}"
                     "GROUP BY asn, bucket_ts"
                     ") "
-                    f"GROUP BY GROUPING SETS ((asn, bucket_ts), (asn)) ORDER BY is_whole DESC, reqs DESC LIMIT {top_n * 201}"
+                    "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw "
+                    "GROUP BY _iw, asn, if(_iw = 1, toInt64(0), toInt64(bucket_ts)) AS _bkt "
+                    f"ORDER BY is_whole DESC, reqs DESC LIMIT {top_n * 201}"
                 )
                 return service.client.execute(h_sql, params), local_speed_rows, h_sql
 

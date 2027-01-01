@@ -1487,7 +1487,7 @@ def test_network_health_heatmap_excludes_c_speed_from_tdigest_group_and_matches_
         ((new_sql, new_params),) = client.matching("AS throughput_bps")
         assert "GROUP BY asn, bucket_ts)" in new_sql
         assert "GROUP BY asn, bucket_ts, c_speed" not in new_sql
-        assert "sumMap(" in new_sql
+        assert "sumMapIf(" in new_sql
         bound = {
             k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v)
             for k, v in new_params.items()
@@ -1495,8 +1495,8 @@ def test_network_health_heatmap_excludes_c_speed_from_tdigest_group_and_matches_
         new_rows = json.loads(str(db.query(new_sql, "JSON", params=bound)))["data"]
         legacy_sql = (
             new_sql.replace(
-                "sumMap(speed_map_st.1, speed_map_st.2) AS speed_map",
-                "sumMap(if(c_speed != '', [c_speed], []), if(c_speed != '', [n], [])) AS speed_map",
+                "sumMapIf(speed_map_st.1, speed_map_st.2, _iw = 0) AS speed_map",
+                "sumMapIf(if(c_speed != '', [c_speed], []), if(c_speed != '', [n], []), _iw = 0) AS speed_map",
             )
             .replace(", custom_fields['c_speed'] AS _c_speed", "")
             .replace(", sumMapIf([_c_speed], [toUInt64(1)], _c_speed != '') AS speed_map_st", "")
