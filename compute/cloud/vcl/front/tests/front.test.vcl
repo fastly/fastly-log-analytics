@@ -135,7 +135,14 @@ sub public_shell_queries_share_a_cache_key {
 
 
 // @scope: recv
+sub mock_fla_static_backend_ok {
+  set req.http.x-fla-static-backend = "1";
+}
+
+
+// @scope: recv
 sub public_rsc_and_static_asset_queries_share_a_cache_key {
+  testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/usage/__next._tree.txt?__rsc=abc";
   testing.call_subroutine("vcl_recv");
@@ -196,6 +203,7 @@ sub overwrites_untrusted_front_key_and_client_ip {
 
 // @scope: recv
 sub static_assets_drop_cookies {
+  testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/_next/static/chunks/abc123.js";
   set req.http.Cookie = "fla_session=private";
@@ -638,6 +646,7 @@ sub static_export_protected_variants_are_never_cached {
 
 // @scope: recv
 sub duckdb_assets_drop_cookies_and_are_looked_up {
+  testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/duckdb/1.33.1-dev57.0/duckdb-eh.wasm";
   set req.http.Cookie = "fla_session=private";
@@ -649,6 +658,7 @@ sub duckdb_assets_drop_cookies_and_are_looked_up {
 
 // @scope: recv
 sub accept_encoding_prefers_brotli_then_gzip_for_precompressed_assets {
+  testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/_next/static/chunks/abc123.js";
   set req.http.Fastly-Orig-Accept-Encoding = "gzip, deflate, br, zstd";
@@ -716,6 +726,7 @@ sub duckdb_versioned_core_is_immutable_for_a_year {
 
 // @scope: recv
 sub duckdb_wasm_requests_prefer_brotli {
+  testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.inject_variable("req.is_ssl", true);
   set req.url = "/duckdb/1.33.1-dev57.0/duckdb-eh.wasm";
   set req.http.Fastly-Orig-Accept-Encoding = "gzip, deflate, br, zstd";
@@ -768,6 +779,7 @@ sub geo_has_day_ttl_and_revalidates {
 
 // @scope: recv
 sub geo_asn_names_strips_cookie_query_and_normalizes_encoding_for_lookup {
+  testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.inject_variable("req.is_ssl", true);
   set req.http.Cookie = "fla_session=user-session";
   set req.http.Fastly-Orig-Accept-Encoding = "gzip, deflate, br";
@@ -966,6 +978,7 @@ sub penalty_box_blocks_fos_parquet_and_signin_before_rewrites_while_keeping_publ
   assert.not_error();
 
   set req.url = "/_next/static/chunks/app.js";
+  testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.call_subroutine("vcl_recv");
   assert.not_error();
 
@@ -1272,15 +1285,17 @@ sub static_asset_non_200_responses_are_not_cached {
   set beresp.http.Cache-Control = "public, max-age=60";
   testing.call_subroutine("vcl_fetch");
   assert.false(beresp.cacheable);
-  assert.state(pass);
+  assert.equal(req.http.x-fla-static-status, "404");
+  assert.error(630);
 
   set req.url = "/static/immutable/duckdb/1.33.1/duckdb-eh.wasm";
   set req.http.x-fla-static-orig-path = "/duckdb/1.33.1/duckdb-eh.wasm";
-  set beresp.status = 404;
+  set beresp.status = 403;
   set beresp.http.Cache-Control = "public, max-age=60";
   testing.call_subroutine("vcl_fetch");
   assert.false(beresp.cacheable);
-  assert.state(pass);
+  assert.equal(req.http.x-fla-static-status, "403");
+  assert.error(630);
 }
 
 

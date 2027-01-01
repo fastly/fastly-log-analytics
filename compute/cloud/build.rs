@@ -314,7 +314,7 @@ fn main() {
     let target = env::var("TARGET").expect("build target");
     // Only non-wasm native test servers may opt in to embedding bucketed static assets.
     let embed_all =
-        target != "wasm32-wasip1" && env::var("FLA_EMBED_ALL_ASSETS").as_deref() == Ok("1");
+        !target.starts_with("wasm32") && env::var("FLA_EMBED_ALL_ASSETS").as_deref() == Ok("1");
     let mut entries = Vec::new();
     let mut script_hashes = BTreeSet::new();
     if root.is_dir() {

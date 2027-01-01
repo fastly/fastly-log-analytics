@@ -45,6 +45,8 @@ sub vcl_recv {
     unset req.http.x-fla-static-orig-path;
     unset req.http.x-fla-static-suffix;
     unset req.http.x-fla-static-rewritten;
+    unset req.http.x-fla-static-backend;
+    unset req.http.x-fla-static-status;
     unset req.http.x-fla-api-file;
     unset req.http.x-fla-api-sid;
     unset req.http.x-fla-api-role;
@@ -79,6 +81,8 @@ sub vcl_recv {
     unset req.http.x-fla-static-orig-path;
     unset req.http.x-fla-static-suffix;
     unset req.http.x-fla-static-rewritten;
+    unset req.http.x-fla-static-backend;
+    unset req.http.x-fla-static-status;
     unset req.http.x-fla-shell;
     unset req.http.X-Freetls-Location;
     if (
@@ -160,6 +164,7 @@ sub vcl_recv {
       }
       unset req.http.Cookie;
       unset req.http.Authorization;
+      unset req.http.Fastly-Key;
       unset req.http.x-fla-front-key;
       unset req.http.x-fastly-key;
       set req.http.x-fla-static-fos = "1";
@@ -547,6 +552,9 @@ sub vcl_recv {
       set req.http.x-fla-static-rewritten = "1";
     }
     call fla_static_backend;
+    if (req.http.x-fla-static-backend != "1") {
+      error 623 "Static assets not configured";
+    }
     return(lookup);
   }
   if (
@@ -758,7 +766,8 @@ sub vcl_fetch {
     set beresp.gzip = false;
     if (beresp.status != 200) {
       set beresp.cacheable = false;
-      return(pass);
+      set req.http.x-fla-static-status = "" + beresp.status;
+      error 630 "Static Asset Error";
     }
     if (req.http.x-fla-static-suffix == ".br" && !beresp.http.Content-Encoding) {
       set beresp.http.Content-Encoding = "br";
@@ -1066,6 +1075,8 @@ sub vcl_deliver {
     unset resp.http.x-fla-static-orig-path;
     unset resp.http.x-fla-static-suffix;
     unset resp.http.x-fla-static-rewritten;
+    unset resp.http.x-fla-static-backend;
+    unset resp.http.x-fla-static-status;
     unset resp.http.x-fla-tick-ttl;
     unset resp.http.x-fla-worker-key;
     unset resp.http.x-fla-clock-secret;
@@ -1086,13 +1097,7 @@ sub vcl_deliver {
     unset resp.http.x-amz-id-2;
     unset resp.http.x-amz-request-id;
     unset resp.http.server;
-    if (
-      resp.status == 200 &&
-      (
-        !resp.http.Content-Type ||
-        resp.http.Content-Type ~ "^(?i)(application|binary)/octet-stream(\s*;|$)"
-      )
-    ) {
+    if (resp.status == 200) {
       if (req.http.x-fla-static-orig-path ~ "(?i)\.wasm$") {
         set resp.http.Content-Type = "application/wasm";
       } else if (req.http.x-fla-static-orig-path ~ "(?i)\.(js|mjs)$") {
@@ -1113,6 +1118,8 @@ sub vcl_deliver {
         set resp.http.Content-Type = "font/woff";
       } else if (req.http.x-fla-static-orig-path ~ "(?i)\.png$") {
         set resp.http.Content-Type = "image/png";
+      } else {
+        set resp.http.Content-Type = "application/octet-stream";
       }
     }
     set resp.http.Strict-Transport-Security = "max-age=31536000; includeSubDomains";
@@ -1207,6 +1214,8 @@ sub vcl_error {
     unset req.http.x-fla-static-orig-path;
     unset req.http.x-fla-static-suffix;
     unset req.http.x-fla-static-rewritten;
+    unset req.http.x-fla-static-backend;
+    unset req.http.x-fla-static-status;
     unset req.http.x-fla-api-file;
     unset req.http.x-fla-api-sid;
     unset req.http.x-fla-api-role;
@@ -1332,6 +1341,39 @@ sub vcl_error {
     synthetic {"Static assets not configured"};
     return(deliver);
   }
+  if (obj.status == 630) {
+    declare local var.s_status INTEGER;
+    set var.s_status = std.atoi(req.http.x-fla-static-status);
+    unset req.http.x-fla-static-status;
+    set obj.http.Content-Type = "text/plain; charset=utf-8";
+    set obj.http.Cache-Control = "private, no-store";
+    if (var.s_status == 404) {
+      set obj.status = 404;
+      set obj.response = "Not Found";
+      synthetic {"Not found"};
+    } else if (var.s_status == 403) {
+      set obj.status = 403;
+      set obj.response = "Forbidden";
+      synthetic {"Forbidden"};
+    } else if (var.s_status == 400 || var.s_status == 405 || var.s_status == 416) {
+      set obj.status = var.s_status;
+      set obj.response = "Bad Request";
+      synthetic {"Static asset request failed"};
+    } else if (var.s_status >= 500 && var.s_status < 600) {
+      set obj.status = var.s_status;
+      set obj.response = "Bad Gateway";
+      synthetic {"Static asset unavailable"};
+    } else if (var.s_status >= 300 && var.s_status < 500) {
+      set obj.status = var.s_status;
+      set obj.response = "Error";
+      synthetic {"Static asset request failed"};
+    } else {
+      set obj.status = 502;
+      set obj.response = "Bad Gateway";
+      synthetic {"Static asset unavailable"};
+    }
+    return(deliver);
+  }
 #FASTLY error
 }
 
@@ -1371,6 +1413,7 @@ sub fla_fos_strip_bereq {
   unset bereq.http.User-Agent;
   unset bereq.http.Fastly-Client-IP;
   unset bereq.http.Cookie;
+  unset bereq.http.Fastly-Key;
   unset bereq.http.x-fastly-key;
   unset bereq.http.x-fla-front-key;
   unset bereq.http.x-fla-front-rl;
@@ -1386,6 +1429,8 @@ sub fla_fos_strip_bereq {
   unset bereq.http.x-fla-static-orig-path;
   unset bereq.http.x-fla-static-suffix;
   unset bereq.http.x-fla-static-rewritten;
+  unset bereq.http.x-fla-static-backend;
+  unset bereq.http.x-fla-static-status;
 }
 
 // @scope: miss, pass
@@ -1436,8 +1481,11 @@ sub fla_fos_sign {
 // @scope: miss, pass
 sub fla_static_fos_sign {
   if (req.http.x-fla-static-fos == "1" && !req.http.x-fla-fos-service && !req.backend.is_shield) {
+    if (req.http.x-fla-static-backend != "1") {
+      error 623 "Static assets not configured";
+    }
     if (
-      bereq.url.path !~ "^/static/(?:immutable|[a-f0-9]{40})/(?:_next/static/.+|duckdb/.+|geo/.+|maplibre-gl-.+|favicon\.ico|fastly\.svg(?:\.(?:br|gz))?)$" ||
+      bereq.url.path !~ "^/static/(?:immutable|[a-f0-9]{40})/(?:_next/static/[A-Za-z0-9._/@+\-\[\]]+|duckdb/[A-Za-z0-9._/@+\-]+|geo/[A-Za-z0-9._/@+\-]+|maplibre-gl-[A-Za-z0-9._\-]+|favicon\.ico|fastly\.svg)(?:\.(?:br|gz))?$" ||
       bereq.url.path ~ {"(%|\\|\.\.|//)"} ||
       bereq.url.path ~ "/\.(/|$)"
     ) {
@@ -1467,7 +1515,7 @@ sub fla_static_fos_sign {
     set bereq.url = "/" var.sBucket bereq.url.path;
     set bereq.http.x-amz-content-sha256 = digest.hash_sha256("");
     set bereq.http.x-amz-date = strftime({"%Y%m%dT%H%M00Z"}, now);
-    set var.sCanonicalPath = regsuball(urlencode(urldecode(bereq.url.path)), {"%2F"}, "/");
+    set var.sCanonicalPath = regsuball(urlencode(urldecode(regsuball(bereq.url.path, {"\+"}, "%2B"))), {"%2F"}, "/");
     set bereq.url = var.sCanonicalPath;
     set var.sDateStamp = strftime({"%Y%m%d"}, now);
     set var.sCanonicalHeaders = "" "host:" bereq.http.host LF "x-amz-content-sha256:" bereq.http.x-amz-content-sha256 LF
@@ -1481,7 +1529,6 @@ sub fla_static_fos_sign {
     set var.sSignature = digest.awsv4_hmac(var.sSecretKey, var.sDateStamp, var.sRegion, "s3", var.sStringToSign);
     set bereq.http.Authorization = "AWS4-HMAC-SHA256 " "Credential=" var.sAccessKey "/" var.sScope ", "
                                    "SignedHeaders=" var.sSignedHeaders ", " "Signature=" regsub(var.sSignature, "^0x", "");
-    unset bereq.http.Accept-Encoding;
-    call fla_fos_strip_bereq;
+    header.filter_except(bereq, "host", "x-amz-content-sha256", "x-amz-date", "Authorization");
   }
 }

@@ -123,7 +123,11 @@ def verify_package_provenance(
         if not hints.is_file() or hashlib.sha256(hints.read_bytes()).hexdigest() != hints_digest:
             raise ValueError("Early hints changed after the recorded build")
         verified["early_hints_sha256"] = hints_digest
-    if "static_manifest_sha256" in provenance:
+    has_static_manifest = "static_manifest_sha256" in provenance
+    has_static_assets = "static_assets_sha256" in provenance
+    if has_static_manifest != has_static_assets:
+        raise ValueError("Invalid frozen build provenance")
+    if has_static_manifest and has_static_assets:
         manifest_digest = provenance["static_manifest_sha256"]
         if not isinstance(manifest_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", manifest_digest):
             raise ValueError("Invalid frozen build provenance")
@@ -137,7 +141,6 @@ def verify_package_provenance(
         if not isinstance(manifest, dict) or manifest.get("build_sha") != sha:
             raise ValueError("Static manifest build SHA does not match provenance")
         verified["static_manifest_sha256"] = manifest_digest
-    if "static_assets_sha256" in provenance:
         assets_digest = provenance["static_assets_sha256"]
         if not isinstance(assets_digest, str) or not re.fullmatch(r"[a-f0-9]{64}", assets_digest):
             raise ValueError("Invalid frozen build provenance")

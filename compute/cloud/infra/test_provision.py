@@ -908,6 +908,13 @@ def test_bootstrap_drafts_wire_isolated_resources_and_never_activate(
     assert secret_writes["fastly_token"] == "api-token"
     assert not any(method == "DELETE" for method, *_ in api.calls)
     assert json.loads(secret_writes["admin_setup_hash"])["expires_at"] == 0
+    assert inventory["dictionaries"]["static_fos"]["name"] == "fla_static_fos"
+    static_dict_post = next(
+        fields
+        for method, path, fields, _ in api.calls
+        if method == "POST" and path.endswith("/dictionary") and fields["name"] == "fla_static_fos"
+    )
+    assert static_dict_post["write_only"] == "true"
 
 
 def test_bootstrap_failure_retains_nonsecret_inventory_for_cleanup(
@@ -2058,6 +2065,13 @@ def test_recover_relink_recreates_deleted_front_and_rotates_front_keys_only(
     assert result["recreated_services"] == ["front"]
     assert result["reused_services"] == ["compute", "worker"]
     assert result["front_keys_rotated"] is True
+    assert result["inventory"]["dictionaries"]["static_fos"]["name"] == "fla_static_fos"
+    assert any(
+        method == "POST"
+        and path.endswith("/dictionary")
+        and payload == {"name": "fla_static_fos", "write_only": "true"}
+        for method, path, payload, _ in api.calls
+    )
 
     secret_writes = {
         payload["name"]: base64.b64decode(payload["secret"]).decode()
@@ -3011,12 +3025,17 @@ def test_static_fos_vcl_rendering_validation_and_falco_lint() -> None:
     rendered = provision.load_vcl(True, build_sha=sha, static_fos_region="eu-central-1", static_manifest=manifest)
     assert f'set req.http.x-fla-static-build = "{sha}";' in rendered
     assert "set req.backend = F_fos_eu_central_1;" in rendered
+    assert 'set req.http.x-fla-static-backend = "1";' in rendered
     assert '"/_next/static/chunks/tiny.js": "",' in rendered
     assert '"/geo/asn-names.tsv": "br",' in rendered
+    assert "!req.http.x-fla-static-fos" in provision.APP_CONDITION
+    assert "_next/static/" in provision.APP_CONDITION
     provision.lint_front(True, build_sha=sha, static_fos_region="eu-central-1", static_manifest=manifest)
     provision.lint_front(False, build_sha=sha, static_fos_region="us-east-1", static_manifest=manifest)
     with pytest.raises(ValueError, match="Unsafe static"):
         provision.static_fos_vcl(variants={'/_next/static/a"; error 600; "': ""})
+    with pytest.raises(ValueError, match="Unsafe static"):
+        provision.static_fos_vcl(variants={"/_next/static/./a.js": ""})
     with pytest.raises(ValueError, match="Unsupported static FOS region"):
         provision.static_fos_vcl(region="mars-1")
 
@@ -3094,6 +3113,11 @@ class _SyntheticStaticFOSAPI(SyntheticDeployAPI):
         if path.startswith("/service/front-id/version/") and path.endswith("/condition") and method == "POST":
             self.calls.append((method, path, payload, form))
             self.conditions[payload["name"]] = dict(payload)
+            return dict(payload)
+        if path.startswith("/service/front-id/version/") and "/condition/" in path and method == "PUT":
+            self.calls.append((method, path, payload, form))
+            name = path.rsplit("/", 1)[-1]
+            self.conditions[name] = dict(payload)
             return dict(payload)
         if path.startswith("/service/front-id/version/") and path.endswith("/backend") and method == "GET":
             self.calls.append((method, path, payload, form))
@@ -3179,10 +3203,17 @@ def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_t
     sha = "e" * 40
     archive_path, _manifest_path, manifest = _make_static_bundle(tmp_path, sha)
     api = _SyntheticStaticFOSAPI()
-    objects: dict[str, tuple[str, str | None, bytes]] = {
-        "static/immutable/duckdb/1.33.1/duckdb-eh.wasm": ("application/wasm", None, b"\x00asm1234"),
+    wasm_raw = b"\x00asm1234"
+    objects: dict[str, dict[str, str | bytes | None]] = {
+        "static/immutable/duckdb/1.33.1/duckdb-eh.wasm": {
+            "content_type": "application/wasm",
+            "content_encoding": None,
+            "data": wasm_raw,
+            "etag": hashlib.md5(wasm_raw, usedforsecurity=False).hexdigest(),
+            "sha256": hashlib.sha256(wasm_raw).hexdigest(),
+        },
     }
-    puts: list[tuple[str, str, str | None]] = []
+    puts: list[tuple[str, str, str | None, str | None]] = []
     wasm_br_attempts = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -3191,18 +3222,33 @@ def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_t
         assert request.headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=")
         if request.method == "HEAD":
             if key in objects:
-                return httpx.Response(200, headers={"Content-Length": str(len(objects[key][2]))})
+                entry = objects[key]
+                data = entry["data"]
+                assert isinstance(data, bytes)
+                headers = {
+                    "Content-Length": str(len(data)),
+                    "Content-Type": str(entry["content_type"]),
+                    "ETag": f'"{entry["etag"]}"',
+                }
+                if entry["content_encoding"] is not None:
+                    headers["Content-Encoding"] = str(entry["content_encoding"])
+                if entry["sha256"] is not None:
+                    headers["x-amz-meta-sha256"] = str(entry["sha256"])
+                return httpx.Response(200, headers=headers)
             return httpx.Response(404)
         if request.method == "PUT":
             if key.endswith("duckdb-eh.wasm.br") and wasm_br_attempts == 0:
                 wasm_br_attempts += 1
                 return httpx.Response(503)
-            puts.append((key, request.headers["Content-Type"], request.headers.get("Content-Encoding")))
-            objects[key] = (
-                request.headers["Content-Type"],
-                request.headers.get("Content-Encoding"),
-                request.content,
-            )
+            meta_sha = request.headers.get("x-amz-meta-sha256")
+            puts.append((key, request.headers["Content-Type"], request.headers.get("Content-Encoding"), meta_sha))
+            objects[key] = {
+                "content_type": request.headers["Content-Type"],
+                "content_encoding": request.headers.get("Content-Encoding"),
+                "data": request.content,
+                "etag": hashlib.md5(request.content, usedforsecurity=False).hexdigest(),
+                "sha256": meta_sha,
+            }
             return httpx.Response(200)
         raise AssertionError(f"Unexpected S3 method {request.method}")
 
@@ -3218,13 +3264,34 @@ def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_t
     assert stats["skipped"] == 1
     assert stats["uploaded"] == 8
     assert api.access_keys == []
-    assert ("static/immutable/duckdb/1.33.1/duckdb-eh.wasm.br", "application/wasm", "br") in puts
-    assert ("static/immutable/duckdb/1.33.1/duckdb-eh.wasm.gz", "application/wasm", "gzip") in puts
-    assert (f"static/{sha}/geo/asn-names.tsv.br", "text/tab-separated-values; charset=utf-8", "br") in puts
-    assert ("static/immutable/_next/static/chunks/app.js", "application/javascript", None) in puts
-    assert not any(key.startswith("static/0") for key, _, _ in puts)
+    assert all(meta_sha and re.fullmatch(r"[0-9a-f]{64}", meta_sha) for _, _, _, meta_sha in puts)
+    assert (
+        "static/immutable/duckdb/1.33.1/duckdb-eh.wasm.br",
+        "application/wasm",
+        "br",
+        hashlib.sha256(b"br-wasm").hexdigest(),
+    ) in puts
+    assert (
+        "static/immutable/duckdb/1.33.1/duckdb-eh.wasm.gz",
+        "application/wasm",
+        "gzip",
+        hashlib.sha256(b"gz-wasm").hexdigest(),
+    ) in puts
+    assert (
+        f"static/{sha}/geo/asn-names.tsv.br",
+        "text/tab-separated-values; charset=utf-8",
+        "br",
+        hashlib.sha256(b"br-tsv").hexdigest(),
+    ) in puts
+    assert (
+        "static/immutable/_next/static/chunks/app.js",
+        "application/javascript",
+        None,
+        hashlib.sha256(b"console.log('app');").hexdigest(),
+    ) in puts
+    assert not any(key.startswith("static/0") for key, _, _, _ in puts)
 
-    # Second run skips everything when objects already exist.
+    # Second run skips everything when objects already exist with matching metadata.
     stats2 = provision.upload_static_assets(
         api,
         name="team-a",
@@ -3235,6 +3302,355 @@ def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_t
         transport=httpx.MockTransport(handler),
     )
     assert stats2 == {"uploaded": 0, "skipped": 9}
+
+
+def test_ensure_static_fos_rejects_non_write_only_dictionary(inventory_path: Path) -> None:
+    _deploy_inventory(inventory_path)
+    inv = json.loads(inventory_path.read_text())
+    inv["static_fos"] = {"bucket": "team-a-static-123456", "region": "us-east-1"}
+    inventory_path.write_text(json.dumps(inv))
+    for bad_flag in (False, None, "true", 0):
+        api = _SyntheticStaticFOSAPI()
+        api.dictionaries["fla_static_fos"] = {"id": "dict-bad", "name": "fla_static_fos", "write_only": bad_flag}
+        with pytest.raises(ValueError, match="write_only"):
+            provision.ensure_static_fos(api, inventory_path, "team-a", front_version=3)
+        assert not any(method == "PUT" and "/dictionary/" in path for method, path, *_ in api.calls)
+
+
+def test_ensure_static_fos_backend_reconciles_drift_and_rejects_bad_condition_type() -> None:
+    api = _SyntheticStaticFOSAPI()
+    base = "/service/front-id/version/3"
+    api.conditions["fla_fos_us_east_1"] = {
+        "name": "fla_fos_us_east_1",
+        "type": "CACHE",
+        "statement": 'req.http.x-fla-fos-region == "us-east-1"',
+    }
+    with pytest.raises(ValueError, match="condition type"):
+        provision.ensure_static_fos_backend(api, base, "us-east-1")
+
+    api.conditions["fla_fos_us_east_1"] = {
+        "name": "fla_fos_us_east_1",
+        "type": "REQUEST",
+        "statement": "true",
+    }
+    api.front_backends["fos_us_east_1"] = {
+        **provision.backend("fos_us_east_1", "us-east-1.object.fastlystorage.app", shield=True),
+        "use_ssl": "0",
+        "ssl_check_cert": "0",
+        "port": "80",
+        "prefer_ipv6": "1",
+        "shield": "",
+        "request_condition": "wrong",
+        "first_byte_timeout": "60000",
+    }
+    provision.ensure_static_fos_backend(api, base, "us-east-1")
+    assert api.conditions["fla_fos_us_east_1"]["statement"] == 'req.http.x-fla-fos-region == "us-east-1"'
+    updated = api.front_backends["fos_us_east_1"]
+    assert updated["use_ssl"] == "1"
+    assert updated["ssl_check_cert"] == "1"
+    assert updated["port"] == "443"
+    assert updated["prefer_ipv6"] == "0"
+    assert updated["shield"] == provision.SHIELD_MAP["us-east-1"]
+    assert updated["request_condition"] == "fla_fos_us_east_1"
+    assert updated["first_byte_timeout"] == provision.FOS_FIRST_BYTE_TIMEOUT_MS
+
+    # Second pass issues zero PUTs when aligned.
+    api.calls.clear()
+    provision.ensure_static_fos_backend(api, base, "us-east-1")
+    assert not any(method == "PUT" for method, *_ in api.calls)
+
+
+def test_create_temp_fos_key_cleans_up_on_incomplete_secret() -> None:
+    class _BrokenKeyAPI(_SyntheticStaticFOSAPI):
+        def request(self, method, path, payload=None, *, form=False):
+            if path == "/resources/object-storage/access-keys" and method == "POST":
+                self.calls.append((method, path, payload, form))
+                entry = {"access_key": "orphan-ak", "secret_key": ""}
+                self.access_keys.append(entry)
+                return entry
+            return super().request(method, path, payload, form=form)
+
+    api = _BrokenKeyAPI()
+    with pytest.raises(provision.APIError, match="incomplete credentials"):
+        provision._create_temp_fos_key(
+            api,
+            description="fla-static-upload-team-a",
+            permission="read-write-objects",
+            buckets=["team-a-static-abc"],
+        )
+    assert any(
+        method == "DELETE" and path == "/resources/object-storage/access-keys/orphan-ak"
+        for method, path, *_ in api.calls
+    )
+    assert api.access_keys == []
+
+
+def test_upload_static_assets_rejects_bad_buckets_types_keys_sizes_and_head_mismatches(
+    tmp_path: Path,
+) -> None:
+    sha = "e" * 40
+    archive_path, _manifest_path, manifest = _make_static_bundle(tmp_path, sha)
+    api = _SyntheticStaticFOSAPI()
+
+    for bad_bucket in ("../evil", "BAD", "ab", "bad/bucket", "a" * 64):
+        with pytest.raises(ValueError, match="bucket"):
+            provision._s3_request(
+                "HEAD",
+                "us-east-1",
+                bad_bucket,
+                "k",
+                access_key="ak",
+                secret_key="sk",
+                transport=httpx.MockTransport(lambda _r: httpx.Response(200)),
+            )
+        with pytest.raises(ValueError, match="bucket"):
+            provision.upload_static_assets(
+                api,
+                name="team-a",
+                bucket=bad_bucket,
+                region="us-east-1",
+                archive_path=archive_path,
+                manifest=manifest,
+                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+            )
+
+    for bad_key in (
+        "static/immutable/_next/static/chunks/bad file.js",
+        'static/immutable/_next/static/chunks/a"b.js',
+        "static/immutable/_next/static/./a.js",
+        "static/immutable/_next/static/../a.js",
+        "static/immutable/_next/static/chunks/a.js\n",
+    ):
+        with pytest.raises(ValueError, match="Unsafe static object key"):
+            provision._validate_static_object_key(bad_key, sha)
+
+    # Disallowed / CR-LF / extension-mismatched content_type.
+    for bad_ct in ("text/html", "application/javascript\r\nX-Inject: 1", "application/wasm"):
+        bad_manifest = json.loads(json.dumps(manifest))
+        bad_manifest["assets"][0]["content_type"] = bad_ct
+        with pytest.raises(ValueError, match="Content-Type"):
+            provision.upload_static_assets(
+                api,
+                name="team-a",
+                bucket="team-a-static-abc",
+                region="us-east-1",
+                archive_path=archive_path,
+                manifest=bad_manifest,
+                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+            )
+
+    # bool size, negative size, oversized size, uppercase sha, mismatched key, duplicate key, bad arcname.
+    for mutator in (
+        lambda m: m["assets"][2]["variants"]["identity"].__setitem__("size", True),
+        lambda m: m["assets"][0]["variants"]["identity"].__setitem__("size", -1),
+        lambda m: m["assets"][0]["variants"]["identity"].__setitem__("size", provision.MAX_ASSET_BYTES + 1),
+        lambda m: m["assets"][0]["variants"]["identity"].__setitem__("sha256", "A" * 64),
+        lambda m: m["assets"][0]["variants"]["identity"].__setitem__("key", f"static/{sha}/_next/static/chunks/app.js"),
+        lambda m: m["assets"][0]["variants"]["identity"].__setitem__("archive_path", "other/path"),
+        lambda m: m["assets"].append(json.loads(json.dumps(m["assets"][0]))),
+    ):
+        bad_manifest = json.loads(json.dumps(manifest))
+        mutator(bad_manifest)
+        with pytest.raises(ValueError):
+            provision.upload_static_assets(
+                api,
+                name="team-a",
+                bucket="team-a-static-abc",
+                region="us-east-1",
+                archive_path=archive_path,
+                manifest=bad_manifest,
+                transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+            )
+
+    # HEAD 200 mismatch matrix forces re-upload; valid ETag without x-amz-meta-sha256 skips.
+    tiny = manifest["assets"][2]
+    tiny_manifest = {"version": 1, "build_sha": sha, "assets": [tiny]}
+    tiny_raw = b"1"
+    tiny_md5 = hashlib.md5(tiny_raw, usedforsecurity=False).hexdigest()
+    bad_heads = [
+        {"Content-Type": "application/javascript", "ETag": f'"{tiny_md5}"'},  # missing Content-Length
+        {"Content-Length": "1", "Content-Type": "text/html", "ETag": f'"{tiny_md5}"'},  # wrong Content-Type
+        {
+            "Content-Length": "1",
+            "Content-Type": "application/javascript",
+            "Content-Encoding": "gzip",
+            "ETag": f'"{tiny_md5}"',
+        },  # unexpected encoding
+        {"Content-Length": "1", "Content-Type": "application/javascript"},  # no ETag or sha256
+        {
+            "Content-Length": "1",
+            "Content-Type": "application/javascript",
+            "x-amz-meta-sha256": "0" * 64,
+        },  # wrong sha256
+        {
+            "Content-Length": "1",
+            "Content-Type": "application/javascript",
+            "ETag": '"' + "0" * 32 + '"',
+        },  # wrong ETag
+    ]
+    for head_headers in bad_heads:
+        stats = provision.upload_static_assets(
+            api,
+            name="team-a",
+            bucket="team-a-static-abc",
+            region="us-east-1",
+            archive_path=archive_path,
+            manifest=tiny_manifest,
+            transport=httpx.MockTransport(
+                lambda r, h=head_headers: httpx.Response(200, headers=h) if r.method == "HEAD" else httpx.Response(200)
+            ),
+        )
+        assert stats == {"uploaded": 1, "skipped": 0}, head_headers
+
+    etag_ok_stats = provision.upload_static_assets(
+        api,
+        name="team-a",
+        bucket="team-a-static-abc",
+        region="us-east-1",
+        archive_path=archive_path,
+        manifest=tiny_manifest,
+        transport=httpx.MockTransport(
+            lambda r: (
+                httpx.Response(
+                    200,
+                    headers={
+                        "Content-Length": "1",
+                        "Content-Type": "application/javascript",
+                        "ETag": f'"{tiny_md5}"',
+                    },
+                )
+                if r.method == "HEAD"
+                else pytest.fail("Expected HEAD ETag match to skip PUT")
+            )
+        ),
+    )
+    assert etag_ok_stats == {"uploaded": 0, "skipped": 1}
+
+
+def test_open_static_inputs_requires_both_digests_and_refuses_symlinks(package: Path, tmp_path: Path) -> None:
+    sha = "a" * 40
+    archive_path, manifest_path, _manifest = _make_static_bundle(tmp_path, sha)
+    with pytest.raises(ValueError, match="both static_assets_sha256 and static_manifest_sha256"):
+        with provision._open_static_inputs(package, {"build_sha": sha}, archive_path, manifest_path):
+            pass
+    archive_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    manifest_sha = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    with pytest.raises(ValueError, match="both static_assets_sha256 and static_manifest_sha256"):
+        with provision._open_static_inputs(
+            package,
+            {"build_sha": sha, "static_manifest_sha256": manifest_sha},
+            archive_path,
+            manifest_path,
+        ):
+            pass
+    symlink_path = tmp_path / "symlink-assets.tar.gz"
+    symlink_path.symlink_to(archive_path)
+    with pytest.raises(OSError):
+        with provision._open_static_inputs(
+            package,
+            {
+                "build_sha": sha,
+                "static_assets_sha256": archive_sha,
+                "static_manifest_sha256": manifest_sha,
+            },
+            symlink_path,
+            manifest_path,
+        ):
+            pass
+
+
+def test_upload_static_cli_requires_provenance_install_name_and_deploy_lock(
+    package: Path,
+    inventory_path: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import fcntl
+
+    sha = "a" * 40
+    archive_path, manifest_path, _manifest = _make_static_bundle(tmp_path, sha)
+    pkg_archive = package.parent / "static-assets.tar.gz"
+    pkg_manifest = package.parent / "static-manifest.json"
+    pkg_archive.write_bytes(archive_path.read_bytes())
+    pkg_manifest.write_bytes(manifest_path.read_bytes())
+    prov_path = package.parent / "provenance.json"
+    prov = json.loads(prov_path.read_text())
+    prov["static_assets_sha256"] = hashlib.sha256(pkg_archive.read_bytes()).hexdigest()
+    prov["static_manifest_sha256"] = hashlib.sha256(pkg_manifest.read_bytes()).hexdigest()
+    prov_path.write_text(json.dumps(prov))
+
+    _deploy_inventory(inventory_path)
+    inv = json.loads(inventory_path.read_text())
+    inv["static_fos"] = {"bucket": "team-a-static-abc", "region": "us-east-1"}
+    inventory_path.write_text(json.dumps(inv))
+
+    lock_path = tmp_path / "fla-deploy.lock"
+    monkeypatch.setattr(provision, "_DEPLOY_LOCK_PATH", lock_path)
+    monkeypatch.setenv("FASTLY_API_TOKEN", "sentinel-token")
+
+    # Lock contention fails closed.
+    with lock_path.open("a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        rc_locked = provision.main(
+            [
+                "upload-static",
+                "--name",
+                "team-a",
+                "--inventory",
+                str(inventory_path),
+                "--package",
+                str(package),
+                "--static-assets",
+                str(pkg_archive),
+                "--static-manifest",
+                str(pkg_manifest),
+                "--apply",
+            ]
+        )
+    assert rc_locked == 1
+    assert "fla-deploy.lock" in capsys.readouterr().err
+
+    # Mismatched install name fails closed.
+    rc_name = provision.main(
+        [
+            "upload-static",
+            "--name",
+            "other-team",
+            "--inventory",
+            str(inventory_path),
+            "--package",
+            str(package),
+            "--static-assets",
+            str(pkg_archive),
+            "--static-manifest",
+            str(pkg_manifest),
+            "--apply",
+        ]
+    )
+    assert rc_name == 1
+    assert "install name" in capsys.readouterr().err
+
+    # Tampered provenance fails closed.
+    prov_path.unlink()
+    rc_missing = provision.main(
+        [
+            "upload-static",
+            "--name",
+            "team-a",
+            "--inventory",
+            str(inventory_path),
+            "--package",
+            str(package),
+            "--static-assets",
+            str(pkg_archive),
+            "--static-manifest",
+            str(pkg_manifest),
+            "--apply",
+        ]
+    )
+    assert rc_missing == 1
+    assert "provenance.json" in capsys.readouterr().err
 
 
 def test_deploy_uploads_static_before_activation_and_purges_after_readiness(

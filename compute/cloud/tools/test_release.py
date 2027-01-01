@@ -813,3 +813,11 @@ def test_release_deploy_passes_static_artifacts_and_rejects_manifest_tampering(
     (package.parent / "static-assets.tar.gz").write_bytes(archive_bytes + b"tampered")
     with pytest.raises(ValueError, match="Static assets archive changed"):
         invoke("deploy")
+
+    (package.parent / "static-assets.tar.gz").write_bytes(archive_bytes)
+    for missing_key in ("static_assets_sha256", "static_manifest_sha256"):
+        partial = dict(prov)
+        del partial[missing_key]
+        prov_path.write_text(json.dumps(partial))
+        with pytest.raises(ValueError, match="Invalid frozen build provenance"):
+            invoke("deploy")
