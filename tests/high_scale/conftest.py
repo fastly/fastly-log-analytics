@@ -611,29 +611,48 @@ def wait_for_clickhouse_ready(base_url: str, timeout_s: float = 90.0) -> None:
 
 
 def stop_clickhouse_container(name: str) -> None:
-    """Log exit/tail diagnostics to stderr if the container is not running, then force-remove it."""
+    """Emit exit/OOM and log-tail diagnostics if the container stopped unexpectedly, then force-remove it."""
+    import json
     import subprocess
     import sys
+    import warnings
 
     inspect = subprocess.run(
         [
             "docker",
             "inspect",
             "--format",
-            "{{.State.Running}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} status={{.State.Status}}",
+            '{"status":"{{.State.Status}}","exit_code":{{.State.ExitCode}},"oom_killed":{{.State.OOMKilled}}}',
             name,
         ],
         check=False,
         capture_output=True,
         text=True,
     )
-    state = inspect.stdout.strip()
-    if inspect.returncode != 0 or not state.startswith("true "):
-        print(f"[clickhouse-teardown] {name}: {state or inspect.stderr.strip()}", file=sys.stderr)
-        logs = subprocess.run(["docker", "logs", "--tail", "80", name], check=False, capture_output=True, text=True)
+    raw_state = inspect.stdout.strip()
+    unexpected = inspect.returncode != 0
+    summary = raw_state or inspect.stderr.strip() or "unknown state"
+    if not unexpected:
+        try:
+            parsed = json.loads(raw_state)
+            if not isinstance(parsed, dict):
+                unexpected = True
+            else:
+                status = parsed.get("status")
+                exit_code = parsed.get("exit_code")
+                oom_killed = parsed.get("oom_killed")
+                unexpected = status != "running" or exit_code != 0 or bool(oom_killed)
+                summary = f"Status={status} ExitCode={exit_code} OOMKilled={oom_killed}"
+        except ValueError:
+            unexpected = True
+    if unexpected:
+        message = f"[clickhouse-teardown] {name}: {summary}"
+        logs = subprocess.run(["docker", "logs", "--tail", "40", name], check=False, capture_output=True, text=True)
         detail = (logs.stdout + logs.stderr).strip()
         if detail:
-            print(f"[clickhouse-teardown] {name} logs (tail 80):\n{detail}", file=sys.stderr)
+            message = f"{message}\n[clickhouse-teardown] {name} logs (tail 40):\n{detail}"
+        print(message, file=sys.stdout, flush=True)
+        warnings.warn(message, RuntimeWarning, stacklevel=2)
     subprocess.run(["docker", "rm", "-f", name], check=False, capture_output=True)
 
 

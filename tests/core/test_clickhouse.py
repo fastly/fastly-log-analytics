@@ -5183,3 +5183,151 @@ def test_pub_fence_jitter_and_slow_scan_backoff_prevent_repeat_scans(settings, m
         assert "svc_alpha" not in c._pub_fence_retry_after
     finally:
         c.close()
+
+
+_NON_ASYNC_INSERT_TABLES = (
+    "request_facts_v2",
+    "request_facts",
+    "log_facts",
+    "high_scale_batch_publications",
+)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("flag_value", [None, "0"])
+def test_derived_async_insert_defaults_off(clients, monkeypatch, flag_value: str | None) -> None:
+    if flag_value is None:
+        monkeypatch.delenv("CLICKHOUSE_DERIVED_ASYNC_INSERT", raising=False)
+    else:
+        monkeypatch.setenv("CLICKHOUSE_DERIVED_ASYNC_INSERT", flag_value)
+    seen: list[dict[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(200)
+
+    client = clients(handler)
+    for table in sorted(ch.client._ASYNC_INSERT_DERIVED_TABLES):
+        client.insert_rows(table, ["service_id"], [("svc-1",)])
+        client.insert_rowbinary(table, ["service_id"], b"\x01", 1)
+
+    assert len(seen) == 2 * len(ch.client._ASYNC_INSERT_DERIVED_TABLES)
+    assert all(p["async_insert"] == "0" and "wait_for_async_insert" not in p for p in seen)
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("flag_value", ["1", "true", "yes"])
+def test_derived_async_insert_only_applies_to_derived_tables(clients, monkeypatch, flag_value: str) -> None:
+    monkeypatch.setenv("CLICKHOUSE_DERIVED_ASYNC_INSERT", flag_value)
+    seen_by_table: list[tuple[str, dict[str, str]]] = []
+
+    class _StubTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            table = request.url.params["query"].split("`")[1]
+            seen_by_table.append((table, dict(request.url.params)))
+            return httpx.Response(200)
+
+    client = clients(lambda _req: httpx.Response(200))
+    client._http._transport = _StubTransport()
+
+    for table in sorted(ch.client._ASYNC_INSERT_DERIVED_TABLES):
+        client.insert_rows(table, ["service_id"], [("svc-1",)])
+        client.insert_rowbinary(table, ["service_id"], b"\x01", 1)
+    for table in _NON_ASYNC_INSERT_TABLES:
+        client.insert_rows(table, ["service_id"], [("svc-1",)])
+        client.insert_rowbinary(table, ["service_id"], b"\x01", 1)
+
+    assert len(seen_by_table) == 2 * (len(ch.client._ASYNC_INSERT_DERIVED_TABLES) + len(_NON_ASYNC_INSERT_TABLES))
+    for table, params in seen_by_table:
+        if table in ch.client._ASYNC_INSERT_DERIVED_TABLES:
+            assert params["async_insert"] == "1"
+            assert params["wait_for_async_insert"] == "1"
+            assert params["async_insert_busy_timeout_ms"] == "1000"
+            assert params["async_insert_max_data_size"] == "33554432"
+        else:
+            assert params["async_insert"] == "0"
+            assert "wait_for_async_insert" not in params
+            assert "async_insert_busy_timeout_ms" not in params
+            assert "async_insert_max_data_size" not in params
+
+
+@pytest.mark.no_postgres
+def test_stop_clickhouse_container_reports_unexpected_exit(monkeypatch, capsys) -> None:
+    import subprocess
+    import warnings
+
+    from tests.high_scale.conftest import stop_clickhouse_container
+
+    commands: list[list[str]] = []
+
+    def _run_healthy(cmd, **_kwargs):
+        commands.append(cmd)
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout='{"status":"running","exit_code":0,"oom_killed":false}\n', stderr=""
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _run_healthy)
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        stop_clickhouse_container("ch-ok")
+    assert not recorded
+    assert capsys.readouterr().out == ""
+    assert [cmd[:2] for cmd in commands] == [["docker", "inspect"], ["docker", "rm"]]
+
+    for label, inspect_res in [
+        (
+            "oom",
+            subprocess.CompletedProcess(
+                ["docker", "inspect"],
+                0,
+                stdout='{"status":"exited","exit_code":137,"oom_killed":true}\n',
+                stderr="",
+            ),
+        ),
+        (
+            "restarted-after-oom",
+            subprocess.CompletedProcess(
+                ["docker", "inspect"],
+                0,
+                stdout='{"status":"running","exit_code":0,"oom_killed":true}\n',
+                stderr="",
+            ),
+        ),
+        (
+            "nonzero-exit",
+            subprocess.CompletedProcess(
+                ["docker", "inspect"],
+                0,
+                stdout='{"status":"running","exit_code":139,"oom_killed":false}\n',
+                stderr="",
+            ),
+        ),
+        (
+            "inspect-failed",
+            subprocess.CompletedProcess(["docker", "inspect"], 1, stdout="", stderr="no such container"),
+        ),
+    ]:
+        commands.clear()
+
+        def _run_failed(cmd, _res=inspect_res, **_kwargs):
+            commands.append(cmd)
+            if cmd[:2] == ["docker", "inspect"]:
+                return _res
+            if cmd[:2] == ["docker", "logs"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="segfault line\n", stderr="fatal stderr\n")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        monkeypatch.setattr(subprocess, "run", _run_failed)
+        with pytest.warns(RuntimeWarning, match=r"\[clickhouse-teardown\] ch-bad") as warns:
+            stop_clickhouse_container("ch-bad")
+        out = capsys.readouterr().out
+        assert "segfault line" in out and "fatal stderr" in out, label
+        assert "segfault line" in str(warns[0].message), label
+        if label == "oom":
+            assert "Status=exited ExitCode=137 OOMKilled=True" in out
+        elif label == "inspect-failed":
+            assert "no such container" in out
+        assert commands[1] == ["docker", "logs", "--tail", "40", "ch-bad"]
+        assert commands[2] == ["docker", "rm", "-f", "ch-bad"]
