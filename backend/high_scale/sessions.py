@@ -8,6 +8,8 @@ import logging
 import sys
 import threading
 from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -219,8 +221,16 @@ _MAX_SESSION_GAP_SPANS = 4
 _MAX_SESSION_GAP_BUCKETS = 4
 _SUFFIX_MAX_NEEDED = 500
 _SUFFIX_INITIAL_BUCKETS = 2
+_SUFFIX_LARGE_WINDOW_SLOTS = 24
+_SUFFIX_LARGE_WINDOW_INITIAL_BUCKETS = 8
 _SUFFIX_MAX_BUCKETS = 16
 _SUFFIX_MAX_EXTEND_BUCKETS = 16
+
+
+def _suffix_initial_buckets(slot_count: int) -> int:
+    return _SUFFIX_LARGE_WINDOW_INITIAL_BUCKETS if slot_count >= _SUFFIX_LARGE_WINDOW_SLOTS else _SUFFIX_INITIAL_BUCKETS
+
+
 # Caps non-replicated fence expansion (<=16 fences) under ClickHouse's 256 KiB default max_query_size.
 _BOUNDARY_EDGE_UNION_BATCH_SIZE = 8
 # Fits a 24h run (48 full or 49-50 with clipped edges) in 1 query (~10 KiB raw, ~22 KiB with 250 pending IDs) while chunking 7d/30d runs.
@@ -3955,8 +3965,12 @@ def _query_slots_for_keys(
     by_slot_key: dict[int, dict[tuple[int, str, str], tuple[int, int, float]]] = {}
     sess_fence = visible_rollup_publication_fence_sql("session_gap_buckets") if live_items else ""
 
-    for chunk_start in range(0, len(keys), _SUFFIX_EXTEND_KEY_CHUNK_SIZE):
-        chunk = keys[chunk_start : chunk_start + _SUFFIX_EXTEND_KEY_CHUNK_SIZE]
+    chunks = [
+        keys[chunk_start : chunk_start + _SUFFIX_EXTEND_KEY_CHUNK_SIZE]
+        for chunk_start in range(0, len(keys), _SUFFIX_EXTEND_KEY_CHUNK_SIZE)
+    ]
+
+    def _run_chunk(chunk_idx: int, chunk: list[tuple[int, str, str]]) -> list[dict[str, Any]]:
         tup_sql = ", ".join(
             f"(toUInt8({h}), toIPv6({_escape_sql_str(ip)}), {_escape_sql_str(j)})" for h, ip, j in chunk
         )
@@ -4011,7 +4025,7 @@ def _query_slots_for_keys(
             s_sql, s_params = _slot_keyed_sql_and_params(
                 service,
                 slot,
-                prefix=f"{prefix}_{s_idx}",
+                prefix=f"{prefix}_{chunk_idx}_{s_idx}" if len(chunks) > 1 else f"{prefix}_{s_idx}",
                 table=table,
                 req_ts_sql=req_ts_sql,
                 is_real_ch=is_real_ch,
@@ -4024,7 +4038,16 @@ def _query_slots_for_keys(
                 "has_ip, IPv6NumToString(client_ip) AS ip_v6, toString(ja4) AS ja4, "
                 f"toInt64(b_min_ms) AS b_min_ms, toInt64(b_max_ms) AS b_max_ms, toFloat64(b_reqs) AS b_reqs FROM ({s_sql})"
             )
-        rows = service.client.execute(f"/* {tag} */ {' UNION ALL '.join(branches)}", q_params) or []
+        return service.client.execute(f"/* {tag} */ {' UNION ALL '.join(branches)}", q_params) or []
+
+    if len(chunks) == 1:
+        chunk_results = [_run_chunk(0, chunks[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(2, len(chunks)), thread_name_prefix="hs-sessions-extend") as pool:
+            futs = [pool.submit(copy_context().run, _run_chunk, idx, chunk) for idx, chunk in enumerate(chunks)]
+            chunk_results = [fut.result() for fut in futs]
+
+    for rows in chunk_results:
         for r in rows:
             kind_code = int(r.get("kind_code") or 0)
             bucket_key = int(r.get("bucket_key") or 0)
@@ -4159,10 +4182,9 @@ def _extend_session_end_suspects(
     return True
 
 
-def _try_suffix_sessions_page(
+def _try_suffix_sessions_page_rows(
     service: HighScaleService,
     slots: tuple[_SessionSlot, ...],
-    joins_map: dict[tuple[int, int, int], SettledSessionBucketJoin],
     *,
     table: str,
     req_ts_sql: str,
@@ -4175,16 +4197,17 @@ def _try_suffix_sessions_page(
     end_dt: datetime,
     rollup_outer_select: str,
     use_rollup_ja4: bool,
-    settled_snapshot: _SettledSnapshot | None = None,
     ja4_start_dt: datetime | None = None,
-) -> tuple[list[dict[str, Any]], int] | None:
+    prefetched_ja4: tuple[list[str] | None, bool] | None = None,
+) -> list[dict[str, Any]] | None:
     need = offset + limit
     if need <= 0:
         return None
     non_empty_idxs = [i for i, s in enumerate(slots) if s.kind != "empty"]
     if not non_empty_idxs:
-        return [], 0
+        return []
 
+    initial_buckets = _suffix_initial_buckets(len(slots))
     cut_idx = len(slots)
     included_30m = 0
     while cut_idx > 0:
@@ -4197,13 +4220,13 @@ def _try_suffix_sessions_page(
             included_30m += 1
         if cut_idx > 0 and slots[cut_idx - 1].kind == "empty" and any(s.kind != "empty" for s in slots[cut_idx:]):
             break
-        if included_30m >= _SUFFIX_INITIAL_BUCKETS:
+        if included_30m >= initial_buckets:
             break
     if cut_idx == 0:
         return None
 
     ja4_window_start = slots[0].start_dt if ja4_start_dt is None else ja4_start_dt
-    prefetched_ja4: tuple[list[str] | None, bool] | None = None
+    resolved_ja4 = prefetched_ja4
 
     while cut_idx > 0:
         tail_slots = slots[cut_idx:]
@@ -4220,8 +4243,8 @@ def _try_suffix_sessions_page(
             can_keyed = is_real_ch and tail_sources.has_rollup
             raw_tail: list[Any] | None = None
             if can_keyed:
-                if use_rollup_ja4 and prefetched_ja4 is None:
-                    prefetched_ja4 = _fetch_rollup_ja4_literals(service, ja4_window_start, end_dt)
+                if use_rollup_ja4 and resolved_ja4 is None:
+                    resolved_ja4 = _fetch_rollup_ja4_literals(service, ja4_window_start, end_dt)
                 raw_tail = _keyed_sessions_page(
                     service,
                     tail_sources,
@@ -4235,7 +4258,7 @@ def _try_suffix_sessions_page(
                     ja4_start_dt=ja4_window_start,
                     ja4_end_dt=end_dt,
                     use_rollup_ja4=use_rollup_ja4,
-                    prefetched_ja4=prefetched_ja4,
+                    prefetched_ja4=resolved_ja4,
                     include_total_window=False,
                 )
             if raw_tail is None:
@@ -4257,16 +4280,7 @@ def _try_suffix_sessions_page(
                 and (prev_is_empty or _row_start_sec(tail_rows[need - 1]) >= cut_s + _GAP_BUCKET_SECONDS)
             )
             if complete:
-                total = _compute_boundary_total_sessions(
-                    service,
-                    slots,
-                    joins_map,
-                    table=table,
-                    req_ts_sql=req_ts_sql,
-                    is_real_ch=is_real_ch,
-                    settled_snapshot=settled_snapshot,
-                )
-                return tail_rows[offset:need], total
+                return tail_rows[offset:need]
         else:
             if no_earlier_data or len(tail_rows) >= need:
                 page_rows = tail_rows[offset:need]
@@ -4283,25 +4297,72 @@ def _try_suffix_sessions_page(
                         is_real_ch=is_real_ch,
                     ):
                         return None
-                total = _compute_boundary_total_sessions(
-                    service,
-                    slots,
-                    joins_map,
-                    table=table,
-                    req_ts_sql=req_ts_sql,
-                    is_real_ch=is_real_ch,
-                    settled_snapshot=settled_snapshot,
-                )
-                return page_rows, total
+                return page_rows
 
         included = len(slots) - cut_idx
         if included >= _SUFFIX_MAX_BUCKETS or included * 2 >= len(slots):
             return None
-        step = min(cut_idx, max(2, included))
+        next_target = min(_SUFFIX_MAX_BUCKETS, max(included + 2, included * 2))
+        step = min(cut_idx, next_target - included)
+        if step <= 0 or (included + step) * 2 >= len(slots):
+            return None
         cut_idx -= step
         if cut_idx == 0:
             return None
     return None
+
+
+def _try_suffix_sessions_page(
+    service: HighScaleService,
+    slots: tuple[_SessionSlot, ...],
+    joins_map: dict[tuple[int, int, int], SettledSessionBucketJoin],
+    *,
+    table: str,
+    req_ts_sql: str,
+    is_real_ch: bool,
+    params: dict[str, Any],
+    offset: int,
+    limit: int,
+    sort_by: str,
+    sort_dir: str,
+    end_dt: datetime,
+    rollup_outer_select: str,
+    use_rollup_ja4: bool,
+    settled_snapshot: _SettledSnapshot | None = None,
+    ja4_start_dt: datetime | None = None,
+    prefetched_ja4: tuple[list[str] | None, bool] | None = None,
+) -> tuple[list[dict[str, Any]], int] | None:
+    page_rows = _try_suffix_sessions_page_rows(
+        service,
+        slots,
+        table=table,
+        req_ts_sql=req_ts_sql,
+        is_real_ch=is_real_ch,
+        params=params,
+        offset=offset,
+        limit=limit,
+        sort_by=sort_by,
+        sort_dir=sort_dir,
+        end_dt=end_dt,
+        rollup_outer_select=rollup_outer_select,
+        use_rollup_ja4=use_rollup_ja4,
+        ja4_start_dt=ja4_start_dt,
+        prefetched_ja4=prefetched_ja4,
+    )
+    if page_rows is None:
+        return None
+    if not any(s.kind != "empty" for s in slots):
+        return [], 0
+    total = _compute_boundary_total_sessions(
+        service,
+        slots,
+        joins_map,
+        table=table,
+        req_ts_sql=req_ts_sql,
+        is_real_ch=is_real_ch,
+        settled_snapshot=settled_snapshot,
+    )
+    return page_rows, total
 
 
 def sessions_endpoint(
@@ -4505,14 +4566,17 @@ def sessions_endpoint(
         packed_ja4_values: list[str] | None = None
         used_session_rollup = False
         boundary_total: int | None = None
+        total_pool: ThreadPoolExecutor | None = None
+        boundary_total_fut: Future[int] | None = None
         count_cte = fast_cte
         count_params = params
         raw_page_rows = None
-        if session_rollup_read_enabled() and use_index_fast and not filter_clauses:
-            int_start, int_end, edges = _split_30m_window(start_dt, end_dt)
-            if int_start < int_end:
-                rollup_outer_select_total = (
-                    """
+        try:
+            if session_rollup_read_enabled() and use_index_fast and not filter_clauses:
+                int_start, int_end, edges = _split_30m_window(start_dt, end_dt)
+                if int_start < int_end:
+                    rollup_outer_select_total = (
+                        """
     SELECT *,
            count() OVER () AS total_sessions,
            toUInt8(0) AS any_rtt,
@@ -4522,8 +4586,8 @@ def sessions_endpoint(
            toUInt8(0) AS any_cmcd
     FROM flagged_sessions
     """
-                    if svc_cfg is not None
-                    else """
+                        if svc_cfg is not None
+                        else """
     SELECT *,
            count() OVER () AS total_sessions,
            toUInt8(0) AS any_rtt,
@@ -4533,9 +4597,9 @@ def sessions_endpoint(
            toUInt8(0) AS any_cmcd
     FROM flagged_sessions
     """
-                )
-                rollup_outer_select_no_total = (
-                    """
+                    )
+                    rollup_outer_select_no_total = (
+                        """
     SELECT *,
            toUInt64(0) AS total_sessions,
            toUInt8(0) AS any_rtt,
@@ -4545,8 +4609,8 @@ def sessions_endpoint(
            toUInt8(0) AS any_cmcd
     FROM flagged_sessions
     """
-                    if svc_cfg is not None
-                    else """
+                        if svc_cfg is not None
+                        else """
     SELECT *,
            toUInt64(0) AS total_sessions,
            toUInt8(0) AS any_rtt,
@@ -4556,343 +4620,350 @@ def sessions_endpoint(
            toUInt8(0) AS any_cmcd
     FROM flagged_sessions
     """
-                )
+                    )
 
-                def _try_rollup_page() -> list[Any] | None:
-                    nonlocal used_session_rollup, boundary_total, count_cte, count_params
-                    start_utc = ensure_utc(start_dt)
-                    end_utc = ensure_utc(end_dt)
-                    settled_start = (
-                        int_start - timedelta(seconds=_GAP_BUCKET_SECONDS)
-                        if start_utc < int_start and start_utc.microsecond % 1000 == 0
-                        else int_start
-                    )
-                    settled_end = (
-                        int_end + timedelta(seconds=_GAP_BUCKET_SECONDS)
-                        if int_end < end_utc and end_utc.microsecond % 1000 == 0
-                        else int_end
-                    )
-                    settled_bounds = (
-                        (settled_start, settled_end) if settled_start != int_start or settled_end != int_end else None
-                    )
-                    cov_result = trace.run(
-                        "rollup_coverage",
-                        lambda: _fetch_session_rollup_coverage(
+                    def _try_rollup_page() -> list[Any] | None:
+                        nonlocal used_session_rollup, boundary_total, count_cte, count_params
+                        nonlocal total_pool, boundary_total_fut
+                        start_utc = ensure_utc(start_dt)
+                        end_utc = ensure_utc(end_dt)
+                        settled_start = (
+                            int_start - timedelta(seconds=_GAP_BUCKET_SECONDS)
+                            if start_utc < int_start and start_utc.microsecond % 1000 == 0
+                            else int_start
+                        )
+                        settled_end = (
+                            int_end + timedelta(seconds=_GAP_BUCKET_SECONDS)
+                            if int_end < end_utc and end_utc.microsecond % 1000 == 0
+                            else int_end
+                        )
+                        settled_bounds = (
+                            (settled_start, settled_end)
+                            if settled_start != int_start or settled_end != int_end
+                            else None
+                        )
+                        meta_tasks: list[tuple[str, Any]] = [
+                            (
+                                "rollup_coverage",
+                                lambda: _fetch_session_rollup_coverage(
+                                    service,
+                                    int_start,
+                                    int_end,
+                                    include_settled=True,
+                                    return_weight_mode=True,
+                                    settled_bounds=settled_bounds,
+                                    return_settled_snapshot=True,
+                                ),
+                            ),
+                            (
+                                "settled_joins",
+                                lambda: read_settled_session_bucket_joins(
+                                    service.client, service.service_id, int_start, int_end
+                                ),
+                            ),
+                        ]
+                        if is_real_ch:
+                            meta_tasks.append(
+                                ("ja4_dict", lambda: _fetch_rollup_ja4_literals(service, start_dt, end_dt))
+                            )
+                        meta_results = trace.run_parallel(
+                            meta_tasks,
+                            source="projection",
+                            max_workers=len(meta_tasks),
+                            thread_name_prefix="hs-sessions-meta",
+                        )
+                        cov_result = meta_results["rollup_coverage"]
+                        if cov_result is None:
+                            return None
+                        (coverage, live_weight_mode), settled_snapshot = cov_result
+                        gap_buckets, gap_spans, settled_pairs, unsettled_spans = coverage
+                        slots = _build_session_slots(
+                            start_dt, end_dt, int_start, int_end, gap_buckets, settled_pairs, unsettled_spans
+                        )
+                        joins_map = meta_results["settled_joins"]
+                        prefetched_ja4: tuple[list[str] | None, bool] | None = meta_results.get("ja4_dict")
+                        settled_count, missing_settled = (
+                            _count_missing_settled_rows(slots, joins_map) if joins_map is not None else (0, 0)
+                        )
+                        joins_usable = (
+                            joins_map is not None
+                            and settled_count > 0
+                            and missing_settled < settled_count
+                            and missing_settled <= 4
+                        )
+                        if joins_usable and joins_map is not None and any(s.kind != "empty" for s in slots):
+                            total_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hs-sessions-total")
+                            boundary_total_fut = trace.submit(
+                                total_pool,
+                                "boundary_totals",
+                                lambda: _compute_boundary_total_sessions(
+                                    service,
+                                    slots,
+                                    joins_map,
+                                    table=table,
+                                    req_ts_sql=request_timestamp_expr,
+                                    is_real_ch=is_real_ch,
+                                    settled_snapshot=settled_snapshot,
+                                ),
+                                source="mixed",
+                            )
+                        if (
+                            joins_usable
+                            and joins_map is not None
+                            and svc_cfg is not None
+                            and sort_by in ("session_start", "session_end")
+                            and sort_dir.lower() == "desc"
+                            and (page_params["offset"] + page_params["limit"]) <= _SUFFIX_MAX_NEEDED
+                        ):
+                            suffix_rows = trace.run(
+                                "suffix_page",
+                                lambda: _try_suffix_sessions_page_rows(
+                                    service,
+                                    slots,
+                                    table=table,
+                                    req_ts_sql=request_timestamp_expr,
+                                    is_real_ch=is_real_ch,
+                                    params=params,
+                                    offset=page_params["offset"],
+                                    limit=page_params["limit"],
+                                    sort_by=sort_by,
+                                    sort_dir=sort_dir,
+                                    end_dt=end_dt,
+                                    rollup_outer_select=rollup_outer_select_no_total,
+                                    use_rollup_ja4=not filter_clauses,
+                                    ja4_start_dt=start_dt,
+                                    prefetched_ja4=prefetched_ja4,
+                                ),
+                                source="mixed",
+                            )
+                            if suffix_rows is not None:
+                                used_session_rollup = True
+                                return suffix_rows
+                        sources, rollup_extra = _session_rollup_sources(
                             service,
-                            int_start,
-                            int_end,
-                            include_settled=True,
-                            return_weight_mode=True,
-                            settled_bounds=settled_bounds,
-                            return_settled_snapshot=True,
-                        ),
-                        source="projection",
-                    )
-                    if cov_result is None:
-                        return None
-                    (coverage, live_weight_mode), settled_snapshot = cov_result
-                    gap_buckets, gap_spans, settled_pairs, unsettled_spans = coverage
-                    slots = _build_session_slots(
-                        start_dt, end_dt, int_start, int_end, gap_buckets, settled_pairs, unsettled_spans
-                    )
-                    joins_map = trace.run(
-                        "settled_joins",
-                        lambda: read_settled_session_bucket_joins(
-                            service.client, service.service_id, int_start, int_end
-                        ),
-                        source="projection",
-                    )
-                    settled_count, missing_settled = (
-                        _count_missing_settled_rows(slots, joins_map) if joins_map is not None else (0, 0)
-                    )
-                    joins_usable = (
-                        joins_map is not None
-                        and settled_count > 0
-                        and missing_settled < settled_count
-                        and missing_settled <= 4
-                    )
-                    if (
-                        joins_usable
-                        and joins_map is not None
-                        and svc_cfg is not None
-                        and sort_by in ("session_start", "session_end")
-                        and sort_dir.lower() == "desc"
-                        and (page_params["offset"] + page_params["limit"]) <= _SUFFIX_MAX_NEEDED
-                    ):
-                        suffix_res = trace.run(
-                            "suffix_page",
-                            lambda: _try_suffix_sessions_page(
-                                service,
-                                slots,
-                                joins_map,
-                                table=table,
-                                req_ts_sql=request_timestamp_expr,
-                                is_real_ch=is_real_ch,
-                                params=params,
-                                offset=page_params["offset"],
-                                limit=page_params["limit"],
+                            table=table,
+                            req_ts_sql=request_timestamp_expr,
+                            int_start=int_start,
+                            int_end=int_end,
+                            edges=edges,
+                            is_real_ch=is_real_ch,
+                            gap_buckets=gap_buckets,
+                            gap_spans=gap_spans,
+                            settled_pairs=settled_pairs,
+                            unsettled_spans=unsettled_spans,
+                            live_weight_mode=live_weight_mode,
+                        )
+                        rollup_cte = _build_session_rollup_cte(sources)
+                        rollup_params = {**params, **rollup_extra}
+                        include_total_window = not joins_usable
+                        rollup_outer_select = (
+                            rollup_outer_select_total if include_total_window else rollup_outer_select_no_total
+                        )
+                        rollup_page_sql = (
+                            "/* sessions:page */ "
+                            + rollup_cte
+                            + rollup_outer_select
+                            + f"ORDER BY {sort_by} {sort_dir}, ip ASC, ja4 ASC, session_start ASC, session_end ASC "
+                            "LIMIT {limit:UInt32} OFFSET {offset:UInt32}"
+                        )
+                        used_session_rollup = True
+                        count_cte = rollup_cte
+                        count_params = rollup_params
+                        rollup_page_params = {**page_params, **rollup_extra}
+                        if is_real_ch:
+                            keyed_rows = trace.run(
+                                "rollup_page",
+                                lambda: _keyed_sessions_page(
+                                    service,
+                                    sources,
+                                    rollup_page_params,
+                                    include_total_window=include_total_window,
+                                    prefetched_ja4=prefetched_ja4,
+                                    **keyed_page_args,
+                                ),
+                                source="mixed",
+                            )
+                            if keyed_rows is not None:
+                                return keyed_rows
+                        return trace.run(
+                            "rollup_page",
+                            lambda: service.client.execute(rollup_page_sql, rollup_page_params),
+                            source="mixed",
+                        )
+
+                    if is_real_ch:
+                        with _sessions_ch_sem:
+                            if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
+                                return cached_sem
+                            raw_page_rows = _try_rollup_page()
+                    else:
+                        raw_page_rows = _try_rollup_page()
+            if raw_page_rows is not None:
+                pass
+            elif is_real_ch:
+                with _sessions_ch_sem:
+                    if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
+                        return cached_sem
+                    raw_page_rows = None
+                    if use_slim_index and cte is fast_cte and (not precise_bounds or table == REQUEST_FACTS_V2_TABLE):
+                        has_ipv6 = False
+                        skip_packed = False
+                        ja4_disabled = active_fields is not None and "ja4" not in active_fields
+                        if ja4_disabled:
+                            ja4_values = [""]
+                        else:
+                            start_utc = start_dt.astimezone(UTC)
+                            end_utc = end_dt.astimezone(UTC)
+                            # Rollup buckets are minute-aligned; cover rolling windows with [floor, ceil).
+                            use_rollup_ja4 = not filter_clauses
+                            rollup_start = start_utc.replace(second=0, microsecond=0)
+                            rollup_end = (
+                                end_utc
+                                if end_utc.second == 0 and end_utc.microsecond == 0
+                                else end_utc.replace(second=0, microsecond=0) + timedelta(minutes=1)
+                            )
+                            ja4_cache_key = service_digest_key(
+                                service.service_id,
+                                {
+                                    "ep": "hs_sessions_ja4_dict",
+                                    "cid": client_cache_token(service.client),
+                                    "wm": _watermark_cache_key(service),
+                                    "s": (
+                                        rollup_start.isoformat()
+                                        if use_rollup_ja4
+                                        else (
+                                            start_dt.replace(microsecond=0).isoformat()
+                                            if start_time
+                                            else start_dt.strftime("%Y-%m-%dT%H:%M")
+                                        )
+                                    ),
+                                    "e": (
+                                        rollup_end.isoformat()
+                                        if use_rollup_ja4
+                                        else (end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"))
+                                    ),
+                                    "fc": list(filter_clauses),
+                                    "fp": sorted((k, str(v)) for k, v in filter_params.items()),
+                                    "t": request_aggregates_read_table() if use_rollup_ja4 else table,
+                                },
+                            )
+                            cached_ja4 = _ja4_dict_cache.get(ja4_cache_key)
+                            if cached_ja4 is not None:
+                                cached_values, has_ipv6, skip_packed = cached_ja4
+                                ja4_values = list(cached_values)
+                            elif use_rollup_ja4:
+                                ja4_dict_sql, ja4_dict_params = _build_ja4_dict_rollup_sql(
+                                    service.client, service.service_id, rollup_start, rollup_end
+                                )
+                                ja4_rows = trace.run(
+                                    "ja4_dict",
+                                    lambda: service.client.execute(ja4_dict_sql, ja4_dict_params),
+                                    source="projection",
+                                )
+                                seen_ipv6_true = False
+                                seen_ipv6_observed = False
+                                ja4_set = {""}
+                                for r in ja4_rows:
+                                    if int(r.get("has_ipv6") or 0):
+                                        seen_ipv6_true = True
+                                        seen_ipv6_observed = True
+                                    elif int(r.get("ipv6_observed") or 0):
+                                        seen_ipv6_observed = True
+                                    else:
+                                        ja4_set.add(str(r.get("ja4") or ""))
+                                # Default to IPv6 packing when is_ipv6 was never observed so IPv6 rows avoid a fallback scan.
+                                has_ipv6 = seen_ipv6_true or not seen_ipv6_observed
+                                ja4_values = sorted(ja4_set)
+                                if ja4_rows:
+                                    _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, False))
+                            else:
+                                ja4_dict_sql = _build_ja4_dict_facts_sql(table, eff_where)
+                                ja4_rows = trace.run(
+                                    "ja4_dict",
+                                    lambda: service.client.execute(ja4_dict_sql, params),
+                                    source="fact",
+                                )
+                                ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
+                                has_ipv6 = any(int(r.get("has_ipv6") or 0) for r in ja4_rows)
+                                skip_packed = any(int(r.get("has_fallback_ip") or 0) for r in ja4_rows)
+                                if ja4_values:
+                                    _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, skip_packed))
+                        packed = (
+                            None
+                            if skip_packed
+                            else _build_packed_sessions_page_sql(
+                                eff_where,
+                                ja4_values=ja4_values,
+                                base_s=int(start_dt.replace(microsecond=0).timestamp()),
+                                end_s=int(end_dt.timestamp()) + 1,
                                 sort_by=sort_by,
                                 sort_dir=sort_dir,
-                                end_dt=end_dt,
-                                rollup_outer_select=rollup_outer_select_no_total,
-                                use_rollup_ja4=not filter_clauses,
-                                settled_snapshot=settled_snapshot,
-                                ja4_start_dt=start_dt,
-                            ),
-                            source="mixed",
-                        )
-                        if suffix_res is not None:
-                            used_session_rollup = True
-                            page_rows, boundary_total = suffix_res
-                            return page_rows
-                    sources, rollup_extra = _session_rollup_sources(
-                        service,
-                        table=table,
-                        req_ts_sql=request_timestamp_expr,
-                        int_start=int_start,
-                        int_end=int_end,
-                        edges=edges,
-                        is_real_ch=is_real_ch,
-                        gap_buckets=gap_buckets,
-                        gap_spans=gap_spans,
-                        settled_pairs=settled_pairs,
-                        unsettled_spans=unsettled_spans,
-                        live_weight_mode=live_weight_mode,
-                    )
-                    rollup_cte = _build_session_rollup_cte(sources)
-                    rollup_params = {**params, **rollup_extra}
-                    include_total_window = not joins_usable
-                    rollup_outer_select = (
-                        rollup_outer_select_total if include_total_window else rollup_outer_select_no_total
-                    )
-                    rollup_page_sql = (
-                        "/* sessions:page */ "
-                        + rollup_cte
-                        + rollup_outer_select
-                        + f"ORDER BY {sort_by} {sort_dir}, ip ASC, ja4 ASC, session_start ASC, session_end ASC "
-                        "LIMIT {limit:UInt32} OFFSET {offset:UInt32}"
-                    )
-                    used_session_rollup = True
-                    count_cte = rollup_cte
-                    count_params = rollup_params
-                    rollup_page_params = {**page_params, **rollup_extra}
-                    if is_real_ch:
-                        keyed_rows = trace.run(
-                            "rollup_page",
-                            lambda: _keyed_sessions_page(
-                                service,
-                                sources,
-                                rollup_page_params,
-                                include_total_window=include_total_window,
-                                **keyed_page_args,
-                            ),
-                            source="mixed",
-                        )
-                        if keyed_rows is not None:
-                            if joins_usable and joins_map is not None:
-                                boundary_total = trace.run(
-                                    "boundary_totals",
-                                    lambda: _compute_boundary_total_sessions(
-                                        service,
-                                        slots,
-                                        joins_map,
-                                        table=table,
-                                        req_ts_sql=request_timestamp_expr,
-                                        is_real_ch=is_real_ch,
-                                        settled_snapshot=settled_snapshot,
-                                    ),
-                                    source="mixed",
-                                )
-                            return keyed_rows
-                    page_out = trace.run(
-                        "rollup_page",
-                        lambda: service.client.execute(rollup_page_sql, rollup_page_params),
-                        source="mixed",
-                    )
-                    if joins_usable and joins_map is not None:
-                        boundary_total = trace.run(
-                            "boundary_totals",
-                            lambda: _compute_boundary_total_sessions(
-                                service,
-                                slots,
-                                joins_map,
+                                allow_ipv6=has_ipv6,
                                 table=table,
-                                req_ts_sql=request_timestamp_expr,
-                                is_real_ch=is_real_ch,
-                                settled_snapshot=settled_snapshot,
-                            ),
-                            source="mixed",
-                        )
-                    return page_out
-
-                if is_real_ch:
-                    with _sessions_ch_sem:
-                        if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
-                            return cached_sem
-                        raw_page_rows = _try_rollup_page()
-                else:
-                    raw_page_rows = _try_rollup_page()
-        if raw_page_rows is not None:
-            pass
-        elif is_real_ch:
-            with _sessions_ch_sem:
-                if (cached_sem := _sessions_memo.get_with_telemetry(memo_key)) is not None:
-                    return cached_sem
-                raw_page_rows = None
-                if use_slim_index and cte is fast_cte and (not precise_bounds or table == REQUEST_FACTS_V2_TABLE):
-                    has_ipv6 = False
-                    skip_packed = False
-                    ja4_disabled = active_fields is not None and "ja4" not in active_fields
-                    if ja4_disabled:
-                        ja4_values = [""]
-                    else:
-                        start_utc = start_dt.astimezone(UTC)
-                        end_utc = end_dt.astimezone(UTC)
-                        # Rollup buckets are minute-aligned; cover rolling windows with [floor, ceil).
-                        use_rollup_ja4 = not filter_clauses
-                        rollup_start = start_utc.replace(second=0, microsecond=0)
-                        rollup_end = (
-                            end_utc
-                            if end_utc.second == 0 and end_utc.microsecond == 0
-                            else end_utc.replace(second=0, microsecond=0) + timedelta(minutes=1)
-                        )
-                        ja4_cache_key = service_digest_key(
-                            service.service_id,
-                            {
-                                "ep": "hs_sessions_ja4_dict",
-                                "cid": client_cache_token(service.client),
-                                "wm": _watermark_cache_key(service),
-                                "s": (
-                                    rollup_start.isoformat()
-                                    if use_rollup_ja4
-                                    else (
-                                        start_dt.replace(microsecond=0).isoformat()
-                                        if start_time
-                                        else start_dt.strftime("%Y-%m-%dT%H:%M")
-                                    )
-                                ),
-                                "e": (
-                                    rollup_end.isoformat()
-                                    if use_rollup_ja4
-                                    else (end_dt.isoformat() if end_time else end_dt.strftime("%Y-%m-%dT%H:%M"))
-                                ),
-                                "fc": list(filter_clauses),
-                                "fp": sorted((k, str(v)) for k, v in filter_params.items()),
-                                "t": request_aggregates_read_table() if use_rollup_ja4 else table,
-                            },
-                        )
-                        cached_ja4 = _ja4_dict_cache.get(ja4_cache_key)
-                        if cached_ja4 is not None:
-                            cached_values, has_ipv6, skip_packed = cached_ja4
-                            ja4_values = list(cached_values)
-                        elif use_rollup_ja4:
-                            ja4_dict_sql, ja4_dict_params = _build_ja4_dict_rollup_sql(
-                                service.client, service.service_id, rollup_start, rollup_end
+                                assume_bounds_enforced=not precise_bounds,
+                                flag_ja4=(svc_cfg is None),
+                                offset_is_zero=(page_params["offset"] == 0),
                             )
-                            ja4_rows = trace.run(
-                                "ja4_dict",
-                                lambda: service.client.execute(ja4_dict_sql, ja4_dict_params),
-                                source="projection",
-                            )
-                            seen_ipv6_true = False
-                            seen_ipv6_observed = False
-                            ja4_set = {""}
-                            for r in ja4_rows:
-                                if int(r.get("has_ipv6") or 0):
-                                    seen_ipv6_true = True
-                                    seen_ipv6_observed = True
-                                elif int(r.get("ipv6_observed") or 0):
-                                    seen_ipv6_observed = True
-                                else:
-                                    ja4_set.add(str(r.get("ja4") or ""))
-                            # Default to IPv6 packing when is_ipv6 was never observed so IPv6 rows avoid a fallback scan.
-                            has_ipv6 = seen_ipv6_true or not seen_ipv6_observed
-                            ja4_values = sorted(ja4_set)
-                            if ja4_rows:
-                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, False))
-                        else:
-                            ja4_dict_sql = _build_ja4_dict_facts_sql(table, eff_where)
-                            ja4_rows = trace.run(
-                                "ja4_dict",
-                                lambda: service.client.execute(ja4_dict_sql, params),
+                        )
+                        if packed is not None:
+                            packed_sql, ja4_params = packed
+                            candidate_rows = trace.run(
+                                "page",
+                                lambda: service.client.execute(packed_sql, {**page_params, **ja4_params}),
                                 source="fact",
                             )
-                            ja4_values = sorted({str(r.get("ja4") or "") for r in ja4_rows})
-                            has_ipv6 = any(int(r.get("has_ipv6") or 0) for r in ja4_rows)
-                            skip_packed = any(int(r.get("has_fallback_ip") or 0) for r in ja4_rows)
-                            if ja4_values:
-                                _ja4_dict_cache.set(ja4_cache_key, (tuple(ja4_values), has_ipv6, skip_packed))
-                    packed = (
-                        None
-                        if skip_packed
-                        else _build_packed_sessions_page_sql(
-                            eff_where,
-                            ja4_values=ja4_values,
-                            base_s=int(start_dt.replace(microsecond=0).timestamp()),
-                            end_s=int(end_dt.timestamp()) + 1,
-                            sort_by=sort_by,
-                            sort_dir=sort_dir,
-                            allow_ipv6=has_ipv6,
-                            table=table,
-                            assume_bounds_enforced=not precise_bounds,
-                            flag_ja4=(svc_cfg is None),
-                            offset_is_zero=(page_params["offset"] == 0),
+                            if not candidate_rows or int(candidate_rows[0].get("needs_fallback") or 0) == 0:
+                                raw_page_rows = candidate_rows
+                                packed_ja4_values = ja4_values
+                    elif use_slim_index and cte is fast_cte and not filter_clauses:
+                        raw_filter_kw = "PREWHERE" if use_fast_prewhere else "WHERE"
+                        raw_arm = _RawSessionArm(
+                            request_timestamp_expr, f"{raw_filter_kw} {eff_where}", "scan_start", "end_time"
                         )
-                    )
-                    if packed is not None:
-                        packed_sql, ja4_params = packed
-                        candidate_rows = trace.run(
+                        raw_page_rows = trace.run(
                             "page",
-                            lambda: service.client.execute(packed_sql, {**page_params, **ja4_params}),
+                            lambda: _keyed_sessions_page(
+                                service, _SessionPageSources(table, (raw_arm,)), page_params, **keyed_page_args
+                            ),
                             source="fact",
                         )
-                        if not candidate_rows or int(candidate_rows[0].get("needs_fallback") or 0) == 0:
-                            raw_page_rows = candidate_rows
-                            packed_ja4_values = ja4_values
-                elif use_slim_index and cte is fast_cte and not filter_clauses:
-                    raw_filter_kw = "PREWHERE" if use_fast_prewhere else "WHERE"
-                    raw_arm = _RawSessionArm(
-                        request_timestamp_expr, f"{raw_filter_kw} {eff_where}", "scan_start", "end_time"
-                    )
-                    raw_page_rows = trace.run(
-                        "page",
-                        lambda: _keyed_sessions_page(
-                            service, _SessionPageSources(table, (raw_arm,)), page_params, **keyed_page_args
-                        ),
-                        source="fact",
-                    )
-                if raw_page_rows is None:
-                    raw_page_rows = trace.run(
-                        "page",
-                        lambda: service.client.execute(page_sql, page_params),
-                        source="fact",
-                    )
-        else:
-            raw_page_rows = trace.run(
-                "page",
-                lambda: service.client.execute(page_sql, page_params),
-                source="fact",
-            )
-        rows = [dict(r) for r in raw_page_rows]
-        if packed_ja4_values is not None:
-            for row in rows:
-                row["ja4"] = packed_ja4_values[int(row.pop("jid"))]
-                row.pop("needs_fallback", None)
-        if rows and "unique_urls" not in rows[0]:
-            trace.run(
-                "enrich",
-                lambda: _enrich_paginated_sessions(
-                    service,
-                    rows,
-                    eff_where if (use_slim_index or (not use_index_fast and use_fast_prewhere)) else where,
-                    params,
-                    request_timestamp=request_timestamp_expr,
-                    include_rtt=include_rtt,
-                    include_cmcd=include_cmcd,
-                    table=table,
-                ),
-                source="fact",
-            )
+                    if raw_page_rows is None:
+                        raw_page_rows = trace.run(
+                            "page",
+                            lambda: service.client.execute(page_sql, page_params),
+                            source="fact",
+                        )
+            else:
+                raw_page_rows = trace.run(
+                    "page",
+                    lambda: service.client.execute(page_sql, page_params),
+                    source="fact",
+                )
+            rows = [dict(r) for r in raw_page_rows]
+            if packed_ja4_values is not None:
+                for row in rows:
+                    row["ja4"] = packed_ja4_values[int(row.pop("jid"))]
+                    row.pop("needs_fallback", None)
+            if rows and "unique_urls" not in rows[0]:
+                trace.run(
+                    "enrich",
+                    lambda: _enrich_paginated_sessions(
+                        service,
+                        rows,
+                        eff_where if (use_slim_index or (not use_index_fast and use_fast_prewhere)) else where,
+                        params,
+                        request_timestamp=request_timestamp_expr,
+                        include_rtt=include_rtt,
+                        include_cmcd=include_cmcd,
+                        table=table,
+                    ),
+                    source="fact",
+                )
+            if boundary_total_fut is not None:
+                boundary_total = boundary_total_fut.result()
+        finally:
+            if total_pool is not None:
+                total_pool.shutdown(wait=True)
         if boundary_total is not None:
             total = boundary_total
         elif rows:
