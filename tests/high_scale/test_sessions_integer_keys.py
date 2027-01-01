@@ -623,10 +623,10 @@ def test_rollup_sess_fence_rewritten_and_uniform_weight_drops_batch_id_chdb(
             sessions._session_rollup_visibility_cache.clear()
             sessions._ja4_dict_cache.clear()
 
-            expected = _general(svc, _request(), (t0, t_end))
+            expected = _general(svc, _request("req_count"), (t0, t_end))
             rc.calls.clear()
             rc.rewrite_inputs.clear()
-            got = _page(svc, _request(), (t0, t_end))
+            got = _page(svc, _request("req_count"), (t0, t_end))
             assert got == expected, f"parity mismatch for mode={mode}"
             assert got["sessions"][0]["req_count"] == {"weighted": 8, "unweighted": 2, "mixed": 3}[mode]
             assert any("domain='session_gap_buckets'" in s for s, _ in rc.rewrite_inputs)
@@ -640,6 +640,15 @@ def test_rollup_sess_fence_rewritten_and_uniform_weight_drops_batch_id_chdb(
                 assert "GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id" not in page_sql
             else:
                 assert "GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id" in page_sql
+
+            rc.calls.clear()
+            got_ss = _page(svc, _request("session_start"), (t0, t_end))
+            assert got_ss["sessions"][0]["req_count"] == {"weighted": 8, "unweighted": 2, "mixed": 3}[mode]
+            ss_sql = next(s for s in rc.calls if "/* sessions:page */" in s)
+            assert "b_reqs" not in ss_sql
+            assert "w_b_reqs" not in ss_sql
+            assert "GROUP BY gap_bucket, has_ip, client_ip, ja4, batch_id" not in ss_sql
+            assert any("/* sessions:page_reqs */" in s for s in rc.calls)
 
 
 @pytest.mark.parametrize("analyzer", [0, 1])
@@ -721,3 +730,299 @@ def test_two_bucket_sessions_scalar_path_matches_general_chdb(monkeypatch: pytes
         split = [r for r in got["sessions"] if r["ip"] == "198.51.100.11"]
         assert len(merged) == 1 and merged[0]["req_count"] == 2
         assert len(split) == 2 and all(r["req_count"] == 1 for r in split)
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_r81_two_bucket_settled_suffix_and_merge_parity_chdb(monkeypatch: pytest.MonkeyPatch, analyzer: int) -> None:
+    from dataclasses import replace
+
+    from backend.high_scale import session_settled_rollup
+    from tests.high_scale import test_r14_sessions_suffix_and_joins as r14
+
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+    b1 = b0 + timedelta(minutes=30)
+    b2 = b1 + timedelta(minutes=30)
+
+    class _SettingsRecordingClient:
+        def __init__(self, inner: r14._ChdbClient) -> None:
+            self._inner = inner
+            self.calls: list[tuple[str, dict[str, str] | None]] = []
+
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            settings: dict[str, str] | None = None,
+        ) -> list[dict[str, Any]]:
+            self.calls.append((sql, dict(settings) if settings is not None else None))
+            return self._inner.execute(sql, params, settings=settings)
+
+    with r14._isolated_chdb() as (db, _):
+        db.query(f"SET enable_analyzer = {analyzer}")
+        sid = f"{_SERVICE_ID}-r81-2b-{analyzer}"
+        events = [
+            # Exact 1800s gap across boundary: stays merged (starts in b0, ends in b1).
+            {
+                "ts": b0 + timedelta(minutes=29, seconds=59, milliseconds=900),
+                "client_ip": "198.51.100.1",
+                "ja4": "j1800",
+                "whole_second": True,
+            },
+            {
+                "ts": b1 + timedelta(minutes=29, seconds=59, milliseconds=100),
+                "client_ip": "198.51.100.1",
+                "ja4": "j1800",
+                "whole_second": True,
+            },
+            # 1801s gap across boundary: splits into two sessions.
+            {
+                "ts": b0 + timedelta(minutes=29, seconds=58, milliseconds=900),
+                "client_ip": "198.51.100.2",
+                "ja4": "j1801",
+                "whole_second": True,
+            },
+            {
+                "ts": b1 + timedelta(minutes=29, seconds=59, milliseconds=0),
+                "client_ip": "198.51.100.2",
+                "ja4": "j1801",
+                "whole_second": True,
+            },
+            # Blank IP (has_ip=0), empty ja4, IPv6, and tied b1 timestamps.
+            {"ts": b0 + timedelta(minutes=5), "client_ip": "", "ja4": "", "whole_second": True},
+            {"ts": b1 + timedelta(minutes=20), "client_ip": "", "ja4": "", "whole_second": True},
+            {"ts": b1 + timedelta(minutes=20), "client_ip": "198.51.100.3", "ja4": "tie", "whole_second": True},
+            {"ts": b1 + timedelta(minutes=20), "client_ip": "2001:db8::1", "ja4": "tie", "whole_second": True},
+            {"ts": b1 + timedelta(minutes=22), "client_ip": "198.51.100.4", "ja4": "b1a", "whole_second": True},
+            {"ts": b1 + timedelta(minutes=25), "client_ip": "198.51.100.5", "ja4": "b1b", "whole_second": True},
+            {"ts": b1 + timedelta(minutes=26), "client_ip": "198.51.100.6", "ja4": "b1c", "whole_second": True},
+            {"ts": b0 + timedelta(minutes=2), "client_ip": "198.51.100.7", "ja4": "b0only", "whole_second": True},
+            # Extra row in b1 with sample_prob=0.5 to verify weighted req_count.
+            {"ts": b1 + timedelta(minutes=27), "client_ip": "198.51.100.8", "ja4": "wt", "whole_second": True},
+            # Also a b1 row with quote in ja4 to verify escaping in b0 PK probe.
+            {"ts": b1 + timedelta(minutes=28), "client_ip": "198.51.100.9", "ja4": "it's", "whole_second": True},
+        ]
+        seeded = _seed_batch(db, sid, "r81-2b", events)
+        db.query(
+            "ALTER TABLE request_facts_v2 UPDATE `_cf_sample_prob` = 0.5 "
+            f"WHERE client_ip = toIPv6('::ffff:198.51.100.8') AND batch_id = toUUID('{seeded['request']}') "
+            "SETTINGS mutations_sync = 2"
+        )
+        db.query(
+            "ALTER TABLE session_gap_buckets UPDATE w_b_reqs = 2.0 "
+            f"WHERE client_ip = toIPv6('::ffff:198.51.100.8') AND batch_id = toUUID('{seeded['session_gap_buckets']}') "
+            "SETTINGS mutations_sync = 2"
+        )
+        base_svc, raw_client = r14._make_service(db, sid)
+        rc = _SettingsRecordingClient(raw_client)
+        svc = replace(base_svc, client=rc)  # type: ignore[arg-type]
+        for b in (b0, b1):
+            res = session_settled_rollup.compact_settled_session_bucket(raw_client, sid, b, now=now)
+            assert res.status == "compacted"
+
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+
+        def _clear() -> None:
+            sessions._sessions_memo.cache.clear()
+            sessions._ja4_dict_cache.clear()
+            sessions._session_ip_form_cache.clear()
+            sessions._session_rollup_coverage_cache.clear()
+            sessions._session_rollup_visibility_cache.clear()
+            sessions._settled_w_reqs_cache.clear()
+
+        # Item 3: 2-bucket settled suffix shortcut for session_start DESC and session_end DESC.
+        for sort_by, page, limit in (
+            ("session_end", 1, 5),
+            ("session_end", 2, 4),
+            ("session_start", 1, 5),
+            ("session_start", 2, 3),
+        ):
+            req = SessionsRequest(sort_by=sort_by, sort_dir="desc", page=page, limit=limit)
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+            _clear()
+            expected = sessions.sessions_endpoint(svc, req, b0.isoformat(), b2.isoformat())
+
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+            _clear()
+            rc.calls.clear()
+            actual = sessions.sessions_endpoint(svc, req, b0.isoformat(), b2.isoformat())
+            assert actual == expected, (analyzer, sort_by, page, limit)
+            assert any("/* sessions:two_bucket_suffix */" in q for q, _ in rc.calls), (sort_by, page, limit)
+            assert not any("/* sessions:boundary_totals */" in q for q, _ in rc.calls)
+
+        # Item 3 fallback when need exceeds non-continuing b1 rows.
+        req_all = SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=50)
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        _clear()
+        expected_all = sessions.sessions_endpoint(svc, req_all, b0.isoformat(), b2.isoformat())
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        _clear()
+        rc.calls.clear()
+        actual_all = sessions.sessions_endpoint(svc, req_all, b0.isoformat(), b2.isoformat())
+        assert actual_all == expected_all
+        page_q, page_st = next((q, st) for q, st in rc.calls if "/* sessions:page */" in q)
+        assert page_st == {"join_algorithm": "full_sorting_merge"}
+        assert "transform(ja4," not in page_q
+        assert "b_reqs" not in page_q
+        assert "w_b_reqs" not in page_q
+        assert any("/* sessions:page_reqs */" in q for q, _ in rc.calls)
+
+        # Item 4 + Item 2: full_sorting_merge across req_count and asc sorts.
+        for sort_by, sort_dir in (
+            ("req_count", "desc"),
+            ("req_count", "asc"),
+            ("session_start", "asc"),
+            ("session_end", "asc"),
+        ):
+            req = SessionsRequest(sort_by=sort_by, sort_dir=sort_dir, page=1, limit=50)
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+            _clear()
+            expected = sessions.sessions_endpoint(svc, req, b0.isoformat(), b2.isoformat())
+
+            monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+            _clear()
+            rc.calls.clear()
+            actual = sessions.sessions_endpoint(svc, req, b0.isoformat(), b2.isoformat())
+            assert actual == expected, (analyzer, sort_by, sort_dir)
+            page_q, page_st = next((q, st) for q, st in rc.calls if "/* sessions:page */" in q)
+            assert page_st == {"join_algorithm": "full_sorting_merge"}
+            assert "transform(ja4," not in page_q
+            assert "count() OVER ()" not in page_q
+            assert not any("/* sessions:boundary_totals */" in q for q, _ in rc.calls)
+            if sort_by == "req_count":
+                # Settled v2 digest guarantees w_b_reqs is already resolved; b_reqs must not be read.
+                assert "w_b_reqs AS b_reqs" in page_q
+                assert "toFloat64(b_reqs)" not in page_q
+            else:
+                assert "b_reqs" not in page_q
+                assert "w_b_reqs" not in page_q
+                assert any("/* sessions:page_reqs */" in q for q, _ in rc.calls)
+
+        # Item 2 legacy v1 marker safety: source_digest='sha256:...' and source_w_requests=0 keeps b_reqs fallback.
+        req_rc = SessionsRequest(sort_by="req_count", sort_dir="desc", page=1, limit=50)
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        _clear()
+        expected_rc = sessions.sessions_endpoint(svc, req_rc, b0.isoformat(), b2.isoformat())
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        orig_read_settled = sessions.read_settled_session_buckets
+
+        def _legacy_markers(*a: Any, **kw: Any) -> dict[int, Any]:
+            found = orig_read_settled(*a, **kw)
+            return {
+                k: replace(v, source_digest="sha256:legacy", source_w_requests=0.0) if v.source_requests > 0 else v
+                for k, v in found.items()
+            }
+
+        monkeypatch.setattr(sessions, "read_settled_session_buckets", _legacy_markers)
+        _clear()
+        rc.calls.clear()
+        got_legacy = sessions.sessions_endpoint(svc, req_rc, b0.isoformat(), b2.isoformat())
+        page_q_legacy, _ = next((q, st) for q, st in rc.calls if "/* sessions:page */" in q)
+        assert "if(w_b_reqs > 0, w_b_reqs, toFloat64(b_reqs)) AS b_reqs" in page_q_legacy
+        assert got_legacy == expected_rc
+
+        # Item 1 + Item 3 guard when joins_only_exact is False (missing join row on b1):
+        # full_sorting_merge keeps count() OVER () and never launches boundary_totals or two_bucket_suffix.
+        monkeypatch.setattr(sessions, "read_settled_session_buckets", orig_read_settled)
+        monkeypatch.setattr(
+            sessions,
+            "read_settled_session_bucket_joins",
+            lambda c, s, st, en: {
+                k: v
+                for k, v in (session_settled_rollup.read_settled_session_bucket_joins(c, s, st, en) or {}).items()
+                if k[0] == int(b0.timestamp())
+            },
+        )
+        _clear()
+        rc.calls.clear()
+        got_no_join = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_end", sort_dir="desc", page=1, limit=5),
+            b0.isoformat(),
+            b2.isoformat(),
+        )
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        _clear()
+        exp_no_join = sessions.sessions_endpoint(
+            svc,
+            SessionsRequest(sort_by="session_end", sort_dir="desc", page=1, limit=5),
+            b0.isoformat(),
+            b2.isoformat(),
+        )
+        assert got_no_join == exp_no_join
+        assert not any("/* sessions:two_bucket_suffix */" in q for q, _ in rc.calls)
+        assert not any("/* sessions:boundary_totals */" in q for q, _ in rc.calls)
+        page_q_nj, page_st_nj = next((q, st) for q, st in rc.calls if "/* sessions:page */" in q)
+        assert page_st_nj == {"join_algorithm": "full_sorting_merge"}
+        assert "count() OVER ()" in page_q_nj
+
+        merge_sql = sessions._build_two_settled_buckets_merge_sql(
+            (int(b0.timestamp()), 1),
+            (int(b1.timestamp()), 2),
+            sort_by="req_count",
+            sort_dir="desc",
+            flag_ja4=True,
+            settled_w_ready=True,
+            include_total_window=True,
+            omit_reqs=False,
+        )
+        assert "max(toUInt8(ja4 != '')) OVER () AS any_ja4" in merge_sql
+        assert "w_b_reqs AS b_reqs" in merge_sql
+
+
+def test_r81_two_bucket_session_start_multi_batch_chdb(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import session_settled_rollup
+    from tests.high_scale import test_r14_sessions_suffix_and_joins as r14
+
+    now = datetime(2026, 12, 27, 12, 0, tzinfo=UTC)
+    b0 = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+    b1 = b0 + timedelta(minutes=30)
+    b2 = b1 + timedelta(minutes=30)
+    with r14._isolated_chdb() as (db, _):
+        sid = f"{_SERVICE_ID}-r81-mb"
+        events: list[dict[str, Any]] = []
+        # 102 continuing keys at newer timestamps in b1 (gap <= 1800s from b0) + 2 non-continuing keys older in b1.
+        for i in range(102):
+            ip = f"198.51.100.{i + 1}"
+            events.append({"ts": b0 + timedelta(minutes=25), "client_ip": ip, "ja4": "c", "whole_second": True})
+            events.append({"ts": b1 + timedelta(minutes=20), "client_ip": ip, "ja4": "c", "whole_second": True})
+        events.append(
+            {"ts": b1 + timedelta(minutes=1), "client_ip": "203.0.113.10", "ja4": "nc1", "whole_second": True}
+        )
+        events.append(
+            {"ts": b1 + timedelta(minutes=2), "client_ip": "203.0.113.11", "ja4": "nc2", "whole_second": True}
+        )
+        _seed_batch(db, sid, "r81-mb", events)
+        svc, raw_client = r14._make_service(db, sid)
+        for b in (b0, b1):
+            assert (
+                session_settled_rollup.compact_settled_session_bucket(raw_client, sid, b, now=now).status == "compacted"
+            )
+
+        monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+        monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: ["ja4", "status"])
+        monkeypatch.setattr(sessions, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+        req = SessionsRequest(sort_by="session_start", sort_dir="desc", page=1, limit=2)
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "0")
+        sessions._sessions_memo.cache.clear()
+        expected = sessions.sessions_endpoint(svc, req, b0.isoformat(), b2.isoformat())
+
+        monkeypatch.setenv("HIGH_SCALE_SESSION_ROLLUP_READ", "1")
+        sessions._sessions_memo.cache.clear()
+        sessions._ja4_dict_cache.clear()
+        sessions._session_ip_form_cache.clear()
+        sessions._session_rollup_coverage_cache.clear()
+        sessions._session_rollup_visibility_cache.clear()
+        sessions._settled_w_reqs_cache.clear()
+        raw_client.calls.clear()
+        actual = sessions.sessions_endpoint(svc, req, b0.isoformat(), b2.isoformat())
+        assert actual == expected
+        assert [r["ip"] for r in actual["sessions"]] == ["203.0.113.11", "203.0.113.10"]
+        assert sum("/* sessions:two_bucket_suffix */" in q for q in raw_client.calls) == 2
+        assert not any("/* sessions:page */" in q for q in raw_client.calls)
+        assert not any("/* sessions:boundary_totals */" in q for q in raw_client.calls)
