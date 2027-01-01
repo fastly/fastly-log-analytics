@@ -99,6 +99,7 @@ def _run_hourly_rollup_seal(service_id: str) -> None:
             len(report.aborted),
         )
     _seal_insight_hourly_rollup(client, service_id)
+    _sweep_settled_insight_hours(client, service_id)
     _cleanup_stale_insight_repair_generations(client, service_id)
     _seal_session_settled_rollup(client, service_id)
     _seal_network_hourly_rollup(client, service_id)
@@ -140,16 +141,49 @@ def _seal_insight_hourly_rollup(client: object, service_id: str) -> None:
             max_hours=4,
             repair_generation_factory=repair_generation_factory,
         )
-        if insight_report.rewritten:
+        settled_compacted = int(getattr(insight_report, "settled_compacted", 0) or 0)
+        if insight_report.rewritten or settled_compacted:
             logger.info(
-                "[hourly_rollup_seal] %s: insights scanned=%d rewritten=%d clean=%d",
+                "[hourly_rollup_seal] %s: insights scanned=%d rewritten=%d clean=%d settled_compacted=%d",
                 service_id,
                 insight_report.scanned,
                 insight_report.rewritten,
                 insight_report.skipped_clean,
+                settled_compacted,
             )
     except Exception as exc:
         logger.warning("[hourly_rollup_seal] %s: insight rollup seal failed: %s", service_id, exc)
+
+
+def _sweep_settled_insight_hours(client: object, service_id: str) -> None:
+    if not (callable(getattr(client, "execute", None)) and callable(getattr(client, "insert_rows", None))):
+        return
+    try:
+        from backend.high_scale.insights.settled_rollup import sweep_dirty_settled_hours
+
+        sweep_report = sweep_dirty_settled_hours(client, service_id, max_hours=4)  # type: ignore[arg-type]
+        if (
+            sweep_report.backlog
+            or sweep_report.compacted
+            or sweep_report.unpublished
+            or sweep_report.aborted
+            or sweep_report.failed
+        ):
+            logger.info(
+                "[hourly_rollup_seal] %s: settled_sweep backlog=%d attempted=%d "
+                "settled_compacted=%d clean=%d unpublished=%d aborted=%d failed=%d cooldown_skipped=%d",
+                service_id,
+                sweep_report.backlog,
+                sweep_report.attempted,
+                sweep_report.compacted,
+                sweep_report.clean,
+                sweep_report.unpublished,
+                sweep_report.aborted,
+                sweep_report.failed,
+                sweep_report.cooldown_skipped,
+            )
+    except Exception as exc:
+        logger.warning("[hourly_rollup_seal] %s: settled insight sweep failed: %s", service_id, exc)
 
 
 def _seal_session_settled_rollup(client: object, service_id: str) -> None:

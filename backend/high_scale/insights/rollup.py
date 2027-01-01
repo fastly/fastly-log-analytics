@@ -176,6 +176,20 @@ def rollup_needed_columns(*expressions: str) -> tuple[str, ...]:
     )
 
 
+def _scoped_repair_batch_fence(batch_fence: str) -> str:
+    if not batch_fence:
+        return ""
+    scoped = re.sub(
+        r"\bGROUP BY\b",
+        "AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY",
+        batch_fence,
+        count=1,
+    )
+    if scoped == batch_fence:
+        raise ValueError(f"Cannot scope repair publication fence: {batch_fence!r}")
+    return scoped
+
+
 def _scoped_effective_rollup_branches(
     shape: str | None,
     start_param: str,
@@ -239,11 +253,14 @@ def _scoped_effective_rollup_branches(
     repair_pub_scope = " AND ".join(c for c in repair_pk.split(" AND ") if c and c != "service_id={service_id:String}")
     base_where_parts = (
         ([base_pub_scope] if base_pub_scope else [])
+        + ([batch_fence] if include_batch_fence and batch_fence else [])
         + ([f"({extra_where})"] if extra_where else [])
         + ["(b.bucket_start, b.batch_id) NOT IN (SELECT bucket_start, batch_id FROM latest_markers)"]
     )
-    repair_where_parts = ([repair_pub_scope] if repair_pub_scope else []) + (
-        [f"({extra_where})"] if extra_where else []
+    repair_where_parts = (
+        ([repair_pub_scope] if repair_pub_scope else [])
+        + ([_scoped_repair_batch_fence(batch_fence)] if include_batch_fence and batch_fence else [])
+        + ([f"({extra_where})"] if extra_where else [])
     )
     repair_where_sql = f" WHERE {' AND '.join(repair_where_parts)}" if repair_where_parts else ""
     unsettled_out_cols = tuple(dict.fromkeys((*out_cols, "batch_id")))
@@ -254,7 +271,8 @@ def _scoped_effective_rollup_branches(
     # repair so duplicate inserts at the same generation cannot double-count.
     # Omit service_id from latest_markers joins/NOT IN tuples (all branches PREWHERE service_id)
     # so lookups hash fixed-width (bucket_start, batch_id) keys, keep repair_generation strictly
-    # in the post-FINAL INNER JOIN, and hoist the publication fence once above base UNION ALL repair.
+    # in the post-FINAL INNER JOIN, and fence base and repair per branch when fencing locally
+    # so the unscoped publication set is never pushed into v2_repair FINAL.
     unsettled_union = (
         "WITH latest_markers AS ("
         "SELECT bucket_start, batch_id, max(repair_generation) AS repair_generation "
@@ -274,9 +292,7 @@ def _scoped_effective_rollup_branches(
         "ON r.bucket_start = m.bucket_start "
         "AND r.batch_id = m.batch_id AND r.repair_generation = m.repair_generation"
     )
-    if include_batch_fence and batch_fence:
-        unsettled_sql = f"SELECT {cols} FROM ({unsettled_union}) WHERE {batch_fence}"
-    elif include_batch_fence:
+    if include_batch_fence:
         unsettled_sql = f"SELECT {cols} FROM ({unsettled_union})"
     else:
         unsettled_sql = unsettled_union
