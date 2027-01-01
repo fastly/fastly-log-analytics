@@ -95,11 +95,44 @@ from backend.core.clickhouse.workload import (
 )
 from backend.core.fos_client import _get_fos_client
 from backend.core.request_telemetry import current_clickhouse_scope, get_meter, query_registry
+from backend.utils.runtime_modes import _env_flag_enabled
 from backend.utils.telemetry import parse_iso_utc, record_call, track_query
 
 logger = structlog.get_logger("backend.core.clickhouse")
 _ZSTD_TLS = threading.local()
 _INSERT_COMPRESS_MIN_BYTES = 4096
+_ASYNC_INSERT_DERIVED_TABLES: frozenset[str] = frozenset(
+    {
+        "request_aggregates_v2",
+        "request_aggregates",
+        "origin_minute_summary",
+        "origin_minute_dimensions",
+        "performance_minute_dimensions",
+        "performance_minute_dimensions_v2",
+        "performance_minute_summary",
+        "performance_scatter_samples",
+        "security_minute_dimensions",
+        "network_minute_dimensions",
+        "value_minute_summary",
+        "assets_minute_dims",
+        "assets_minute_hotspots",
+        "cmcd_minute_summary",
+        "cmcd_minute_dims",
+        "cmcd_session_minute",
+        "session_gap_buckets",
+        "cmcd_projection_facts",
+    }
+)
+_DERIVED_ASYNC_INSERT_SETTINGS: dict[str, str] = {
+    "async_insert": "1",
+    "wait_for_async_insert": "1",
+    "async_insert_busy_timeout_ms": "1000",
+    "async_insert_max_data_size": "33554432",
+}
+
+
+def _use_derived_async_insert(table: str) -> bool:
+    return table in _ASYNC_INSERT_DERIVED_TABLES and _env_flag_enabled("CLICKHOUSE_DERIVED_ASYNC_INSERT")
 
 
 def _compress_insert_zstd(payload: bytes) -> bytes | None:
@@ -2040,6 +2073,7 @@ class ClickHouseClient:
             headers=headers,
             rows_written=rows_written,
             written_rows_out=written_out,
+            async_insert=_use_derived_async_insert(table),
         )
         return written_out[0] if written_out else None
 
@@ -2056,6 +2090,7 @@ class ClickHouseClient:
             and os.getenv("CLICKHOUSE_INSERT_FORMAT", "auto").strip().lower() != "json"
             and can_encode_rowbinary(table, columns)
         )
+        use_async_insert = _use_derived_async_insert(table)
         batch_ids: set[str] | None = None
         if table in CLICKHOUSE_HIGH_SCALE_TABLES and table != "high_scale_batch_publications" and "batch_id" in columns:
             b_idx = columns.index("batch_id")
@@ -2082,6 +2117,7 @@ class ClickHouseClient:
                     headers=headers,
                     rows_written=len(rows),
                     written_rows_out=written_out,
+                    async_insert=use_async_insert,
                 )
                 return written_out[0] if written_out else None
         try:
@@ -2120,6 +2156,7 @@ class ClickHouseClient:
             headers=headers,
             rows_written=len(rows),
             written_rows_out=written_out,
+            async_insert=use_async_insert,
         )
         return written_out[0] if written_out else None
 
@@ -2250,6 +2287,7 @@ class ClickHouseClient:
         settings: Mapping[str, str] | None = None,
         query_params: Mapping[str, str] | None = None,
         written_rows_out: list[int | None] | None = None,
+        async_insert: bool = False,
     ) -> list[dict]:
         started = time.perf_counter()
         query_id = uuid4().hex
@@ -2365,6 +2403,8 @@ class ClickHouseClient:
                         "max_block_size": "2048" if is_mock else os.getenv("CLICKHOUSE_INSERT_MAX_BLOCK_SIZE", "65536"),
                     }
                 )
+                if async_insert:
+                    query.update(_DERIVED_ASYNC_INSERT_SETTINGS)
             network_started = time.perf_counter()
             try:
                 while True:
