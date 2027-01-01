@@ -2803,3 +2803,66 @@ def test_get_transport_metrics_passes_gap_spans_to_hourly_plan_fn() -> None:
         hourly_plan_fn=lambda gaps: seen.append(gaps) or None,
     )
     assert seen == [()]
+
+
+@pytest.mark.no_postgres
+def test_scatter_bursty_idle_24h_with_est_rows_runs_single_sliced_query() -> None:
+    from tests.high_scale._ch_test_helpers import FakeRealCHClient, make_ch_test_service
+    from tests.high_scale.test_pk_sampling import _parse_windows
+
+    end = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    start_24h = end - timedelta(hours=24)
+    sample_row = {"rtt_ms": 11.0, "ttfb_ms": 22.0, "cache_state": "HIT"}
+    sid = "svc-scatter-bursty-idle"
+
+    def _run_case(
+        row_count: int, wide_count: int | None = None, unsliced_count: int = 120
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        _clear_caches()
+
+        def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            if "AS ttfb_ms" not in sql:
+                return []
+            if "BY _sl" not in sql:
+                return [sample_row] * unsliced_count
+            width = sum(hi - lo for lo, hi in _parse_windows(sql.split("PREWHERE", 1)[1]))
+            if width < 1000:
+                return [sample_row] * row_count
+            return [sample_row] * (row_count if wide_count is None else wide_count)
+
+        client = FakeRealCHClient(_handler)
+        key_info = hs_network._window_rows_cache_key(client, sid, start_24h, end)
+        assert key_info is not None
+        hs_network._window_rows_cache[key_info[0]] = 10_000_000.0
+        rows = hs_network._run_network_quality_scatter(
+            make_ch_test_service(client, sid, b"secret"),
+            start_24h,
+            end,
+            None,
+            table="request_facts",
+        )
+        return rows, [sql for sql, _, _ in client.calls if "AS ttfb_ms" in sql]
+
+    # 15 of 16 slices saturated (1 idle slot) -> single narrow sliced query.
+    rows_1875, calls_1875 = _run_case(1875)
+    assert len(rows_1875) == 1875
+    assert len(calls_1875) == 1
+    assert sum(hi - lo for lo, hi in _parse_windows(calls_1875[0].split("PREWHERE", 1)[1])) == 16 * 18
+
+    # 2 saturated slices (250 rows) -> still single narrow sliced query.
+    rows_250, calls_250 = _run_case(250)
+    assert len(rows_250) == 250
+    assert len(calls_250) == 1
+    assert sum(hi - lo for lo, hi in _parse_windows(calls_250[0].split("PREWHERE", 1)[1])) == 16 * 18
+
+    # Genuinely sparse narrow slice (80 rows) still widens to baseline slices.
+    rows_80, calls_80 = _run_case(80, wide_count=2000)
+    assert len(rows_80) == 2000
+    assert len(calls_80) == 2
+    assert sum(hi - lo for lo, hi in _parse_windows(calls_80[1].split("PREWHERE", 1)[1])) == 16 * 337
+
+    # Below 50 acceptance bar still falls back to unsliced query (does not accept < 50).
+    rows_40, calls_40 = _run_case(40, wide_count=40, unsliced_count=120)
+    assert len(rows_40) == 120
+    assert len(calls_40) == 3
+    assert "BY _sl" not in calls_40[2]
