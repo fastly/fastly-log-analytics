@@ -1204,3 +1204,247 @@ def test_settled_hours_combined_with_mixed_unsettled_marker_split() -> None:
 
         err_params = next(p for s, p in seen_calls if "/* insight:error_spikes */" in s and p is not None)
         assert (err_params["rollup_start"], err_params["rollup_end"]) == (h0, w_start)
+
+
+def test_sweep_dirty_settled_hours_compacts_over_24h_oldest_first_without_starvation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    monkeypatch.setattr(settled_rollup, "_SWEEP_RETRY_AFTER", {})
+    now = datetime(2026, 12, 31, 10, 30, tzinfo=UTC)
+    h_old_unpub = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+    h_old_rep_only = datetime(2026, 12, 27, 10, 0, tzinfo=UTC)
+    h_mid_dirty = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+    h_clean = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+    h_new_missing = datetime(2026, 12, 30, 8, 0, tzinfo=UTC)
+    h_open = datetime(2026, 12, 31, 9, 0, tzinfo=UTC)
+
+    with _isolated_chdb() as (db, _):
+        _insert_publication(db, _B_CLEAN, "svc1", "visible", 1)
+        _insert_publication(db, _B_PENDING, "svc1", "pending", 1)
+        client = _ChdbClient(db)
+
+        for hr, url in (
+            (h_old_rep_only, "/rep-only"),
+            (h_mid_dirty, "/mid-dirty"),
+            (h_clean, "/clean"),
+            (h_new_missing, "/new-missing"),
+            (h_open, "/open"),
+        ):
+            _insert_fact(
+                db,
+                service_id="svc1",
+                batch_id=_B_CLEAN,
+                ts=hr + timedelta(minutes=5),
+                url=url,
+                cf={"status": "200", "sample_prob": "1"},
+            )
+            _populate_rollup_from_facts(db, "svc1", hr, _B_CLEAN)
+
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=_B_PENDING,
+            ts=h_old_unpub + timedelta(minutes=5),
+            url="/unpub",
+            cf={"status": "200", "sample_prob": "1"},
+        )
+        settled_rollup.mark_insight_hours_dirty(client, "svc1", [h_old_unpub, h_new_missing, h_open], now=now)
+
+        for hr in (h_old_rep_only, h_clean):
+            hr_str = hr.strftime("%Y-%m-%d %H:%M:%S")
+            end = hr + timedelta(hours=1)
+            rep_where = _bind_params(
+                "service_id={service_id:String} AND event_timestamp >= {h_start:DateTime64(3)} "
+                "AND event_timestamp < {h_end:DateTime64(3)} AND batch_id={batch_id:UUID}",
+                {"service_id": "svc1", "h_start": hr, "h_end": end, "batch_id": _B_CLEAN},
+            )
+            db.query(
+                f"INSERT INTO {ROLLUP_REPAIR_TABLE} ({ROLLUP_INSERT_COLUMNS}, repair_generation, source_checksum) "
+                f"SELECT *, toUInt64(1), 'cs1' FROM ({rollup_select_sql(rep_where, table='request_facts')})"
+            )
+            db.query(
+                f"INSERT INTO {ROLLUP_REPAIR_MARKER_TABLE} "
+                "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+                f"('svc1', '{hr_str}', '{_B_CLEAN}', 1, 'cs1', 10)"
+            )
+
+        assert settled_rollup.compact_settled_hour(client, "svc1", h_clean, now=now - timedelta(hours=1)).status == (
+            "compacted"
+        )
+        mid_initial = settled_rollup.compact_settled_hour(client, "svc1", h_mid_dirty, now=now - timedelta(hours=2))
+        assert mid_initial.status == "compacted" and mid_initial.generation is not None
+        settled_rollup.mark_insight_hours_dirty(client, "svc1", [h_mid_dirty], now=now)
+
+        # Verify candidate discovery across analyzer and join_use_nulls combinations.
+        expected_backlog = [h_old_unpub, h_old_rep_only, h_mid_dirty, h_new_missing]
+        for analyzer in (0, 1):
+            for nulls in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                db.query(f"SET join_use_nulls = {nulls}")
+                assert (
+                    settled_rollup.list_dirty_or_missing_settled_hours(client, "svc1", now=now) == expected_backlog
+                ), (analyzer, nulls)
+
+        # Tick 1: oldest unpublished hour enters cooldown without blowing max_hours; next oldest compacts.
+        with caplog.at_level(logging.WARNING, logger="backend.high_scale.insights.settled_rollup"):
+            r1 = settled_rollup.sweep_dirty_settled_hours(client, "svc1", max_hours=2, now=now)
+        assert r1 == settled_rollup.SettledSweepReport(
+            service_id="svc1",
+            backlog=4,
+            attempted=2,
+            compacted=1,
+            clean=0,
+            unpublished=1,
+            aborted=0,
+            failed=0,
+            cooldown_skipped=0,
+        )
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_old_unpub) is None
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_old_rep_only) is not None
+        assert any("unpublished" in rec.getMessage() for rec in caplog.records)
+        # Compaction SQL must scope v2_repair publication fence instead of hoisting an unscoped fence over UNION ALL.
+        compact_insert = next(q for q in client.queries if f"INSERT INTO {SETTLED_ROLLUP_TABLE}" in q)
+        assert "AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY" in compact_insert
+
+        # Tick 2 inside cooldown skips h_old_unpub and compacts the remaining 2 >24h hours.
+        r2 = settled_rollup.sweep_dirty_settled_hours(client, "svc1", max_hours=2, now=now + timedelta(seconds=60))
+        assert r2 == settled_rollup.SettledSweepReport(
+            service_id="svc1",
+            backlog=3,
+            attempted=2,
+            compacted=2,
+            clean=0,
+            unpublished=0,
+            aborted=0,
+            failed=0,
+            cooldown_skipped=1,
+        )
+        mid_after = settled_rollup.get_settled_hour_marker(client, "svc1", h_mid_dirty)
+        assert mid_after is not None and mid_after.generation > mid_initial.generation
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_new_missing) is not None
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_open) is None
+
+        # Tick 3 inside cooldown does zero compaction attempts.
+        r3 = settled_rollup.sweep_dirty_settled_hours(client, "svc1", max_hours=2, now=now + timedelta(seconds=120))
+        assert r3 == settled_rollup.SettledSweepReport(
+            service_id="svc1",
+            backlog=1,
+            attempted=0,
+            compacted=0,
+            clean=0,
+            unpublished=0,
+            aborted=0,
+            failed=0,
+            cooldown_skipped=1,
+        )
+
+        # Tick 4 past cooldown retries the stuck unpublished hour and compacts h_open once it closes.
+        r4 = settled_rollup.sweep_dirty_settled_hours(client, "svc1", max_hours=2, now=now + timedelta(seconds=3601))
+        assert (
+            r4.backlog == 2
+            and r4.attempted == 2
+            and r4.compacted == 1
+            and r4.unpublished == 1
+            and r4.cooldown_skipped == 0
+        )
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_open) is not None
+
+
+def test_sweep_missing_tables_failure_cooldown_and_seal_logs_non_clean_statuses(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    monkeypatch.setattr(settled_rollup, "_SWEEP_RETRY_AFTER", {})
+    now = datetime(2026, 12, 31, 10, 30, tzinfo=UTC)
+    h1 = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+    h2 = datetime(2026, 12, 27, 10, 0, tzinfo=UTC)
+    h3 = datetime(2026, 12, 28, 10, 0, tzinfo=UTC)
+
+    class _MissingClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            raise ClickHouseError("UNKNOWN_TABLE", query_id="q1", status_code=404, ch_code=60)
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> int:
+            return 0
+
+    assert settled_rollup.sweep_dirty_settled_hours(_MissingClient(), "svc1", now=now) == (
+        settled_rollup.SettledSweepReport(service_id="svc1")
+    )
+
+    class _CandidateClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            return [{"hour": int(h1.timestamp())}, {"hour": int(h2.timestamp())}]
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> int:
+            return 0
+
+    def _fake_compact(_client: Any, _sid: str, hour: datetime, **_kw: Any) -> settled_rollup.CompactHourResult:
+        if hour == h1:
+            raise RuntimeError("transient ch timeout")
+        return settled_rollup.CompactHourResult(hour, "aborted_mismatch", 1)
+
+    with (
+        patch.object(settled_rollup, "compact_settled_hour", side_effect=_fake_compact),
+        caplog.at_level(logging.WARNING, logger="backend.high_scale.insights.settled_rollup"),
+    ):
+        report = settled_rollup.sweep_dirty_settled_hours(_CandidateClient(), "svc1", max_hours=2, now=now)
+        assert report == settled_rollup.SettledSweepReport(
+            service_id="svc1",
+            backlog=2,
+            attempted=2,
+            compacted=0,
+            clean=0,
+            unpublished=0,
+            aborted=1,
+            failed=1,
+            cooldown_skipped=0,
+        )
+        # Both failing and aborted hours are put on cooldown.
+        report2 = settled_rollup.sweep_dirty_settled_hours(
+            _CandidateClient(), "svc1", max_hours=2, now=now + timedelta(seconds=30)
+        )
+        assert report2.cooldown_skipped == 2 and report2.attempted == 0
+
+    statuses = iter(
+        [
+            settled_rollup.CompactHourResult(h1, "unpublished"),
+            settled_rollup.CompactHourResult(h2, "aborted_mismatch", 2),
+            settled_rollup.CompactHourResult(h3, "aborted_race", 3),
+        ]
+    )
+
+    class _SealClient:
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            return []
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> int:
+            return 0
+
+    caplog.clear()
+    with (
+        patch.object(rollup_backfill, "_clean_sealed_hours", return_value=set()),
+        patch.object(
+            rollup_backfill,
+            "plan_hours",
+            return_value=[rollup_backfill.HourPlan(hour=h) for h in (h1, h2, h3)],
+        ),
+        patch.object(rollup_backfill, "compact_settled_hour", side_effect=lambda *_a, **_kw: next(statuses)),
+        caplog.at_level(logging.WARNING, logger="backend.high_scale.insights.rollup_backfill"),
+    ):
+        rep = rollup_backfill.seal_recent_hours(
+            _SealClient(),
+            "svc1",
+            days=1,
+            skip_recent_hours=2,
+            max_hours=0,
+            max_settled_hours=4,
+            now=now,
+            repair_generation_factory=lambda: 1,
+        )
+    assert rep.settled_compacted == 0
+    msgs = [rec.getMessage() for rec in caplog.records]
+    for status in ("unpublished", "aborted_mismatch", "aborted_race"):
+        assert any(status in msg for msg in msgs), (status, msgs)

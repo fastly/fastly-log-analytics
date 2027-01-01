@@ -1274,6 +1274,13 @@ def seal_recent_hours(
                 continue
             if res.status == "compacted":
                 settled_compacted += 1
+            elif res.status in {"unpublished", "aborted_mismatch", "aborted_race"}:
+                logger.warning(
+                    "settled insight rollup compaction %s for %s at %s",
+                    res.status,
+                    service_id,
+                    hour.isoformat(),
+                )
     return SealReport(
         scanned=len(plans),
         rewritten=rewritten,

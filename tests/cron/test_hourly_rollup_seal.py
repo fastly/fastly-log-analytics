@@ -308,3 +308,89 @@ def test_hourly_rollup_seal_logs_origin_failure_without_breaking_other_seals(
         _run_hourly_rollup_seal("svc-1")
 
     assert any("origin hourly rollup seal failed" in rec.getMessage() for rec in caplog.records)
+
+
+def test_hourly_rollup_seal_logs_settled_compacted_and_runs_sweep_independently(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = SimpleNamespace(execute=lambda *_a, **_kw: [], insert_rows=lambda *_a, **_kw: 0)
+    sweep_calls: list[dict[str, object]] = []
+
+    monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: client)
+    monkeypatch.setattr(
+        "backend.high_scale.hourly_rollup.backfill_service",
+        lambda _c, _sid, **_kw: SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=()),
+    )
+    monkeypatch.setattr("backend.high_scale.postgres_control.PostgresControlPlane", lambda: MagicMock())
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_migration.PostgresMigrationStore",
+        lambda _c: MagicMock(next_repair_generation=lambda: 1),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.seal_recent_hours",
+        lambda _c, _sid, **_kw: SimpleNamespace(scanned=2, rewritten=0, skipped_clean=2, plans=(), settled_compacted=2),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.settled_rollup.sweep_dirty_settled_hours",
+        lambda _c, sid, **kw: (
+            sweep_calls.append({"service_id": sid, **kw})
+            or SimpleNamespace(
+                backlog=85,
+                attempted=4,
+                compacted=3,
+                clean=0,
+                unpublished=1,
+                aborted=0,
+                failed=0,
+                cooldown_skipped=2,
+            )
+        ),
+    )
+
+    with caplog.at_level(logging.INFO, logger="backend.scheduler"):
+        _run_hourly_rollup_seal("svc-1")
+
+    assert sweep_calls == [{"service_id": "svc-1", "max_hours": 4}]
+    msgs = [rec.getMessage() for rec in caplog.records]
+    assert any("settled_compacted=2" in msg for msg in msgs)
+    assert any(
+        "settled_sweep backlog=85 attempted=4 settled_compacted=3" in msg and "unpublished=1" in msg for msg in msgs
+    )
+
+
+def test_hourly_rollup_seal_logs_sweep_failure_and_runs_when_insight_seal_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = SimpleNamespace(execute=lambda *_a, **_kw: [], insert_rows=lambda *_a, **_kw: 0)
+    cleanup_calls: list[str] = []
+
+    monkeypatch.setattr("backend.cron.scheduler.dev_mode_no_crons", lambda: False)
+    monkeypatch.setattr("backend.core.clickhouse.get_clickhouse_client", lambda: client)
+    monkeypatch.setattr(
+        "backend.high_scale.hourly_rollup.backfill_service",
+        lambda _c, _sid, **_kw: SimpleNamespace(sealed=(), rebuilt=(), open_or_unpublished=(), aborted=()),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.postgres_control.PostgresControlPlane",
+        lambda: (_ for _ in ()).throw(RuntimeError("pg down")),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.settled_rollup.sweep_dirty_settled_hours",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sweep boom")),
+    )
+    monkeypatch.setattr(
+        "backend.high_scale.insights.rollup_backfill.cleanup_stale_repair_generations",
+        lambda _c, sid, **_kw: (
+            cleanup_calls.append(sid)
+            or SimpleNamespace(service_id=sid, eligible_batches=0, repair_batches_pruned=0, marker_batches_pruned=0)
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="backend.scheduler"):
+        _run_hourly_rollup_seal("svc-1")
+
+    assert cleanup_calls == ["svc-1"]
+    msgs = [rec.getMessage() for rec in caplog.records]
+    assert any("insight rollup seal failed" in msg for msg in msgs)
+    assert any("settled insight sweep failed" in msg for msg in msgs)

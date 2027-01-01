@@ -216,18 +216,25 @@ def test_converted_detections_read_baseline_hours_from_the_rollup(insight_id: st
     assert f"FROM {ROLLUP_REPAIR_MARKER_TABLE} FINAL" not in sql
     assert f"shape = '{shape}'" in sql
     # Every table scan applies the same publication fence, so a rollup row is visible exactly when its batch is.
+    # Base keeps the full fence while v2_repair scopes it to batch_id IN latest_markers instead of hoisting unscoped.
     fence = " AND ".join(visible_fact_clauses("request"))
     pk_scope, batch_fence = split_visible_fact_clauses("request")
     non_pk_fence = " AND ".join(c for c in visible_fact_clauses("request") if c != "service_id={service_id:String}")
+    scoped_repair_fence = batch_fence.replace(
+        "GROUP BY",
+        "AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY",
+        1,
+    )
     if insight_id == "error_spikes":
-        # Both raw scans split pk_scope into PREWHERE and keep batch_fence in WHERE; base and repair also hoist batch_fence.
+        # Both raw scans split pk_scope into PREWHERE and keep batch_fence in WHERE; base keeps batch_fence, repair scopes it.
         assert sql.count(pk_scope) == expected_fact_scans
         assert sql.count(batch_fence) == expected_fact_scans + 1
+        assert sql.count(scoped_repair_fence) == 1
         assert sql.count("publication_state='visible'") == expected_fact_scans + 2
     else:
         assert sql.count(fence) == expected_fact_scans
-        # Raw scans plus base and repair share one hoisted publication fence in scoped_effective_rollup_from_sql.
-        assert sql.count(non_pk_fence) == expected_fact_scans
+        assert sql.count(non_pk_fence) == expected_fact_scans + 1
+        assert sql.count(scoped_repair_fence) == 1
     assert "event_timestamp < {rollup_start:DateTime64(3)} OR event_timestamp >= {rollup_end:DateTime64(3)}" in sql
     assert sql.count("bucket_start >= {rollup_start:DateTime64(3)} AND bucket_start < {rollup_end:DateTime64(3)}") == 3
     assert sql.count("PREWHERE service_id={service_id:String} AND shape = ") == 2
@@ -3950,14 +3957,20 @@ for analyzer in (0, 1):
             ("/orph", 2),
         ], cte_rows
 
-explain = session.query("SET enable_analyzer = 1", "TSV")
-plan = session.query("EXPLAIN actions=1 " + _bind(scoped_sql), "TSV").bytes().decode()
-assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, plan
-assert plan.count("Prewhere filter column:") == 3, plan
-assert "tuple(bucket_start, batch_id) IN" in plan, plan
-assert plan.count("shape = \\'url_status\\'") >= 2 or plan.count("shape = 'url_status'") >= 2, plan
-assert plan.count("service_id = \\'svc1\\'") >= 3 or plan.count("service_id = 'svc1'") >= 3, plan
-assert "bucket_start >=" in plan and "bucket_start <" in plan, plan
+for analyzer in (0, 1):
+    session.query(f"SET enable_analyzer = {analyzer}", "TSV")
+    plan = session.query("EXPLAIN actions=1 " + _bind(scoped_sql), "TSV").bytes().decode()
+    assert "request_insight_hourly_v2_repair)" in plan and "FINAL: 1" in plan, (analyzer, plan)
+    assert plan.count("Prewhere filter column:") == 3, (analyzer, plan)
+    assert "tuple(bucket_start, batch_id) IN" in plan, (analyzer, plan)
+    repair_section = plan.split("request_insight_hourly_v2_repair)", 1)[1]
+    repair_prewhere = repair_section.split("Prewhere filter column:", 1)[1].splitlines()[0]
+    assert "tuple(bucket_start, batch_id) IN" in repair_prewhere, (analyzer, repair_prewhere)
+    assert "batch_id IN subquery" not in repair_prewhere, (analyzer, repair_prewhere)
+    assert plan.count("shape = \\'url_status\\'") >= 2 or plan.count("shape = 'url_status'") >= 2, (analyzer, plan)
+    assert plan.count("service_id = \\'svc1\\'") >= 3 or plan.count("service_id = 'svc1'") >= 3, (analyzer, plan)
+    assert "bucket_start >=" in plan and "bucket_start <" in plan, (analyzer, plan)
+assert "AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY" in scoped_sql
 assert "(b.bucket_start, b.batch_id) NOT IN (SELECT bucket_start, batch_id FROM latest_markers)" in scoped_sql
 assert len(_rows(f"SELECT request_count FROM {scoped_effective_rollup_from_sql('url_status', 'rollup_start', 'rollup_end', columns=('request_count',))}", 1, 0)) == 5
 
@@ -4423,14 +4436,15 @@ plan = session.query("EXPLAIN actions=1 " + _bind(roll_raw_win), "TSV").bytes().
 pre_lines = [line.strip() for line in plan.splitlines() if "Prewhere filter column:" in line]
 filter_lines = [line.strip() for line in plan.splitlines() if "Filter column:" in line]
 assert any("service_id = 'svc1'" in line and "event_timestamp >=" in line and "url IN" in line for line in pre_lines), plan
-assert all("batch_id" not in line for line in pre_lines), pre_lines
+assert all("batch_id" not in line for line in pre_lines if "domain = 'request'" not in line), pre_lines
 assert any("batch_id IN" in line for line in filter_lines), filter_lines
 
 win_plan = session.query("EXPLAIN actions=1 " + _bind(win_sql), "TSV").bytes().decode().replace("\\'", "'")
 win_pre_lines = [line.strip() for line in win_plan.splitlines() if "Prewhere filter column:" in line]
 win_filter_lines = [line.strip() for line in win_plan.splitlines() if "Filter column:" in line]
 assert any("service_id = 'svc1'" in line and "event_timestamp >=" in line and ">= 500" in line for line in win_pre_lines), win_plan
-assert all("batch_id" not in line for line in win_pre_lines), win_pre_lines
+assert all("batch_id" not in line for line in win_pre_lines if "domain = 'request'" not in line), win_pre_lines
+assert any("domain = 'request' AND batch_id IN" in line for line in win_pre_lines), win_pre_lines
 assert any("batch_id IN" in line for line in win_filter_lines), win_filter_lines
 
 print("CHDB_ERROR_SPIKES_PREWHERE_OK")

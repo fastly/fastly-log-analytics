@@ -20,6 +20,7 @@ import inspect
 import logging
 import re
 import sys
+import threading
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -64,10 +65,14 @@ MAX_REBUILD_AGE_DAYS = 29
 MAX_BACKFILL_DAYS = 30
 DEFAULT_SETTLE_GRACE_SECONDS = 300
 DEFAULT_SKIP_RECENT_HOURS = 2
+DEFAULT_SWEEP_MAX_HOURS = 4
+DEFAULT_SWEEP_COOLDOWN_SECONDS = 3600
 # Keep superseded generations briefly so a slower reader with a pinned marker cannot lose its slice.
 _STALE_GEN_GRACE_MS = 600_000
 _UINT64_MASK = (1 << 64) - 1
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SWEEP_LOCK = threading.Lock()
+_SWEEP_RETRY_AFTER: dict[tuple[str, int], float] = {}
 
 
 class _SettledRollupClient(Protocol):
@@ -183,6 +188,19 @@ class SettledBackfillReport:
     open_or_unpublished: list[datetime] = field(default_factory=list)
     aborted: list[datetime] = field(default_factory=list)
     skipped_ttl: list[datetime] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SettledSweepReport:
+    service_id: str
+    backlog: int = 0
+    attempted: int = 0
+    compacted: int = 0
+    clean: int = 0
+    unpublished: int = 0
+    aborted: int = 0
+    failed: int = 0
+    cooldown_skipped: int = 0
 
 
 def mark_insight_hours_dirty(
@@ -642,6 +660,200 @@ def list_candidate_hours(
             continue
         present.append(_parse_hour_utc(raw))
     return present
+
+
+def list_dirty_or_missing_settled_hours(
+    client: _SettledRollupClient,
+    service_id: str,
+    *,
+    days: int = MAX_REBUILD_AGE_DAYS,
+    skip_recent_hours: int = DEFAULT_SKIP_RECENT_HOURS,
+    settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
+    now: datetime | None = None,
+) -> list[datetime]:
+    """Closed hours in the rebuild window with repair/dirty rows missing or stale in settled_v1, oldest first."""
+    _validate_service_id(service_id)
+    if not 1 <= days <= MAX_REBUILD_AGE_DAYS:
+        raise ValueError(f"days must be between 1 and {MAX_REBUILD_AGE_DAYS}")
+    if skip_recent_hours < 2:
+        raise ValueError("skip_recent_hours must leave the current and previous hours untouched")
+    current = _now_utc(now)
+    window_start = _hour_utc(current - timedelta(days=days))
+    newest_closed = _hour_utc(current) - timedelta(hours=skip_recent_hours)
+    if window_start > newest_closed:
+        return []
+    window_end = newest_closed + timedelta(hours=1)
+    rows = (
+        client.execute(
+            "SELECT toUInt32(toUnixTimestamp(c.bucket_start)) AS hour "
+            "FROM ("
+            "SELECT bucket_start, max(dirty_at) AS dirty_at FROM ("
+            f"SELECT DISTINCT bucket_start, toUInt64(0) AS dirty_at FROM {ROLLUP_REPAIR_MARKER_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {start:DateTime64(3)} "
+            "AND bucket_start < {end:DateTime64(3)} "
+            "UNION ALL "
+            f"SELECT bucket_start, max(dirty_at) AS dirty_at FROM {SETTLED_ROLLUP_DIRTY_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {start:DateTime64(3)} "
+            "AND bucket_start < {end:DateTime64(3)} "
+            "GROUP BY bucket_start"
+            ") GROUP BY bucket_start"
+            ") AS c "
+            "LEFT JOIN ("
+            "SELECT bucket_start, max(generation) AS latest_generation, "
+            "argMax(built_at, generation) AS built_at "
+            f"FROM {SETTLED_ROLLUP_MARKER_TABLE} "
+            "WHERE service_id={service_id:String} "
+            "AND bucket_start >= {start:DateTime64(3)} "
+            "AND bucket_start < {end:DateTime64(3)} "
+            "GROUP BY bucket_start"
+            ") AS s ON c.bucket_start = s.bucket_start "
+            "WHERE ifNull(s.latest_generation, toUInt64(0)) = 0 "
+            "OR c.dirty_at >= ifNull(s.built_at, toUInt64(0)) "
+            "ORDER BY c.bucket_start ASC",
+            {"service_id": service_id, "start": window_start, "end": window_end},
+        )
+        or []
+    )
+    hours: list[datetime] = []
+    for row in rows:
+        raw = row.get("hour")
+        if raw is None:
+            continue
+        hour = datetime.fromtimestamp(int(str(raw)), tz=UTC)
+        if _hour_settled(hour, current, settle_grace_seconds, skip_recent_hours=skip_recent_hours):
+            hours.append(hour)
+    return hours
+
+
+def sweep_dirty_settled_hours(
+    client: _SettledRollupClient,
+    service_id: str,
+    *,
+    days: int = MAX_REBUILD_AGE_DAYS,
+    skip_recent_hours: int = DEFAULT_SKIP_RECENT_HOURS,
+    settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
+    max_hours: int = DEFAULT_SWEEP_MAX_HOURS,
+    cooldown_seconds: int = DEFAULT_SWEEP_COOLDOWN_SECONDS,
+    now: datetime | None = None,
+) -> SettledSweepReport:
+    """Compact up to ``max_hours`` oldest dirty/missing settled hours across the full rebuild window."""
+    _validate_service_id(service_id)
+    if not 1 <= days <= MAX_REBUILD_AGE_DAYS:
+        raise ValueError(f"days must be between 1 and {MAX_REBUILD_AGE_DAYS}")
+    if skip_recent_hours < 2:
+        raise ValueError("skip_recent_hours must leave the current and previous hours untouched")
+    if max_hours <= 0:
+        return SettledSweepReport(service_id=service_id)
+    current = _now_utc(now)
+    now_ts = current.timestamp()
+    try:
+        candidates = list_dirty_or_missing_settled_hours(
+            client,
+            service_id,
+            days=days,
+            skip_recent_hours=skip_recent_hours,
+            settle_grace_seconds=settle_grace_seconds,
+            now=current,
+        )
+    except Exception as exc:
+        if _is_missing_table_error(exc):
+            logger.warning(
+                "settled insight rollup sweep skipped for %s during rolling deploy: %s",
+                service_id,
+                exc,
+            )
+            return SettledSweepReport(service_id=service_id)
+        raise
+    if not candidates:
+        return SettledSweepReport(service_id=service_id)
+
+    with _SWEEP_LOCK:
+        expired = [k for k, deadline in _SWEEP_RETRY_AFTER.items() if deadline <= now_ts]
+        for k in expired:
+            _SWEEP_RETRY_AFTER.pop(k, None)
+        eligible: list[datetime] = []
+        cooldown_skipped = 0
+        for hour in candidates:
+            deadline = _SWEEP_RETRY_AFTER.get((service_id, int(hour.timestamp())))
+            if deadline is not None and deadline > now_ts:
+                cooldown_skipped += 1
+            else:
+                eligible.append(hour)
+
+    attempted = 0
+    compacted = 0
+    clean = 0
+    unpublished = 0
+    aborted = 0
+    failed = 0
+    cooldown_updates: list[tuple[tuple[str, int], float]] = []
+    for hour in eligible:
+        if attempted >= max_hours:
+            break
+        attempted += 1
+        key = (service_id, int(hour.timestamp()))
+        try:
+            res = compact_settled_hour(
+                client,
+                service_id,
+                hour,
+                now=current,
+                skip_recent_hours=skip_recent_hours,
+                settle_grace_seconds=settle_grace_seconds,
+            )
+        except Exception as exc:
+            failed += 1
+            if cooldown_seconds > 0:
+                cooldown_updates.append((key, now_ts + cooldown_seconds))
+            logger.warning(
+                "settled insight rollup sweep failed for %s at %s: %s",
+                service_id,
+                hour.isoformat(),
+                exc,
+            )
+            continue
+        if res.status == "compacted":
+            compacted += 1
+        elif res.status == "clean":
+            clean += 1
+        elif res.status == "unpublished":
+            unpublished += 1
+            if cooldown_seconds > 0:
+                cooldown_updates.append((key, now_ts + cooldown_seconds))
+            logger.warning(
+                "settled insight rollup sweep unpublished for %s at %s",
+                service_id,
+                hour.isoformat(),
+            )
+        elif res.status in {"aborted_mismatch", "aborted_race"}:
+            aborted += 1
+            if cooldown_seconds > 0:
+                cooldown_updates.append((key, now_ts + cooldown_seconds))
+            logger.warning(
+                "settled insight rollup sweep %s for %s at %s",
+                res.status,
+                service_id,
+                hour.isoformat(),
+            )
+
+    if cooldown_updates:
+        with _SWEEP_LOCK:
+            for key, deadline in cooldown_updates:
+                _SWEEP_RETRY_AFTER[key] = deadline
+
+    return SettledSweepReport(
+        service_id=service_id,
+        backlog=len(candidates),
+        attempted=attempted,
+        compacted=compacted,
+        clean=clean,
+        unpublished=unpublished,
+        aborted=aborted,
+        failed=failed,
+        cooldown_skipped=cooldown_skipped,
+    )
 
 
 def backfill_settled_service(
