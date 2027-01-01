@@ -169,7 +169,10 @@ def test_probe_prewhere_excludes_pcre_and_keeps_match_in_row_filter() -> None:
         if insight_id == "new_probe_urls":
             pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
             assert pre is not None
-            assert pre.group(1) == _PROBE_PREWHERE
+            assert (
+                pre.group(1)
+                == f"{_PROBE_PREWHERE} AND service_id={{service_id:String}} AND publication_state='visible'"
+            )
             assert "match(" not in pre.group(1)
             assert "match(url, {probe_regex:String})" in det.row_filter
             assert sql.count("match(url, {probe_regex:String})") == 1

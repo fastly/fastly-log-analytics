@@ -405,7 +405,7 @@ def test_r47_error_spikes_prewhere_new_probe_urls_and_fp_spread_24h(monkeypatch:
         has_url_is_probe=True,
     )
     assert (
-        "PREWHERE url_is_probe = 1 AND service_id = {service_id:String} AND url IN (SELECT url FROM probe_w_urls)"
+        "PREWHERE url_is_probe = 1 AND service_id={service_id:String} AND url IN (SELECT url FROM probe_w_urls)"
         in probe_sql
     )
 
