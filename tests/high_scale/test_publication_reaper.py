@@ -5149,15 +5149,402 @@ def test_publication_receipts_and_retirer_group_by_domain_generation_prewhere() 
     for sql, params in seen:
         assert (
             "PREWHERE service_id={service_id:String} AND domain={domain:String} "
-            "AND generation={generation:String} WHERE batch_id IN {batch_ids:Array(String)}"
+            "AND generation={generation:String} "
+            "AND batch_id >= {min_bid:String} AND batch_id <= {max_bid:String} "
+            "AND batch_id IN {batch_ids:Array(String)} "
+            "GROUP BY domain, generation, batch_id"
         ) in sql
+        assert "WHERE batch_id IN" not in sql
         assert params["service_id"] == "svc-r"
+        if params["domain"] == "request":
+            assert params["min_bid"] == u1 and params["max_bid"] == u2
+        else:
+            assert params["min_bid"] == u3 and params["max_bid"] == u3
 
     seen.clear()
     retirer = publication_reaper.clickhouse_batch_receipt_retirer(_Client())
     assert retirer.retire_receipts("svc-r", sorted(refs)) == {"assets_dims": 1, "request": 1}
     assert len(seen) == 2
-    assert all("PREWHERE service_id={service_id:String} AND domain={domain:String}" in sql for sql, _ in seen)
+    assert all(
+        "PREWHERE service_id={service_id:String} AND domain={domain:String} "
+        "AND generation={generation:String} "
+        "AND batch_id >= {min_bid:String} AND batch_id <= {max_bid:String} "
+        "AND batch_id IN {batch_ids:Array(String)}" in sql
+        for sql, _ in seen
+    )
+
+
+@pytest.mark.no_postgres
+def test_publication_receipts_chunks_sorted_at_50_with_pk_bounds_and_timeout() -> None:
+    import ast
+    from uuid import UUID
+
+    class _Transport:
+        pass
+
+    class _Http:
+        _transport = _Transport()
+
+    calls: list[tuple[str, dict, dict | None]] = []
+
+    class _RealLikeClient:
+        _http = _Http()
+
+        def execute(self, sql: str, params: dict | None = None, settings: dict | None = None):
+            p = dict(params or {})
+            calls.append((sql, p, settings))
+            batch_ids = ast.literal_eval(p["batch_ids"])
+            return [
+                {
+                    "domain": p["domain"],
+                    "generation": p["generation"],
+                    "batch_id": batch_ids[0],
+                    "receipt_rows": 1,
+                    "visible_receipt_rows": 0,
+                    "latest_publication_state": "pending",
+                    "latest_expected_rows": 1,
+                    "latest_visible_rows": 0,
+                    "latest_quorum_acked": 0,
+                }
+            ]
+
+    raw_uuids = [str(UUID(int=i)).upper() if i % 3 == 0 else str(UUID(int=i)) for i in range(125, 0, -1)]
+    other_uid = str(UUID(int=999)).upper()
+    refs = {("request", "1", u) for u in raw_uuids} | {("value_summary", "2", other_uid)}
+    lookup = publication_reaper.clickhouse_publication_receipts(_RealLikeClient())
+    found = lookup("svc-chunk", frozenset(refs))
+
+    assert len(calls) == 4
+    req_chunks: list[list[str]] = []
+    for sql, params, settings in calls:
+        assert (
+            "PREWHERE service_id={service_id:String} AND domain={domain:String} "
+            "AND generation={generation:String} "
+            "AND batch_id >= {min_bid:String} AND batch_id <= {max_bid:String} "
+            "AND batch_id IN {batch_ids:Array(String)} "
+            "GROUP BY domain, generation, batch_id"
+        ) in sql
+        assert settings == {"max_execution_time": "60"}
+        chunk = ast.literal_eval(params["batch_ids"])
+        assert 1 <= len(chunk) <= 50
+        assert chunk == sorted(u.lower() for u in chunk)
+        assert params["min_bid"] == chunk[0]
+        assert params["max_bid"] == chunk[-1]
+        if params["domain"] == "request":
+            req_chunks.append(chunk)
+        else:
+            assert chunk == [other_uid.lower()]
+
+    assert [len(c) for c in req_chunks] == [50, 50, 25]
+    assert req_chunks[0][-1] < req_chunks[1][0] and req_chunks[1][-1] < req_chunks[2][0]
+    assert len(found) == 4
+
+
+@pytest.mark.no_postgres
+def test_prove_republished_siblings_prefilters_before_fetching_receipts() -> None:
+    def _vis_receipt(rows: int) -> dict[str, int | str]:
+        return {
+            "receipt_rows": 2,
+            "visible_receipt_rows": 1,
+            "latest_publication_state": "visible",
+            "latest_expected_rows": rows,
+            "latest_visible_rows": rows,
+            "latest_quorum_acked": 1,
+        }
+
+    def _pending_receipt(rows: int) -> dict[str, int | str]:
+        return {
+            "receipt_rows": 1,
+            "visible_receipt_rows": 0,
+            "latest_publication_state": "pending",
+            "latest_expected_rows": rows,
+            "latest_visible_rows": 0,
+            "latest_quorum_acked": 0,
+        }
+
+    control = MagicMock()
+    seen_refs: list[frozenset[tuple[str, str, str]]] = []
+    receipt_map: dict[tuple[str, str, str], dict[str, int | str]] = {}
+
+    def _read_receipts(_sid: str, refs):
+        seen_refs.append(frozenset(refs))
+        return {r: receipt_map[r] for r in refs if r in receipt_map}
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        publication_receipts=_read_receipts,
+    )
+    siblings = {
+        "b-orphan-vs": {
+            "domain": "value_summary",
+            "generation": "1",
+            "expected_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+        "b-orphan-assets": {
+            "domain": "assets_dims",
+            "generation": "1",
+            "expected_rows": 4,
+            "source_keys": ("raw/b",),
+        },
+    }
+    base_related = [
+        {
+            "batch_id": "b-req-sup-a",
+            "domain": "request",
+            "generation": "1",
+            "status": "superseded",
+            "expected_rows": 3,
+            "visible_rows": 0,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-req-sup-b",
+            "domain": "request",
+            "generation": "1",
+            "status": "superseded",
+            "expected_rows": 5,
+            "visible_rows": 0,
+            "source_keys": ("raw/b",),
+        },
+    ]
+    control.source_accepted_rows.return_value = {"raw/a": 3, "raw/b": 5, "raw/z": 7}
+
+    # Case 1: no PG-complete request attempt -> skip ClickHouse entirely.
+    control.publications_sharing_sources.return_value = [
+        *base_related,
+        {
+            "batch_id": "b-req-bad",
+            "domain": "request",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 2,
+            "visible_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-vs-no-req",
+            "domain": "value_summary",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 2,
+            "visible_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+    ]
+    assert reaper._prove_republished_siblings("svc-pf", siblings, _read_receipts) == frozenset()
+    assert seen_refs == []
+
+    # Case 2: complete request attempts exist, but none have overlapping derived domain rows -> skip CH.
+    control.publications_sharing_sources.return_value = [
+        *base_related,
+        {
+            "batch_id": "b-req-z",
+            "domain": "request",
+            "generation": "4",
+            "status": "visible",
+            "expected_rows": 7,
+            "visible_rows": 7,
+            "source_keys": ("raw/z",),
+        },
+        {
+            "batch_id": "b-vs-z",
+            "domain": "value_summary",
+            "generation": "4",
+            "status": "visible",
+            "expected_rows": 7,
+            "visible_rows": 7,
+            "source_keys": ("raw/z",),
+        },
+        {
+            "batch_id": "b-req-b",
+            "domain": "request",
+            "generation": "5",
+            "status": "visible",
+            "expected_rows": 5,
+            "visible_rows": 5,
+            "source_keys": ("raw/b",),
+        },
+        {
+            "batch_id": "b-vs-wrong-dom",
+            "domain": "value_summary",
+            "generation": "5",
+            "status": "visible",
+            "expected_rows": 5,
+            "visible_rows": 5,
+            "source_keys": ("raw/b",),
+        },
+        {
+            "batch_id": "b-cmcd-a",
+            "domain": "cmcd",
+            "generation": "5",
+            "status": "visible",
+            "expected_rows": 5,
+            "visible_rows": 5,
+            "source_keys": ("raw/b",),
+        },
+    ]
+    assert reaper._prove_republished_siblings("svc-pf", siblings, _read_receipts) == frozenset()
+    assert seen_refs == []
+
+    # Case 3: mix of valid and noise rows -> only valid viable refs and orphan refs are fetched.
+    control.publications_sharing_sources.return_value = [
+        *control.publications_sharing_sources.return_value,
+        {
+            "batch_id": "b-req-2",
+            "domain": "request",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 3,
+            "visible_rows": 3,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-req-2-bad-ledger",
+            "domain": "request",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 99,
+            "visible_rows": 99,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-vs-2",
+            "domain": "value_summary",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 2,
+            "visible_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-cmcd-2",
+            "domain": "cmcd",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 2,
+            "visible_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-vs-3-incomplete",
+            "domain": "value_summary",
+            "generation": "3",
+            "status": "visible",
+            "expected_rows": 2,
+            "visible_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+    ]
+    req_2_uid = publication_batch_uuid("svc-pf", "request", "2", "b-req-2")
+    vs_2_uid = publication_batch_uuid("svc-pf", "value_summary", "2", "b-vs-2")
+    orphan_vs_uid = publication_batch_uuid("svc-pf", "value_summary", "1", "b-orphan-vs")
+    orphan_assets_uid = publication_batch_uuid("svc-pf", "assets_dims", "1", "b-orphan-assets")
+    receipt_map = {
+        ("request", "2", req_2_uid): _vis_receipt(3),
+        ("value_summary", "2", vs_2_uid): _vis_receipt(2),
+        ("value_summary", "1", orphan_vs_uid): _pending_receipt(2),
+        ("assets_dims", "1", orphan_assets_uid): _pending_receipt(4),
+    }
+    assert reaper._prove_republished_siblings("svc-pf", siblings, _read_receipts) == frozenset({"b-orphan-vs"})
+    assert seen_refs == [
+        frozenset(
+            {
+                ("request", "2", req_2_uid),
+                ("value_summary", "2", vs_2_uid),
+                ("value_summary", "1", orphan_vs_uid),
+                ("assets_dims", "1", orphan_assets_uid),
+            }
+        )
+    ]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_publication_receipts_chdb_explain_and_parity(enable_analyzer: int) -> None:
+    from uuid import UUID
+
+    chdb = pytest.importorskip("chdb.session")
+    session = chdb.Session()
+    try:
+        session.query("DROP TABLE IF EXISTS high_scale_batch_publications")
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), "
+            "generation String, batch_digest String, expected_rows UInt64, visible_rows UInt64, "
+            "quorum_acked UInt8, publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC'), "
+            "INDEX idx_batch_id batch_id TYPE bloom_filter(0.01) GRANULARITY 1, "
+            "INDEX idx_updated_at updated_at TYPE minmax GRANULARITY 4"
+            ") ENGINE = ReplacingMergeTree(manifest_version) "
+            "ORDER BY (service_id, domain, generation, batch_id) "
+            "SETTINGS index_granularity = 16"
+        )
+        all_uids = sorted(str(UUID(int=1000 + i * 17)) for i in range(200))
+        values: list[str] = []
+        for idx, uid in enumerate(all_uids):
+            values.append(f"('{uid}', 'svc-x', 'request', '1', 'd', 5, 0, 0, 'pending', 1, '2026-12-01 12:00:00.000')")
+            if idx % 2 == 0:
+                values.append(
+                    f"('{uid}', 'svc-x', 'request', '1', 'd', 5, 5, 1, 'visible', 2, '2026-12-01 12:01:00.000')"
+                )
+        # Distractor rows sharing batch_id under different service/domain/generation.
+        values.append(
+            f"('{all_uids[0]}', 'other', 'request', '1', 'd', 9, 9, 1, 'visible', 3, '2026-12-01 12:02:00.000')"
+        )
+        values.append(f"('{all_uids[0]}', 'svc-x', 'cmcd', '1', 'd', 9, 9, 1, 'visible', 3, '2026-12-01 12:02:00.000')")
+        values.append(
+            f"('{all_uids[0]}', 'svc-x', 'request', '2', 'd', 9, 9, 1, 'visible', 3, '2026-12-01 12:02:00.000')"
+        )
+        session.query("INSERT INTO high_scale_batch_publications VALUES " + ",".join(values))
+        session.query("OPTIMIZE TABLE high_scale_batch_publications FINAL")
+        session.query(f"SET enable_analyzer = {enable_analyzer}")
+
+        class _ExplainChdbClient(_ChdbParamClient):
+            def __init__(self, sess) -> None:
+                super().__init__(sess)
+                self.explains: list[str] = []
+
+            def execute(self, sql: str, params: dict | None = None) -> list[dict]:
+                import re
+
+                bound = sql
+                for name, value in (params or {}).items():
+                    if name == "batch_ids":
+                        bound = re.sub(r"\{batch_ids:Array\(String\)\}", lambda _m, v=value: str(v), bound)
+                    else:
+                        escaped = str(value).replace("\\", "\\\\").replace("'", "\\'")
+                        bound = re.sub(rf"\{{{re.escape(name)}:String\}}", lambda _m, e=escaped: f"'{e}'", bound)
+                plan_raw = self._session.query(f"EXPLAIN indexes = 1 {bound}", "TabSeparatedRaw")
+                self.explains.append(plan_raw.bytes().decode("utf-8"))
+                return super().execute(sql, params)
+
+        client = _ExplainChdbClient(session)
+        target_indices = range(10, 70)  # 60 UUIDs -> chunks of 50 and 10, mixing visible and pending
+        target_uids = [all_uids[i] for i in target_indices]
+        refs = frozenset(("request", "1", uid) for uid in target_uids)
+        lookup = publication_reaper.clickhouse_publication_receipts(client)
+        found = lookup("svc-x", refs)
+
+        assert set(found) == refs
+        assert len(client.explains) == 2
+        for plan in client.explains:
+            assert "PrimaryKey" in plan
+            assert "idx_batch_id" in plan
+            assert "Granules:" in plan
+        for i in target_indices:
+            row = found[("request", "1", all_uids[i])]
+            if i % 2 == 0:
+                assert row["latest_publication_state"] == "visible"
+                assert row["latest_visible_rows"] == 5
+                assert row["latest_quorum_acked"] == 1
+            else:
+                assert row["latest_publication_state"] == "pending"
+                assert row["latest_visible_rows"] == 0
+    finally:
+        session.query("DROP TABLE IF EXISTS high_scale_batch_publications")
+        session.close()
 
 
 @pytest.mark.no_postgres

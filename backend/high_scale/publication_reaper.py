@@ -515,6 +515,10 @@ def _receipt_visible_in_full(receipt: Mapping[str, Any], rows: int) -> bool:
     )
 
 
+_PUBLICATION_RECEIPTS_CHUNK_SIZE = 50
+_PUBLICATION_RECEIPTS_TIMEOUT_S = "60"
+
+
 def _fetch_publication_receipts(
     client: Any,
     service_id: str,
@@ -524,24 +528,35 @@ def _fetch_publication_receipts(
     by_group: dict[tuple[str, str], list[str]] = {}
     for domain, generation, uid in sorted({(d, g, str(uuid.UUID(u))) for d, g, u in refs}):
         by_group.setdefault((domain, generation), []).append(uid)
+    real_client = is_real_clickhouse_client(client)
     found: dict[PublicationRef, Mapping[str, Any]] = {}
     for (domain, generation), uids in by_group.items():
-        for start in range(0, len(uids), _VISIBLE_RECEIPTS_CHUNK_SIZE):
-            chunk = uids[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
+        for start in range(0, len(uids), _PUBLICATION_RECEIPTS_CHUNK_SIZE):
+            chunk = uids[start : start + _PUBLICATION_RECEIPTS_CHUNK_SIZE]
+            # Canonical lowercase UUIDs sort identically in Python and ClickHouse String PK order.
+            min_bid, max_bid = chunk[0], chunk[-1]
             param_batch_ids = "[" + ",".join(f"'{uid}'" for uid in chunk) + "]"
-            rows = client.execute(
+            sql = (
                 f"SELECT domain, generation, batch_id, {columns}"
                 f"FROM {_PUBLICATION_TABLE} "
                 "PREWHERE service_id={service_id:String} AND domain={domain:String} "
                 "AND generation={generation:String} "
-                "WHERE batch_id IN {batch_ids:Array(String)} "
-                "GROUP BY domain, generation, batch_id",
-                {
-                    "service_id": service_id,
-                    "domain": domain,
-                    "generation": generation,
-                    "batch_ids": param_batch_ids,
-                },
+                "AND batch_id >= {min_bid:String} AND batch_id <= {max_bid:String} "
+                "AND batch_id IN {batch_ids:Array(String)} "
+                "GROUP BY domain, generation, batch_id"
+            )
+            params = {
+                "service_id": service_id,
+                "domain": domain,
+                "generation": generation,
+                "min_bid": min_bid,
+                "max_bid": max_bid,
+                "batch_ids": param_batch_ids,
+            }
+            rows = (
+                client.execute(sql, params, settings={"max_execution_time": _PUBLICATION_RECEIPTS_TIMEOUT_S})
+                if real_client
+                else client.execute(sql, params)
             )
             if not isinstance(rows, list):
                 continue
@@ -1355,6 +1370,36 @@ class PublicationReaper:
 
         visible = [
             row for row in related if row["status"] == "visible" and row["visible_rows"] == row["expected_rows"] > 0
+        ]
+        pg_complete_request_attempts = {
+            attempt(row) for row in visible if row["domain"] == "request" and matches_ledger(row)
+        }
+        if not pg_complete_request_attempts:
+            return frozenset()
+        orphan_domains = {info["domain"] for info in orphans.values()}
+        orphan_keys_by_domain: dict[str, set[str]] = {}
+        for info in orphans.values():
+            orphan_keys_by_domain.setdefault(info["domain"], set()).update(info["source_keys"])
+        orphan_matching_attempts = {
+            attempt(row)
+            for row in visible
+            if row["domain"] in orphan_domains
+            and not orphan_keys_by_domain[row["domain"]].isdisjoint(row["source_keys"])
+        }
+        viable_attempts = pg_complete_request_attempts & orphan_matching_attempts
+        if not viable_attempts:
+            return frozenset()
+        visible = [
+            row
+            for row in visible
+            if attempt(row) in viable_attempts
+            and (
+                (row["domain"] == "request" and matches_ledger(row))
+                or (
+                    row["domain"] in orphan_domains
+                    and not orphan_keys_by_domain[row["domain"]].isdisjoint(row["source_keys"])
+                )
+            )
         ]
         orphan_refs = {ref(batch_id, info) for batch_id, info in orphans.items()}
         cached_visible_rows: dict[PublicationRef, int] = {}
