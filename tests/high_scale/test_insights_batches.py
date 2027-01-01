@@ -3865,7 +3865,8 @@ def test_r23_hs_insight_tier2_sql_shape() -> None:
     url_cand_sql = _build_url_perf_candidates(
         {"latency_regression"}, present=url_present, rollup_span=None, filter_clause=""
     )
-    assert "AND (custom_fields['elapsed'] != '') WHERE (url != '')" in url_cand_sql
+    assert "AND (custom_fields['elapsed'] != '') WHERE " in url_cand_sql
+    assert "AND (url != '')" in url_cand_sql.split(" WHERE ", 1)[1]
 
     url_fallback_sql, _ = _build_url_perf(
         {"latency_regression"}, present=url_present, rollup_span=None, filter_clause="", candidates={"url": None}
@@ -4374,8 +4375,8 @@ def test_r53_hs_insight_query_optimizations(monkeypatch: pytest.MonkeyPatch) -> 
             rollup_span=None,
             filter_clause="",
         )
-        assert f"AND ({asn_pred}) GROUP BY " in nasn_sql
-        assert f"AND ({metro_pred}) GROUP BY " in nasn_sql
+        assert f"AND ({asn_pred}) WHERE " in nasn_sql
+        assert f"AND ({metro_pred}) WHERE " in nasn_sql
         assert f"WHERE ({asn_pred}) GROUP BY " not in nasn_sql
         assert f"WHERE ({metro_pred}) GROUP BY " not in nasn_sql
 

@@ -66,7 +66,10 @@ def test_probe_prewhere_uses_multi_search_before_match() -> None:
         if insight_id == "new_probe_urls":
             pre = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
             assert pre is not None
-            assert pre.group(1) == _PROBE_PREWHERE
+            assert (
+                pre.group(1)
+                == f"{_PROBE_PREWHERE} AND service_id={{service_id:String}} AND publication_state='visible'"
+            )
             assert "match(url, {probe_regex:String})" in DETECTIONS[insight_id].row_filter
             assert sql.count("{probe_regex:String}") == 1
             assert sql.index("WHERE ") < sql.index("{probe_regex:String}")
