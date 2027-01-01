@@ -1924,6 +1924,9 @@ def _pad_and_merge_windows(
 
 _SCATTER_TARGET_MULTIPLIER = 16
 _SCATTER_COLD_MAX_SLICE_S = 30
+# Accept a multi-slice scatter well below _SCATTER_SAMPLE so an idle slot
+# under LIMIT per_slice BY _sl doesn't trigger a redundant baseline retry.
+_SCATTER_SUFFICIENT_ROWS = 250
 
 
 def _scatter_time_slices(
@@ -2053,7 +2056,7 @@ def _run_network_quality_scatter(
     slices = _scatter_time_slices(start, end, est_rows=est_rows)
     if slices:
         fast_rows = service.client.execute(_sliced_query(slices), params)
-        if len(fast_rows) >= _SCATTER_SAMPLE:
+        if len(fast_rows) >= _SCATTER_SUFFICIENT_ROWS:
             return fast_rows
         if est_rows is not None:
             baseline_slices = _scatter_time_slices(start, end, cap_cold=False)
