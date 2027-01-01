@@ -1038,7 +1038,7 @@ def test_reaper_from_environment_wires_clickhouse_zero_rows_checker(seed) -> Non
     assert res.superseded == (b_env,)
     assert seed.status(b_env) == "superseded"
     assert any(
-        "SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `request_facts`" in call.args[0]
+        "SELECT toString(batch_id) AS batch_id_str FROM (SELECT DISTINCT batch_id FROM `request_facts`" in call.args[0]
         for call in ch.execute.call_args_list
     )
     assert env_reaper._zero_rows_checker is not None
@@ -1383,9 +1383,9 @@ def test_clickhouse_batch_has_no_rows_batches_by_domain_and_fails_closed() -> No
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_BatchClient())
     empty = checker.batch("svc-b", {"request": req_uuids, "rum_vitals": rum_uuids})  # type: ignore[attr-defined]
-    assert len(calls) == 2
+    assert len(calls) == 14
     for sql, params in calls:
-        assert "SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `" in sql
+        assert "SELECT toString(batch_id) AS batch_id_str FROM (SELECT DISTINCT batch_id FROM `" in sql
         assert "PREWHERE service_id={service_id:String} AND batch_id IN {batch_ids:Array(UUID)}" in sql
         assert params is not None and params["service_id"] == "svc-b"
         assert "batch_ids" in params
@@ -1714,7 +1714,7 @@ def test_reaper_batches_source_statuses_for_keys_per_source_domain_group(seed, m
     assert set(res.superseded) == set(batches)
     assert len(status_calls) == 2
     assert {domains for _, domains, _ in status_calls} == {("request",), ("rum_vitals", "rum_errors")}
-    assert len(ch.execute.call_args_list) == 2
+    assert len(ch.execute.call_args_list) == 4
 
 
 def test_reaper_auto_abandons_aged_unindexed_direct_rum_manifests(seed) -> None:
@@ -3076,11 +3076,11 @@ def test_clickhouse_batch_has_no_rows_large_indexed_timeout_and_exponential_back
             raise ClickHouseError("timeout", query_id="qid-bloom", status_code=500, ch_code=159)
 
     checker = publication_reaper.clickhouse_batch_has_no_rows(_IndexedTimeoutClient())
-    # Chunking caps indexed probes at 25 UUIDs (no 120s bloom-saturation timeout needed), and timeouts back off 600s -> 1200s -> 2400s.
+    # Chunking caps indexed probes at 4 UUIDs (low bloom false-positive rate, no 120s timeout needed), and timeouts back off 600s -> 1200s -> 2400s.
     with pytest.raises(ClickHouseError):
         checker.batch("svc-exp", {"request": large_bids})  # type: ignore[attr-defined]
     assert seen_settings == [None]
-    assert seen_chunk_sizes == [25]
+    assert seen_chunk_sizes == [4]
     now = 699.0
     assert checker.batch("svc-exp", {"request": large_bids}) == frozenset()  # type: ignore[attr-defined]
     assert len(seen_settings) == 1
@@ -3117,7 +3117,7 @@ def test_clickhouse_batch_has_no_rows_chunks_and_rotates_bounded_sweeps(monkeypa
             assert params is not None and params["service_id"] == "svc-rot"
             assert not any(bid in sql for bid in ordered_bids)
             chunk = json.loads(params["batch_ids"].replace("'", '"'))
-            assert len(chunk) <= 25
+            assert len(chunk) <= 4
             seen_chunks.append(chunk)
             return []
 
@@ -3125,30 +3125,33 @@ def test_clickhouse_batch_has_no_rows_chunks_and_rotates_bounded_sweeps(monkeypa
     with pytest.raises(ValueError, match="max_chunks must be positive"):
         checker.batch("svc-rot", {"request": set(ordered_bids)}, max_chunks=0)  # type: ignore[attr-defined]
 
-    # Sweep 1 checks only 2 chunks (50 UUIDs); unchecked tail 15 are never reported empty.
+    # Sweep 1 checks only 2 chunks (8 UUIDs); unchecked tail 57 are never reported empty.
     empty_1 = checker.batch("svc-rot", {"request": set(ordered_bids)}, max_chunks=2)  # type: ignore[attr-defined]
-    assert [len(c) for c in seen_chunks] == [25, 25]
-    assert empty_1 == frozenset(ordered_bids[:50])
+    assert [len(c) for c in seen_chunks] == [4, 4]
+    assert empty_1 == frozenset(ordered_bids[:8])
 
-    # Even after the first 50 disappear and 20 smaller UUIDs arrive, cursor continues at the remaining tail 15.
-    new_head = [str(UUID(int=1 + i)) for i in range(20)]
+    # Even after the first 8 disappear and 3 smaller UUIDs arrive, cursor continues at the remaining tail 57.
+    new_head = [str(UUID(int=1 + i)) for i in range(3)]
     seen_chunks.clear()
     empty_2 = checker.batch(  # type: ignore[attr-defined]
-        "svc-rot", {"request": set(new_head + ordered_bids[50:])}, max_chunks=2
+        "svc-rot", {"request": set(new_head + ordered_bids[8:])}, max_chunks=2
     )
-    assert seen_chunks == [ordered_bids[50:]]
-    assert empty_2 == frozenset(ordered_bids[50:])
+    assert [len(c) for c in seen_chunks] == [4, 4]
+    assert seen_chunks == [ordered_bids[8:12], ordered_bids[12:16]]
+    assert empty_2 == frozenset(ordered_bids[8:16])
 
-    # Reaching the end cleared the cursor so sweep 3 wraps to the new head.
-    seen_chunks.clear()
-    empty_3 = checker.batch("svc-rot", {"request": set(new_head)}, max_chunks=2)  # type: ignore[attr-defined]
-    assert seen_chunks == [new_head]
-    assert empty_3 == frozenset(new_head)
+    # Drain remaining chunks so cursor wraps cleanly back to the new head.
+    for _ in range(10):
+        seen_chunks.clear()
+        checker.batch("svc-rot", {"request": set(new_head + ordered_bids[8:])}, max_chunks=2)  # type: ignore[attr-defined]
+        if seen_chunks and seen_chunks[0][0] == new_head[0]:
+            break
+    assert seen_chunks[0][: len(new_head)] == new_head
 
-    # Without max_chunks, every passed batch is checked in chunks of <= 25.
+    # Without max_chunks, every passed batch is checked in chunks of <= 4.
     seen_chunks.clear()
     empty_all = checker.batch("svc-rot", {"request": set(ordered_bids)})  # type: ignore[attr-defined]
-    assert [len(c) for c in seen_chunks] == [25, 25, 15]
+    assert [len(c) for c in seen_chunks] == [4] * 16 + [1]
     assert empty_all == frozenset(ordered_bids)
 
 
@@ -3246,9 +3249,11 @@ def test_clickhouse_batch_has_no_rows_request_aggregates_chdb_predicate_safety(
         all_bids = {b_status, b_cache_only, b_other_svc, b_empty, b_v1_cache_only}
         empty = checker.batch("svc-a", {"request_aggregate": all_bids})  # type: ignore[attr-defined]
         assert empty == frozenset({b_other_svc, b_empty})
-        assert len(queries) == 2
+        assert len(queries) == 4
         assert "`request_aggregates_v2`" in queries[0][0]
         assert "`request_aggregates`" in queries[1][0]
+        assert "`request_aggregates_v2`" in queries[2][0]
+        assert "`request_aggregates`" in queries[3][0]
         for sql, params in queries:
             assert (
                 "PREWHERE service_id={service_id:String} AND dimension IN ('cache', 'status') "
@@ -3306,7 +3311,7 @@ def test_clickhouse_batch_has_no_rows_request_aggregates_chdb_predicate_safety(
         finally:
             real_ch.close()
         agg_forms = [f for f in wire_forms if "system.data_skipping_indices" not in f["query"][0]]
-        assert len(agg_forms) == 2
+        assert len(agg_forms) == 4
         assert all(not any(bid in f["query"][0] for bid in all_bids) for f in agg_forms)
         assert all("param_batch_ids" in f and f["param_service_id"] == ["svc-a"] for f in agg_forms)
     finally:
@@ -4793,7 +4798,7 @@ def test_retire_receipts_fair_per_domain_cursor_and_known_fresh_refs() -> None:
         by_dom: dict[str, int] = {}
         for row in page:
             by_dom[row["domain"]] = by_dom.get(row["domain"], 0) + 1
-        assert by_dom == {"assets_dims": 50, "request": 3, "value_summary": 2}
+        assert by_dom == {"assets_dims": 8, "request": 3, "value_summary": 2}
 
         # Partial zero-row evaluation (only 1 of 60 assets_dims checked) must NOT advance cursor past unchecked rows.
         pg_retired = {
@@ -4880,15 +4885,20 @@ def test_retire_receipts_fair_per_domain_cursor_and_known_fresh_refs() -> None:
         assert "request" not in reaper._retire_domain_cursors[sid]
         assert "value_summary" not in reaper._retire_domain_cursors[sid]
 
-        # Next sweep checks remaining 59 assets_dims (first 50 -> indices 1..50, then 51..59) without dropping any!
+        # Next sweep checks remaining 59 assets_dims in pages of 8 (per_domain_limit = 2 * 4) without dropping any!
         allow_only_first_asset = False
         counts_2 = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
-        assert counts_2 == {"assets_dims": 50}
-        assert reaper._retire_domain_cursors[sid]["assets_dims"] == ("1", assets_uids[50])
+        assert counts_2 == {"assets_dims": 8}
+        assert reaper._retire_domain_cursors[sid]["assets_dims"] == ("1", assets_uids[8])
 
-        counts_3 = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
-        assert counts_3 == {"assets_dims": 9}
-        assert "assets_dims" not in reaper._retire_domain_cursors[sid]
+        remaining_retired = counts_2["assets_dims"]
+        for _ in range(8):
+            c = reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
+            remaining_retired += c.get("assets_dims", 0)
+            if "assets_dims" not in reaper._retire_domain_cursors.get(sid, {}):
+                break
+        assert remaining_retired == 59
+        assert "assets_dims" not in reaper._retire_domain_cursors.get(sid, {})
     finally:
         session.close()
 
@@ -6076,7 +6086,10 @@ def test_derived_publication_presence_queries_all_statuses_and_manifest_ids() ->
 
 
 @pytest.mark.no_postgres
-def test_retire_receipts_advances_past_non_empty_head_across_restarts() -> None:
+def test_retire_receipts_advances_past_non_empty_head_across_restarts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(publication_reaper, "_NO_ROWS_BLOOM_PROBE_THRESHOLD", 25)
     chdb = pytest.importorskip("chdb.session")
     sid = "svc-retire-head-stuck"
     old_ts = "2026-12-01 00:00:00.000"

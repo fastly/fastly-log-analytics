@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
@@ -3566,20 +3566,8 @@ def _build_latency_and_url_perf_candidates_fused(
         f"PREWHERE {base_prewhere} AND {elapsed_non_empty} "
         f"WHERE {' AND '.join(url_where_parts)}"
     )
-    if is_v2:
-        qual_where_parts = (
-            ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else []) + ["url != ''"]
-        )
-        qual_url_scan = (
-            f"SELECT {COLUMNS['url']} AS url FROM {table} "
-            f"PREWHERE {base_prewhere} AND {elapsed_non_empty} "
-            f"WHERE {' AND '.join(qual_where_parts)}"
-        )
-    else:
-        qual_url_scan = url_scan
     if has_url:
-        # Stream slow URL hashes without GROUP BY so fast 1-hit URLs never enter a hash table,
-        # then scalar-filter slow URLs by count before allocating TDigest states.
+        # Stream slow URL hashes without GROUP BY so fast 1-hit URLs never enter a hash table.
         slow_where_parts = ([batch_fence] if batch_fence else []) + ([f"({filter_clause})"] if filter_clause else [])
         if is_v2:
             slow_prewhere = f"{base_prewhere} AND {elapsed_non_empty} AND `_cf_elapsed` >= 200000"
@@ -3592,22 +3580,18 @@ def _build_latency_and_url_perf_candidates_fused(
             f"PREWHERE {slow_prewhere} "
             f"WHERE {' AND '.join(slow_where_parts)}"
         )
-        qual_urls_sql = (
-            f"SELECT url FROM ({qual_url_scan}) "
-            f"WHERE cityHash64(url) IN ({slow_url_subquery}) "
-            f"GROUP BY url HAVING count() >= {min_url_cnt}"
-        )
-        url_having = "w_total >= 5 AND u_p95 >= 200.0"
+        url_filter_sql = f"WHERE cityHash64(url) IN ({slow_url_subquery}) "
+        url_having = f"count() >= {min_url_cnt} AND w_total >= 5 AND u_p95 >= 200.0"
     else:
-        qual_urls_sql = f"SELECT url FROM ({qual_url_scan}) GROUP BY url HAVING count() >= {min_url_cnt}"
-        url_having = "w_total >= 5"
+        url_filter_sql = ""
+        url_having = f"count() >= {min_url_cnt} AND w_total >= 5"
     branches.append(
         "SELECT toUInt8(3) AS dim, '' AS k1, '' AS k2, '' AS k3, url AS k_url, "
         "toFloat64(0) AS l_p95, "
         "quantileTDigest(0.95)(assumeNotNull(elapsed)) / 1000.0 AS u_p95, "
         f"count(){w_scale} AS w_total "
         f"FROM ({url_scan}) "
-        f"WHERE url IN ({qual_urls_sql}) "
+        f"{url_filter_sql}"
         f"GROUP BY url HAVING {url_having} "
         f"LIMIT {_URL_PERF_CANDIDATE_LIMIT + 1}"
     )
@@ -4954,7 +4938,7 @@ _DEEP_RAW_POSSIBLE = (
     f"OR ({COLUMNS['referer']} = '' AND (capture_v1 = 0 OR bitAnd(capture_v1, {_REFERER_CAPTURE_MASK}) != 0)))"
 )
 _AUTH_LITERAL_LIST = ", ".join(clickhouse_string_literal(p) for p in AUTH_PATHS)
-_AUTH_URL_PRED = f"url != '' AND multiSearchAnyCaseInsensitive(url, [{_AUTH_LITERAL_LIST}]) != 0 AND match(url, {{auth_regex:String}})"
+_AUTH_URL_PRED = f"url != '' AND multiSearchAnyCaseInsensitive(url, [{_AUTH_LITERAL_LIST}]) != 0"
 
 
 def _ip_abuse_lowcard_prewhere(active: set[str], *, is_v2: bool = False) -> str:
@@ -5335,7 +5319,7 @@ def _build_ip_abuse_active_probe(
     *,
     filter_clause: str,
 ) -> tuple[str, dict[str, Any]] | None:
-    """Exact status-only probe over candidate IPs to confirm absent detectors on sampled windows."""
+    """Exact status-only probe over candidate IPs returning active flags and qualifying IP subsets."""
     probe_dets = missing_status & {"content_discovery", "credential_enumeration"}
     if not probe_dets or not ip_cands:
         return None
@@ -5345,14 +5329,28 @@ def _build_ip_abuse_active_probe(
     statuses: list[str] = []
     inner_aggs: list[str] = []
     outer_aggs: list[str] = []
+    having_parts: list[str] = []
+    ip_fmt = _v2_nonnull_ip_format_sql("_ip_raw")
     if "content_discovery" in probe_dets:
         statuses.append("404")
-        inner_aggs.append("(countIf(`_cf_status` = 404) >= 20) AS c_cd")
-        outer_aggs.append("max(c_cd) AS c_cd")
+        inner_aggs.append("(countIf(`_cf_status` = 404) >= 20) AS c_cd_f")
+        outer_aggs.extend(
+            [
+                "max(c_cd_f) AS c_cd",
+                f"groupArrayIf({ip_fmt}, c_cd_f = 1) AS cd_ips",
+            ]
+        )
+        having_parts.append("c_cd_f = 1")
     if "credential_enumeration" in probe_dets:
         statuses.extend(("401", "403"))
-        inner_aggs.append("(countIf(`_cf_status` IN (401, 403)) >= 20) AS c_ce")
-        outer_aggs.append("max(c_ce) AS c_ce")
+        inner_aggs.append("(countIf(`_cf_status` IN (401, 403)) >= 20) AS c_ce_f")
+        outer_aggs.extend(
+            [
+                "max(c_ce_f) AS c_ce",
+                f"groupArrayIf({ip_fmt}, c_ce_f = 1) AS ce_ips",
+            ]
+        )
+        having_parts.append("c_ce_f = 1")
     status_pre = f"`_cf_status` = {statuses[0]}" if len(statuses) == 1 else f"`_cf_status` IN ({', '.join(statuses)})"
     params: dict[str, Any] = {}
     ip_pre = _ip_candidate_in_clause(ip_cands, "probe_ip", params, is_v2=True)
@@ -5361,10 +5359,10 @@ def _build_ip_abuse_active_probe(
     where_sql = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
     sql = (
         f"/* insight:batch_ip_abuse_active_probe */ SELECT {', '.join(outer_aggs)} "
-        f"FROM (SELECT {', '.join(inner_aggs)} FROM {table} PREWHERE {pk_scope} "
+        f"FROM (SELECT assumeNotNull(client_ip) AS _ip_raw, {', '.join(inner_aggs)} FROM {table} PREWHERE {pk_scope} "
         "AND event_timestamp >= {window_start:DateTime64(3)} AND event_timestamp < {window_end:DateTime64(3)} "
         f"AND {status_pre} AND isNotNull(client_ip) AND ({ip_pre}){where_sql} "
-        "GROUP BY client_ip)"
+        f"GROUP BY _ip_raw HAVING {' OR '.join(having_parts)})"
     )
     return sql, params
 
@@ -5405,6 +5403,7 @@ def _build_ip_abuse(
     row_sample_stride: int = 1,
     baseline_sample_plan: BaselineSamplePlan | None = None,
     verified_active: set[str] | None = None,
+    verified_det_ips: Mapping[str, list[str]] | None = None,
 ) -> tuple[str, QuerySource]:
     table = request_facts_read_table()
     is_v2 = table == REQUEST_FACTS_V2_TABLE
@@ -5438,17 +5437,25 @@ def _build_ip_abuse(
     ip_cand_set = set(ip_cands) if isinstance(ip_cands, list) else set()
     det_ip_lists: dict[str, list[str]] = {}
     det_in_exprs: dict[str, str] = {}
-    if use_window_split and w_stride == 1 and isinstance(ip_cands, list) and ip_cands and candidates is not None:
-        if any(alias in candidates for _, alias in _IP_ABUSE_FLAG_MAP):
+    if use_window_split and isinstance(ip_cands, list) and ip_cands and candidates is not None:
+        raw_det_map: dict[str, list[str]] = {}
+        if w_stride == 1 and any(alias in candidates for _, alias in _IP_ABUSE_FLAG_MAP):
             for det in sorted(eff_active):
                 alias = flag_by_det[det]
-                raw_det_ips = candidates.get(alias)
-                if isinstance(raw_det_ips, list) and raw_det_ips:
+                raw = candidates.get(alias)
+                if isinstance(raw, list) and raw:
+                    raw_det_map[det] = raw
+        elif w_stride > 1 and verified_det_ips:
+            for det in sorted(eff_active):
+                raw = verified_det_ips.get(det)
+                if isinstance(raw, list) and raw:
+                    raw_det_map[det] = raw
+        if raw_det_map:
+            for det in sorted(eff_active):
+                raw_det_ips = raw_det_map.get(det)
+                if raw_det_ips:
                     dedup_ips = [ip for ip in dict.fromkeys(raw_det_ips) if ip in ip_cand_set]
-                    if dedup_ips:
-                        det_ip_lists[det] = dedup_ips
-                    else:
-                        det_ip_lists[det] = ip_cands
+                    det_ip_lists[det] = dedup_ips if dedup_ips else ip_cands
                 else:
                     det_ip_lists[det] = ip_cands
             if any(set(ips) < ip_cand_set for ips in det_ip_lists.values()):
@@ -5601,6 +5608,13 @@ def _build_ip_abuse(
                         if is_v2
                         else f"({prewhere_clause}) AND {combined_win_pre}"
                     )
+            elif not sh_od_active and cd_ce_active and cd_ce_ips and set(cd_ce_ips) < ip_cand_set:
+                cd_ce_expr = (
+                    det_in_exprs[next(iter(cd_ce_active))]
+                    if len(cd_ce_active) == 1
+                    else _ip_candidate_in_clause(cd_ce_ips, "cand_cdce", candidate_params, is_v2=is_v2)
+                )
+                win_prewhere = f"isNotNull(client_ip) AND ({cd_ce_expr})" if is_v2 else cd_ce_expr
         win_row_filter = "" if is_v2 else ip_not_empty
         if det_in_exprs:
             det_where_parts: list[str] = []
@@ -8678,83 +8692,62 @@ def _build_beaconing(
             )
             if sub_s is not None:
                 sub_clause = f"event_timestamp >= toDateTime({to_utc_epoch_s(window_end) - sub_s}, 'UTC') AND "
-        span_having = (
-            "(toInt64(toUnixTimestamp(max(event_timestamp))) - toInt64(toUnixTimestamp(min(event_timestamp)))) >= 12"
-        )
+        span_having = "(toInt64(toUnixTimestamp(max(_ts))) - toInt64(toUnixTimestamp(min(_ts)))) >= 12"
         if stride > 1:
             ip_keep = f"(isNotNull(client_ip) AND cityHash64({_v2_nonnull_ip_hash_str_sql(ip_nn)}) % {stride} = 0)"
             fp_keep = f"({fp_expr} != '' AND cityHash64({fp_expr}) % {stride} = 0)"
-            cand_ip_sql = (
-                "cand_ip AS ("
-                f"SELECT {ip_nn} AS _ip FROM {table} "
-                f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {sub_clause}{ip_keep}{probe_where} "
-                f"GROUP BY _ip HAVING count() >= 13 AND {span_having})"
-            )
-            cand_fp_sql = (
-                "cand_fp AS ("
-                f"SELECT {fp_expr} AS _fp FROM {table} "
-                f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {sub_clause}{fp_keep}{probe_where} "
-                f"GROUP BY _fp HAVING count() >= 13 AND {span_having})"
-            )
-            proj.extend(
-                [
-                    ("m_ip", f"if({ip_keep} AND client_ip IN (SELECT _ip FROM cand_ip), client_ip, NULL)"),
-                    ("m_fp", f"if({fp_keep} AND {fp_expr} IN (SELECT _fp FROM cand_fp), {fp_expr}, '')"),
-                ]
-            )
-            cand_match = (
-                f"(({ip_keep} AND client_ip IN (SELECT _ip FROM cand_ip)) "
-                f"OR ({fp_keep} AND {fp_expr} IN (SELECT _fp FROM cand_fp)))"
-            )
-            prewhere_clause = f"{sub_clause}{cand_match}"
-            meta_sql = (
-                "meta AS ("
-                "SELECT grouping(m_ip) AS g_ip, m_ip AS ip_ent, m_fp AS fp_ent, "
-                "if(grouping(m_ip) = 0, uniqCombined(ua), uniqCombined(ip_h)) AS diversity, "
-                "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
-                f"{gaps_expr} "
-                "FROM base "
-                f"WHERE {bot_filter} "
-                "GROUP BY GROUPING SETS ((m_ip), (m_fp)) "
-                "HAVING ((g_ip = 0 AND isNotNull(ip_ent)) OR (g_ip = 1 AND fp_ent != '')) "
-                "AND n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
-                "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
-            )
+            probe_ip = f"if({ip_keep}, client_ip, CAST(NULL, 'Nullable(IPv6)'))"
+            probe_fp = f"if({fp_keep}, {fp_expr}, '')"
+            probe_prewhere = f"{sub_clause}({ip_keep} OR {fp_keep})"
         else:
-            cand_ip_sql = (
-                "cand_ip AS ("
-                f"SELECT {ip_nn} AS _ip FROM {table} "
-                f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}} AND isNotNull(client_ip){probe_where} "
-                f"GROUP BY _ip HAVING count() >= 13 AND {span_having})"
-            )
-            cand_fp_sql = (
-                "cand_fp AS ("
-                f"SELECT {fp_expr} AS _fp FROM {table} "
-                f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-                f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {fp_expr} != ''{probe_where} "
-                f"GROUP BY _fp HAVING count() >= 13 AND {span_having})"
-            )
-            proj.extend([("ip", "client_ip"), (fp, fp_expr)])
-            prewhere_clause = (
-                "((isNotNull(client_ip) AND client_ip IN (SELECT _ip FROM cand_ip)) "
-                f"OR ({fp_expr} != '' AND {fp_expr} IN (SELECT _fp FROM cand_fp)))"
-            )
-            meta_sql = (
-                "meta AS ("
-                f"SELECT grouping(ip) AS g_ip, ip AS ip_ent, {fp} AS fp_ent, "
-                "if(grouping(ip) = 0, uniqCombined(ua), uniqCombined(ip_h)) AS diversity, "
-                "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
-                f"{gaps_expr} "
-                "FROM base "
-                f"WHERE {bot_filter} "
-                f"GROUP BY GROUPING SETS ((ip), ({fp})) "
-                "HAVING ((g_ip = 0 AND isNotNull(ip_ent)) OR (g_ip = 1 AND fp_ent != '')) "
-                "AND n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
-                "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
-            )
+            ip_keep = "isNotNull(client_ip)"
+            fp_keep = f"{fp_expr} != ''"
+            probe_ip = "client_ip"
+            probe_fp = fp_expr
+            probe_prewhere = f"({ip_keep} OR {fp_keep})"
+        cand_sql = (
+            "cand_p AS ("
+            "SELECT toUInt8(grouping(_ip)) AS _g, "
+            "ifNull(_ip, toIPv6('::')) AS _c_ip, "
+            "if(grouping(_ip) = 1, toString(_fp), '') AS _c_fp "
+            "FROM ("
+            f"SELECT event_timestamp AS _ts, {probe_ip} AS _ip, {probe_fp} AS _fp "
+            f"FROM {table} "
+            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"AND event_timestamp < {{window_end:DateTime64(3)}} AND {probe_prewhere}"
+            f"{probe_where}) "
+            "GROUP BY GROUPING SETS ((_ip), (_fp)) "
+            f"HAVING ((_g = 0 AND isNotNull(_ip)) OR (_g = 1 AND _c_fp != '')) "
+            f"AND count() >= 13 AND {span_having})"
+        )
+        proj.extend(
+            [
+                (
+                    "_match_ip",
+                    f"({ip_keep} AND (toUInt8(0), ifNull(client_ip, toIPv6('::')), '') IN (SELECT _g, _c_ip, _c_fp FROM cand_p))",
+                ),
+                (
+                    "_match_fp",
+                    f"({fp_keep} AND (toUInt8(1), toIPv6('::'), toString({fp_expr})) IN (SELECT _g, _c_ip, _c_fp FROM cand_p))",
+                ),
+                ("m_ip", "if(_match_ip, client_ip, NULL)"),
+                ("m_fp", f"if(_match_fp, {fp_expr}, '')"),
+            ]
+        )
+        prewhere_clause = f"{sub_clause}(_match_ip OR _match_fp)"
+        meta_sql = (
+            "meta AS ("
+            "SELECT grouping(m_ip) AS g_ip, m_ip AS ip_ent, m_fp AS fp_ent, "
+            "if(grouping(m_ip) = 0, uniqCombined(ua), uniqCombined(ip_h)) AS diversity, "
+            "count() AS n_events, (max(sec) - min(sec)) AS span_s, "
+            f"{gaps_expr} "
+            "FROM base "
+            f"WHERE {bot_filter} "
+            "GROUP BY GROUPING SETS ((m_ip), (m_fp)) "
+            "HAVING ((g_ip = 0 AND isNotNull(ip_ent)) OR (g_ip = 1 AND fp_ent != '')) "
+            "AND n_events >= 13 AND span_s >= 12 AND length(gaps_arr) >= 12 "
+            "AND (n_events * 1.0 / nullIf(span_s, 0)) < 2.0), "
+        )
         cte, source = _base_cte(
             "beaconing",
             proj,
@@ -8763,7 +8756,7 @@ def _build_beaconing(
             prewhere_clause=prewhere_clause,
             filter_clause=filter_clause,
             table=table,
-            ctes=(cand_ip_sql, cand_fp_sql),
+            ctes=(cand_sql,),
         )
         entity_sql = f"if(a.g_ip = 0, {_v2_nonnull_ip_format_sql('assumeNotNull(a.ip_ent)')}, a.fp_ent) AS entity"
         sql = (

@@ -3521,16 +3521,12 @@ def _evaluate(
                         and window_start is not None
                         and "verified_active" in build_params
                     ):
-                        parsed_active_set = set(parsed_active)
-                        missing_status = (active_ids - parsed_active_set) & {
-                            "content_discovery",
-                            "credential_enumeration",
-                        }
-                        if missing_status:
+                        probe_dets = active_ids & {"content_discovery", "credential_enumeration"}
+                        if probe_dets:
                             from .batches import _build_ip_abuse_active_probe
 
                             probe_spec = _build_ip_abuse_active_probe(
-                                missing_status, parsed_ips, filter_clause=filter_clause
+                                probe_dets, parsed_ips, filter_clause=filter_clause
                             )
                             if probe_spec is not None:
                                 probe_sql, probe_params = probe_spec
@@ -3544,17 +3540,24 @@ def _evaluate(
                                 if probe_rows:
                                     probed = probe_rows[0]
                                     flag_by_det = {
-                                        "content_discovery": "c_cd",
-                                        "credential_enumeration": "c_ce",
+                                        "content_discovery": ("c_cd", "cd_ips"),
+                                        "credential_enumeration": ("c_ce", "ce_ips"),
                                     }
                                     verified = {
                                         det
                                         for det in active_ids
-                                        if det in parsed_active_set
-                                        or det not in missing_status
-                                        or int(probed.get(flag_by_det[det]) or 0) > 0
+                                        if det not in probe_dets or int(probed.get(flag_by_det[det][0]) or 0) > 0
                                     }
                                     extra_build_kwargs["verified_active"] = verified
+                                    if "verified_det_ips" in build_params:
+                                        verified_det_ips = {
+                                            det: [str(ip) for ip in raw_ips if ip]
+                                            for det in probe_dets
+                                            if isinstance((raw_ips := probed.get(flag_by_det[det][1])), list)
+                                            and raw_ips
+                                        }
+                                        if verified_det_ips:
+                                            extra_build_kwargs["verified_det_ips"] = verified_det_ips
                     built_sql, built_source = batch.build_sql(
                         active_ids,
                         **build_kwargs,
