@@ -3100,3 +3100,216 @@ def test_dashboard_filtered_watermark_overlaps_fact_query(monkeypatch: pytest.Mo
     assert resp.earliest_log_at == wm.coverage_start.isoformat()
     assert resp.latest_log_at == wm.coverage_end.isoformat()
     assert any(t.get("section") == "dashboard.watermark" for t in resp.section_timings)
+
+
+def test_exact_card_sql_split_prewhere_filters_empty_before_array_join() -> None:
+    from backend.high_scale import dashboard as hs_dashboard
+
+    sql = hs_dashboard._exact_card_sql(
+        ["url", "ip"],
+        "publication_state='visible' AND batch_id IN (SELECT batch_id FROM high_scale_batch_publications)",
+        limit=250,
+        prewhere=False,
+        prewhere_sql="service_id={service_id:String} AND (event_timestamp >= {edge_0_s:DateTime64(3)})",
+        include_totals=True,
+        table="request_facts",
+    )
+    assert "arrayFilter(p -> p.2 != '', [" in sql
+    assert "ARRAY JOIN pairs AS pair" in sql
+    assert "PREWHERE service_id={service_id:String} AND (event_timestamp >= {edge_0_s:DateTime64(3)}) " in sql
+    assert "WHERE publication_state='visible' AND batch_id IN (SELECT " in sql
+    assert "AND v != ''" not in sql
+
+
+def test_edge_facts_prewhere_low_card_map_and_ua_only_limit_chdb_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    chdb = pytest.importorskip("chdb.session")
+    from concurrent.futures import Future
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+
+    session = chdb.Session()
+    try:
+        session.query("SET session_timezone='UTC'")
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree ORDER BY (service_id, domain, generation, batch_id, manifest_version)"
+        )
+        session.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "url String, client_ip Nullable(IPv6), country LowCardinality(String), "
+            "`_cf_status` Nullable(UInt16), `_cf_edge` Nullable(UInt8), "
+            "`_cf_is_ipv6` Nullable(UInt8), `_cf_waf` Nullable(UInt8), "
+            "`_cf_ddos_detected` Nullable(UInt8), `_cf_req_is_range` Nullable(UInt8), "
+            "`_cf_sample_prob` Nullable(Float64), custom_fields Map(String, String)"
+            ") ENGINE = MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        vis_bid = "00000000-0000-0000-0000-000000000001"
+        hid_bid = "00000000-0000-0000-0000-000000000002"
+        session.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc-e', 'request', 1, '{vis_bid}', 'visible', 1), "
+            f"('svc-e', 'request', 1, '{hid_bid}', 'pending', 1)"
+        )
+        session.query(
+            f"INSERT INTO request_facts_v2 SELECT "
+            f"'svc-e', "
+            f"toDateTime64('2026-09-14 00:00:15', 3, 'UTC') + toIntervalSecond(number % 40), "
+            f"toUUID('{vis_bid}'), "
+            f"if(number % 7 = 0, '', concat('/p/', toString(number % 300))), "
+            f"if(number % 11 = 0, NULL, toIPv6(concat('::ffff:192.0.2.', toString(1 + (number % 200))))), "
+            f"['US', 'GB', '', 'DE', 'FR'][1 + (number % 5)], "
+            f"if(number % 9 = 0, NULL, toUInt16([200, 404, 500, 302][1 + (number % 4)])), "
+            f"if(number % 6 = 0, NULL, toUInt8(number % 2)), "
+            f"if(number % 8 = 0, NULL, toUInt8(number % 2)), "
+            f"if(number % 10 = 0, NULL, toUInt8(number % 2)), "
+            f"if(number % 12 = 0, NULL, toUInt8(number % 2)), "
+            f"if(number % 13 = 0, NULL, toUInt8(number % 2)), "
+            f"CAST(NULL AS Nullable(Float64)), "
+            f"map("
+            f"'cache', ['HIT', 'MISS', '', 'PASS'][1 + (number % 4)], "
+            f"'backend', if(number % 17 = 0, '', concat('be-', toString(number % 260))), "
+            f"'ua', if(number % 13 = 0, '', concat('UA/', toString(number % 320))), "
+            f"'referer', if(number % 5 = 0, '', concat('https://ref/', toString(number % 280)))"
+            f") FROM numbers(1200)"
+        )
+        session.query(
+            f"INSERT INTO request_facts_v2 VALUES ("
+            f"'svc-e', '2026-09-14 00:00:20.000', '{hid_bid}', '/hidden', toIPv6('::ffff:198.51.100.9'), "
+            f"'ZZ', 599, 1, 0, 1, 1, 1, NULL, map('cache','HIDDEN','backend','be-hidden','ua','UA/hidden','referer',''))"
+        )
+
+        def _fmt_params(raw: dict[str, Any]) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in raw.items():
+                if isinstance(v, datetime):
+                    out[k] = v.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                else:
+                    out[k] = v
+            return out
+
+        def _run_edge(weighted_mode: bool) -> tuple[dict[str, Any], list[str]]:
+            seen_sql: list[str] = []
+
+            def _handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+                seen_sql.append(sql)
+                if "request_aggregates_1h_v2" in sql:
+                    return []
+                if "FROM request_aggregates" in sql:
+                    return [] if "AS total_count" not in sql else [{"total_count": 0}]
+                if "FROM request_facts_v2" in sql:
+                    res = json.loads(str(session.query(sql, "JSON", params=_fmt_params(params))))
+                    return res["data"]
+                return []
+
+            client = FakeRealCHClient(_handler, pending=None)
+            monkeypatch.setattr(client, "_get_pending_batches", lambda _sid: None)
+            svc = HighScaleService("svc-e", client, b"secret", _watermark())
+            sink: Future[list[tuple[str, int]] | None] = Future()
+            fields = ["url", "ip", "ua", "referer", "country", "status", "edge", "cache", "backend"]
+            if weighted_mode:
+                session.query(
+                    f"ALTER TABLE request_facts_v2 UPDATE `_cf_sample_prob` = "
+                    f"multiIf(equals(country, 'US'), 0.25, equals(country, 'GB'), 0.5, equals(country, 'DE'), 0.3, 1.0) "
+                    f"WHERE batch_id = toUUID('{vis_bid}')"
+                )
+            resp = hs_dashboard._dashboard_aggregates(
+                svc,
+                AggregatesRequest(fields=fields, chart_interval="1 hour"),
+                "2026-09-14T00:00:15+00:00",
+                "2026-09-14T02:00:45+00:00",
+                ua_rows_sink=sink,
+            )
+            return {"resp": resp, "ua_sink": sink.result()}, seen_sql
+
+        def _legacy_exact(fields: list[str], *, weighted_mode: bool) -> dict[str, tuple[list[tuple[str, int]], int]]:
+            fence = (
+                "batch_id IN (SELECT batch_id FROM high_scale_batch_publications "
+                "WHERE service_id='svc-e' AND domain='request' "
+                "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible')"
+            )
+            edge_cond = (
+                "service_id='svc-e' AND event_timestamp >= toDateTime64('2026-09-14 00:00:15', 3, 'UTC') "
+                "AND event_timestamp < toDateTime64('2026-09-14 00:01:00', 3, 'UTC') "
+                f"AND {fence}"
+            )
+            sql_all = hs_dashboard._exact_card_sql(
+                fields,
+                edge_cond,
+                limit=250,
+                prewhere=False,
+                weighted=weighted_mode,
+                include_totals=True,
+                table="request_facts_v2",
+            )
+            rows = json.loads(str(session.query(sql_all, "JSON")))["data"]
+            out: dict[str, tuple[list[tuple[str, int]], int]] = {}
+            for r in rows:
+                fn = str(r["field_name"])
+                items, _ = out.setdefault(fn, ([], int(r["nn_total"])))
+                items.append((str(r["v"]), int(r["c"])))
+            ua_sql = hs_dashboard._exact_card_sql(
+                ["ua"],
+                edge_cond,
+                limit=2001,
+                prewhere=False,
+                weighted=weighted_mode,
+                include_totals=True,
+                table="request_facts_v2",
+            )
+            ua_rows = json.loads(str(session.query(ua_sql, "JSON")))["data"]
+            out["ua"] = ([(str(r["v"]), int(r["c"])) for r in ua_rows], int(ua_rows[0]["nn_total"]))
+            return out
+
+        def _assert_sql_invariants(fact_sqls: list[str], *, weighted_mode: bool) -> None:
+            for sql in fact_sqls:
+                assert "PREWHERE service_id={service_id:String} AND (" in sql, sql
+                assert "WHERE batch_id IN (SELECT batch_id FROM high_scale_batch_publications" in sql, sql
+                pre_part = sql.split("WHERE batch_id IN", 1)[0]
+                assert "high_scale_batch_publications" not in pre_part, sql
+            low_sqls = [s for s in fact_sqls if ("sumMapIf(" if weighted_mode else "countMapIf(") in s]
+            assert len(low_sqls) == 1
+            assert "ARRAY JOIN" not in low_sqls[0]
+            assert "OVER (" not in low_sqls[0]
+            high_sqls = [s for s in fact_sqls if "ARRAY JOIN pairs AS pair" in s]
+            assert len(high_sqls) == 1
+            assert "LIMIT 250 BY field_name" in high_sqls[0]
+            assert "LIMIT 2001" not in high_sqls[0]
+            assert "arrayFilter(p -> p.2 != '', [" in high_sqls[0]
+            ua_sqls = [s for s in fact_sqls if "LIMIT 2001" in s]
+            assert len(ua_sqls) == 1
+            assert "ARRAY JOIN" not in ua_sqls[0]
+
+        for weighted_mode in (False, True):
+            hs_dashboard._dashboard_memo.cache.clear()
+            got, seen_sql = _run_edge(weighted_mode)
+            fact_sqls = [s for s in seen_sql if "FROM request_facts_v2" in s and "edge_0_s" in s]
+            if weighted_mode:
+                fact_sqls = [s for s in fact_sqls if "__min_sample_prob__" not in s]
+            _assert_sql_invariants(fact_sqls, weighted_mode=weighted_mode)
+            expected = _legacy_exact(
+                ["url", "ip", "ua", "referer", "country", "status", "edge", "cache", "backend"],
+                weighted_mode=weighted_mode,
+            )
+            resp = got["resp"]
+            for f in ("url", "ip", "ua", "referer", "country", "status", "edge", "cache", "backend"):
+                exp_entries, exp_total = expected[f]
+                assert resp.data[f].total == exp_total, (weighted_mode, f)
+                exp_top10 = [(e[0], e[1]) for e in exp_entries[:10]]
+                got_top10 = [(str(x.value).lower() if f == "edge" else str(x.value), x.count) for x in resp.data[f].top]
+                assert got_top10 == exp_top10, (weighted_mode, f, got_top10, exp_top10)
+            assert len(got["ua_sink"]) == 320
+            assert got["ua_sink"] == expected["ua"][0]
+            assert all(k != "ZZ" for k, _ in expected["country"][0])
+            assert all(k != "/hidden" for k, _ in expected["url"][0])
+            assert resp.map_data
+            assert all(m.country != "ZZ" for m in resp.map_data)
+            assert {m.country: m.count for m in resp.map_data} == dict(expected["country"][0])
+    finally:
+        session.close()

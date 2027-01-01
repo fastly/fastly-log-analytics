@@ -1594,6 +1594,55 @@ def _facts_time_series_with_count(
 
 
 _CUSTOM_CARD_BATCH_SIZE = 8
+_LOW_CARD_EDGE_FIELDS: frozenset[str] = frozenset(
+    {
+        "backend",
+        "cache",
+        "c_speed",
+        "c_type",
+        "cc_flags",
+        "content_type",
+        "country",
+        "ddos_detected",
+        "edge",
+        "fastly_error",
+        "is_ipv6",
+        "method",
+        "p_desc",
+        "p_type",
+        "pop",
+        "proto",
+        "req_is_range",
+        "resp_header_content_encoding",
+        "resp_vary",
+        "server_region",
+        "status",
+        "tls",
+        "transport",
+        "vcl_generation",
+        "waf",
+        "waf_resp",
+    }
+)
+
+
+def _unpack_edge_map(val: Any) -> list[tuple[str, int]]:
+    pairs: Iterable[tuple[Any, Any]]
+    if isinstance(val, Mapping):
+        pairs = val.items()
+    elif isinstance(val, (list, tuple)) and len(val) == 2 and isinstance(val[0], (list, tuple)):
+        pairs = zip(val[0], val[1], strict=False)
+    else:
+        return []
+    out: list[tuple[str, int]] = []
+    for k, v in pairs:
+        if v is None:
+            continue
+        key = str(k)
+        if key == "":
+            continue
+        out.append((key, int(round(v)) if isinstance(v, float) else int(v)))
+    return out
 
 
 def _exact_card_sql(
@@ -1607,6 +1656,7 @@ def _exact_card_sql(
     include_totals: bool = False,
     virtual_fields: Sequence[tuple[str, str]] = (),
     table: str | None = None,
+    prewhere_sql: str | None = None,
 ) -> str:
     target = request_facts_read_table() if table is None else table
     carry_weight = (
@@ -1643,7 +1693,11 @@ def _exact_card_sql(
                 f"FROM {target} PREWHERE {where}) ARRAY JOIN pairs AS pair"
             )
         else:
-            source = f"FROM {target} ARRAY JOIN [{pairs_sql}] AS pair WHERE {where} AND v != ''"
+            filter_sql = f"PREWHERE {prewhere_sql} WHERE {where}" if prewhere_sql else f"WHERE {where}"
+            source = (
+                f"FROM (SELECT arrayFilter(p -> p.2 != '', [{pairs_sql}]) AS pairs{carry_weight} "
+                f"FROM {target} {filter_sql}) ARRAY JOIN pairs AS pair"
+            )
     count_sql = _weighted_count(table=target) if weighted else "count()"
     totals = f", sum({count_sql}) OVER (PARTITION BY field_name) AS nn_total" if include_totals else ""
     return (
@@ -2744,16 +2798,20 @@ def _dashboard_aggregates(
                 def _fetch_edge_facts(*, weighted: bool = False) -> dict[str, Any]:
                     edge_params: dict[str, Any] = {"service_id": service.service_id}
                     edge_time_sql = _edge_time_clause(edge_slices, edge_params)
-                    edge_fence = visible_publication_fence_sql(
+                    edge_pk_where = f"service_id={{service_id:String}} AND {edge_time_sql}"
+                    edge_fence_raw = visible_publication_fence_sql(
                         "request", client=service.client, service_id=service.service_id, table=table
                     )
-                    edge_where_raw = f"service_id={{service_id:String}} AND {edge_fence} AND {edge_time_sql}"
-                    edge_where = (
-                        service.client.rewrite_publication_fence(edge_where_raw, edge_params)
+                    edge_fence = (
+                        service.client.rewrite_publication_fence(edge_fence_raw, edge_params)
                         if hasattr(service.client, "rewrite_publication_fence")
-                        else edge_where_raw
+                        else edge_fence_raw
                     )
+                    edge_where = f"{edge_pk_where} AND {edge_fence}"
                     edge_prewhere = not has_non_publication_subquery(edge_where)
+                    edge_filter_sql = (
+                        f"PREWHERE {edge_where}" if edge_prewhere else f"PREWHERE {edge_pk_where} WHERE {edge_fence}"
+                    )
                     non_virtual_edge_fields = [f for f in dim_fields_to_query if f not in _VIRTUAL_CSV_COLUMNS]
                     virtual_edge_fields = [
                         (f, _VIRTUAL_CSV_COLUMNS[f])
@@ -2804,7 +2862,7 @@ def _dashboard_aggregates(
                         meta_rows = service.client.execute(
                             f"SELECT {edge_count_sql} AS __total_count__"
                             f"{'' if weighted else f', {min_sample_prob_expr} AS __min_sample_prob__'} "
-                            f"FROM {table} WHERE {edge_where}",
+                            f"FROM {table} {edge_filter_sql}",
                             edge_params,
                         )
                         meta_row = meta_rows[0] if meta_rows else {}
@@ -2814,27 +2872,75 @@ def _dashboard_aggregates(
                             if raw_sp is not None and float(raw_sp) < 1.0:
                                 return {"weighted": True}
                         if non_virtual_edge_fields:
-                            edge_lim = max(250, (ua_bot_limit + 1) if ua_bot_limit is not None else 0)
-                            card_rows = service.client.execute(
-                                _exact_card_sql(
-                                    non_virtual_edge_fields,
-                                    edge_where,
-                                    limit=edge_lim,
-                                    prewhere=edge_prewhere,
-                                    weighted=weighted,
-                                    include_totals=True,
-                                    table=table,
-                                ),
-                                edge_params,
-                            )
-                            for cr in card_rows:
-                                fn = str(cr["field_name"])
-                                entries, _ = edge_cards.setdefault(fn, ([], int(cr["nn_total"])))
-                                entries.append((str(cr["v"]), int(cr["c"])))
+                            low_card_fields = [f for f in non_virtual_edge_fields if f in _LOW_CARD_EDGE_FIELDS]
+                            ua_edge_lim = max(250, ua_bot_limit + 1) if ua_bot_limit is not None else 250
+                            separate_ua = "ua" in non_virtual_edge_fields and ua_edge_lim > 250
+                            high_card_fields = [
+                                f
+                                for f in non_virtual_edge_fields
+                                if f not in _LOW_CARD_EDGE_FIELDS and not (separate_ua and f == "ua")
+                            ]
+                            if low_card_fields:
+                                inner_exprs = ([f"{_request_weight_expr(table)} AS _w"] if weighted else []) + [
+                                    f"toString({_field_sql_column(f, table=table)}) AS `_lc_{f}`"
+                                    for f in low_card_fields
+                                ]
+                                outer_exprs = [
+                                    (
+                                        "mapApply((k, v) -> (k, toUInt64(round(v))), "
+                                        f"sumMapIf(map(`_lc_{f}`, _w), `_lc_{f}` != '')) AS `_m_{f}`"
+                                        if weighted
+                                        else f"countMapIf(`_lc_{f}`, `_lc_{f}` != '') AS `_m_{f}`"
+                                    )
+                                    for f in low_card_fields
+                                ]
+                                lc_rows = service.client.execute(
+                                    f"SELECT {', '.join(outer_exprs)} FROM ("
+                                    f"SELECT {', '.join(inner_exprs)} FROM {table} {edge_filter_sql})",
+                                    edge_params,
+                                )
+                                lc_row = lc_rows[0] if lc_rows else {}
+                                for f in low_card_fields:
+                                    entries = _unpack_edge_map(lc_row.get(f"_m_{f}"))
+                                    nn_total = sum(cnt for _, cnt in entries)
+                                    entries.sort(key=lambda item: (-item[1], item[0]))
+                                    edge_cards[f] = (entries[:250], nn_total)
+                            if high_card_fields:
+                                card_rows = service.client.execute(
+                                    _exact_card_sql(
+                                        high_card_fields,
+                                        edge_where if edge_prewhere else edge_fence,
+                                        limit=250,
+                                        prewhere=edge_prewhere,
+                                        prewhere_sql=None if edge_prewhere else edge_pk_where,
+                                        weighted=weighted,
+                                        include_totals=True,
+                                        table=table,
+                                    ),
+                                    edge_params,
+                                )
+                                for cr in card_rows:
+                                    fn = str(cr["field_name"])
+                                    entries, _ = edge_cards.setdefault(fn, ([], int(cr["nn_total"])))
+                                    entries.append((str(cr["v"]), int(cr["c"])))
+                            if separate_ua:
+                                ua_col = _field_sql_column("ua", table=table)
+                                ua_rows = service.client.execute(
+                                    f"SELECT {ua_col} AS v, {edge_count_sql} AS c, "
+                                    f"sum({edge_count_sql}) OVER () AS nn_total "
+                                    f"FROM {table} {edge_filter_sql} AND {ua_col} != '' "
+                                    f"GROUP BY v ORDER BY c DESC, v ASC LIMIT {ua_edge_lim}",
+                                    edge_params,
+                                )
+                                if ua_rows:
+                                    edge_cards["ua"] = (
+                                        [(str(r["v"]), int(r["c"])) for r in ua_rows],
+                                        int(ua_rows[0]["nn_total"]),
+                                    )
                         if edge_interval_sql is not None:
                             ts_rows = service.client.execute(
                                 f"SELECT {edge_interval_sql} AS bucket_start, {edge_count_sql} AS value "
-                                f"FROM {table} WHERE {edge_where} GROUP BY bucket_start ORDER BY bucket_start",
+                                f"FROM {table} {edge_filter_sql} GROUP BY bucket_start ORDER BY bucket_start",
                                 edge_params,
                             )
                             edge_ts = [

@@ -1024,3 +1024,117 @@ def test_v1_v2_security_ngwaf_and_waf_columns_parity(monkeypatch: pytest.MonkeyP
         assert "`_cf_waf_sig`" in v2_sqls[name]
         assert "custom_fields['ngwaf_bot']" in v1_sqls[name]
         assert "custom_fields['waf_sig']" in v1_sqls[name]
+
+
+def test_resolve_unenriched_ngwaf_bots_splits_prewhere_and_fence_where(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.high_scale import security as hs_security
+
+    chdb = pytest.importorskip("chdb.session")
+    session = chdb.Session()
+    try:
+        session.query("SET session_timezone='UTC'")
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree ORDER BY (service_id, domain, generation, batch_id, manifest_version)"
+        )
+        session.query(
+            "CREATE TABLE request_facts ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), "
+            "publication_state LowCardinality(String), batch_id UUID, country LowCardinality(String), "
+            "custom_fields Map(String, String)"
+            ") ENGINE = MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        session.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id String, event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "country LowCardinality(String), `_cf_waf_sig` String, "
+            "`_cf_ngwaf_bot` LowCardinality(String), `_cf_waf_req_id` String, "
+            "`_cf_sample_prob` Nullable(Float64)"
+            ") ENGINE = MergeTree ORDER BY (service_id, event_timestamp)"
+        )
+        vis_bid = "00000000-0000-0000-0000-000000000010"
+        hid_bid = "00000000-0000-0000-0000-000000000020"
+        session.query(
+            f"INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc-n', 'request', 1, '{vis_bid}', 'visible', 1), "
+            f"('svc-n', 'request', 1, '{hid_bid}', 'pending', 1)"
+        )
+        session.query(
+            f"INSERT INTO request_facts VALUES "
+            f"('svc-n', '2026-12-20 10:05:00.000', 'visible', '{vis_bid}', 'US', "
+            f"map('waf_sig','VERIFIED-BOT.google','ngwaf_bot','','waf_req_id','wr-vis')), "
+            f"('svc-n', '2026-12-20 10:06:00.000', 'visible', '{vis_bid}', 'GB', "
+            f"map('waf_sig','VERIFIED-BOT.bing','ngwaf_bot','','waf_req_id','wr-gb')), "
+            f"('svc-n', '2026-12-20 10:07:00.000', 'visible', '{hid_bid}', 'US', "
+            f"map('waf_sig','VERIFIED-BOT.hid','ngwaf_bot','','waf_req_id','wr-hid'))"
+        )
+        session.query(
+            f"INSERT INTO request_facts_v2 VALUES "
+            f"('svc-n', '2026-12-20 10:05:00.000', '{vis_bid}', 'US', 'VERIFIED-BOT.google', '', 'wr-vis', NULL), "
+            f"('svc-n', '2026-12-20 10:06:00.000', '{vis_bid}', 'GB', 'VERIFIED-BOT.bing', '', 'wr-gb', NULL), "
+            f"('svc-n', '2026-12-20 10:07:00.000', '{hid_bid}', 'US', 'VERIFIED-BOT.hid', '', 'wr-hid', NULL)"
+        )
+
+        class _PgFake:
+            def execute(self, _sql: str, _params: Any = None) -> Any:
+                return SimpleNamespace(
+                    fetchall=lambda: [
+                        ("wr-vis", "GoogleBot", "search", "google"),
+                        ("wr-gb", "BingBot", "search", "bing"),
+                        ("wr-hid", "HiddenBot", "search", "hid"),
+                    ]
+                )
+
+            def close(self) -> None:
+                pass
+
+        monkeypatch.setattr(hs_security, "is_real_clickhouse_client", lambda _c: True)
+        monkeypatch.setattr("backend.config.get_ngwaf_workspace_id", lambda _sid: "ws-n")
+        monkeypatch.setattr("backend.core.metadata.base.get_pg_readonly_connection", lambda: _PgFake())
+
+        for use_v2 in (False, True):
+            if use_v2:
+                monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+            else:
+                monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+            for filters, expected in (
+                ({}, {"GoogleBot": 1, "BingBot": 1}),
+                ({"country": {"mode": "include", "values": ["US"]}}, {"GoogleBot": 1}),
+            ):
+                seen: list[str] = []
+
+                class _ChClient:
+                    def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+                        seen.append(sql)
+                        fmt_params = {
+                            k: (
+                                v.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+                                if isinstance(v, datetime)
+                                else v
+                            )
+                            for k, v in (params or {}).items()
+                        }
+                        return json.loads(str(session.query(sql, "JSON", params=fmt_params)))["data"]
+
+                svc = SimpleNamespace(service_id="svc-n", client=_ChClient())
+                scope = hs_security._scope(
+                    svc,
+                    SimpleNamespace(filters=filters),
+                    "2026-12-20T10:00:00Z",
+                    "2026-12-20T11:00:00Z",
+                )
+                totals, _, _, _ = hs_security._resolve_unenriched_ngwaf_bots(svc, scope, 3600)
+                assert totals == expected, (use_v2, filters, totals)
+                assert len(seen) == 1
+                sql = seen[0]
+                assert "PREWHERE service_id={service_id:String} AND event_timestamp >= {start:DateTime64(3)}" in sql
+                pre_part, where_part = sql.split(" WHERE ", 1)
+                assert "position(" in pre_part
+                assert "high_scale_batch_publications" not in pre_part
+                assert "batch_id IN (SELECT batch_id FROM high_scale_batch_publications" in where_part
+                if filters:
+                    assert "country IN (" in where_part
+    finally:
+        session.close()
