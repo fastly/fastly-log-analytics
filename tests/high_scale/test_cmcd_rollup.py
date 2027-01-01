@@ -865,10 +865,12 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
         }
         assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
         for sql, _ in client.calls:
+            if "cmcd_rollup:session_hourly_plan" in sql:
+                continue
             assert "publication_state='visible'" in sql
             assert "high_scale_batch_publications" in sql
             assert "cityHash64" not in sql
-        assert len(client.calls) == 4
+        assert len(client.calls) == 8
         summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary_and_dims" in sql)
         for col in ("br_sum_v", "bl_sum_v", "util_sum_v", "_bl_q", "_mtp_q"):
             assert re.search(rf"\b{col}\b", summary_sql), col
@@ -876,22 +878,42 @@ def test_cmcd_rollup_chdb_parity_all_sections_multi_minute_multi_batch(
             assert re.search(rf"\b{col}\b", summary_sql) is None, col
         life_ts_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:sessions_life_ts" in sql)
         assert life_ts_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
+        assert "WITH bkt_sid AS (" in life_ts_sql
+        assert "ARRAY JOIN" not in life_ts_sql
         assert "groupBitOr(ladder_mask)" in life_ts_sql
-        bd_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_breakdowns" in sql)
-        assert "mtp_hist_v" in bd_sql and re.search(r"\bmedian_mtp\b", bd_sql)
-        assert "mtp_hist_all" not in bd_sql and re.search(r"\bmedian_mtp_all\b", bd_sql) is None
+        assert "countIf(bitAnd(sess_ladder," in life_ts_sql
+        bd_sqls = [sql for sql, _ in client.calls if "cmcd_rollup:session_breakdowns:" in sql]
+        assert len(bd_sqls) == 4
+        for sql in bd_sqls:
+            assert "ARRAY JOIN" not in sql
+        content_sql = next(sql for sql in bd_sqls if "session_breakdowns:top_content" in sql)
+        asn_sql = next(sql for sql in bd_sqls if "session_breakdowns:rebuffer_by_asn" in sql)
+        country_sql = next(sql for sql in bd_sqls if "session_breakdowns:rebuffer_by_country" in sql)
+        sdim_sql = next(sql for sql in bd_sqls if "session_breakdowns:session_dims" in sql)
+        assert "mtp_hist" not in content_sql and "mtp_hist" not in asn_sql
+        if native_available():
+            assert "if(semantic_version >=" not in summary_sql
+            assert "if(semantic_version >=" not in life_ts_sql
+            for sql in bd_sqls:
+                assert "if(semantic_version >=" not in sql
+                assert "CAST(mtp_hist" not in sql
+            assert "w_mtp_hist_v AS _mh" in country_sql and re.search(r"\bmedian_mtp\b", country_sql)
+        else:
+            assert (
+                f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+                "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)')) AS _mh" in country_sql
+            )
+        assert "mtp_hist_all" not in country_sql and re.search(r"\bmedian_mtp_all\b", country_sql) is None
+        assert "WITH top_c AS (" in country_sql and "country IN (SELECT country FROM top_c)" in country_sql
+        assert "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, asn ASC LIMIT {top_n:UInt32}" in asn_sql
+        assert "GROUP BY GROUPING SETS ((sf), (st))" in sdim_sql and "uniqExact(sid_h)" in sdim_sql
         for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
-            assert re.search(rf"\b{col}\b", bd_sql), col
+            assert re.search(rf"\b{col}\b", content_sql), col
+            assert re.search(rf"\b{col}\b", asn_sql), col
         for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
-            assert re.search(rf"\b{col}\b", bd_sql) is None, col
-        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
-        assert "ARRAY JOIN arrayFilter(" in bd_sql
-        assert (
-            f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
-            "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)')) AS _mh" in bd_sql
-        )
-        assert "sumMapIf(_mh, _tag.1 = 'country') AS _mh" in bd_sql
-        assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
+            assert re.search(rf"\b{col}\b", content_sql) is None, col
+            assert re.search(rf"\b{col}\b", asn_sql) is None, col
+        assert "arrayCumSum(" in country_sql and "quantileTDigestWeighted" not in country_sql
 
         CmcdAggregatesResponse.model_validate(roll_res)
         assert roll_res["has_data"] is True
@@ -1021,7 +1043,7 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
         client.calls.clear()
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         assert not any("cmcd_projection_facts" in sql for sql, _ in client.calls)
-        assert len(client.calls) == 4
+        assert len(client.calls) == 8
         summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary_and_dims" in sql)
         for col in ("br_sum_all", "bl_sum_all", "util_sum_all", "_bl_q_all", "_mtp_q_all"):
             assert re.search(rf"\b{col}\b", summary_sql), col
@@ -1029,20 +1051,35 @@ def test_cmcd_rollup_chdb_parity_no_ot_uses_all_prefix_and_bl_without_bs(
             assert re.search(rf"\b{col}\b", summary_sql) is None, col
         life_ts_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:sessions_life_ts" in sql)
         assert life_ts_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
+        assert "WITH bkt_sid AS (" in life_ts_sql
+        assert "ARRAY JOIN" not in life_ts_sql
         assert "groupBitOr(ladder_mask)" in life_ts_sql
-        bd_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_breakdowns" in sql)
+        bd_sqls = [sql for sql, _ in client.calls if "cmcd_rollup:session_breakdowns:" in sql]
+        assert len(bd_sqls) == 4
+        for sql in bd_sqls:
+            assert "ARRAY JOIN" not in sql
+        content_sql = next(sql for sql in bd_sqls if "session_breakdowns:top_content" in sql)
+        asn_sql = next(sql for sql in bd_sqls if "session_breakdowns:rebuffer_by_asn" in sql)
+        country_sql = next(sql for sql in bd_sqls if "session_breakdowns:rebuffer_by_country" in sql)
         for col in ("br_sum_all", "br_cnt_all", "bl_sum_all", "bl_cnt_all", "avg_br_all", "avg_bl_all"):
-            assert re.search(rf"\b{col}\b", bd_sql), col
+            assert re.search(rf"\b{col}\b", content_sql), col
+            assert re.search(rf"\b{col}\b", asn_sql), col
         for col in ("br_sum_v", "br_cnt_v", "bl_sum_v", "bl_cnt_v", "avg_br", "avg_bl"):
-            assert re.search(rf"\b{col}\b", bd_sql) is None, col
-        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
-        assert "ARRAY JOIN arrayFilter(" in bd_sql
-        assert (
-            f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
-            "w_mtp_hist_all, CAST(mtp_hist_all, 'Map(UInt16, Float64)')) AS _mh" in bd_sql
-        )
-        assert "sumMapIf(_mh, _tag.1 = 'country') AS _mh" in bd_sql
-        assert "arrayCumSum(" in bd_sql and "quantileTDigestWeighted" not in bd_sql
+            assert re.search(rf"\b{col}\b", content_sql) is None, col
+            assert re.search(rf"\b{col}\b", asn_sql) is None, col
+        if native_available():
+            assert "if(semantic_version >=" not in summary_sql
+            assert "if(semantic_version >=" not in life_ts_sql
+            for sql in bd_sqls:
+                assert "if(semantic_version >=" not in sql
+                assert "CAST(mtp_hist" not in sql
+            assert "w_mtp_hist_all AS _mh" in country_sql
+        else:
+            assert (
+                f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+                "w_mtp_hist_all, CAST(mtp_hist_all, 'Map(UInt16, Float64)')) AS _mh" in country_sql
+            )
+        assert "arrayCumSum(" in country_sql and "quantileTDigestWeighted" not in country_sql
         assert roll_res["overview"]["rebuffer_rate"] == 0.0
         assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"]
         assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]
@@ -2163,10 +2200,12 @@ def test_cmcd_rollup_partial_gap_stitch_head_tail_and_straddling_bucket_parity(
         assert any("cmcd_rollup:gap_probe" in sql for sql in sqls)
         assert any("cmcd_rollup:gap_summary" in sql for sql in sqls)
         assert any("cmcd_rollup:gap_dims" in sql for sql in sqls)
+        assert not any("cmcd_rollup:gap_quantiles" in sql for sql in sqls)
         if bucket_seconds > 60:
-            assert any("cmcd_rollup:gap_quantiles" in sql for sql in sqls)
-        else:
-            assert not any("cmcd_rollup:gap_quantiles" in sql for sql in sqls)
+            sum_sql = next(sql for sql in sqls if "cmcd_rollup:summary_and_dims" in sql)
+            gap_sum_sql = next(sql for sql in sqls if "cmcd_rollup:gap_summary" in sql)
+            assert "_bl_gap_m" in sum_sql and "_mtp_gap_m" in sum_sql
+            assert "_bl_gap_m" in gap_sum_sql and "_mtp_gap_m" in gap_sum_sql
         assert "reason=partial_gap_stitched" in caplog.text
 
         CmcdAggregatesResponse.model_validate(roll_res)
@@ -2225,7 +2264,7 @@ def test_cmcd_rollup_idle_uncovered_minute_and_missing_dim_only_stitch(
         caplog.clear()
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         sqls = [sql for sql, _ in client.calls]
-        assert len(sqls) == 5
+        assert len(sqls) == 9
         assert any("cmcd_rollup:gap_probe" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_summary" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_dims" in sql for sql in sqls)
@@ -2261,7 +2300,7 @@ def test_cmcd_rollup_idle_uncovered_minute_and_missing_dim_only_stitch(
         caplog.clear()
         roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
         sqls = [sql for sql, _ in client.calls]
-        assert len(sqls) == 5
+        assert len(sqls) == 9
         assert any("cmcd_rollup:gap_dims" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_probe" in sql for sql in sqls)
         assert not any("cmcd_rollup:gap_summary" in sql for sql in sqls)
@@ -2755,9 +2794,19 @@ def test_session_breakdowns_fused_single_scan_parity_vs_union_all(
             "stream_type_dist",
         }
         got = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), sections, False)
-        bd_sql, bd_params = next((sql, p) for sql, p in client.calls if "cmcd_rollup:session_breakdowns" in sql)
-        assert bd_sql.count(f"FROM {CMCD_SESSION_MINUTE_TABLE}") == 1
-        assert "sumMapIf(_mh, _tag.1 = 'country') AS _mh" in bd_sql
+        bd_calls = [(sql, p) for sql, p in client.calls if "cmcd_rollup:session_breakdowns:" in sql]
+        assert len(bd_calls) == 4
+        bd_params = bd_calls[0][1]
+        for sql, _ in bd_calls:
+            assert "ARRAY JOIN" not in sql
+        country_sql = next(sql for sql, _ in bd_calls if "session_breakdowns:rebuffer_by_country" in sql)
+        asn_sql = next(sql for sql, _ in bd_calls if "session_breakdowns:rebuffer_by_asn" in sql)
+        content_sql = next(sql for sql, _ in bd_calls if "session_breakdowns:top_content" in sql)
+        sdim_sql = next(sql for sql, _ in bd_calls if "session_breakdowns:session_dims" in sql)
+        assert "WITH top_c AS (" in country_sql and "country IN (SELECT country FROM top_c)" in country_sql
+        assert "mtp_hist" not in content_sql and "mtp_hist" not in asn_sql
+        assert "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, asn ASC LIMIT {top_n:UInt32}" in asn_sql
+        assert "GROUP BY GROUPING SETS ((sf), (st))" in sdim_sql and "uniqExact(sid_h)" in sdim_sql
 
         # Compare directly against the legacy 3-branch UNION ALL query in chDB.
         if has_video_filter:
@@ -2815,7 +2864,7 @@ def test_session_breakdowns_fused_single_scan_parity_vs_union_all(
             f"{null_f}, {null_f}, {null_f}, {null_f} FROM {CMCD_SESSION_MINUTE_TABLE} "
             f"WHERE {where} AND st != '' GROUP BY st"
         )
-        got_rows = client.execute(bd_sql, params)
+        got_rows = [row for sql, _ in bd_calls for row in client.execute(sql, params)]
         ref_rows = client.execute(ref_sql, params)
 
         def _norm(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
@@ -2890,3 +2939,226 @@ def test_fetch_raw_gap_dims_grouping_sets_parity(tmp_path: Path) -> None:
             "br_sum": "Float64",
             "br_cnt": "Float64",
         }
+
+
+def _rewrite_batch_semantic_version(db: Any, uuids: dict[str, str], target_ver: int) -> None:
+    for dom, tbl in (
+        ("cmcd_summary", CMCD_SUMMARY_TABLE),
+        ("cmcd_dims", CMCD_DIMS_TABLE),
+        ("cmcd_session_minute", CMCD_SESSION_MINUTE_TABLE),
+    ):
+        cols_row = json.loads(str(db.query(f"DESCRIBE TABLE {tbl}", "JSON")))["data"]
+        col_names = [c["name"] for c in cols_row]
+        col_types = {c["name"]: c["type"] for c in cols_row}
+        sel_exprs: list[str] = []
+        for c in col_names:
+            if c == "semantic_version":
+                sel_exprs.append(f"toUInt8({target_ver})")
+            elif c.startswith("w_"):
+                base_col = c[2:]
+                if target_ver == 1:
+                    sel_exprs.append("CAST(map(), 'Map(UInt16, Float64)')" if "hist" in c else "0.0")
+                elif "hist" in c:
+                    sel_exprs.append(f"if(semantic_version >= 2, {c}, CAST({base_col}, 'Map(UInt16, Float64)'))")
+                else:
+                    src = base_col if "Float64" in col_types[base_col] else f"toFloat64({base_col})"
+                    sel_exprs.append(f"if(semantic_version >= 2, {c}, {src})")
+            else:
+                sel_exprs.append(c)
+        stage = f"_stage_v{target_ver}_{uuid4().hex[:8]}"
+        db.query(f"CREATE TABLE {stage} AS {tbl}")
+        try:
+            db.query(
+                f"INSERT INTO {stage} ({', '.join(col_names)}) "
+                f"SELECT {', '.join(sel_exprs)} FROM {tbl} "
+                f"WHERE batch_id = '{uuids[dom]}'"
+            )
+            db.query(f"ALTER TABLE {tbl} DELETE WHERE batch_id = '{uuids[dom]}' SETTINGS mutations_sync=1")
+            db.query(f"INSERT INTO {tbl} ({', '.join(col_names)}) SELECT {', '.join(col_names)} FROM {stage}")
+        finally:
+            db.query(f"DROP TABLE IF EXISTS {stage}")
+
+
+def test_cmcd_rollup_mixed_v1_v2_keeps_gated_expressions_and_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    base = datetime(2026, 12, 29, 10, 0, tzinfo=UTC)
+    end = base + timedelta(minutes=2)
+    v1_wires = [
+        _cmcd_wire(
+            base + timedelta(seconds=5),
+            sid="s-v1",
+            cid="c1",
+            country="US",
+            asn=64501,
+            sf="h",
+            st="v",
+            ot="v",
+            br="2000",
+            bl="3000",
+            mtp="4000",
+            bs="true",
+        )
+    ]
+    v2_wires = [
+        _cmcd_wire(
+            base + timedelta(minutes=1, seconds=5),
+            sid="s-v2",
+            cid="c1",
+            country="US",
+            asn=64501,
+            sf="h",
+            st="v",
+            ot="v",
+            br="4000",
+            bl="5000",
+            mtp="8000",
+            bs="false",
+        )
+    ]
+    with _isolated_chdb() as (db, _):
+        v1_uuids = _ingest_batch(db, tmp_path, _SERVICE_ID, "mix-v1", v1_wires)
+        v2_uuids = _ingest_batch(db, tmp_path, _SERVICE_ID, "mix-v2", v2_wires)
+        _rewrite_batch_semantic_version(db, v1_uuids, 1)
+        _rewrite_batch_semantic_version(db, v2_uuids, 2)
+
+        client = _ChdbClient(db)
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=60, top_n=10)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        hs_cmcd_rollup._session_hourly_plan_cache.clear()
+        client.calls.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+
+        country_sql = next(sql for sql, _ in client.calls if "session_breakdowns:rebuffer_by_country" in sql)
+        assert (
+            f"if(semantic_version >= {hs_cmcd_rollup.CMCD_ROLLUP_SEMANTIC_VERSION}, "
+            "w_mtp_hist_v, CAST(mtp_hist_v, 'Map(UInt16, Float64)')) AS _mh" in country_sql
+        )
+        assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"] == 2
+        assert roll_res["overview"]["avg_bitrate"] == raw_res["overview"]["avg_bitrate"]
+        assert roll_res["overview"]["avg_buffer_length"] == raw_res["overview"]["avg_buffer_length"]
+        assert roll_res["overview"]["rebuffer_rate"] == raw_res["overview"]["rebuffer_rate"]
+        _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])
+
+        # Promote both batches to v2 and confirm zero semantic_version gates or hist CASTs.
+        _rewrite_batch_semantic_version(db, v1_uuids, 2)
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        hs_cmcd_rollup._session_hourly_plan_cache.clear()
+        client.calls.clear()
+        v2_res = hs_cmcd.cmcd_aggregates(svc, req, base.isoformat(), end.isoformat(), _ALL_SECTIONS, False)
+        summary_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:summary_and_dims" in sql)
+        life_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:sessions_life_ts" in sql)
+        bd_sqls = [sql for sql, _ in client.calls if "cmcd_rollup:session_breakdowns:" in sql]
+        assert len(bd_sqls) == 4
+        for sql in (summary_sql, life_sql, *bd_sqls):
+            assert "if(semantic_version >=" not in sql
+            assert "CAST(mtp_hist" not in sql
+        v2_country_sql = next(sql for sql in bd_sqls if "session_breakdowns:rebuffer_by_country" in sql)
+        assert "w_mtp_hist_v AS _mh" in v2_country_sql
+        assert v2_res["overview"] == roll_res["overview"]
+        assert v2_res["rebuffer_by_country"] == roll_res["rebuffer_by_country"]
+
+
+def test_rolling_partial_hour_window_hits_sealed_core_minute_table(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from backend.high_scale import cmcd_session_hourly_rollup as csh
+
+    h0 = datetime(2026, 12, 29, 14, 0, tzinfo=UTC)
+    h1 = h0 + timedelta(hours=1)
+    h2 = h0 + timedelta(hours=2)
+    win_start = h0 + timedelta(minutes=15)
+    win_end = h1 + timedelta(minutes=15)
+    wires_h0 = [
+        _cmcd_wire(h0 + timedelta(minutes=5), sid="s-drop", cid="c-drop", br="1000", bl="1000", mtp="2000"),
+        _cmcd_wire(
+            h0 + timedelta(minutes=20),
+            sid="s1",
+            cid="c1",
+            country="US",
+            asn=64501,
+            br="2000",
+            bl="3000",
+            mtp="5000",
+            bs="true",
+        ),
+    ]
+    wires_h1 = [
+        _cmcd_wire(
+            h1 + timedelta(minutes=5),
+            sid="s1",
+            cid="c1",
+            country="US",
+            asn=64501,
+            br="4000",
+            bl="5000",
+            mtp="9000",
+            bs="false",
+        ),
+        _cmcd_wire(
+            h1 + timedelta(minutes=10),
+            sid="s2",
+            cid="c2",
+            country="DE",
+            asn=64502,
+            br="3000",
+            bl="4000",
+            mtp="7000",
+            bs="false",
+        ),
+    ]
+
+    class _WritableChdbClient(_ChdbClient):
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple[Any, ...]]) -> None:
+            if not rows:
+                return
+            meta = json.loads(str(self._db.query(f"DESCRIBE TABLE {table}", "JSON")))["data"]
+            type_by_col = {c["name"]: c["type"] for c in meta}
+            vals_sql = ", ".join(
+                "(" + ", ".join(_ch_literal(v, type_by_col[col]) for col, v in zip(columns, row, strict=True)) + ")"
+                for row in rows
+            )
+            self._db.query(f"INSERT INTO {table} ({', '.join(columns)}) VALUES {vals_sql}")
+
+    with _isolated_chdb() as (db, _):
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "rh-h0", wires_h0)
+        _ingest_batch(db, tmp_path, _SERVICE_ID, "rh-h1", wires_h1)
+        client = _WritableChdbClient(db)
+        monkeypatch.setattr(csh, "_load_retired_batch_uuids", lambda *_a, **_kw: frozenset())
+        assert csh.build_cmcd_session_hour(client, _SERVICE_ID, h0, now=h2).status == "rebuilt"
+
+        svc = make_ch_test_service(client, _SERVICE_ID, b"s" * 32)
+        req = CmcdRequest(bucket_seconds=300, top_n=10)
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "0")
+        raw_res = hs_cmcd.cmcd_aggregates(svc, req, win_start.isoformat(), win_end.isoformat(), _ALL_SECTIONS, False)
+
+        monkeypatch.setenv("HIGH_SCALE_CMCD_ROLLUP_READ", "1")
+        hs_cmcd._memo.cache.clear()
+        hs_cmcd_rollup._visibility_cache.clear()
+        hs_cmcd_rollup._session_hourly_plan_cache.clear()
+        client.calls.clear()
+        roll_res = hs_cmcd.cmcd_aggregates(svc, req, win_start.isoformat(), win_end.isoformat(), _ALL_SECTIONS, False)
+
+        plan = hs_cmcd_rollup._resolve_cmcd_session_hourly_plan(client, _SERVICE_ID, win_start, win_end)
+        assert plan is not None
+        assert len(plan.core_clean_pairs) == 1
+        assert plan.clean_pairs == ()
+
+        life_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:sessions_life_ts" in sql)
+        content_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:top_content" in sql)
+        sdim_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:session_dims" in sql)
+        country_sql = next(sql for sql, _ in client.calls if "cmcd_rollup:rebuffer_by_country" in sql)
+        for sql in (life_sql, content_sql, sdim_sql):
+            assert csh.CMCD_SESSION_CORE_MINUTE_V1_TABLE in sql
+        assert csh.CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE not in country_sql
+        assert roll_res["overview"]["active_sessions"] == raw_res["overview"]["active_sessions"] == 2
+        assert {r["content_id"] for r in roll_res["top_content"]} == {"c1", "c2"}
+        assert roll_res["overview"]["rebuffer_rate"] == raw_res["overview"]["rebuffer_rate"]
+        _assert_close_or_eq(roll_res["overview"]["median_throughput"], raw_res["overview"]["median_throughput"])

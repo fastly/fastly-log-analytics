@@ -147,10 +147,10 @@ def _resolve_cmcd_session_hourly_plan(
     """
     h_start = ceil_utc_hour(rollup_start)
     h_end = floor_utc_hour(rollup_end)
-    if h_start >= h_end:
-        return None
     core_h_start = floor_utc_hour(rollup_start)
     core_h_end = ceil_utc_hour(rollup_end)
+    if core_h_start >= core_h_end:
+        return None
     cache_key = (
         service_id,
         client_cache_token(client),
@@ -269,14 +269,21 @@ def _exact_hist_cdf_sql(map_alias: str, quantiles: tuple[float, ...], *, is_tupl
         if is_tuple
         else f"arrayZip(mapKeys({map_alias}), mapValues({map_alias}))"
     )
-    pairs = f"arraySort(x -> x.1, {zip_expr})"
-    cum = f"arrayCumSum(x -> x.2, {pairs})"
-    tot = f"arraySum(x -> x.2, {pairs})"
-    return (
-        f"if({tot} > 0, "
-        "arrayMap(k -> if(k = 0, 0.0, 100.0 * pow(600000.0, (toFloat64(k) - 256.0 + 0.5) / 672.0)), "
-        f"arrayMap(q -> arrayFirst((p, c) -> c >= q * {tot}, {pairs}, {cum}).1, [{q_list}])), "
-        "CAST([], 'Array(Float64)'))"
+    return _ch_ssa(
+        "_cdf_p",
+        f"arraySort(x -> x.1, {zip_expr})",
+        _ch_ssa(
+            "_cdf_c",
+            "arrayCumSum(x -> x.2, _cdf_p)",
+            _ch_ssa(
+                "_cdf_t",
+                "if(empty(_cdf_c), 0.0, toFloat64(_cdf_c[length(_cdf_c)]))",
+                "if(_cdf_t > 0, "
+                "arrayMap(k -> if(k = 0, 0.0, 100.0 * pow(600000.0, (toFloat64(k) - 256.0 + 0.5) / 672.0)), "
+                f"arrayMap(q -> arrayFirst((p, c) -> c >= q * _cdf_t, _cdf_p, _cdf_c).1, [{q_list}])), "
+                "CAST([], 'Array(Float64)'))",
+            ),
+        ),
     )
 
 
@@ -398,7 +405,10 @@ def _blake2b_64_be_sql(col: str) -> str:
     return _BLAKE2B_64_BE_TEMPLATE.replace("__COL__", col)
 
 
-def _exact_hist_median_from_maps(maps: Sequence[Mapping[Any, Any] | None]) -> float | None:
+def _exact_hist_cdf_from_maps(
+    maps: Sequence[Mapping[Any, Any] | None],
+    quantiles: tuple[float, ...],
+) -> list[float]:
     merged: dict[int, float] = {}
     for hist in maps:
         if not isinstance(hist, Mapping):
@@ -412,20 +422,33 @@ def _exact_hist_median_from_maps(maps: Sequence[Mapping[Any, Any] | None]) -> fl
             if weight != 0.0 and math.isfinite(weight):
                 merged[slot] = merged.get(slot, 0.0) + weight
     if not merged:
-        return None
+        return []
     total = sum(merged.values())
     if not (total > 0.0 and math.isfinite(total)):
-        return None
-    target = 0.5 * total
+        return []
+    sorted_slots = sorted(merged)
+    out: list[float] = []
     cum = 0.0
-    for slot in sorted(merged):
-        cum += merged[slot]
-        if cum >= target:
-            if slot == 0:
-                return 0.0
+    idx = 0
+    for q in quantiles:
+        target = q * total
+        while idx < len(sorted_slots) and cum < target:
+            cum += merged[sorted_slots[idx]]
+            idx += 1
+        slot = sorted_slots[max(0, idx - 1)]
+        if slot == 0:
+            out.append(0.0)
+        else:
             val = 100.0 * math.pow(600000.0, (float(slot) - 256.0 + 0.5) / 672.0)
-            return val if math.isfinite(val) else None
-    return None
+            if not math.isfinite(val):
+                return []
+            out.append(val)
+    return out
+
+
+def _exact_hist_median_from_maps(maps: Sequence[Mapping[Any, Any] | None]) -> float | None:
+    vals = _exact_hist_cdf_from_maps(maps, (0.5,))
+    return vals[0] if vals else None
 
 
 def _edge_ladder_mask_sql() -> str:
@@ -436,14 +459,21 @@ def _edge_ladder_mask_sql() -> str:
     )
 
 
-def _cmcd_gated_col(col: str, *, alias: str | None = None, is_float: bool = False) -> str:
-    old_expr = col if is_float else f"toFloat64({col})"
-    expr = f"if(semantic_version >= {CMCD_ROLLUP_SEMANTIC_VERSION}, w_{col}, {old_expr})"
+def _cmcd_gated_col(col: str, *, alias: str | None = None, is_float: bool = False, weighted_only: bool = False) -> str:
+    if weighted_only:
+        expr = f"w_{col}"
+    else:
+        old_expr = col if is_float else f"toFloat64({col})"
+        expr = f"if(semantic_version >= {CMCD_ROLLUP_SEMANTIC_VERSION}, w_{col}, {old_expr})"
     return f"{expr} AS {alias}" if alias else expr
 
 
-def _cmcd_gated_hist(col: str, *, alias: str | None = None) -> str:
-    expr = f"if(semantic_version >= {CMCD_ROLLUP_SEMANTIC_VERSION}, w_{col}, CAST({col}, 'Map(UInt16, Float64)'))"
+def _cmcd_gated_hist(col: str, *, alias: str | None = None, weighted_only: bool = False) -> str:
+    expr = (
+        f"w_{col}"
+        if weighted_only
+        else f"if(semantic_version >= {CMCD_ROLLUP_SEMANTIC_VERSION}, w_{col}, CAST({col}, 'Map(UInt16, Float64)'))"
+    )
     return f"{expr} AS {alias}" if alias else expr
 
 
@@ -481,6 +511,7 @@ def _coverage_sql(
         "countIf(has_sum = 0 AND (has_dim = 1 OR has_sess = 1)) AS orphan_minutes",
         f"countIf({uncovered_cond}) AS uncovered_minutes",
         "sum(m_bad_ver) AS bad_ver",
+        "min(m_min_ver) AS min_sem_ver",
         f"countIf({missing_dim_cond}) AS missing_dim_minutes",
         f"countIf({missing_sess_cond}) AS missing_session_minutes",
         f"arraySort(groupArrayIf({MAX_GAP_MINUTES})(toUInt32(toUnixTimestamp(bucket_start)), {uncovered_cond})) AS uncovered_buckets",
@@ -511,6 +542,7 @@ def _coverage_sql(
                     toUInt8(0) AS has_sess,
                     toUInt8(0) AS has_agg,
                     countIf(is_vis AND semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})) AS bad_ver,
+                    toUInt8(if(countIf(is_vis) > 0, minIf(semantic_version, is_vis), 255)) AS min_ver,
                     countIf(NOT is_vis) AS s_unf,
                     toUInt64(0) AS d_unf,
                     toUInt64(0) AS m_unf
@@ -527,6 +559,7 @@ def _coverage_sql(
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(countIf(is_vis) > 0), toUInt8(0), toUInt8(0),
                     countIf(is_vis AND semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})),
+                    toUInt8(if(countIf(is_vis) > 0, minIf(semantic_version, is_vis), 255)),
                     toUInt64(0), countIf(NOT is_vis), toUInt64(0)
                 FROM (
                     SELECT bucket_start, semantic_version,
@@ -542,6 +575,7 @@ def _coverage_sql(
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
                     toUInt64(0),
+                    toUInt8(255),
                     toUInt64(0), toUInt64(0), toUInt64(0)
                 FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE}
                 WHERE service_id={{service_id:String}}
@@ -569,6 +603,7 @@ def _coverage_sql(
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(countIf(is_vis) > 0), toUInt8(0),
                     countIf(is_vis AND semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})),
+                    toUInt8(if(countIf(is_vis) > 0, minIf(semantic_version, is_vis), 255)),
                     toUInt64(0), toUInt64(0), countIf(NOT is_vis)
                 FROM (
                     SELECT bucket_start, semantic_version,
@@ -598,7 +633,8 @@ def _coverage_sql(
                     toUInt8(0) AS has_dim,
                     toUInt8(0) AS has_sess,
                     toUInt8(0) AS has_agg,
-                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})) AS bad_ver
+                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})) AS bad_ver,
+                    toUInt8(min(semantic_version)) AS min_ver
                 FROM {CMCD_SUMMARY_TABLE}
                 WHERE {sum_where}
                 GROUP BY bucket_start"""
@@ -607,7 +643,8 @@ def _coverage_sql(
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(1), toUInt8(0), toUInt8(0),
-                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}}))
+                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})),
+                    toUInt8(min(semantic_version))
                 FROM {CMCD_DIMS_TABLE}
                 WHERE {dim_where}
                 GROUP BY bucket_start"""
@@ -617,7 +654,8 @@ def _coverage_sql(
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
-                    toUInt64(0)
+                    toUInt64(0),
+                    toUInt8(255)
                 FROM {CMCD_SESSION_CORE_MINUTE_V1_TABLE}
                 WHERE service_id={{service_id:String}}
                     AND {_cmcd_core_bounds_sql(session_hourly_plan)}
@@ -643,7 +681,8 @@ def _coverage_sql(
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(1), toUInt8(0),
-                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}}))
+                    countIf(semantic_version NOT IN ({_CMCD_MIN_SUPPORTED_SEMANTIC_VERSION}, {{sem_ver:UInt8}})),
+                    toUInt8(min(semantic_version))
                 FROM {CMCD_SESSION_MINUTE_TABLE}
                 WHERE {sess_where}{sess_extra_where}
                 GROUP BY bucket_start"""
@@ -667,7 +706,8 @@ def _coverage_sql(
                 max(has_dim) AS has_dim,
                 max(has_sess) AS has_sess,
                 max(has_agg) AS has_agg,
-                sum(bad_ver) AS m_bad_ver{outer_unf_agg}
+                sum(bad_ver) AS m_bad_ver,
+                min(min_ver) AS m_min_ver{outer_unf_agg}
             FROM ({sum_branch}
                 UNION ALL{dim_branch}
                 UNION ALL{sess_branch}
@@ -676,7 +716,7 @@ def _coverage_sql(
                     bucket_start,
                     toUInt64(0), toUInt32(0), toFloat64(0),
                     toUInt8(0), toUInt8(0), toUInt8(0), toUInt8(1),
-                    toUInt64(0){agg_unf_cols}
+                    toUInt64(0), toUInt8(255){agg_unf_cols}
                 FROM {agg_table}
                 WHERE {agg_where} AND dimension = 'status'
                 GROUP BY bucket_start
@@ -1045,7 +1085,6 @@ def try_cmcd_rollup_aggregates(
     gap_callbacks_ok = (
         raw_gap_probe_fn is not None
         and raw_gap_summary_fn is not None
-        and raw_gap_quantiles_fn is not None
         and raw_gap_dims_fn is not None
         and raw_non_additive_fn is not None
     )
@@ -1141,6 +1180,12 @@ def try_cmcd_rollup_aggregates(
     failed_cov = [k for k in cov_fields if cov_counts[k] != 0]
     events = int(cov.get("events") or 0)
     pres = int(cov.get("presence_bits") or 0)
+    raw_min_sem_ver = cov.get("min_sem_ver")
+    try:
+        min_sem_ver = int(raw_min_sem_ver) if raw_min_sem_ver is not None else 0
+    except (TypeError, ValueError):
+        min_sem_ver = 0
+    weighted_only = min_sem_ver >= CMCD_ROLLUP_SEMANTIC_VERSION
     failed_vis: list[str] = []
     if include_visibility:
         failed_vis = [k for k in ("s_unfenced", "d_unfenced", "m_unfenced") if int(cov.get(k) or 0) != 0]
@@ -1612,15 +1657,18 @@ def try_cmcd_rollup_aggregates(
         sealed_cols: str,
         minute_cols: str,
         minute_extra_where: str,
+        *,
+        sealed_extra_where: str = "",
     ) -> str:
         if session_hourly_plan is None or not session_hourly_plan.clean_pairs:
             return (
                 f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({minute_extra_where})"
             )
+        sealed_cond = f" AND ({sealed_extra_where})" if sealed_extra_where else ""
         sealed_sql = (
             f"SELECT {sealed_cols} FROM {table} "
             f"PREWHERE service_id={{service_id:String}} AND {_cmcd_hourly_bounds_sql(session_hourly_plan.clean_pairs)} "
-            f"WHERE {_cmcd_hourly_pairs_cond_sql('bucket_start', session_hourly_plan.clean_pairs)}"
+            f"WHERE {_cmcd_hourly_pairs_cond_sql('bucket_start', session_hourly_plan.clean_pairs)}{sealed_cond}"
         )
         if not session_hourly_plan.minute_spans:
             return sealed_sql
@@ -1637,8 +1685,7 @@ def try_cmcd_rollup_aggregates(
         else ()
     )
     gap_bucket_epochs = _bucket_epochs_in_spans(gap_bucket_ranges, bucket_seconds) if gap_bucket_ranges else set()
-    fold_gap_quantiles = bool(gap_bucket_ranges and gap_bucket_ranges == uncovered_spans)
-    rollup_q_filter = f"NOT {_span_pred_sql('bucket_start', gap_bucket_ranges)}" if gap_bucket_ranges else ""
+    gap_bkt_in = f"bucket_ts IN ({', '.join(str(e) for e in sorted(gap_bucket_epochs))})" if gap_bucket_epochs else ""
 
     tasks: list[tuple[str, Callable[[], dict[str, Any]]]] = []
     if has_video_filter:
@@ -1679,77 +1726,55 @@ def try_cmcd_rollup_aggregates(
                 f"sum(util_sum) AS {util_sum_col}",
                 f"sum(util_cnt) AS {util_cnt_col}",
             ]
-        q_cond_v = f"ot = 'v' AND {rollup_q_filter}" if rollup_q_filter else "ot = 'v'"
-        q_cond_all = rollup_q_filter
+        empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
+        empty_arr_sql = "CAST([], 'Array(Float64)')"
         extra_q_dummies: list[tuple[str, str]] = []
         outer_q_exprs: list[str] = []
         if req_ts["buffer_health_ts"] and has["bl"]:
-            if has_video_filter:
-                sel.append(f"sumMapIf(bl_hist, {q_cond_v}) AS _bl_m")
-                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))} AS _bl_q")
-                extra_q_dummies.append(("_bl_q", "CAST([], 'Array(Float64)')"))
-            elif q_cond_all:
-                sel.append(f"sumMapIf(bl_hist, {q_cond_all}) AS _bl_m")
-                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))} AS _bl_q_all")
-                extra_q_dummies.append(("_bl_q_all", "CAST([], 'Array(Float64)')"))
+            sel.append("sumMapIf(bl_hist, ot = 'v') AS _bl_m" if has_video_filter else "sumMap(bl_hist) AS _bl_m")
+            q_alias = "_bl_q" if has_video_filter else "_bl_q_all"
+            if gap_bkt_in:
+                outer_q_exprs.append(
+                    f"if(is_overall = 0 AND {gap_bkt_in}, {empty_arr_sql}, {_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))}) AS {q_alias}"
+                )
+                outer_q_exprs.append(f"if(is_overall = 0 AND {gap_bkt_in}, _bl_m, {empty_map_sql}) AS _bl_gap_m")
+                extra_q_dummies.append((q_alias, empty_arr_sql))
+                extra_q_dummies.append(("_bl_gap_m", empty_map_sql))
             else:
-                sel.append("sumMap(bl_hist) AS _bl_m")
-                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))} AS _bl_q_all")
-                extra_q_dummies.append(("_bl_q_all", "CAST([], 'Array(Float64)')"))
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_bl_m', (0.5, 0.95))} AS {q_alias}")
+                extra_q_dummies.append((q_alias, empty_arr_sql))
         if req_ts["throughput_ts"] and has["mtp"]:
-            if has_video_filter:
-                sel.append(f"sumMapIf(mtp_hist, {q_cond_v}) AS _mtp_m")
-                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS _mtp_q")
-                extra_q_dummies.append(("_mtp_q", "CAST([], 'Array(Float64)')"))
-            elif q_cond_all:
-                sel.append(f"sumMapIf(mtp_hist, {q_cond_all}) AS _mtp_m")
-                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS _mtp_q_all")
-                extra_q_dummies.append(("_mtp_q_all", "CAST([], 'Array(Float64)')"))
+            sel.append("sumMapIf(mtp_hist, ot = 'v') AS _mtp_m" if has_video_filter else "sumMap(mtp_hist) AS _mtp_m")
+            q_alias = "_mtp_q" if has_video_filter else "_mtp_q_all"
+            if gap_bkt_in:
+                outer_q_exprs.append(
+                    f"if(is_overall = 0 AND {gap_bkt_in}, {empty_arr_sql}, {_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))}) AS {q_alias}"
+                )
+                outer_q_exprs.append(f"if(is_overall = 0 AND {gap_bkt_in}, _mtp_m, {empty_map_sql}) AS _mtp_gap_m")
+                extra_q_dummies.append((q_alias, empty_arr_sql))
+                extra_q_dummies.append(("_mtp_gap_m", empty_map_sql))
             else:
-                sel.append("sumMap(mtp_hist) AS _mtp_m")
-                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS _mtp_q_all")
-                extra_q_dummies.append(("_mtp_q_all", "CAST([], 'Array(Float64)')"))
+                outer_q_exprs.append(f"{_exact_hist_cdf_sql('_mtp_m', (0.5, 0.95, 0.99))} AS {q_alias}")
+                extra_q_dummies.append((q_alias, empty_arr_sql))
             if stitch_overview_mtp:
-                empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
-                if rollup_q_filter and not fold_gap_quantiles:
-                    sel.append(
-                        "sumMapIf(mtp_hist, ot = 'v') AS _ov_mtp_raw"
-                        if has_video_filter
-                        else "sumMap(mtp_hist) AS _ov_mtp_raw"
-                    )
-                    ov_mtp_src = "_ov_mtp_raw"
-                else:
-                    ov_mtp_src = "_mtp_m"
-                outer_q_exprs.append(f"if(is_overall = 1, {ov_mtp_src}, {empty_map_sql}) AS _ov_mtp_m")
+                outer_q_exprs.append(f"if(is_overall = 1, _mtp_m, {empty_map_sql}) AS _ov_mtp_m")
                 extra_q_dummies.append(("_ov_mtp_m", empty_map_sql))
         elif want_overview and has["mtp"] and (not uncovered_has_events or stitch_overview_mtp):
-            if has_video_filter:
-                sel.append("sumMapIf(mtp_hist, ot = 'v') AS _mtp_m")
-                if stitch_overview_mtp:
-                    empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
-                    outer_q_exprs.append(f"if(is_overall = 1, _mtp_m, {empty_map_sql}) AS _ov_mtp_m")
-                    extra_q_dummies.append(("_ov_mtp_m", empty_map_sql))
-                else:
-                    empty_f64 = "CAST(0.0, 'Float64')"
-                    outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_v")
-                    extra_q_dummies.append(("_med_mtp_v", empty_f64))
+            sel.append("sumMapIf(mtp_hist, ot = 'v') AS _mtp_m" if has_video_filter else "sumMap(mtp_hist) AS _mtp_m")
+            if stitch_overview_mtp:
+                outer_q_exprs.append(f"if(is_overall = 1, _mtp_m, {empty_map_sql}) AS _ov_mtp_m")
+                extra_q_dummies.append(("_ov_mtp_m", empty_map_sql))
             else:
-                sel.append("sumMap(mtp_hist) AS _mtp_m")
-                if stitch_overview_mtp:
-                    empty_map_sql = "CAST(map(), 'Map(UInt16, Float64)')"
-                    outer_q_exprs.append(f"if(is_overall = 1, _mtp_m, {empty_map_sql}) AS _ov_mtp_m")
-                    extra_q_dummies.append(("_ov_mtp_m", empty_map_sql))
-                else:
-                    empty_f64 = "CAST(0.0, 'Float64')"
-                    outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS _med_mtp_all")
-                    extra_q_dummies.append(("_med_mtp_all", empty_f64))
+                empty_f64 = "CAST(0.0, 'Float64')"
+                med_alias = "_med_mtp_v" if has_video_filter else "_med_mtp_all"
+                outer_q_exprs.append(f"{_exact_hist_median_sql('_mtp_m', empty_expr=empty_f64)} AS {med_alias}")
+                extra_q_dummies.append((med_alias, empty_f64))
         if need_ts_group and want_overview:
             group_sql = "GROUP BY GROUPING SETS ((bucket_ts), ())"
         elif need_ts_group:
             group_sql = "GROUP BY bucket_ts"
         else:
             group_sql = ""
-        bucket_col_sql = "bucket_start, " if rollup_q_filter else ""
         sum_base_cols = (
             f"is_overall, bucket_ts, events, bs_true_cnt, su_true_cnt, "
             f"{br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}, {util_sum_col}, {util_cnt_col}"
@@ -1757,18 +1782,18 @@ def try_cmcd_rollup_aggregates(
         summary_inner = (
             f"SELECT {', '.join(sel)} FROM ("
             "SELECT toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-            f"{bucket_col_sql}ot, "
-            f"{_cmcd_gated_col('events', alias='events')}, "
-            f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
-            f"{_cmcd_gated_col('su_true_cnt', alias='su_true_cnt')}, "
-            f"{_cmcd_gated_col('br_sum', alias='br_sum', is_float=True)}, "
-            f"{_cmcd_gated_col('br_cnt', alias='br_cnt')}, "
-            f"{_cmcd_gated_col('bl_sum', alias='bl_sum', is_float=True)}, "
-            f"{_cmcd_gated_col('bl_cnt', alias='bl_cnt')}, "
-            f"{_cmcd_gated_col('util_sum', alias='util_sum', is_float=True)}, "
-            f"{_cmcd_gated_col('util_cnt', alias='util_cnt')}, "
-            f"{_cmcd_gated_hist('bl_hist', alias='bl_hist')}, "
-            f"{_cmcd_gated_hist('mtp_hist', alias='mtp_hist')} "
+            f"ot, "
+            f"{_cmcd_gated_col('events', alias='events', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('su_true_cnt', alias='su_true_cnt', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('br_sum', alias='br_sum', is_float=True, weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('br_cnt', alias='br_cnt', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('bl_sum', alias='bl_sum', is_float=True, weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('bl_cnt', alias='bl_cnt', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('util_sum', alias='util_sum', is_float=True, weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col('util_cnt', alias='util_cnt', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_hist('bl_hist', alias='bl_hist', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_hist('mtp_hist', alias='mtp_hist', weighted_only=weighted_only)} "
             f"FROM {CMCD_SUMMARY_TABLE} WHERE {sum_where}) {group_sql}"
         )
         summary_body = (
@@ -1800,11 +1825,11 @@ def try_cmcd_rollup_aggregates(
                 "value",
                 "toUInt8(0) AS is_overall",
                 "toUInt32(0) AS bucket_ts",
-                f"sum({_cmcd_gated_col('request_count')}) AS events",
-                f"sum({_cmcd_gated_col('bs_true_cnt')}) AS bs_true_cnt",
+                f"sum({_cmcd_gated_col('request_count', weighted_only=weighted_only)}) AS events",
+                f"sum({_cmcd_gated_col('bs_true_cnt', weighted_only=weighted_only)}) AS bs_true_cnt",
                 "toFloat64(0) AS su_true_cnt",
-                f"sum({_cmcd_gated_col('br_sum', is_float=True)}) AS {br_sum_col}",
-                f"sum({_cmcd_gated_col('br_cnt')}) AS {br_cnt_col}",
+                f"sum({_cmcd_gated_col('br_sum', is_float=True, weighted_only=weighted_only)}) AS {br_sum_col}",
+                f"sum({_cmcd_gated_col('br_cnt', weighted_only=weighted_only)}) AS {br_cnt_col}",
                 f"toFloat64(0) AS {bl_sum_col}",
                 f"toFloat64(0) AS {bl_cnt_col}",
                 f"toFloat64(0) AS {util_sum_col}",
@@ -1869,7 +1894,7 @@ def try_cmcd_rollup_aggregates(
                         req_ts,
                         want_overview,
                         bucket_seconds,
-                        fold_gap_quantiles,
+                        bool(gap_bucket_epochs),
                         True,
                     )
                 return _gap_summary_cb(
@@ -1878,31 +1903,17 @@ def try_cmcd_rollup_aggregates(
                     req_ts,
                     want_overview,
                     bucket_seconds,
-                    fold_gap_quantiles,
+                    bool(gap_bucket_epochs),
                 )
 
             tasks.append(("gap_summary", _run_gap_summary))
-        if gap_bucket_ranges and not fold_gap_quantiles and raw_gap_quantiles_fn is not None:
-            tasks.append(
-                (
-                    "gap_quantiles",
-                    lambda: {
-                        "_gap_quantile_rows": raw_gap_quantiles_fn(
-                            gap_bucket_ranges,
-                            has_video_filter,
-                            req_ts,
-                            bucket_seconds,
-                        )
-                    },
-                )
-            )
     elif dim_names:
         dims_sql = (
             "/* cmcd_rollup:dims */ SELECT dimension, value, "
-            f"sum({_cmcd_gated_col('request_count')}) AS request_count, "
-            f"sum({_cmcd_gated_col('bs_true_cnt')}) AS bs_true_cnt, "
-            f"sum({_cmcd_gated_col('br_sum', is_float=True)}) AS br_sum, "
-            f"sum({_cmcd_gated_col('br_cnt')}) AS br_cnt "
+            f"sum({_cmcd_gated_col('request_count', weighted_only=weighted_only)}) AS request_count, "
+            f"sum({_cmcd_gated_col('bs_true_cnt', weighted_only=weighted_only)}) AS bs_true_cnt, "
+            f"sum({_cmcd_gated_col('br_sum', is_float=True, weighted_only=weighted_only)}) AS br_sum, "
+            f"sum({_cmcd_gated_col('br_cnt', weighted_only=weighted_only)}) AS br_cnt "
             f"FROM {CMCD_DIMS_TABLE} WHERE {dim_where} AND dimension IN ({', '.join(dim_names)}) "
             "GROUP BY dimension, value"
         )
@@ -1927,128 +1938,161 @@ def try_cmcd_rollup_aggregates(
     )
     if need_sess_ts or need_sess_life:
         ladder_tiers = sorted(bitrate_ladder_tiers) if need_ladder_sess else []
-        life_tag_exprs: list[str] = []
-        if want_overview:
-            life_tag_exprs.append("('overall', '')")
-        if req_ts["sessions_ts"]:
-            life_tag_exprs.append(
-                "('new_sessions', toString(toUnixTimestamp(toStartOfInterval("
-                "fromUnixTimestamp64Milli(sess_first_ts_ms), INTERVAL {bucket_seconds:UInt32} SECOND))))"
-            )
-        if want_duration_dist:
-            life_tag_exprs.append(
-                "('duration', toString(multiIf(duration < 30, 1, duration < 120, 2, "
-                "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)))"
-            )
-        for tier in ladder_tiers:
-            bit = (1 << (tier - 1)) if has_video_filter else (1 << (tier + 4))
-            key = str(tier) if has_video_filter else f"all:{tier}"
-            life_tag_exprs.append(f"if(bitAnd(sess_ladder, {bit}) != 0, ('ladder', '{key}'), ('', ''))")
-        life_tags_sql = (
-            f"arrayFilter(t -> t.1 != '', [{', '.join(life_tag_exprs)}])"
-            if ladder_tiers
-            else f"[{', '.join(life_tag_exprs)}]"
-        )
-        ladder_agg_sql = ", groupBitOr(ladder_mask) AS sess_ladder" if ladder_tiers else ""
+        ladder_agg_sql = ", groupBitOr(ladder_mask) AS ladder_mask" if ladder_tiers else ""
         ladder_col_sql = ", ladder_mask" if ladder_tiers else ""
-        if need_sess_ts and need_sess_life:
+        ladder_zero_cols = "".join(f", toUInt64(0) AS _l{tier}" for tier in ladder_tiers)
+        ladder_cnt_cols = "".join(
+            f", toUInt64(countIf(bitAnd(sess_ladder, {(1 << (tier - 1)) if has_video_filter else (1 << (tier + 4))}) != 0)) AS _l{tier}"
+            for tier in ladder_tiers
+        )
+        if need_sess_ts:
             int_src = _core_session_src(
                 "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
-                f"sid_h, first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql}",
+                f"sid_h{', first_ts_ms, last_ts_ms' if need_sess_life else ''}, bs_true_cnt{ladder_col_sql}",
                 "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
-                f"sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
-                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql}",
+                f"sid_h{', toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms' if need_sess_life else ''}, "
+                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}{ladder_col_sql}",
             )
             if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
                 edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
                 edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
                 edge_ladder = f", {_edge_ladder_mask_sql()} AS ladder_mask" if ladder_tiers else ""
+                edge_ts_sel = (
+                    "toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
+                    "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
+                    if need_sess_life
+                    else ""
+                )
+                edge_ts_outer = "first_ts_ms, last_ts_ms, " if need_sess_life else ""
                 edge_src = (
                     f"SELECT toUInt32(bucket_ts) AS bucket_ts, {_blake2b_64_be_sql('sid')} AS sid_h, "
-                    f"first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql} FROM ("
+                    f"{edge_ts_outer}bs_true_cnt{ladder_col_sql} FROM ("
                     "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-                    "sid, toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
-                    "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
+                    f"sid, {edge_ts_sel}"
                     f"toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt{edge_ladder} "
                     f"FROM ({edge_ev}) GROUP BY bucket_ts, sid)"
                 )
                 life_src = f"{int_src} UNION ALL {edge_src}"
             else:
                 life_src = int_src
-            middle_sql = (
-                "SELECT grouping(bucket_ts) AS g_bkt, bucket_ts, "
-                "min(first_ts_ms) AS sess_first_ts_ms, "
-                "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
-                f"toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
-                f"FROM ({life_src}) "
-                "GROUP BY GROUPING SETS ((bucket_ts, sid_h), (sid_h))"
-            )
-            tags_sql = (
-                f"if(g_bkt = 0, [('ts', toString(bucket_ts))], {life_tags_sql})"
-                if life_tag_exprs
-                else "[('ts', toString(bucket_ts))]"
-            )
-        elif need_sess_life:
-            int_src = _core_session_src(
-                f"sid_h, first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql}",
-                "sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
-                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}{ladder_col_sql}",
-            )
-            if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
-                edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
-                edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
-                edge_ladder = f", {_edge_ladder_mask_sql()} AS ladder_mask" if ladder_tiers else ""
-                edge_src = (
-                    f"SELECT {_blake2b_64_be_sql('sid')} AS sid_h, "
-                    f"first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql} FROM ("
-                    "SELECT sid, toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
-                    "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
-                    f"toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt{edge_ladder} "
-                    f"FROM ({edge_ev}) GROUP BY sid)"
-                )
-                life_src = f"{int_src} UNION ALL {edge_src}"
-            else:
-                life_src = int_src
-            middle_sql = (
-                "SELECT min(first_ts_ms) AS sess_first_ts_ms, "
-                "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
-                f"toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
-                f"FROM ({life_src}) GROUP BY sid_h"
-            )
-            tags_sql = life_tags_sql
-        else:
-            int_src = _core_session_src(
-                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
-                "sid_h, bs_true_cnt",
-                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
-                f"sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}",
-            )
-            if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
-                edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["ts", "sid", "bs"])
-                edge_src = (
-                    f"SELECT toUInt32(bucket_ts) AS bucket_ts, {_blake2b_64_be_sql('sid')} AS sid_h, "
-                    "bs_true_cnt FROM ("
-                    "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-                    "sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt "
-                    f"FROM ({edge_ev}) GROUP BY bucket_ts, sid)"
-                )
-                life_src = f"{int_src} UNION ALL {edge_src}"
-            else:
-                life_src = int_src
-            middle_sql = (
-                "SELECT bucket_ts, "
-                "toFloat64(0) AS duration, toUInt8(max(bs_true_cnt) > 0) AS had_reb "
+            bkt_ts_agg = "min(first_ts_ms) AS first_ts_ms, max(last_ts_ms) AS last_ts_ms, " if need_sess_life else ""
+            bkt_sid_sql = (
+                f"SELECT bucket_ts, sid_h, {bkt_ts_agg}toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
                 f"FROM ({life_src}) GROUP BY bucket_ts, sid_h"
             )
-            tags_sql = "[('ts', toString(bucket_ts))]"
-        sessions_life_ts_sql = (
-            "/* cmcd_rollup:sessions_life_ts */ SELECT kind, k, "
-            "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
-            "toFloat64(sumIf(duration, duration > 0)) AS pos_dur_sum, "
-            "toUInt64(countIf(duration > 0)) AS pos_dur_cnt "
-            "FROM (SELECT tag.1 AS kind, tag.2 AS k, duration, had_reb "
-            f"FROM ({middle_sql}) ARRAY JOIN {tags_sql} AS tag) GROUP BY kind, k"
-        )
+            ts_leg_sql = (
+                "SELECT 'ts' AS kind, toString(bucket_ts) AS k, "
+                "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
+                "toFloat64(0) AS pos_dur_sum, toUInt64(0) AS pos_dur_cnt"
+                f"{ladder_zero_cols} "
+                "FROM bkt_sid GROUP BY bucket_ts"
+            )
+        else:
+            bkt_sid_sql = ""
+            ts_leg_sql = ""
+
+        sess_leg_sql = ""
+        if need_sess_life:
+            if need_sess_ts:
+                sess_src_sql = (
+                    "SELECT min(first_ts_ms) AS sess_first_ts_ms, "
+                    "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
+                    f"max(had_reb) AS had_reb"
+                    f"{', groupBitOr(ladder_mask) AS sess_ladder' if ladder_tiers else ''} "
+                    "FROM bkt_sid GROUP BY sid_h"
+                )
+            else:
+                int_src = _core_session_src(
+                    f"sid_h, first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql}",
+                    "sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
+                    f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}{ladder_col_sql}",
+                )
+                if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
+                    edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
+                    edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+                    edge_ladder = f", {_edge_ladder_mask_sql()} AS ladder_mask" if ladder_tiers else ""
+                    edge_src = (
+                        f"SELECT {_blake2b_64_be_sql('sid')} AS sid_h, "
+                        f"first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql} FROM ("
+                        "SELECT sid, toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
+                        "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
+                        f"toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt{edge_ladder} "
+                        f"FROM ({edge_ev}) GROUP BY sid)"
+                    )
+                    life_src = f"{int_src} UNION ALL {edge_src}"
+                else:
+                    life_src = int_src
+                sess_src_sql = (
+                    "SELECT min(first_ts_ms) AS sess_first_ts_ms, "
+                    "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
+                    f"toUInt8(max(bs_true_cnt) > 0) AS had_reb"
+                    f"{', groupBitOr(ladder_mask) AS sess_ladder' if ladder_tiers else ''} "
+                    f"FROM ({life_src}) GROUP BY sid_h"
+                )
+            want_overall_row = want_overview or bool(ladder_tiers)
+            sess_gsets: list[str] = []
+            sess_key_cols: list[str] = []
+            kind_arms: list[str] = []
+            k_arms: list[str] = []
+            if req_ts["sessions_ts"]:
+                sess_gsets.append("(new_bkt)")
+                sess_key_cols.append(
+                    "toUnixTimestamp(toStartOfInterval("
+                    "fromUnixTimestamp64Milli(sess_first_ts_ms), INTERVAL {bucket_seconds:UInt32} SECOND)) AS new_bkt"
+                )
+                kind_arms.append("grouping(new_bkt) = 0, 'new_sessions'")
+                k_arms.append("grouping(new_bkt) = 0, toString(new_bkt)")
+            if want_duration_dist:
+                sess_gsets.append("(dur_bkt)")
+                sess_key_cols.append(
+                    "toUInt8(multiIf(duration < 30, 1, duration < 120, 2, "
+                    "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)) AS dur_bkt"
+                )
+                kind_arms.append("grouping(dur_bkt) = 0, 'duration'")
+                k_arms.append("grouping(dur_bkt) = 0, toString(dur_bkt)")
+            if want_overall_row:
+                sess_gsets.append("()")
+            if sess_gsets:
+                if len(sess_gsets) == 1 and sess_gsets[0] == "()":
+                    kind_sql = "'overall'"
+                    k_sql = "''"
+                    sess_group_clause = ""
+                elif len(sess_gsets) == 1:
+                    only_kind = "new_sessions" if req_ts["sessions_ts"] else "duration"
+                    only_key = "new_bkt" if req_ts["sessions_ts"] else "dur_bkt"
+                    kind_sql = f"'{only_kind}'"
+                    k_sql = f"toString({only_key})"
+                    sess_group_clause = f"GROUP BY {only_key}"
+                else:
+                    if want_overall_row:
+                        kind_sql = f"multiIf({', '.join(kind_arms)}, 'overall')"
+                        k_sql = f"multiIf({', '.join(k_arms)}, '')"
+                    else:
+                        kind_sql = f"multiIf({kind_arms[0]}, 'duration')"
+                        k_sql = f"multiIf({k_arms[0]}, toString(dur_bkt))"
+                    sess_group_clause = f"GROUP BY GROUPING SETS ({', '.join(sess_gsets)})"
+                sess_key_select = f", {', '.join(sess_key_cols)}" if sess_key_cols else ""
+                sess_ladder_select = ", sess_ladder" if ladder_tiers else ""
+                sess_leg_sql = (
+                    f"SELECT {kind_sql} AS kind, {k_sql} AS k, "
+                    "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
+                    "toFloat64(sumIf(duration, duration > 0)) AS pos_dur_sum, "
+                    f"toUInt64(countIf(duration > 0)) AS pos_dur_cnt{ladder_cnt_cols} "
+                    f"FROM (SELECT duration, had_reb{sess_ladder_select}{sess_key_select} "
+                    f"FROM ({sess_src_sql})) {sess_group_clause}"
+                )
+
+        if bkt_sid_sql and sess_leg_sql:
+            sessions_life_ts_sql = (
+                f"/* cmcd_rollup:sessions_life_ts */ WITH bkt_sid AS ({bkt_sid_sql}) "
+                f"{ts_leg_sql} UNION ALL {sess_leg_sql}"
+            )
+        elif bkt_sid_sql:
+            sessions_life_ts_sql = f"/* cmcd_rollup:sessions_life_ts */ WITH bkt_sid AS ({bkt_sid_sql}) {ts_leg_sql}"
+        elif sess_leg_sql:
+            sessions_life_ts_sql = f"/* cmcd_rollup:sessions_life_ts */ {sess_leg_sql}"
+        else:
+            sessions_life_ts_sql = ""
 
         def _run_sessions_life_ts() -> dict[str, Any]:
             rows = execute(sessions_life_ts_sql, params)
@@ -2072,13 +2116,17 @@ def try_cmcd_rollup_aggregates(
                         }
                     )
                 elif kind == "overall":
-                    out["_sess_overall"] = row
+                    if want_overview:
+                        out["_sess_overall"] = row
+                    for tier in ladder_tiers:
+                        l_cnt = int(row.get(f"_l{tier}") or 0)
+                        if l_cnt > 0:
+                            l_key = str(tier) if has_video_filter else f"all:{tier}"
+                            ladder_rows.append({"kind": "ladder", "k": l_key, "session_count": l_cnt})
                 elif kind == "new_sessions":
                     new_sessions[format_bucket_ts(row["k"])] = int(row.get("session_count") or 0)
                 elif kind == "duration":
                     dur_rows.append(row)
-                elif kind == "ladder":
-                    ladder_rows.append({"kind": "ladder", "k": row["k"], "session_count": row.get("session_count")})
             if need_sess_ts:
                 ts_rows.sort(key=lambda r: int(r["bucket_ts"]))
                 out["_peak_viewers"] = max((int(r.get("concurrent_sessions") or 0) for r in ts_rows), default=0)
@@ -2096,7 +2144,7 @@ def try_cmcd_rollup_aggregates(
                 out["_ladder_sess_rows"] = ladder_rows
             return out
 
-        if life_tag_exprs or need_sess_ts:
+        if sessions_life_ts_sql:
             tasks.append(("sessions_life_ts", _run_sessions_life_ts))
 
     if req_content and has["cid"] and defer_top_content and not (sess_gap_raw and sessions_known):
@@ -2121,11 +2169,11 @@ def try_cmcd_rollup_aggregates(
         dim_sql = ", ".join(dims)
         sealed_cols = f"{dim_sql}, sid_h, bs_true_cnt, {br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}"
         minute_cols = (
-            f"{dim_sql}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, "
-            f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True)}, "
-            f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col)}, "
-            f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True)}, "
-            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col)}"
+            f"{dim_sql}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True, weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col, weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True, weighted_only=weighted_only)}, "
+            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col, weighted_only=weighted_only)}"
         )
         if session_hourly_plan is not None and dims == ("asn",):
             int_sql = _split_hourly_session_src(CMCD_SESSION_HOURLY_ASN_V1_TABLE, sealed_cols, minute_cols, where_cond)
@@ -2150,257 +2198,104 @@ def try_cmcd_rollup_aggregates(
         )
         return f"{int_sql} UNION ALL {edge_sql}"
 
-    fused_dims: list[tuple[str, str, str, str]] = []
-    # Fuse all requested session breakdowns into one scan when reading cmcd_session_minute directly;
-    # when sealed split tables are active, each reads its own much smaller table in parallel.
-    if session_hourly_plan is None and (need_content_sess or need_asn_sess or need_country_sess):
-        if need_content_sess:
-            fused_dims.append(("content", "cid", "cid", "cid != ''"))
-        if need_asn_sess:
-            fused_dims.append(("asn", "asn", "toString(asn)", "asn > 0"))
-        if need_country_sess:
-            fused_dims.append(("country", "country", "country", "country != ''"))
-        if need_sf_sess:
-            fused_dims.append(("sf", "sf", "sf", "sf != ''"))
-        if need_st_sess:
-            fused_dims.append(("st", "st", "st", "st != ''"))
-    fused_all_sessions = len(fused_dims) >= 2
-    if fused_all_sessions:
-        need_br_bl = need_content_sess or need_asn_sess
-        need_mtp = need_country_sess
-        dim_cols_tuple = tuple(col for _, col, _, _ in fused_dims)
-        dim_sql = ", ".join(dim_cols_tuple)
-        where_any = " OR ".join(cond for _, _, _, cond in fused_dims)
-        has_sdim_in_fused = need_sf_sess or need_st_sess
-        rn_where = "kind IN ('sf', 'st') OR rn <= {top_n:UInt32}" if has_sdim_in_fused else "rn <= {top_n:UInt32}"
-        metric_minute_parts = [_cmcd_gated_col("bs_true_cnt", alias="bs_true_cnt")]
-        if need_br_bl:
-            metric_minute_parts += [
-                _cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True),
-                _cmcd_gated_col(br_cnt_col, alias=br_cnt_col),
-                _cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True),
-                _cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col),
-            ]
-        if need_mtp:
-            metric_minute_parts.append(_cmcd_gated_hist(mtp_col, alias="_mh"))
-        int_fused_sql = (
-            f"SELECT {dim_sql}, sid_h, {', '.join(metric_minute_parts)} "
-            f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_any})"
-        )
-        if use_edge_bd and raw_gap_sessions_sql_fn is not None:
-            edge_cols = ["sid", *dim_cols_tuple, "bs"]
-            if need_br_bl:
-                edge_cols += ["br", "bl"]
-            if need_mtp:
-                edge_cols += ["mtp", "mtp_slot"]
-            if has_video_filter:
-                edge_cols.append("ot")
-            edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
-            edge_outer_metrics = ["bs_true_cnt"]
-            edge_inner_metrics = ["toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt"]
-            if need_br_bl:
-                edge_outer_metrics += [br_sum_col, br_cnt_col, bl_sum_col, bl_cnt_col]
-                edge_inner_metrics += [
-                    f"toFloat64(sumIf(br * sample_w, {edge_br_cond})) AS {br_sum_col}",
-                    f"toFloat64(sumIf(sample_w, {edge_br_cond})) AS {br_cnt_col}",
-                    f"toFloat64(sumIf(bl * sample_w, {edge_bl_cond})) AS {bl_sum_col}",
-                    f"toFloat64(sumIf(sample_w, {edge_bl_cond})) AS {bl_cnt_col}",
-                ]
-            if need_mtp:
-                edge_outer_metrics.append("_mh")
-                edge_inner_metrics.append(
-                    f"CAST(sumMapIf([mtp_slot], [sample_w], {edge_mtp_cond}), 'Map(UInt16, Float64)') AS _mh"
-                )
-            edge_fused_sql = (
-                f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h, {', '.join(edge_outer_metrics)} FROM ("
-                f"SELECT {dim_sql}, sid, {', '.join(edge_inner_metrics)} "
-                f"FROM ({edge_ev}) WHERE ({where_any}) GROUP BY {dim_sql}, sid)"
-            )
-            fused_src = f"{int_fused_sql} UNION ALL {edge_fused_sql}"
-        else:
-            fused_src = int_fused_sql
-        if need_mtp:
-            # ClickHouse forbids grouping() inside aggregate functions (Code 184 ILLEGAL_AGGREGATION);
-            # ARRAY JOIN lets sumMapIf restrict map merges strictly to kind = 'country' in one scan.
-            tag_items = ", ".join(
-                f"('{kind}', if(asn > 0, toString(asn), ''))" if col == "asn" else f"('{kind}', {col})"
-                for kind, col, _, _ in fused_dims
-            )
-            reb_cond = "kind NOT IN ('sf', 'st')" if has_sdim_in_fused else "1"
-            br_bl_mid_aggs = (
-                f"sumIf({br_sum_col}, _tag.1 IN ('content', 'asn')) AS {br_sum_col}, "
-                f"sumIf({br_cnt_col}, _tag.1 IN ('content', 'asn')) AS {br_cnt_col}, "
-                f"sumIf({bl_sum_col}, _tag.1 IN ('content', 'asn')) AS {bl_sum_col}, "
-                f"sumIf({bl_cnt_col}, _tag.1 IN ('content', 'asn')) AS {bl_cnt_col}, "
-                if need_br_bl
-                else ""
-            )
-            br_bl_outer = (
-                f"if(kind IN ('content', 'asn'), toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)), {null_f64}) AS {br_alias}, "
-                f"if(kind IN ('content', 'asn'), toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)), {null_f64}) AS {bl_alias}, "
-                if need_br_bl
-                else f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, "
-            )
-            mid_br_bl_pass = f"{br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}, " if need_br_bl else ""
-            reb_mid_expr = (
-                "maxIf(bs_true_cnt, _tag.1 IN ('content', 'asn', 'country')) > 0 AS had_reb, "
-                if has_sdim_in_fused
-                else "max(bs_true_cnt) > 0 AS had_reb, "
-            )
-            reb_outer_expr = (
-                f"if({reb_cond}, toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)), {null_f64}) AS rebuffer_rate, "
-                if has_sdim_in_fused
-                else "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            )
-            fused_body = (
-                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {mtp_alias} "
-                "FROM ("
-                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {mtp_alias}, "
-                "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn "
-                "FROM ("
-                "SELECT kind, k, toUInt64(count()) AS session_count, "
-                f"{reb_outer_expr}{br_bl_outer}"
-                f"if(kind = 'country', toNullable(sumIf({mtp_alias} * {req_alias}, {req_alias} > 0 AND {mtp_alias} IS NOT NULL AND isFinite(ifNull({mtp_alias}, 0.0))) "
-                f"/ nullIf(sumIf({req_alias}, {req_alias} > 0 AND {mtp_alias} IS NOT NULL AND isFinite(ifNull({mtp_alias}, 0.0))), 0)), {null_f64}) AS {mtp_alias} "
-                "FROM ("
-                f"SELECT kind, k, sid_h, had_reb, {mid_br_bl_pass}"
-                f"if(kind = 'country', {_exact_hist_median_sql('_mh')}, {null_f64}) AS {mtp_alias}, "
-                f"if(kind = 'country', arraySum(mapValues(_mh)), toFloat64(0)) AS {req_alias} "
-                "FROM ("
-                "SELECT _tag.1 AS kind, _tag.2 AS k, sid_h, "
-                f"{reb_mid_expr}{br_bl_mid_aggs}"
-                "sumMapIf(_mh, _tag.1 = 'country') AS _mh "
-                f"FROM ({fused_src}) "
-                f"ARRAY JOIN arrayFilter(_t -> _t.2 != '', [{tag_items}]) AS _tag "
-                "GROUP BY _tag.1, _tag.2, sid_h"
-                ")) GROUP BY kind, k)) "
-                f"WHERE {rn_where}"
-            )
-            bd_branches.append(("session_breakdowns", fused_body))
-        else:
-            g_flags = ", ".join(f"grouping({col}) AS g_{col}" for _, col, _, _ in fused_dims)
-            kind_arms = ", ".join(f"g_{col} = 0, '{kind}'" for kind, col, _, _ in fused_dims[:-1])
-            k_arms = ", ".join(f"g_{col} = 0, {k_expr}" for _, col, k_expr, _ in fused_dims[:-1])
-            last_kind, _, last_k_expr, _ = fused_dims[-1]
-            gsets = ", ".join(f"({col}, sid_h)" for _, col, _, _ in fused_dims)
-            having_any = " OR ".join(f"(grouping({col}) = 0 AND {cond})" for _, col, _, cond in fused_dims)
-            reb_outer_expr = (
-                f"if(kind NOT IN ('sf', 'st'), toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)), {null_f64}) AS rebuffer_rate, "
-                if has_sdim_in_fused
-                else "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            )
-            br_bl_inner_aggs = (
-                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-                if need_br_bl
-                else ""
-            )
-            br_bl_outer = (
-                f"if(kind IN ('content', 'asn'), toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)), {null_f64}) AS {br_alias}, "
-                f"if(kind IN ('content', 'asn'), toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)), {null_f64}) AS {bl_alias} "
-                if need_br_bl
-                else f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias} "
-            )
-            tag_name = (
-                "content_and_asn"
-                if not has_sdim_in_fused and need_content_sess and need_asn_sess
-                else "session_breakdowns"
-            )
-            fused_body = (
-                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {null_f64} AS {mtp_alias} "
-                "FROM ("
-                f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, "
-                "row_number() OVER (PARTITION BY kind ORDER BY session_count DESC, k ASC) AS rn "
-                "FROM ("
-                "SELECT kind, k, toUInt64(count()) AS session_count, "
-                f"{reb_outer_expr}{br_bl_outer}"
-                "FROM ("
-                f"SELECT {g_flags}, "
-                f"multiIf({kind_arms}, '{last_kind}') AS kind, "
-                f"multiIf({k_arms}, {last_k_expr}) AS k, "
-                f"max(bs_true_cnt) > 0 AS had_reb{', ' if br_bl_inner_aggs else ''}"
-                f"{br_bl_inner_aggs}"
-                f"FROM ({fused_src}) "
-                f"GROUP BY GROUPING SETS ({gsets}) "
-                f"HAVING {having_any}"
-                ") GROUP BY kind, k)) "
-                f"WHERE {rn_where}"
-            )
-            bd_branches.append((tag_name, fused_body))
-    else:
-        if need_content_sess:
-            cid_src = _bd_br_bl_src(("cid",), "cid != ''")
-            content_body = (
-                "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
-                "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-                f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-                f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
-                f"{null_f64} AS {mtp_alias} "
-                "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-                f"FROM ({cid_src}) "
-                "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
-            )
-            bd_branches.append(("top_content", content_body))
-        if need_asn_sess:
-            asn_body = (
-                "SELECT 'asn' AS kind, toString(asn) AS k, toUInt64(count()) AS session_count, "
-                "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-                f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-                f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
-                f"{null_f64} AS {mtp_alias} "
-                "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-                f"FROM ({_bd_br_bl_src(('asn',), 'asn > 0')}) "
-                "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
-            )
-            bd_branches.append(("rebuffer_by_asn", asn_body))
-
-    if need_country_sess and not fused_all_sessions:
-        int_country = _split_hourly_session_src(
-            CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
-            f"country, sid_h, bs_true_cnt, {mtp_col} AS _mh",
-            f"country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt')}, {_cmcd_gated_hist(mtp_col, alias='_mh')}",
-            "country != ''",
-        )
-        if use_edge_bd and raw_gap_sessions_sql_fn is not None:
-            edge_cols = ["sid", "country", "bs", "mtp", "mtp_slot", *(["ot"] if has_video_filter else [])]
-            edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
-            edge_country = (
-                f"SELECT country, {_blake2b_64_be_sql('sid')} AS sid_h, bs_true_cnt, _mh FROM ("
-                "SELECT country, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
-                f"CAST(sumMapIf([mtp_slot], [sample_w], {edge_mtp_cond}), 'Map(UInt16, Float64)') AS _mh "
-                f"FROM ({edge_ev}) WHERE country != '' GROUP BY country, sid)"
-            )
-            country_inner = (
-                "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
-                f"FROM ({int_country} UNION ALL {edge_country}) GROUP BY country, sid_h"
-            )
-        elif session_hourly_plan is not None and session_hourly_plan.clean_pairs:
-            country_inner = (
-                "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
-                f"FROM ({int_country}) GROUP BY country, sid_h"
-            )
-        else:
-            country_inner = (
-                f"SELECT country, sid_h, max({_cmcd_gated_col('bs_true_cnt')}) > 0 AS had_reb, "
-                f"sumMap({_cmcd_gated_hist(mtp_col)}) AS _mh "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != '' "
-                "GROUP BY country, sid_h"
-            )
-        country_body = (
-            "SELECT 'country' AS kind, country AS k, toUInt64(count()) AS session_count, "
+    if need_content_sess:
+        cid_src = _bd_br_bl_src(("cid",), "cid != ''")
+        content_body = (
+            "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
             "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, "
+            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
+            f"{null_f64} AS {mtp_alias} "
+            "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+            f"FROM ({cid_src}) "
+            "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+        )
+        bd_branches.append(("top_content", content_body))
+    if need_asn_sess:
+        asn_body = (
+            "SELECT 'asn' AS kind, toString(asn) AS k, session_count, rebuffer_rate, "
+            f"{br_alias}, {bl_alias}, {null_f64} AS {mtp_alias} "
+            "FROM (SELECT asn, toUInt64(count()) AS session_count, "
+            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
+            "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+            f"FROM ({_bd_br_bl_src(('asn',), 'asn > 0')}) "
+            "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, asn ASC LIMIT {top_n:UInt32})"
+        )
+        bd_branches.append(("rebuffer_by_asn", asn_body))
+
+    if need_country_sess:
+        if session_hourly_plan is not None and session_hourly_plan.clean_pairs:
+            country_no_mh_src = _split_hourly_session_src(
+                CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
+                "country, sid_h, bs_true_cnt",
+                f"country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}",
+                "country != ''",
+            )
+            country_mh_src = _split_hourly_session_src(
+                CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
+                f"country, sid_h, {mtp_col} AS _mh",
+                f"country, sid_h, {_cmcd_gated_hist(mtp_col, alias='_mh', weighted_only=weighted_only)}",
+                "country != '' AND country IN (SELECT country FROM top_c)",
+                sealed_extra_where="country IN (SELECT country FROM top_c)",
+            )
+        else:
+            country_no_mh_src = (
+                f"SELECT country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != ''"
+            )
+            country_mh_src = (
+                f"SELECT country, sid_h, {_cmcd_gated_hist(mtp_col, alias='_mh', weighted_only=weighted_only)} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != '' "
+                "AND country IN (SELECT country FROM top_c)"
+            )
+        if use_edge_bd and raw_gap_sessions_sql_fn is not None:
+            edge_no_mh_ev = raw_gap_sessions_sql_fn(edge_spans, ["sid", "country", "bs"])
+            edge_country_no_mh = (
+                f"SELECT country, {_blake2b_64_be_sql('sid')} AS sid_h, bs_true_cnt FROM ("
+                "SELECT country, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt "
+                f"FROM ({edge_no_mh_ev}) WHERE country != '' GROUP BY country, sid)"
+            )
+            country_no_mh_src = f"{country_no_mh_src} UNION ALL {edge_country_no_mh}"
+            edge_mh_cols = ["sid", "country", "mtp", "mtp_slot", *(["ot"] if has_video_filter else [])]
+            edge_mh_ev = raw_gap_sessions_sql_fn(edge_spans, edge_mh_cols)
+            edge_country_mh = (
+                f"SELECT country, {_blake2b_64_be_sql('sid')} AS sid_h, _mh FROM ("
+                "SELECT country, sid, "
+                f"CAST(sumMapIf([mtp_slot], [sample_w], {edge_mtp_cond}), 'Map(UInt16, Float64)') AS _mh "
+                f"FROM ({edge_mh_ev}) WHERE country != '' AND country IN (SELECT country FROM top_c) "
+                "GROUP BY country, sid)"
+            )
+            country_mh_src = f"{country_mh_src} UNION ALL {edge_country_mh}"
+        country_body = (
+            "WITH top_c AS ("
+            "SELECT country, toUInt64(count()) AS session_count, "
+            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate "
+            "FROM (SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb "
+            f"FROM ({country_no_mh_src}) GROUP BY country, sid_h) "
+            "GROUP BY country ORDER BY session_count DESC, country ASC LIMIT {top_n:UInt32}"
+            ") "
+            "SELECT 'country' AS kind, c.country AS k, c.session_count AS session_count, "
+            "c.rebuffer_rate AS rebuffer_rate, "
+            f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, m.{mtp_alias} AS {mtp_alias} "
+            "FROM top_c AS c "
+            "LEFT JOIN ("
+            "SELECT country, "
             f"toNullable(sumIf({mtp_alias} * {req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})) "
             f"/ nullIf(sumIf({req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})), 0)) AS {mtp_alias} "
-            "FROM (SELECT country, sid_h, had_reb, "
+            "FROM (SELECT country, sid_h, "
             f"{_exact_hist_median_sql('_mh')} AS {mtp_alias}, "
             f"arraySum(mapValues(_mh)) AS {req_alias} "
-            f"FROM ({country_inner})) "
-            "GROUP BY country ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+            "FROM (SELECT country, sid_h, sumMap(_mh) AS _mh "
+            f"FROM ({country_mh_src}) GROUP BY country, sid_h)) "
+            "GROUP BY country"
+            ") AS m ON c.country = m.country "
+            "ORDER BY session_count DESC, k ASC"
         )
         bd_branches.append(("rebuffer_by_country", country_body))
 
@@ -2416,7 +2311,7 @@ def try_cmcd_rollup_aggregates(
         )
         return f"{int_sql} UNION ALL {edge_sql}"
 
-    if not fused_all_sessions and need_sf_sess and need_st_sess:
+    if need_sf_sess and need_st_sess:
         sf_st_src = _bd_sdim_src(("sf", "st"), "sf != '' OR st != ''")
         sf_st_body = (
             "SELECT multiIf(g_sf = 0, 'sf', 'st') AS kind, multiIf(g_sf = 0, sf, st) AS k, "
@@ -2429,7 +2324,7 @@ def try_cmcd_rollup_aggregates(
             "HAVING (g_sf = 0 AND sf != '') OR (g_st = 0 AND st != ''))"
         )
         bd_branches.append(("session_dims", sf_st_body))
-    elif not fused_all_sessions and need_sf_sess:
+    elif need_sf_sess:
         sf_src = _bd_sdim_src(("sf",), "sf != ''")
         bd_branches.append(
             (
@@ -2439,7 +2334,7 @@ def try_cmcd_rollup_aggregates(
                 f"FROM ({sf_src}) GROUP BY sf",
             )
         )
-    elif not fused_all_sessions and need_st_sess:
+    elif need_st_sess:
         st_src = _bd_sdim_src(("st",), "st != ''")
         bd_branches.append(
             (
@@ -2451,54 +2346,15 @@ def try_cmcd_rollup_aggregates(
         )
 
     if bd_branches:
-        if session_hourly_plan is not None and len(bd_branches) > 1:
-            for bd_tag, bd_sql_body in bd_branches:
-                bd_sql = f"/* cmcd_rollup:{bd_tag} */ {bd_sql_body}"
-
-                def _run_one_breakdown(sql_text: str = bd_sql) -> dict[str, Any]:
-                    rows = execute(sql_text, params)
-                    c_rows: list[dict[str, Any]] = []
-                    a_rows: list[dict[str, Any]] = []
-                    co_rows: list[dict[str, Any]] = []
-                    sd_rows: list[dict[str, Any]] = []
-                    for row in rows:
-                        rk = row.get("kind")
-                        if rk == "content":
-                            c_rows.append(row)
-                        elif rk == "asn":
-                            a_rows.append(row)
-                        elif rk == "country":
-                            co_rows.append(row)
-                        elif rk in ("sf", "st"):
-                            sd_rows.append(row)
-                    out: dict[str, Any] = {}
-                    if c_rows:
-                        out["_content_rows"] = c_rows
-                    if a_rows:
-                        out["_asn_rows"] = a_rows
-                    if co_rows:
-                        out["_country_rows"] = co_rows
-                    if sd_rows:
-                        out["_sdim_rows"] = sd_rows
-                    return out
-
-                tasks.append((bd_tag, _run_one_breakdown))
-        else:
-            if len(bd_branches) == 1:
-                bd_tag, bd_sql_body = bd_branches[0]
-                bd_sql = f"/* cmcd_rollup:{bd_tag} */ {bd_sql_body}"
+        for bd_tag, bd_sql_body in bd_branches:
+            if session_hourly_plan is not None or len(bd_branches) == 1:
+                sql_tag = bd_tag
             else:
-                bd_tag = "session_breakdowns"
-                wrapped = [
-                    f"SELECT kind, k, session_count, rebuffer_rate, {br_alias}, {bl_alias}, {mtp_alias} FROM ({body})"
-                    if " LIMIT " in body
-                    else body
-                    for _, body in bd_branches
-                ]
-                bd_sql = f"/* cmcd_rollup:{bd_tag} */ " + " UNION ALL ".join(wrapped)
+                sql_tag = f"session_breakdowns:{bd_tag}"
+            bd_sql = f"/* cmcd_rollup:{sql_tag} */ {bd_sql_body}"
 
-            def _run_session_breakdowns() -> dict[str, Any]:
-                rows = execute(bd_sql, params)
+            def _run_one_breakdown(sql_text: str = bd_sql) -> dict[str, Any]:
+                rows = execute(sql_text, params)
                 c_rows: list[dict[str, Any]] = []
                 a_rows: list[dict[str, Any]] = []
                 co_rows: list[dict[str, Any]] = []
@@ -2513,21 +2369,25 @@ def try_cmcd_rollup_aggregates(
                         co_rows.append(row)
                     elif rk in ("sf", "st"):
                         sd_rows.append(row)
-                return {
-                    "_content_rows": c_rows,
-                    "_asn_rows": a_rows,
-                    "_country_rows": co_rows,
-                    "_sdim_rows": sd_rows,
-                }
+                out: dict[str, Any] = {}
+                if c_rows:
+                    out["_content_rows"] = c_rows
+                if a_rows:
+                    out["_asn_rows"] = a_rows
+                if co_rows:
+                    out["_country_rows"] = co_rows
+                if sd_rows:
+                    out["_sdim_rows"] = sd_rows
+                return out
 
-            tasks.append((bd_tag, _run_session_breakdowns))
+            tasks.append((bd_tag, _run_one_breakdown))
 
     raw_results: dict[str, Any] = {}
     parallel_out = trace.run_parallel(
         tasks,
         source=lambda key: (
             "projected_fact"
-            if key in ("top_content_raw", "gap_summary", "gap_quantiles", "gap_dims", "raw_non_additive")
+            if key in ("top_content_raw", "gap_summary", "gap_dims", "raw_non_additive")
             else "projection"
         ),
         activity="compute",
@@ -2549,23 +2409,35 @@ def try_cmcd_rollup_aggregates(
         sum_overall = _merge_additive_rows(sum_overall, raw_results["_gap_summary_overall"] or {})
     sum_ts_rows: list[dict[str, Any]] = raw_results.get("_summary_ts") or []
     by_sum_bucket: dict[str, dict[str, Any]] = {format_bucket_ts(r["bucket_ts"]): dict(r) for r in sum_ts_rows}
+    gap_bl_maps: dict[str, list[Any]] = {}
+    gap_mtp_maps: dict[str, list[Any]] = {}
+    if gap_bucket_epochs:
+        for r in sum_ts_rows:
+            if int(r["bucket_ts"]) in gap_bucket_epochs:
+                b_key = format_bucket_ts(r["bucket_ts"])
+                gap_bl_maps[b_key] = [r.get("_bl_gap_m")]
+                gap_mtp_maps[b_key] = [r.get("_mtp_gap_m")]
     for g_row in raw_results.get("_gap_summary_ts") or []:
         b_key = format_bucket_ts(g_row["bucket_ts"])
         if b_key in by_sum_bucket:
-            merged_row = _merge_additive_rows(by_sum_bucket[b_key], g_row)
-            if fold_gap_quantiles and int(g_row["bucket_ts"]) in gap_bucket_epochs:
-                for q_name in ("_bl_q", "_bl_q_all", "_mtp_q", "_mtp_q_all"):
-                    if q_name in g_row:
-                        merged_row[q_name] = g_row[q_name]
-            by_sum_bucket[b_key] = merged_row
+            by_sum_bucket[b_key] = _merge_additive_rows(by_sum_bucket[b_key], g_row)
+            if gap_bucket_epochs and int(g_row["bucket_ts"]) in gap_bucket_epochs:
+                gap_bl_maps.setdefault(b_key, []).append(g_row.get("_bl_gap_m"))
+                gap_mtp_maps.setdefault(b_key, []).append(g_row.get("_mtp_gap_m"))
         else:
             by_sum_bucket[b_key] = dict(g_row)
-    for q_row in raw_results.get("_gap_quantile_rows") or []:
-        b_key = format_bucket_ts(q_row["bucket_ts"])
-        target_row = by_sum_bucket.setdefault(b_key, {"bucket_ts": q_row["bucket_ts"]})
-        for q_name in ("_bl_q", "_bl_q_all", "_mtp_q", "_mtp_q_all"):
-            if q_name in q_row:
-                target_row[q_name] = q_row[q_name]
+            if gap_bucket_epochs and int(g_row["bucket_ts"]) in gap_bucket_epochs:
+                gap_bl_maps[b_key] = [g_row.get("_bl_gap_m")]
+                gap_mtp_maps[b_key] = [g_row.get("_mtp_gap_m")]
+    if gap_bucket_epochs:
+        if req_ts["buffer_health_ts"] and has["bl"]:
+            q_col = "_bl_q" if has_video_filter else "_bl_q_all"
+            for b_key, maps in gap_bl_maps.items():
+                by_sum_bucket[b_key][q_col] = _exact_hist_cdf_from_maps(maps, (0.5, 0.95))
+        if req_ts["throughput_ts"] and has["mtp"]:
+            q_col = "_mtp_q" if has_video_filter else "_mtp_q_all"
+            for b_key, maps in gap_mtp_maps.items():
+                by_sum_bucket[b_key][q_col] = _exact_hist_cdf_from_maps(maps, (0.5, 0.95, 0.99))
 
     if req_ts["sessions_ts"] and sessions_known:
         if sess_gap_raw:
