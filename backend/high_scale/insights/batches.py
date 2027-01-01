@@ -91,7 +91,8 @@ _LATENCY_DIM_LITERAL_CAP = 32
 _IP_OUTLIER_CANDIDATE_LIMIT = 20000
 _IP_ABUSE_CANDIDATE_LIMIT = 2000
 _FP_SPREAD_CANDIDATE_LIMIT = 2000
-_CANDIDATE_JSON_MAX_WIRE_BYTES = 65536
+_CANDIDATE_JSON_MAX_WIRE_BYTES = 61_440  # 60 KiB per param_* field (under 128 KiB http_max_field_value_size)
+_CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES = 262_144  # 256 KiB total across chunks (SQL text stays tiny)
 _BOT_UA_TOKENS_LOWER = tuple(dict.fromkeys(t.lower() for t in BOT_UA_TOKENS))
 _MINIMAL_BOT_UA_TOKENS: tuple[str, ...] = tuple(
     t for t in _BOT_UA_TOKENS_LOWER if not any(o != t and o in t for o in _BOT_UA_TOKENS_LOWER)
@@ -1422,8 +1423,9 @@ def _build_geo_baseline(
         return None, False
 
     all_countries = list(dict.fromkeys([*countries, *(co for co, _, _ in cities)]))
-    if _json_array_wire_bytes(all_countries) > _CANDIDATE_JSON_MAX_WIRE_BYTES or (
-        cities and _json_zip_wire_bytes(cities) > _CANDIDATE_JSON_MAX_WIRE_BYTES
+    if (
+        _json_array_wire_bytes(all_countries) + (_json_zip_wire_bytes(cities) if cities else 0)
+        > _CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES
     ):
         return None, True
 
@@ -2053,7 +2055,7 @@ def _build_url_cache_baseline(
         return None, True
     if baseline_hours <= 0:
         return None, False
-    if _json_array_wire_bytes(urls) > _CANDIDATE_JSON_MAX_WIRE_BYTES:
+    if _json_array_wire_bytes(urls) > _CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES:
         return None, True
 
     table = request_facts_read_table()
