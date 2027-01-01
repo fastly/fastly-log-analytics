@@ -155,9 +155,10 @@ sub public_rsc_and_static_asset_queries_share_a_cache_key {
   assert.equal(req.http.x-fla-static-fos, "1");
   assert.state(lookup);
 
+  testing.table_set(fla_static_hashes, "/duckdb/duckdb-eh.wasm", "0123456789abcdef");
   set req.url = "/duckdb/duckdb-eh.wasm?v=attacker";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/duckdb/duckdb-eh.wasm");
+  assert.equal(req.url, "/static/hash/0123456789abcdef/duckdb/duckdb-eh.wasm");
   assert.state(lookup);
 }
 
@@ -312,7 +313,7 @@ sub static_has_year_ttl_and_surrogate_key {
   assert.equal(beresp.ttl, 31536000s);
   assert.equal(beresp.http.Cache-Control, "public, max-age=31536000, immutable");
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-immutable fla-static-js");
 }
 
 
@@ -714,7 +715,7 @@ sub duckdb_versioned_core_is_immutable_for_a_year {
   assert.equal(beresp.http.Cache-Control, "public, max-age=31536000, immutable");
   assert.equal(beresp.http.Content-Type, "application/wasm");
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-immutable fla-static-wasm");
   assert.state(deliver);
 
   set req.url = "/static/immutable/duckdb/1.33.1-dev57.0/duckdb-browser-eh.worker.js";
@@ -738,29 +739,29 @@ sub duckdb_wasm_requests_prefer_brotli {
 
 
 // @scope: fetch
-sub duckdb_has_day_ttl_and_revalidates {
-  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm";
+sub duckdb_versioned_extension_is_immutable_for_a_year {
+  set req.url = "/static/immutable/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm";
   set req.http.x-fla-static-fos = "1";
-  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-class = "immutable";
   set req.http.x-fla-static-orig-path = "/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm";
   set beresp.status = 200;
   set beresp.http.Set-Cookie = "must-not-cache=1";
   testing.call_subroutine("vcl_fetch");
   assert.true(beresp.cacheable);
-  assert.equal(beresp.ttl, 86400s);
+  assert.equal(beresp.ttl, 31536000s);
   assert.equal(
     beresp.http.Cache-Control,
-    "public, max-age=86400, must-revalidate"
+    "public, max-age=31536000, immutable"
   );
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-immutable fla-static-wasm");
   assert.state(deliver);
 }
 
 
 // @scope: fetch
 sub geo_has_day_ttl_and_revalidates {
-  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/geo/world.topo.json";
+  set req.url = "/static/hash/0123456789abcdef/geo/world.topo.json";
   set req.http.x-fla-static-fos = "1";
   set req.http.x-fla-static-class = "mutable";
   set req.http.x-fla-static-orig-path = "/geo/world.topo.json";
@@ -770,10 +771,10 @@ sub geo_has_day_ttl_and_revalidates {
   assert.equal(beresp.ttl, 86400s);
   assert.equal(
     beresp.http.Cache-Control,
-    "public, max-age=86400, must-revalidate"
+    "public, max-age=0, s-maxage=86400, must-revalidate"
   );
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-hash fla-static-geo");
 }
 
 
@@ -781,11 +782,12 @@ sub geo_has_day_ttl_and_revalidates {
 sub geo_asn_names_strips_cookie_query_and_normalizes_encoding_for_lookup {
   testing.mock("fla_static_backend", "mock_fla_static_backend_ok");
   testing.inject_variable("req.is_ssl", true);
+  testing.table_set(fla_static_hashes, "/geo/asn-names.tsv", "0123456789abcdef");
   set req.http.Cookie = "fla_session=user-session";
   set req.http.Fastly-Orig-Accept-Encoding = "gzip, deflate, br";
   set req.url = "/geo/asn-names.tsv?v=1";
   testing.call_subroutine("vcl_recv");
-  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/geo/asn-names.tsv.br");
+  assert.equal(req.url, "/static/hash/0123456789abcdef/geo/asn-names.tsv.br");
   assert.is_notset(req.http.Cookie);
   assert.equal(req.http.Accept-Encoding, "br, gzip");
   assert.state(lookup);
@@ -794,7 +796,7 @@ sub geo_asn_names_strips_cookie_query_and_normalizes_encoding_for_lookup {
 
 // @scope: fetch
 sub geo_asn_names_from_compute_is_cached_in_vcl {
-  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/geo/asn-names.tsv.br";
+  set req.url = "/static/hash/0123456789abcdef/geo/asn-names.tsv.br";
   set req.http.x-fla-static-fos = "1";
   set req.http.x-fla-static-class = "mutable";
   set req.http.x-fla-static-orig-path = "/geo/asn-names.tsv";
@@ -809,18 +811,18 @@ sub geo_asn_names_from_compute_is_cached_in_vcl {
   assert.equal(beresp.ttl, 86400s);
   assert.equal(
     beresp.http.Cache-Control,
-    "public, max-age=86400, must-revalidate"
+    "public, max-age=0, s-maxage=86400, must-revalidate"
   );
   assert.equal(beresp.http.Vary, "Accept-Encoding");
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-hash fla-static-geo");
   assert.state(deliver);
 }
 
 
 // @scope: fetch
 sub maplibre_worker_has_day_ttl_and_revalidates {
-  set req.url = "/static/0123456789abcdef0123456789abcdef01234567/maplibre-gl-worker.mjs";
+  set req.url = "/static/hash/0123456789abcdef/maplibre-gl-worker.mjs";
   set req.http.x-fla-static-fos = "1";
   set req.http.x-fla-static-class = "mutable";
   set req.http.x-fla-static-orig-path = "/maplibre-gl-worker.mjs";
@@ -830,10 +832,10 @@ sub maplibre_worker_has_day_ttl_and_revalidates {
   assert.equal(beresp.ttl, 86400s);
   assert.equal(
     beresp.http.Cache-Control,
-    "public, max-age=86400, must-revalidate"
+    "public, max-age=0, s-maxage=86400, must-revalidate"
   );
   assert.is_notset(beresp.http.Set-Cookie);
-  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-hash fla-static-js");
 }
 
 

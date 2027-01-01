@@ -26,6 +26,7 @@ import {
 import { useCapabilities } from '@/hooks/useBootstrap'
 import { LIST_RATES } from '@/lib/cloud-engine/usage/rates'
 import type { ComputeUsageResponse } from '@/lib/cloud-engine/usage/computeSeries'
+import { BYTES_PER_GB, type StaticAssetsPeriodSummary, type StaticFosUsage } from '@/lib/cloud-engine/usage/pricing'
 import { highScaleIncurredLines, pricePeriodEgress, type IncurredCostLine, type ScorerRates } from '@/lib/usage-incurred'
 import type { operations } from '@/types/api.generated'
 import {
@@ -58,7 +59,10 @@ export type StorageUsageData =
     deleted_billed_gb_hours?: number
     minimum_billed_gb_hours?: number
     /** Cloud: every product the install uses, priced at the service's configured rates (`incurredCost`). */
-    incurred?: { total: number; lines: IncurredCostLine[] }
+    incurred?: { total: number; lines: IncurredCostLine[]; staticAssets?: StaticAssetsPeriodSummary | null }
+    /** Cloud: shared install static UI asset accounting from `fla_config` (`static_fos_usage`). */
+    static_fos_usage?: StaticFosUsage | null
+    static_assets?: StaticAssetsPeriodSummary | null
   }
 
 export type { IncurredCostLine }
@@ -322,11 +326,12 @@ export function UsageStatCards({
         ? { ...line, usd: null, source: 'none' as const, detail: 'Operations measurement unavailable', parts: undefined }
         : line,
     ) ?? null
+  const staticAssets = errorStorage ? null : (storage?.static_assets ?? storage?.incurred?.staticAssets ?? null)
   const hasAnyCost = pricedLines
-    ? pricedLines.some((line) => line.usd != null)
+    ? pricedLines.some((line) => line.usd != null) || Boolean(staticAssets)
     : !storageMissing || !opsMissing || !bwMissing
   const roughTotal = pricedLines
-    ? pricedLines.reduce((sum, line) => sum + (line.usd ?? 0), 0)
+    ? pricedLines.reduce((sum, line) => sum + (line.usd ?? 0), 0) + (staticAssets?.storage_usd ?? 0)
     : roughCostA + roughCostB + roughStorage + roughBandwidth
   const excludedCosts = pricedLines
     ? pricedLines.filter((line) => line.usd == null).map((line) => line.label)
@@ -446,11 +451,39 @@ export function UsageStatCards({
       ...(rawGone ? rawRows('deleted', storage?.regular_log_bytes, storage?.rum_bytes, '', deletedTint) : []),
       ...sub('deleted-compaction', 'Compaction', storage?.compaction_deleted_bytes, undefined, deletedTint),
       ...sub('deleted-retention', 'Retention and Delete Data', storage?.archive_expired_bytes, undefined, deletedTint),
+      ...(staticAssets
+        ? [
+            {
+              id: 'static-assets-shared',
+              rowClassName: 'border-t border-border/40 pt-1',
+              label: <span>Shared install static assets (FOS):</span>,
+              value: (
+                <div className="flex flex-col items-end">
+                  <strong>
+                    {formatDecimalBytes(staticAssets.billed_gb * BYTES_PER_GB)}
+                    <span className="font-normal text-muted-foreground">
+                      {` (${formatCount(staticAssets.object_count)} objs, ${staticAssets.billed_gb_hours.toFixed(2)} GB-hrs)`}
+                    </span>
+                  </strong>
+                  {staticAssets.retired_30d_gb > 0 && (
+                    <span className="text-[9px] text-amber-700/80 dark:text-amber-500/80">
+                      {`Active ${formatDecimalBytes(staticAssets.active_gb * BYTES_PER_GB)} · 30d retired ${formatDecimalBytes(staticAssets.retired_30d_gb * BYTES_PER_GB)}`}
+                    </span>
+                  )}
+                  <span className="text-[9px] text-muted-foreground">
+                    {staticAssets.cdn_miss_gets_note}
+                  </span>
+                </div>
+              ),
+            },
+          ]
+        : []),
     ]
-  }, [storage, deletedBytesComplete, deletedBytesProvenance])
+  }, [storage, deletedBytesComplete, deletedBytesProvenance, staticAssets])
 
   const costBreakdownRows = useMemo<BreakdownRow[]>(
-    () => pricedLines ? pricedLines.map((line) => ({
+    () => pricedLines ? [
+      ...pricedLines.map((line) => ({
       id: line.id,
       label: <span>{line.label}:</span>,
       value: (
@@ -477,7 +510,28 @@ export function UsageStatCards({
           </span>
         </div>
       ),
-    })) : [
+    })),
+      ...(staticAssets
+        ? [{
+            id: 'static-assets',
+            label: <span>App static assets (shared):</span>,
+            value: (
+              <div className="flex flex-col items-end">
+                <strong className="text-foreground">{fmtUSD(staticAssets.storage_usd)}</strong>
+                <span className="text-[10px] text-muted-foreground">
+                  {`Storage ${fmtUSD(staticAssets.storage_usd)} @ $${rateStorage}/GB-mo`}
+                </span>
+                <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
+                  {`${staticAssets.billed_gb.toFixed(3)} GB (${formatCount(staticAssets.object_count)} objs, ${staticAssets.min_billed_days}d min${staticAssets.retired_30d_gb > 0 ? `, incl. ${staticAssets.retired_30d_gb.toFixed(3)} GB retired` : ''}) · last deploy A ${formatCount(staticAssets.last_deploy_class_a_ops)} (${fmtUSD(staticAssets.last_deploy_class_a_usd)} @ $${rateA}/1k) · B HEAD ${formatCount(staticAssets.last_deploy_head_ops)} (${fmtUSD(staticAssets.last_deploy_class_b_usd)} @ $${rateBPer10k}/10k)`}
+                </span>
+                <span className="text-[9px] uppercase tracking-tighter text-muted-foreground">
+                  {`Config Store · one-time deploy ops not billed per period · ${staticAssets.cdn_miss_gets_note}`}
+                </span>
+              </div>
+            ),
+          }]
+        : []),
+    ] : [
       {
         id: 'storage',
         label: <span>Storage:</span>,
@@ -591,6 +645,7 @@ export function UsageStatCards({
       storage,
       computeRow,
       pricedLines,
+      staticAssets,
     ],
   )
 

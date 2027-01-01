@@ -2518,4 +2518,46 @@ describe("session scorer billing", () => {
 
     expect(lines.some((l) => l.id.startsWith("scorer"))).toBe(false);
   });
+
+  it("parses valid static_fos_usage, rejects invalid/secret payloads, and adds only period storage to incurred.total", () => {
+    const valid = {
+      schema_version: 1,
+      updated_at: "2027-01-01T12:00:00Z",
+      active_bytes: 80_770_249,
+      immutable_bytes: 72_548_139,
+      hashed_bytes: 8_222_110,
+      object_count: 654,
+      retired_30d_bytes: 19_229_751,
+      billed_floor_bytes: 100_000_000,
+      last_deploy_class_a_ops: 655,
+      cumulative_class_a_ops: 1_310,
+      last_deploy_put_ops: 654,
+      last_deploy_head_ops: 20,
+      last_deploy_list_ops: 1,
+      last_deploy_delete_ops: 0,
+      min_billed_days: 30,
+    };
+    const billing = parseComputeBilling({ services: [app], static_fos_usage: valid });
+    expect(billing.staticFosUsage).toEqual(valid);
+
+    const badHeadInA = { ...valid, last_deploy_class_a_ops: 675, cumulative_class_a_ops: 1_310 };
+    expect(parseComputeBilling({ services: [app], static_fos_usage: badHeadInA }).staticFosUsage).toBeUndefined();
+    const withSecret = { ...valid, token: "SENTINEL" };
+    expect(parseComputeBilling({ services: [app], static_fos_usage: withSecret }).staticFosUsage).toBeUndefined();
+    expect(parseComputeBilling({ services: [app], static_fos_usage: null }).staticFosUsage).toBeUndefined();
+
+    const result = incurredCost({ ...base, hours: 720, billing });
+    const lineSum = result.lines.reduce((sum, l) => sum + (l.usd ?? 0), 0);
+    const expectedStorage = 0.1 * settings.storage_rate_per_gb_month;
+    expect(result.staticAssets?.storage_usd).toBeCloseTo(expectedStorage, 10);
+    expect(result.staticAssets?.last_deploy_class_a_usd).toBeCloseTo(
+      (655 / 1_000) * settings.class_a_rate_per_1k,
+      10,
+    );
+    expect(result.staticAssets?.last_deploy_class_b_usd).toBeCloseTo(
+      (20 / 10_000) * settings.class_b_rate_per_10k,
+      10,
+    );
+    expect(result.total).toBeCloseTo(lineSum + expectedStorage, 10);
+  });
 });

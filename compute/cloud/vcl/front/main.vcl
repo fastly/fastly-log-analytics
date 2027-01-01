@@ -23,14 +23,18 @@ sub fla_build_hash {
 #BUILDKEY_END
 
 #STATIC_FOS_BEGIN
-# Release deploys populate the build SHA, non-default encoding exceptions, and static FOS backend.
-sub fla_static_build_sha {
+# Release deploys populate content-addressed rewrites, non-default encoding exceptions, and static FOS backend.
+sub fla_static_fos_rewrite {
+  set req.http.x-fla-static-hash = table.lookup(fla_static_hashes, req.http.x-fla-static-orig-path, "");
 }
 
 sub fla_static_backend {
 }
 
 table fla_static_variants {
+}
+
+table fla_static_hashes {
 }
 #STATIC_FOS_END
 
@@ -40,7 +44,7 @@ sub vcl_recv {
     unset req.http.x-fla-static-fos;
     unset req.http.x-fla-static-bucket;
     unset req.http.x-fla-static-region;
-    unset req.http.x-fla-static-build;
+    unset req.http.x-fla-static-hash;
     unset req.http.x-fla-static-class;
     unset req.http.x-fla-static-orig-path;
     unset req.http.x-fla-static-suffix;
@@ -76,7 +80,7 @@ sub vcl_recv {
     unset req.http.x-fla-static-fos;
     unset req.http.x-fla-static-bucket;
     unset req.http.x-fla-static-region;
-    unset req.http.x-fla-static-build;
+    unset req.http.x-fla-static-hash;
     unset req.http.x-fla-static-class;
     unset req.http.x-fla-static-orig-path;
     unset req.http.x-fla-static-suffix;
@@ -174,15 +178,12 @@ sub vcl_recv {
       set req.url = req.url.path;
       if (
         (req.url.path ~ "^/_next/static/" && req.url.path !~ "^/_next/static/fla-static-build/") ||
-        req.url.path ~ "^/duckdb/[^/]+/duckdb-[^/]+$"
+        req.url.path ~ "^/duckdb/[^/]+/(?:duckdb-[^/]+|extensions/[^/]+/.+)$"
       ) {
         set req.http.x-fla-static-class = "immutable";
       } else {
-        call fla_static_build_sha;
-        if (!req.http.x-fla-static-build || req.http.x-fla-static-build == "") {
-          set req.http.x-fla-static-build = table.lookup(fla_static_fos, "build_sha", "");
-        }
-        if (req.http.x-fla-static-build !~ "^[a-f0-9]{40}$") {
+        call fla_static_fos_rewrite;
+        if (req.http.x-fla-static-hash !~ "^[a-f0-9]{16}$") {
           error 623 "Static assets not configured";
         }
         set req.http.x-fla-static-class = "mutable";
@@ -547,7 +548,10 @@ sub vcl_recv {
       if (req.http.x-fla-static-class == "immutable") {
         set req.url = "/static/immutable" req.http.x-fla-static-orig-path req.http.x-fla-static-suffix;
       } else {
-        set req.url = "/static/" req.http.x-fla-static-build req.http.x-fla-static-orig-path req.http.x-fla-static-suffix;
+        if (req.http.x-fla-static-hash !~ "^[a-f0-9]{16}$") {
+          error 623 "Static assets not configured";
+        }
+        set req.url = "/static/hash/" req.http.x-fla-static-hash req.http.x-fla-static-orig-path req.http.x-fla-static-suffix;
       }
       set req.http.x-fla-static-rewritten = "1";
     }
@@ -784,14 +788,32 @@ sub vcl_fetch {
         set beresp.http.Vary = beresp.http.Vary ", Accept-Encoding";
       }
     }
-    set beresp.http.Surrogate-Key = "fla-static";
+    declare local var.sk_class STRING;
+    declare local var.sk_type STRING;
+    set var.sk_class = if(req.http.x-fla-static-class == "immutable", "fla-static-immutable", "fla-static-hash");
+    if (req.http.x-fla-static-orig-path ~ "(?i)\.(js|mjs)$") {
+      set var.sk_type = "fla-static-js";
+    } else if (req.http.x-fla-static-orig-path ~ "(?i)\.css$") {
+      set var.sk_type = "fla-static-css";
+    } else if (req.http.x-fla-static-orig-path ~ "(?i)\.wasm$") {
+      set var.sk_type = "fla-static-wasm";
+    } else if (req.http.x-fla-static-orig-path ~ "(?i)^/geo/") {
+      set var.sk_type = "fla-static-geo";
+    } else if (req.http.x-fla-static-orig-path ~ "(?i)\.(woff2|woff)$") {
+      set var.sk_type = "fla-static-font";
+    } else if (req.http.x-fla-static-orig-path ~ "(?i)\.(svg|ico|png)$") {
+      set var.sk_type = "fla-static-image";
+    } else {
+      set var.sk_type = "fla-static-other";
+    }
+    set beresp.http.Surrogate-Key = "fla-static " var.sk_class " " var.sk_type;
     set beresp.cacheable = true;
     if (req.http.x-fla-static-class == "immutable") {
       set beresp.ttl = 31536000s;
       set beresp.http.Cache-Control = "public, max-age=31536000, immutable";
     } else {
       set beresp.ttl = 86400s;
-      set beresp.http.Cache-Control = "public, max-age=86400, must-revalidate";
+      set beresp.http.Cache-Control = "public, max-age=0, s-maxage=86400, must-revalidate";
     }
     return(deliver);
   }
@@ -1070,7 +1092,7 @@ sub vcl_deliver {
     unset resp.http.x-fla-static-fos;
     unset resp.http.x-fla-static-bucket;
     unset resp.http.x-fla-static-region;
-    unset resp.http.x-fla-static-build;
+    unset resp.http.x-fla-static-hash;
     unset resp.http.x-fla-static-class;
     unset resp.http.x-fla-static-orig-path;
     unset resp.http.x-fla-static-suffix;
@@ -1209,7 +1231,7 @@ sub vcl_error {
     unset req.http.x-fla-static-fos;
     unset req.http.x-fla-static-bucket;
     unset req.http.x-fla-static-region;
-    unset req.http.x-fla-static-build;
+    unset req.http.x-fla-static-hash;
     unset req.http.x-fla-static-class;
     unset req.http.x-fla-static-orig-path;
     unset req.http.x-fla-static-suffix;
@@ -1424,7 +1446,7 @@ sub fla_fos_strip_bereq {
   unset bereq.http.x-fla-static-fos;
   unset bereq.http.x-fla-static-bucket;
   unset bereq.http.x-fla-static-region;
-  unset bereq.http.x-fla-static-build;
+  unset bereq.http.x-fla-static-hash;
   unset bereq.http.x-fla-static-class;
   unset bereq.http.x-fla-static-orig-path;
   unset bereq.http.x-fla-static-suffix;
@@ -1485,7 +1507,7 @@ sub fla_static_fos_sign {
       error 623 "Static assets not configured";
     }
     if (
-      bereq.url.path !~ "^/static/(?:immutable|[a-f0-9]{40})/(?:_next/static/[A-Za-z0-9._/@+\-\[\]]+|duckdb/[A-Za-z0-9._/@+\-]+|geo/[A-Za-z0-9._/@+\-]+|maplibre-gl-[A-Za-z0-9._\-]+|favicon\.ico|fastly\.svg)(?:\.(?:br|gz))?$" ||
+      bereq.url.path !~ "^/static/(?:immutable|hash/[a-f0-9]{16})/(?:_next/static/[A-Za-z0-9._/@+\-\[\]]+|duckdb/[A-Za-z0-9._/@+\-]+|geo/[A-Za-z0-9._/@+\-]+|maplibre-gl-[A-Za-z0-9._\-]+|favicon\.ico|fastly\.svg)(?:\.(?:br|gz))?$" ||
       bereq.url.path ~ {"(%|\\|\.\.|//)"} ||
       bereq.url.path ~ "/\.(/|$)"
     ) {

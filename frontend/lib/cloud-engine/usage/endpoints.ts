@@ -1,6 +1,11 @@
 import type { components } from "@/types/api.generated";
 import type { EstimateRates } from "./estimate";
 import type { MeasuredEstimate } from "./estimatePrefill";
+import {
+  priceStaticFosUsage,
+  type StaticAssetsPeriodSummary,
+  type StaticFosUsage,
+} from "./pricing";
 import { bucketUsage, type UsageBucketBy } from "./series";
 import type { StorageBillingInterval, StorageBillingSummary } from "./storageBilling";
 import {
@@ -77,6 +82,8 @@ export type CloudCurrentStorageResponse = Omit<
   incurred?: UsageCostTable;
   reconciliation?: UsageSummary["storage"];
   seven_line_table?: UsageCostTable["lines"];
+  static_fos_usage?: StaticFosUsage | null;
+  static_assets?: StaticAssetsPeriodSummary | null;
   availability: UsageAvailability;
 };
 
@@ -256,8 +263,13 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       const archiveObjects = sb?.impact.processedObjects ?? 0;
       const observedAtMs = sb?.observedAt ?? summary.storage.snapshotAt;
 
+      const hours = Math.max(0, (toMs - fromMs) / 3_600_000);
+      const staticFosUsage = billing?.staticFosUsage ?? null;
+      const staticAssets = staticFosUsage
+        ? priceStaticFosUsage(staticFosUsage, input.settings, hours)
+        : null;
       const costLines = buildSevenLineCostTable({
-        hours: Math.max(0, (toMs - fromMs) / 3_600_000),
+        hours,
         settings: input.settings,
         billedGbHours,
         classA: summary.totals.classA,
@@ -339,6 +351,8 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
         incurred: costLines,
         reconciliation: summary.storage,
         seven_line_table: costLines.lines,
+        static_fos_usage: staticFosUsage,
+        static_assets: staticAssets,
         availability: storageAvailability,
       };
     },

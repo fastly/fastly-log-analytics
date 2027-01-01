@@ -342,6 +342,8 @@ export function UsagePageContent({
     relay?: number
     usageLogging?: boolean
     fosRegion?: string
+    staticFosUsage?: MeasuredEstimate['staticFosUsage']
+    staticAssets?: MeasuredEstimate['staticAssets']
   }
   type PrefillRatesWire = components['schemas']['PrefillRatesResponse'] & {
     compute_request_rate_per_million?: number | null
@@ -377,6 +379,8 @@ export function UsagePageContent({
           relay: prefillFullWire.relay,
           usageLogging: prefillFullWire.usageLogging,
           fosRegion: prefillFullWire.fosRegion,
+          staticFosUsage: prefillFullWire.staticFosUsage,
+          staticAssets: prefillFullWire.staticAssets,
         }
       : undefined
   )

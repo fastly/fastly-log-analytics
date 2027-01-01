@@ -35,25 +35,28 @@ sub static_fos_allowlist_strips_auth_and_maps_dual_versions {
   assert.is_notset(req.http.x-fla-front-key);
   assert.is_notset(req.http.x-fla-fos-service);
 
+  testing.table_set(fla_static_hashes, "/_next/static/fla-static-build/_buildManifest.js", "0123456789abcdef");
   set req.url = "/_next/static/fla-static-build/_buildManifest.js";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.http.x-fla-static-class, "mutable");
-  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/_next/static/fla-static-build/_buildManifest.js");
+  assert.equal(req.url, "/static/hash/0123456789abcdef/_next/static/fla-static-build/_buildManifest.js");
 
+  testing.table_set(fla_static_hashes, "/favicon.ico", "1111222233334444");
   set req.url = "/favicon.ico";
   set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.http.x-fla-static-class, "mutable");
-  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/favicon.ico");
+  assert.equal(req.url, "/static/hash/1111222233334444/favicon.ico");
 
+  testing.table_set(fla_static_hashes, "/fastly.svg", "5555666677778888");
   set req.url = "/fastly.svg";
   set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.http.x-fla-static-class, "mutable");
-  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/fastly.svg.br");
+  assert.equal(req.url, "/static/hash/5555666677778888/fastly.svg.br");
 
   set req.url = "/_next/static/media/inter.woff2";
   set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";
@@ -62,12 +65,36 @@ sub static_fos_allowlist_strips_auth_and_maps_dual_versions {
   assert.equal(req.http.x-fla-static-class, "immutable");
   assert.equal(req.url, "/static/immutable/_next/static/media/inter.woff2");
 
+  set req.url = "/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm";
+  set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";
+  testing.call_subroutine("vcl_recv");
+  assert.not_error();
+  assert.equal(req.http.x-fla-static-class, "immutable");
+  assert.equal(req.url, "/static/immutable/duckdb/1.33.1-dev57.0/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm.br");
+
+  testing.table_set(fla_static_hashes, "/maplibre-gl-worker.mjs", "9999aaaabbbbcccc");
   set req.url = "/maplibre-gl-worker.mjs";
   set req.http.Fastly-Orig-Accept-Encoding = "gzip";
   testing.call_subroutine("vcl_recv");
   assert.not_error();
   assert.equal(req.http.x-fla-static-class, "mutable");
-  assert.equal(req.url, "/static/0123456789abcdef0123456789abcdef01234567/maplibre-gl-worker.mjs.gz");
+  assert.equal(req.url, "/static/hash/9999aaaabbbbcccc/maplibre-gl-worker.mjs.gz");
+}
+
+
+// @scope: recv
+sub static_fos_fails_closed_when_mutable_hash_missing_or_invalid {
+  testing.mock("fla_static_backend", "mock_static_fos_backend_ok");
+  testing.inject_variable("req.is_ssl", true);
+  set req.http.x-fla-static-hash = "0123456789abcdef";
+  set req.url = "/geo/missing.json";
+  testing.call_subroutine("vcl_recv");
+  assert.error(623);
+
+  testing.table_set(fla_static_hashes, "/geo/bad-hash.json", "not-16-hex");
+  set req.url = "/geo/bad-hash.json";
+  testing.call_subroutine("vcl_recv");
+  assert.error(623);
 }
 
 
@@ -239,6 +266,19 @@ sub static_fos_signing_refuses_paths_outside_static_prefix {
   set bereq.url = "/static/immutable/_next/static/chunks/bad file.js";
   testing.call_subroutine("vcl_miss");
   assert.error(400);
+
+  set bereq.url = "/static/0123456789abcdef0123456789abcdef01234567/geo/asn-names.tsv.br";
+  testing.call_subroutine("vcl_miss");
+  assert.error(400);
+
+  set bereq.url = "/static/hash/short/geo/asn-names.tsv.br";
+  testing.call_subroutine("vcl_miss");
+  assert.error(400);
+
+  set bereq.url = "/static/hash/0123456789abcdef/geo/asn-names.tsv.br";
+  testing.call_subroutine("vcl_miss");
+  assert.not_error();
+  assert.equal(bereq.url, "/fos-test-static/static/hash/0123456789abcdef/geo/asn-names.tsv.br");
 }
 
 
@@ -259,11 +299,53 @@ sub static_fos_fetch_preserves_encoding_vary_and_skips_customer_branch {
   assert.false(beresp.gzip);
   assert.equal(beresp.http.Content-Encoding, "br");
   assert.equal(beresp.http.Vary, "Origin, Accept-Encoding");
-  assert.equal(beresp.http.Surrogate-Key, "fla-static");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-immutable fla-static-wasm");
   assert.equal(beresp.ttl, 31536000s);
   assert.is_notset(beresp.http.x-amz-request-id);
   assert.is_notset(beresp.http.x-fla-fos-cache);
   assert.state(deliver);
+}
+
+
+// @scope: fetch
+sub static_fos_fetch_sets_granular_surrogate_keys {
+  set req.http.x-fla-static-fos = "1";
+  set beresp.status = 200;
+
+  set req.http.x-fla-static-class = "immutable";
+  set req.http.x-fla-static-orig-path = "/_next/static/chunks/app.js";
+  testing.call_subroutine("vcl_fetch");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-immutable fla-static-js");
+
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/maplibre-gl-worker.mjs";
+  testing.call_subroutine("vcl_fetch");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-hash fla-static-js");
+
+  set req.http.x-fla-static-class = "immutable";
+  set req.http.x-fla-static-orig-path = "/_next/static/chunks/app.css";
+  testing.call_subroutine("vcl_fetch");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-immutable fla-static-css");
+
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/geo/asn-names.tsv";
+  testing.call_subroutine("vcl_fetch");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-hash fla-static-geo");
+
+  set req.http.x-fla-static-class = "immutable";
+  set req.http.x-fla-static-orig-path = "/_next/static/media/font.woff2";
+  testing.call_subroutine("vcl_fetch");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-immutable fla-static-font");
+
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/fastly.svg";
+  testing.call_subroutine("vcl_fetch");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-hash fla-static-image");
+
+  set req.http.x-fla-static-class = "mutable";
+  set req.http.x-fla-static-orig-path = "/favicon.ico";
+  testing.call_subroutine("vcl_fetch");
+  assert.equal(beresp.http.Surrogate-Key, "fla-static fla-static-hash fla-static-image");
 }
 
 

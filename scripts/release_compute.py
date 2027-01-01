@@ -220,7 +220,7 @@ STATIC_CONTENT_TYPES: dict[str, str] = {
     ".tsv": "text/tab-separated-values; charset=utf-8",
     ".wasm": "application/wasm",
 }
-_VERSIONED_DUCKDB_CORE = re.compile(r"duckdb/[^/]+/duckdb-[^/]+")
+_VERSIONED_DUCKDB_CORE = re.compile(r"duckdb/[^/]+/(?:duckdb-[^/]+|extensions/[^/]+/.+)")
 # Chrome acts on at most a handful of 103 preloads usefully; past ~10 they compete with the HTML.
 EARLY_HINTS_MAX_LINKS = 10
 EARLY_HINTS_MAX_SCRIPTS = 6
@@ -356,10 +356,10 @@ def _is_static_bucket_rel(rel: str) -> bool:
     )
 
 
-def classify_static_object_key(rel: str, build_sha: str) -> tuple[str, bool]:
+def classify_static_object_key(rel: str, content_sha256: str) -> tuple[str, bool]:
     """Map a relative `web-out` static asset path to `(s3_key, is_immutable)`."""
-    if not re.fullmatch(r"[a-f0-9]{40}", build_sha):
-        raise ValueError("Static asset classification needs a 40-character lowercase build SHA")
+    if not re.fullmatch(r"[a-f0-9]{16}(?:[a-f0-9]{48})?", content_sha256):
+        raise ValueError("Static asset classification needs a lowercase hex content hash (16 or 64 chars)")
     if (
         not rel
         or rel.startswith("/")
@@ -375,7 +375,7 @@ def classify_static_object_key(rel: str, build_sha: str) -> tuple[str, bool]:
     is_immutable = (rel.startswith("_next/static/") and not rel.startswith("_next/static/fla-static-build/")) or bool(
         _VERSIONED_DUCKDB_CORE.fullmatch(rel)
     )
-    prefix = "static/immutable" if is_immutable else f"static/{build_sha}"
+    prefix = "static/immutable" if is_immutable else f"static/hash/{content_sha256[:16]}"
     return f"{prefix}/{rel}", is_immutable
 
 
@@ -433,9 +433,9 @@ def package_static_assets(
                 ext = path.suffix.lower()
                 if ext in {".html", ".txt"}:
                     continue
-                key, immutable = classify_static_object_key(rel, build_sha)
                 raw = path.read_bytes()
                 raw_sha = hashlib.sha256(raw).hexdigest()
+                key, immutable = classify_static_object_key(rel, raw_sha)
                 content_type = STATIC_CONTENT_TYPES.get(ext, "application/octet-stream")
                 variants: dict[str, dict[str, Any]] = {}
 

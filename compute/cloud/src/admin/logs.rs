@@ -540,6 +540,13 @@ fn apply_billing_cache_headers(response: Response, billing: &Value, max_age_s: u
         .header("surrogate-key", "fla-compute-billing")
 }
 
+fn with_static_fos_usage(runtime: &impl Runtime, mut payload: Value) -> Value {
+    payload["static_fos_usage"] = telemetry::usage::read_static_fos_usage(runtime)
+        .and_then(|usage| serde_json::to_value(usage).ok())
+        .unwrap_or(Value::Null);
+    payload
+}
+
 fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
     let param = |name: &str| {
         crate::http::query_value(query, name).and_then(|value| value.parse::<u64>().ok())
@@ -572,7 +579,8 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
                             || s == COMPUTE_BILLING_CLOSED_CACHE_TTL.as_secs()
                     })
                     .unwrap_or(COMPUTE_BILLING_CACHE_TTL.as_secs());
-                let mut outcome = done(billing.clone(), None);
+                let payload = with_static_fos_usage(runtime, billing.clone());
+                let mut outcome = done(payload, None);
                 outcome.response = apply_billing_cache_headers(
                     outcome.response,
                     &billing,
@@ -597,23 +605,27 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
                     );
                 }
             }
-            let mut outcome = done(billing.clone(), None);
+            let payload = with_static_fos_usage(runtime, billing.clone());
+            let mut outcome = done(payload, None);
             outcome.response =
                 apply_billing_cache_headers(outcome.response, &billing, ttl.as_secs());
             outcome
         }
         Err(error) if error == "platform_metrics_empty" => {
-            let payload = json!({
-                "status": "ok",
-                "available": true,
-                "empty": true,
-                "reason": "platform_metrics_empty",
-                "from": from,
-                "to": to,
-                "by": by,
-                "services": [],
-                "roles": {},
-            });
+            let payload = with_static_fos_usage(
+                runtime,
+                json!({
+                    "status": "ok",
+                    "available": true,
+                    "empty": true,
+                    "reason": "platform_metrics_empty",
+                    "from": from,
+                    "to": to,
+                    "by": by,
+                    "services": [],
+                    "roles": {},
+                }),
+            );
             let mut outcome = done(payload.clone(), None);
             outcome.response = apply_billing_cache_headers(
                 outcome.response,
@@ -623,16 +635,19 @@ fn compute_billing(runtime: &impl Runtime, query: &str) -> Outcome {
             outcome
         }
         Err(error) => {
-            let payload = json!({
-                "status": "unavailable",
-                "available": false,
-                "reason": error,
-                "from": from,
-                "to": to,
-                "by": by,
-                "services": [],
-                "roles": {},
-            });
+            let payload = with_static_fos_usage(
+                runtime,
+                json!({
+                    "status": "unavailable",
+                    "available": false,
+                    "reason": error,
+                    "from": from,
+                    "to": to,
+                    "by": by,
+                    "services": [],
+                    "roles": {},
+                }),
+            );
             let mut outcome = done(payload.clone(), None);
             outcome.response = apply_billing_cache_headers(outcome.response, &payload, 0);
             outcome
@@ -7692,6 +7707,146 @@ mod tests {
             compute_billing(&legacy_rt, &too_long_query).response.status,
             400
         );
+    }
+
+    #[test]
+    fn compute_billing_attaches_live_static_fos_usage_without_caching_or_leaking_secrets() {
+        struct StaticBillingRt {
+            base: TestRt,
+            cache: RefCell<BTreeMap<String, crate::shell::CoreCacheEntry>>,
+            config_val: RefCell<Result<Option<String>, String>>,
+            calls: std::cell::Cell<u32>,
+        }
+        impl crate::setup::SetupStores for StaticBillingRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.base.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.base.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.base.state_linked()
+            }
+        }
+        impl Runtime for StaticBillingRt {
+            fn config(&self, key: &str) -> Result<Option<String>, String> {
+                if key == telemetry::usage::STATIC_FOS_USAGE_KEY {
+                    return self.config_val.borrow().clone();
+                }
+                self.base.config(key)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.base.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.base.random()
+            }
+            fn now(&self) -> u64 {
+                1_700_000_000
+            }
+            fn checks(&self, front_rl: bool) -> Result<Value, String> {
+                self.base.checks(front_rl)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.base.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                Some("svc-bill".into())
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                Some("1".into())
+            }
+            fn compute_billing(&self, _from: u64, _to: u64) -> Result<Value, String> {
+                self.calls.set(self.calls.get() + 1);
+                Ok(json!({"status": "ok", "available": true, "services": []}))
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<crate::shell::CoreCacheEntry>, crate::shell::CoreCacheError>
+            {
+                Ok(self.cache.borrow().get(key).cloned())
+            }
+            fn core_cache_replace(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                update: &dyn Fn(
+                    Option<crate::shell::CoreCacheEntry>,
+                ) -> crate::shell::CoreCacheEntry,
+            ) -> Result<(), crate::shell::CoreCacheError> {
+                let prev = self.cache.borrow().get(key).cloned();
+                self.cache.borrow_mut().insert(key.to_owned(), update(prev));
+                Ok(())
+            }
+        }
+
+        let current_hour = 1_700_000_000u64 - (1_700_000_000u64 % 3_600);
+        let query = format!(
+            "from={}000&to={}000",
+            current_hour - 2 * 3_600,
+            current_hour - 3_600
+        );
+        let sample = |active: u64| {
+            json!({
+                "schema_version": 1,
+                "updated_at": "2027-01-01T12:00:00Z",
+                "active_bytes": active,
+                "immutable_bytes": active,
+                "hashed_bytes": 0,
+                "object_count": 654,
+                "retired_30d_bytes": 0,
+                "billed_floor_bytes": active,
+                "last_deploy_class_a_ops": 655,
+                "cumulative_class_a_ops": 655,
+                "last_deploy_put_ops": 654,
+                "last_deploy_head_ops": 0,
+                "last_deploy_list_ops": 1,
+                "last_deploy_delete_ops": 0,
+                "min_billed_days": 30
+            })
+            .to_string()
+        };
+
+        let rt = StaticBillingRt {
+            base: TestRt::default(),
+            cache: RefCell::new(BTreeMap::new()),
+            config_val: RefCell::new(Ok(None)),
+            calls: std::cell::Cell::new(0),
+        };
+        let body: Value =
+            serde_json::from_slice(&compute_billing(&rt, &query).response.body).unwrap();
+        assert_eq!(body["static_fos_usage"], Value::Null);
+
+        *rt.config_val.borrow_mut() = Ok(Some(sample(80_770_249)));
+        let hit: Value =
+            serde_json::from_slice(&compute_billing(&rt, &query).response.body).unwrap();
+        assert_eq!(rt.calls.get(), 1);
+        assert_eq!(hit["static_fos_usage"]["active_bytes"], 80_770_249);
+        let cached = rt.cache.borrow().values().next().unwrap().0.clone();
+        let cached_json: Value = serde_json::from_slice(&cached).unwrap();
+        assert!(cached_json.get("static_fos_usage").is_none());
+
+        *rt.config_val.borrow_mut() = Ok(Some(sample(90_000_000)));
+        let updated: Value =
+            serde_json::from_slice(&compute_billing(&rt, &query).response.body).unwrap();
+        assert_eq!(rt.calls.get(), 1);
+        assert_eq!(updated["static_fos_usage"]["active_bytes"], 90_000_000);
+
+        *rt.config_val.borrow_mut() = Ok(Some(
+            json!({"schema_version": 1, "secret_token": "SENTINEL_SECRET"}).to_string(),
+        ));
+        let bad_resp = compute_billing(&rt, &query).response;
+        let bad_text = String::from_utf8(bad_resp.body).unwrap();
+        assert!(!bad_text.contains("SENTINEL_SECRET"));
+        let bad_json: Value = serde_json::from_str(&bad_text).unwrap();
+        assert_eq!(bad_json["static_fos_usage"], Value::Null);
+
+        *rt.config_val.borrow_mut() = Err("config_lookup_failed".into());
+        let err_json: Value =
+            serde_json::from_slice(&compute_billing(&rt, &query).response.body).unwrap();
+        assert_eq!(err_json["static_fos_usage"], Value::Null);
     }
 
     #[test]

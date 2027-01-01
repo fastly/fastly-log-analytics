@@ -223,4 +223,77 @@ describe('UsageStatCards operations cards', () => {
     const costCard = cardByTitle('Estimated Incurred Cost')
     expect(costCard.getByText('$0.00 (within prorated free tier: 1.25 / 23.3 GB)')).toBeTruthy()
   })
+
+  it('displays shared Cloud static assets separately without mixing into Live Storage', () => {
+    render(
+      <UsageStatCards
+        {...baseProps}
+        storage={{
+          _is_cached: false,
+          live_bytes: 5_000,
+          live_files: 2,
+          deleted_bytes: 0,
+          deleted_bytes_complete: true,
+          deleted_bytes_provenance: 'ingest_files_exact',
+          quarantine_bytes: 0,
+          total_billed_bytes: 5_000,
+          total_billed_gb_hours: 1,
+          live_billed_gb_hours: 1,
+          deleted_billed_gb_hours: 0,
+          minimum_billed_gb_hours: 0,
+          storage_billing_complete: true,
+          storage_billing_provenance: ['cloud:inventory'],
+          archive_bytes: 0,
+          archive_objects: 0,
+          archive_expired_bytes: 0,
+          compaction_deleted_bytes: 0,
+          total_files: 2,
+          total_bytes: 5_000,
+          rum_bytes: 0,
+          regular_log_bytes: 0,
+          processed_request_bytes: 0,
+          processed_rum_bytes: 0,
+          processed_objects: 0,
+          raw_logs_deleted: true,
+          start: '2026-12-01T00:00:00Z',
+          end: '2026-12-02T00:00:00Z',
+          incurred: {
+            total: 1.5,
+            lines: [
+              { id: 'storage', label: 'Object Storage', usd: 1, detail: '1.00 GB-hrs', source: 'logged' },
+            ],
+          },
+          static_assets: {
+            billed_gb: 0.1,
+            active_gb: 0.08,
+            retired_30d_gb: 0.02,
+            billed_gb_hours: 2.4,
+            storage_usd: 0.5,
+            last_deploy_class_a_ops: 655,
+            last_deploy_head_ops: 10,
+            last_deploy_class_a_usd: 0.0016375,
+            last_deploy_class_b_usd: 0.000004,
+            cumulative_class_a_ops: 655,
+            cumulative_class_a_usd: 0.0016375,
+            object_count: 654,
+            min_billed_days: 30,
+            updated_at: '2027-01-01T12:00:00Z',
+            cdn_miss_gets_note: 'Static CDN-miss Class B GETs are included in front Platform Metrics and not broken out separately.',
+          },
+        }}
+      />,
+    )
+
+    const storageCard = cardByTitle('Storage Impact (Period)')
+    const liveRow = storageCard.getByText('Live Storage:').closest('tr')
+    expect(liveRow && within(liveRow).getByText('5 KB')).toBeTruthy()
+    expect(storageCard.getByText('Shared install static assets (FOS):')).toBeTruthy()
+    expect(storageCard.getByText(/Active 80 MB · 30d retired 20 MB/)).toBeTruthy()
+
+    const costCard = cardByTitle('Estimated Incurred Cost')
+    expect(costCard.getByText('$1.50')).toBeTruthy()
+    expect(costCard.getByText('App static assets (shared):')).toBeTruthy()
+    expect(costCard.getByText(/one-time deploy ops not billed per period/)).toBeTruthy()
+    expect(costCard.getByText(/Static CDN-miss Class B GETs are included in front Platform Metrics/)).toBeTruthy()
+  })
 })

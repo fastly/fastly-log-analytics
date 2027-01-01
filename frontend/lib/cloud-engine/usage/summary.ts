@@ -30,9 +30,17 @@ import {
   pricePeriodEgress,
   type IncurredCostLine as IncurredLine,
 } from "../../usage-incurred";
-import { billedVcpuForExecutions, billedVcpuMsPerRequest, servedByCdn } from "./pricing";
+import {
+  billedVcpuForExecutions,
+  billedVcpuMsPerRequest,
+  parseStaticFosUsage,
+  priceStaticFosUsage,
+  servedByCdn,
+  type StaticAssetsPeriodSummary,
+  type StaticFosUsage,
+} from "./pricing";
 export { billedVcpuMsPerRequest, billedVcpuForExecutions };
-export type { IncurredLine };
+export type { IncurredLine, StaticAssetsPeriodSummary, StaticFosUsage };
 import type { StorageBillingInterval, StorageBillingSummary } from "./storageBilling";
 
 const readLogs: UsageLogReader = clientReadLogs;
@@ -2226,6 +2234,8 @@ export interface ComputeBilling {
   scorer?: ScorerBilling;
   /** Why the scorer's figures could not be read, when scoring is on. */
   scorerUnavailable?: string;
+  /** Non-secret install-level static UI assets in FOS (`fla_config` `static_fos_usage`). */
+  staticFosUsage?: StaticFosUsage | null;
 }
 
 export interface ScorerBilling {
@@ -2464,6 +2474,12 @@ export function parseComputeBilling(raw: unknown): ComputeBilling {
   if (store && typeof store === "object") {
     billing.secrets = num(store, "secrets", "billing.secret_store");
   }
+  const staticFosUsage = parseStaticFosUsage(
+    (raw as { static_fos_usage?: unknown }).static_fos_usage,
+  );
+  if (staticFosUsage !== null) {
+    billing.staticFosUsage = staticFosUsage;
+  }
   return billing;
 }
 
@@ -2567,6 +2583,7 @@ export function incurredCost(input: IncurredInput): {
   total: number;
   telemetryUsd: number;
   lines: IncurredLine[];
+  staticAssets?: StaticAssetsPeriodSummary | null;
 } {
   const { settings: r, billing } = input;
   const months = input.hours / 720;
@@ -2681,10 +2698,16 @@ export function incurredCost(input: IncurredInput): {
       source: "fastly",
     },
   );
+  const staticAssets = billing?.staticFosUsage
+    ? priceStaticFosUsage(billing.staticFosUsage, r, input.hours)
+    : null;
   return {
-    total: lines.reduce((sum, line) => sum + (line.usd ?? 0), 0),
+    total:
+      lines.reduce((sum, line) => sum + (line.usd ?? 0), 0) +
+      (staticAssets?.storage_usd ?? 0),
     telemetryUsd: input.telemetryUsd ?? 0,
     lines,
+    ...(staticAssets ? { staticAssets } : {}),
   };
 }
 

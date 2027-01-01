@@ -8,9 +8,11 @@ import {
   DEFAULT_UNITS,
   LIST_PRICE_RATES,
   estimateMonthly,
+  staticAssetsFromUsage,
   type EstimateInputs,
   type EstimateRates,
 } from '@/lib/cloud-engine/usage/estimate'
+import { BYTES_PER_GB } from '@/lib/cloud-engine/usage/pricing'
 import type { MeasuredEstimate } from '@/lib/cloud-engine/usage/estimatePrefill'
 import {
   NumInput,
@@ -172,9 +174,19 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
     ...(prefillUnits?.scorerKvBPerRequest != null && { scorerKvBPerRequest: prefillUnits.scorerKvBPerRequest }),
     ...(prefillUnits?.scorerKvAPerDay != null && { scorerKvAPerDay: prefillUnits.scorerKvAPerDay }),
   }
-  const result = estimateMonthly(inputs, units, rates, prefillData?.compaction, {
-    relay: prefillData?.relay ?? 0,
-  })
+  const baseStaticAssets =
+    prefillData?.staticAssets ??
+    staticAssetsFromUsage(prefillData?.staticFosUsage, base.minBilledDays)
+  const result = estimateMonthly(
+    inputs,
+    units,
+    rates,
+    prefillData?.compaction,
+    {
+      relay: prefillData?.relay ?? 0,
+    },
+    baseStaticAssets,
+  )
   const set = (key: keyof EstimateInputs) => (value: number | boolean) =>
     setEdits((current) => ({ ...current, [key]: value }))
 
@@ -264,6 +276,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
               ['Est. volume / month (.zst compressed)', formatDecimalBytes(result.linesPerDay * 30 * inputs.gzBytesPerLine)],
               ['Log files written / month', fmtN(Math.round(result.filesPerDay * 30))],
               ['Window Parquet / summary files / month', fmtN(Math.round(result.summaries.windowFilesPerDay * 30))],
+              ['App static assets (FOS)', `${(baseStaticAssets.billedFloorBytes / BYTES_PER_GB).toFixed(3)} GB (${fmtN(baseStaticAssets.objectCount)} objs)`],
               ['Billed footprint', `${fmtN(Math.round(objectsBilled))} objects`],
             ].map(([label, value]) => (
               <div key={label} className="flex justify-between text-xs py-0.5">
@@ -276,7 +289,7 @@ export function CloudCostCalculator({ prefillData, prefillNote, rates: configure
       </div>
 
       <p className="text-xs text-muted-foreground leading-relaxed">
-        * Estimates use this service&apos;s live request volume and logging configuration with the canonical Cloud steady-state model for storage, CDN delivery, Compute, KV, and Secret Store. Storage is billed in GB-hours (1 month = 720 hours) with a {inputs.minBilledDays}-day minimum per object regardless of when it is deleted. Cloud DR state mirroring (<code>meta/cloud_dr_state.json</code>) is event-driven on settings and saved view updates. Account-wide usage, contract terms, unmeasured dashboard activity and other costs may change the bill.
+        * Estimates use this service&apos;s live request volume and logging configuration with the canonical Cloud steady-state model for storage, app static assets, CDN delivery, Compute, KV, and Secret Store. Storage is billed in GB-hours (1 month = 720 hours) with a {inputs.minBilledDays}-day minimum per object regardless of when it is deleted. Static UI assets ({baseStaticAssets.measured ? 'prefilled from live static_fos_usage' : 'default per-build footprint'}) are priced at marginal flat list rates; static CDN-miss Class B GETs remain in CDN delivery. Cloud DR state mirroring (<code>meta/cloud_dr_state.json</code>) is event-driven on settings and saved view updates. Account-wide usage, contract terms, unmeasured dashboard activity and other costs may change the bill.
       </p>
       <p className="text-xs text-amber-700 dark:text-amber-400">
         Free allowances are account-wide assumptions, not verified account balances. Cloud applies Compute and KV allowances to the app and worker before the scorer.

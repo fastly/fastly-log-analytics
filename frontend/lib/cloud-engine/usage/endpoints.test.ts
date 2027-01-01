@@ -587,4 +587,73 @@ describe("buildCloudUsageEndpoints", () => {
     expect(buildCloudPrefillResponse({ reason: "prefill_unavailable" }).reason).toBe("prefill_unavailable");
     expect(buildCloudPrefillResponse({})).not.toHaveProperty("reason");
   });
+
+  it("exposes static_fos_usage and static_assets on currentStorage without mixing into customer storage totals", () => {
+    const summary = summarizeUsage(fixtureUsageInput);
+    const staticFosUsage = {
+      schema_version: 1 as const,
+      updated_at: "2027-01-01T12:00:00Z",
+      active_bytes: 80_770_249,
+      immutable_bytes: 72_548_139,
+      hashed_bytes: 8_222_110,
+      object_count: 654,
+      retired_30d_bytes: 19_229_751,
+      billed_floor_bytes: 100_000_000,
+      last_deploy_class_a_ops: 655,
+      cumulative_class_a_ops: 655,
+      last_deploy_put_ops: 654,
+      last_deploy_head_ops: 10,
+      last_deploy_list_ops: 1,
+      last_deploy_delete_ops: 0,
+      min_billed_days: 30,
+    };
+    const withoutStatic = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: fixtureUsageInput,
+      summary,
+      billing: null,
+    }).currentStorage();
+    expect(withoutStatic.static_fos_usage).toBeNull();
+    expect(withoutStatic.static_assets).toBeNull();
+
+    const withStatic = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: fixtureUsageInput,
+      summary,
+      billing: {
+        requests: 0,
+        executionTimeMs: 0,
+        billedTimeMs: 0,
+        coveredFrom: null,
+        coveredTo: null,
+        computeBandwidthBytes: 0,
+        cdnRequests: null,
+        kvClassA: 0,
+        kvClassB: 0,
+        secrets: null,
+        staticFosUsage,
+      },
+    }).currentStorage();
+    expect(withStatic.live_bytes).toBe(withoutStatic.live_bytes);
+    expect(withStatic.live_files).toBe(withoutStatic.live_files);
+    expect(withStatic.total_billed_gb_hours).toBe(withoutStatic.total_billed_gb_hours);
+    expect(withStatic.static_fos_usage).toEqual(staticFosUsage);
+    expect(withStatic.static_assets).toMatchObject({
+      billed_gb: 0.1,
+      active_gb: 0.080770249,
+      retired_30d_gb: 0.019229751,
+      object_count: 654,
+      last_deploy_class_a_ops: 655,
+      last_deploy_head_ops: 10,
+    });
+    expect(withStatic.static_assets?.billed_gb_hours).toBeCloseTo(0.1 * 48, 10);
+    expect(withStatic.static_assets?.storage_usd).toBeCloseTo(
+      0.1 * (48 / 720) * fixtureUsageInput.settings.storage_rate_per_gb_month,
+      10,
+    );
+  });
 });

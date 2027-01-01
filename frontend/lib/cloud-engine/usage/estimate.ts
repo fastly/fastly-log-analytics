@@ -12,6 +12,7 @@ import {
 import { DAY_MS, LIST_RATES } from "./rates";
 import {
   BYTES_PER_GB,
+  STATIC_ASSETS_DEFAULTS,
   billedVcpuForExecutions,
   excessVcpuRate,
   priceCdnEgress,
@@ -26,6 +27,7 @@ import {
   priceSecrets,
   priceStorageGb,
   servedByCdn,
+  type StaticFosUsage,
 } from "./pricing";
 
 export const MONTH_DAYS = 30;
@@ -447,9 +449,69 @@ const NO_USAGE: ProductUsage = {
   kvB: 0,
 };
 
+export interface StaticAssetsInputs {
+  enabled: boolean;
+  /** Billed bytes floor per month (active + 30d-retired objects). */
+  billedFloorBytes: number;
+  activeBytes: number;
+  retired30dBytes: number;
+  objectCount: number;
+  /** Class A ops (PUT + LIST + DELETE) per deploy. */
+  classAOpsPerDeploy: number;
+  /** Class B HEAD ops per deploy (static CDN-miss GETs remain in CDN delivery). */
+  headOpsPerDeploy: number;
+  deploysPerMonth: number;
+  minBilledDays: number;
+  measured?: boolean;
+  updatedAt?: string;
+}
+
+export const DEFAULT_STATIC_ASSETS: StaticAssetsInputs = {
+  enabled: true,
+  billedFloorBytes: STATIC_ASSETS_DEFAULTS.billedFloorBytes,
+  activeBytes: STATIC_ASSETS_DEFAULTS.activeBytes,
+  retired30dBytes: STATIC_ASSETS_DEFAULTS.retired30dBytes,
+  objectCount: STATIC_ASSETS_DEFAULTS.objectCount,
+  classAOpsPerDeploy: STATIC_ASSETS_DEFAULTS.lastDeployClassAOps,
+  headOpsPerDeploy: STATIC_ASSETS_DEFAULTS.lastDeployHeadOps,
+  deploysPerMonth: STATIC_ASSETS_DEFAULTS.deploysPerMonth,
+  minBilledDays: STATIC_ASSETS_DEFAULTS.minBilledDays,
+};
+
+export function staticAssetsFromUsage(
+  usage: StaticFosUsage | null | undefined,
+  fallbackMinBilledDays: number = LIST_RATES.min_billed_days,
+): StaticAssetsInputs {
+  if (!usage) {
+    return { ...DEFAULT_STATIC_ASSETS, minBilledDays: fallbackMinBilledDays };
+  }
+  return {
+    enabled: true,
+    billedFloorBytes: usage.billed_floor_bytes,
+    activeBytes: usage.active_bytes,
+    retired30dBytes: usage.retired_30d_bytes,
+    objectCount: usage.object_count,
+    classAOpsPerDeploy: usage.last_deploy_class_a_ops,
+    headOpsPerDeploy: usage.last_deploy_head_ops,
+    deploysPerMonth: 1,
+    minBilledDays: usage.min_billed_days,
+    measured: true,
+    updatedAt: usage.updated_at,
+  };
+}
+
 /** One line per Fastly product. */
 export interface EstimateLine {
-  id: "storage" | "delivery" | "compute" | "kv" | "scorer_compute" | "scorer_kv" | "secrets" | "config";
+  id:
+    | "storage"
+    | "static_assets"
+    | "delivery"
+    | "compute"
+    | "kv"
+    | "scorer_compute"
+    | "scorer_kv"
+    | "secrets"
+    | "config";
   label: string;
   detail: string;
   /** How the line is derived, for lines that only appear under some inputs. */
@@ -616,6 +678,7 @@ export function estimateMonthly(
   rates: EstimateRates,
   compaction: CompactionInputs = DEFAULT_COMPACTION,
   ingest: IngestOptions = DEFAULT_INGEST,
+  staticAssets: StaticAssetsInputs | null = DEFAULT_STATIC_ASSETS,
 ): Estimate {
   const L = loggedLinesPerDay(inputs);
   const F = rawFilesPerDay(inputs);
@@ -935,6 +998,28 @@ export function estimateMonthly(
   const vcpuRate = excessVcpuRate(rates);
   const scorerLines = inputs.scorerSharePct == null ? null :
     estimateScorer(scorer.requests, inputs.scorerSharePct, units, rates, all);
+  const staticAssetsLine: EstimateLine | null =
+    staticAssets && staticAssets.enabled
+      ? (() => {
+          const storageGb = Math.max(0, staticAssets.billedFloorBytes) / BYTES_PER_GB;
+          const deploys = Math.max(0, staticAssets.deploysPerMonth);
+          const classAOps = Math.max(0, staticAssets.classAOpsPerDeploy) * deploys;
+          const headOps = Math.max(0, staticAssets.headOpsPerDeploy) * deploys;
+          const retiredGb = Math.max(0, staticAssets.retired30dBytes) / BYTES_PER_GB;
+          const retiredDetail = retiredGb > 0 ? `, incl. ${retiredGb.toFixed(3)} GB retired` : "";
+          return {
+            id: "static_assets" as const,
+            label: "App static assets (FOS)",
+            detail: `${storageGb.toFixed(3)} GB-mo (${count(staticAssets.objectCount)} objs, ${staticAssets.minBilledDays}d min${retiredDetail}) · A ${count(classAOps)} @ $${rates.class_a_rate_per_1k}/1k · B HEAD ${count(headOps)} @ $${rates.class_b_rate_per_10k}/10k`,
+            help: "Shared install UI assets (identity, .gz, and .br) in Fastly Object Storage priced at marginal flat list rates. Static CDN-miss Class B GETs remain in CDN delivery.",
+            ...priced([
+              { label: "Storage", usd: storageGb * rates.storage_rate_per_gb_month },
+              { label: "Class A (deploy)", usd: (classAOps / 1_000) * rates.class_a_rate_per_1k },
+              { label: "Class B (HEAD)", usd: (headOps / 10_000) * rates.class_b_rate_per_10k },
+            ]),
+          };
+        })()
+      : null;
   const lines: EstimateLine[] = [
     {
       ...storageLine(
@@ -945,6 +1030,7 @@ export function estimateMonthly(
       ),
       help: "Raw logs, Parquet, summary bundles, RUM and fixed pq_ops storage (telemetry plus event-driven meta/cloud_dr_state.json DR snapshots), merged-away compaction sources billed their minimum days, and every feature's Class A and Class B operations.",
     },
+    ...(staticAssetsLine ? [staticAssetsLine] : []),
     deliveryLine(all.egressGb, all.frontRequests,
       `front reqs (1M free), incl. ${count(probesPerDay)} clock probes/day (${probeIntervalS} s tick / ${FLUSH_CLOCK_INTERVAL_S} s flush)`,
       egressUsd(all.egressGb), frontUsd(all.frontRequests)),
@@ -1093,6 +1179,9 @@ export interface EstimatePrefill {
   scorerUnavailable?: string;
   /** The install's `ingest_relay`; 0 when not reported. */
   relay: number;
+  /** Non-secret install-level static UI asset accounting when reported by `compute-billing`. */
+  staticFosUsage?: StaticFosUsage | null;
+  staticAssets?: StaticAssetsInputs;
 }
 
 const CONVERTED = new Set(["converted", "split"]);
@@ -1371,6 +1460,9 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
     setUnit("fixedStoredGb", m.fixedStoredBytes / 1e9);
   }
 
+  const staticFosUsage = m.billing?.staticFosUsage ?? null;
+  const staticAssets = staticAssetsFromUsage(staticFosUsage, m.minBilledDays);
+
   return {
     inputs,
     units,
@@ -1382,6 +1474,8 @@ export function measureEstimate(m: EstimateMeasurements): EstimatePrefill {
     rumEnabled: Boolean(m.service?.rum_enabled),
     scorerUnavailable,
     relay: m.service?.ingest_relay ?? 0,
+    staticFosUsage,
+    staticAssets,
   };
 }
 

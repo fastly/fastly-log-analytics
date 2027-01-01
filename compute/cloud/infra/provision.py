@@ -25,6 +25,7 @@ import tarfile
 import time
 import urllib.parse
 import uuid
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -88,7 +89,13 @@ DICTIONARIES = {
 STATIC_FOS_DICTIONARY = ("fla_static_fos", True)
 STATIC_FOS_KEY_DESC_PREFIX = "fla-static-ro-"
 STATIC_FOS_UPLOAD_DESC_PREFIX = "fla-static-upload-"
+STATIC_FOS_PRUNE_DESC_PREFIX = "fla-static-prune-"
 STATIC_FOS_ADMIN_DESC_PREFIX = "fla-static-admin-"
+STATIC_FOS_STATE_FILE = "static-fos-state.json"
+STATIC_FOS_USAGE_CONFIG_KEY = "static_fos_usage"
+STATIC_FOS_MIN_BILLED_DAYS = 30
+STATIC_FOS_DEFAULT_KEEP_BUILDS = 2
+CONFIG_STORE_MAX_ITEM_BYTES = 8000
 STATIC_FOS_UPLOAD_ATTEMPTS = 3
 STATIC_FOS_BUCKET_ATTEMPTS = 5
 STATIC_COMPRESSIBLE_EXTS = frozenset({".wasm", ".js", ".mjs", ".css", ".json", ".geojson", ".topojson", ".tsv", ".svg"})
@@ -111,9 +118,10 @@ STATIC_CONTENT_TYPES: dict[str, str] = {
 }
 _STATIC_ALLOWED_CONTENT_TYPES = frozenset(STATIC_CONTENT_TYPES.values())
 _STATIC_BUCKET_RE = re.compile(r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]")
-_VERSIONED_DUCKDB_CORE = re.compile(r"duckdb/[^/]+/duckdb-[^/]+")
+_STATIC_HASH_RE = re.compile(r"[a-f0-9]{16}")
+_VERSIONED_DUCKDB_CORE = re.compile(r"duckdb/[^/]+/(?:duckdb-[^/]+|extensions/[^/]+/.+)")
 _STATIC_KEY_SAFE_RE = re.compile(
-    r"^static/(?:immutable|[a-f0-9]{40})/(?:_next/static/[A-Za-z0-9._/@+\-\[\]]+|duckdb/[A-Za-z0-9._/@+\-]+|geo/[A-Za-z0-9._/@+\-]+|maplibre-gl-[A-Za-z0-9._\-]+|favicon\.ico|fastly\.svg)(?:\.(?:br|gz))?$"
+    r"^static/(?:immutable|hash/[a-f0-9]{16})/(?:_next/static/[A-Za-z0-9._/@+\-\[\]]+|duckdb/[A-Za-z0-9._/@+\-]+|geo/[A-Za-z0-9._/@+\-]+|maplibre-gl-[A-Za-z0-9._\-]+|favicon\.ico|fastly\.svg)(?:\.(?:br|gz))?$"
 )
 _STATIC_VARIANT_PATH_RE = re.compile(
     r"^/(?:_next/static/[A-Za-z0-9._/@+\-\[\]]+|duckdb/[A-Za-z0-9._/@+\-]+|geo/[A-Za-z0-9._/@+\-]+|maplibre-gl-[A-Za-z0-9._\-]+|favicon\.ico|fastly\.svg)$"
@@ -908,18 +916,52 @@ def static_fos_variants_from_manifest(manifest: Mapping[str, Any] | None) -> dic
     return overrides
 
 
+def _is_immutable_static_rel(rel: str) -> bool:
+    return (rel.startswith("_next/static/") and not rel.startswith("_next/static/fla-static-build/")) or bool(
+        _VERSIONED_DUCKDB_CORE.fullmatch(rel)
+    )
+
+
+def static_fos_hashes_from_manifest(manifest: Mapping[str, Any] | None) -> dict[str, str]:
+    """Return `public_path -> sha256[:16]` rewrites for every mutable static asset."""
+    if not manifest:
+        return {}
+    assets = manifest.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("Static manifest assets must be a list")
+    hashes: dict[str, str] = {}
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValueError("Invalid static manifest entry")
+        path = asset.get("path")
+        variants = asset.get("variants")
+        if not isinstance(path, str) or not isinstance(variants, dict):
+            raise ValueError("Invalid static manifest entry")
+        _validate_static_asset_path(path)
+        rel = path[1:]
+        if _is_immutable_static_rel(rel):
+            continue
+        identity = variants.get("identity")
+        identity_sha = identity.get("sha256") if isinstance(identity, dict) else None
+        if not isinstance(identity_sha, str) or not re.fullmatch(r"[a-f0-9]{64}", identity_sha):
+            raise ValueError(f"Mutable static asset {path!r} is missing a valid identity sha256")
+        digest = identity_sha[:16]
+        expected_key = f"static/hash/{digest}/{rel}"
+        if "key" in asset and asset.get("key") != expected_key:
+            raise ValueError(f"Static manifest key does not match content hash: {asset.get('key')!r}")
+        if isinstance(identity, dict) and "key" in identity and identity.get("key") != expected_key:
+            raise ValueError(f"Static manifest identity key does not match content hash: {identity.get('key')!r}")
+        hashes[path] = digest
+    return hashes
+
+
 def static_fos_vcl(
     *,
-    build_sha: str | None = None,
     region: str | None = None,
     variants: Mapping[str, str] | None = None,
+    hashes: Mapping[str, str] | None = None,
 ) -> str:
-    """Render the static FOS build SHA, backend selector, and encoding-exception table."""
-    build_lines: list[str] = []
-    if build_sha is not None:
-        if not re.fullmatch(r"[a-f0-9]{40}", build_sha):
-            raise ValueError("Static FOS build SHA must be 40 lowercase hex characters")
-        build_lines.append(f'  set req.http.x-fla-static-build = "{build_sha}";')
+    """Render the static FOS rewrite lookup, backend selector, and encoding-exception table."""
     backend_lines: list[str] = []
     if region is not None:
         if region not in FOS_REGIONS:
@@ -932,11 +974,17 @@ def static_fos_vcl(
         if value not in {"", "br", "gz", "br,gz"}:
             raise ValueError(f"Invalid static variant encoding: {value!r}")
         variant_lines.append(f'  "{path}": "{value}",')
+    hash_lines: list[str] = []
+    for path, digest in sorted((hashes or {}).items()):
+        _validate_static_asset_path(path)
+        if not isinstance(digest, str) or not _STATIC_HASH_RE.fullmatch(digest):
+            raise ValueError(f"Invalid static content hash for {path!r}: {digest!r}")
+        hash_lines.append(f'  "{path}": "{digest}",')
     return "\n".join(
         [
             "#STATIC_FOS_BEGIN",
-            "sub fla_static_build_sha {",
-            *build_lines,
+            "sub fla_static_fos_rewrite {",
+            '  set req.http.x-fla-static-hash = table.lookup(fla_static_hashes, req.http.x-fla-static-orig-path, "");',
             "}",
             "",
             "sub fla_static_backend {",
@@ -945,6 +993,10 @@ def static_fos_vcl(
             "",
             "table fla_static_variants {",
             *variant_lines,
+            "}",
+            "",
+            "table fla_static_hashes {",
+            *hash_lines,
             "}",
             "#STATIC_FOS_END",
             "",
@@ -968,9 +1020,9 @@ def load_vcl(
         content = _BUILD_KEY_BLOCK.sub(lambda _: rendered_key, content, count=1)
     if (static_fos_region or static_manifest is not None) and _STATIC_FOS_BLOCK.search(content):
         rendered_static = static_fos_vcl(
-            build_sha=build_sha,
             region=static_fos_region,
             variants=static_fos_variants_from_manifest(static_manifest),
+            hashes=static_fos_hashes_from_manifest(static_manifest),
         )
         content = _STATIC_FOS_BLOCK.sub(lambda _: rendered_static, content, count=1)
     if early_hints is not None:
@@ -1083,6 +1135,7 @@ def _sigv4_headers(
     secret_key: str,
     *,
     body: bytes = b"",
+    query_params: Mapping[str, str] | None = None,
     extra_headers: Mapping[str, str] | None = None,
     now: datetime.datetime | None = None,
 ) -> dict[str, str]:
@@ -1092,6 +1145,13 @@ def _sigv4_headers(
     date_stamp = timestamp.strftime("%Y%m%d")
     payload_hash = hashlib.sha256(body).hexdigest()
     canonical_uri = urllib.parse.quote(path, safe="/-_.~")
+    canonical_query = "&".join(
+        f"{ek}={ev}"
+        for ek, ev in sorted(
+            (urllib.parse.quote(k, safe="-_.~"), urllib.parse.quote(v, safe="-_.~"))
+            for k, v in (query_params or {}).items()
+        )
+    )
     headers_to_sign: dict[str, str] = {
         "host": host,
         "x-amz-content-sha256": payload_hash,
@@ -1104,7 +1164,9 @@ def _sigv4_headers(
     sorted_keys = sorted(headers_to_sign)
     canonical_headers = "".join(f"{key}:{headers_to_sign[key]}\n" for key in sorted_keys)
     signed_headers = ";".join(sorted_keys)
-    canonical_request = "\n".join([method.upper(), canonical_uri, "", canonical_headers, signed_headers, payload_hash])
+    canonical_request = "\n".join(
+        [method.upper(), canonical_uri, canonical_query, canonical_headers, signed_headers, payload_hash]
+    )
     scope = f"{date_stamp}/{region}/s3/aws4_request"
     string_to_sign = "\n".join(
         [
@@ -1138,6 +1200,7 @@ def _s3_request(
     access_key: str,
     secret_key: str,
     body: bytes = b"",
+    query_params: Mapping[str, str] | None = None,
     content_type: str | None = None,
     content_encoding: str | None = None,
     extra_headers: Mapping[str, str] | None = None,
@@ -1165,7 +1228,16 @@ def _s3_request(
         if any(ch in header_key for ch in ("\r", "\n")) or any(ch in header_val for ch in ("\r", "\n")):
             raise ValueError("Invalid S3 header")
         extra[header_key] = header_val
+    canonical_query = "&".join(
+        f"{ek}={ev}"
+        for ek, ev in sorted(
+            (urllib.parse.quote(k, safe="-_.~"), urllib.parse.quote(v, safe="-_.~"))
+            for k, v in (query_params or {}).items()
+        )
+    )
     url = f"https://{host}{urllib.parse.quote(path, safe='/-_.~')}"
+    if canonical_query:
+        url = f"{url}?{canonical_query}"
 
     def _send() -> httpx.Response:
         headers = _sigv4_headers(
@@ -1176,6 +1248,7 @@ def _s3_request(
             access_key,
             secret_key,
             body=body,
+            query_params=query_params,
             extra_headers=extra,
         )
         with _http_client(timeout=timeout, transport=transport) as client:
@@ -1454,7 +1527,7 @@ def _update_static_fos_build_keys(
     )
 
 
-def _validate_static_object_key(key: str, build_sha: str) -> None:
+def _validate_static_object_key(key: str) -> None:
     if (
         not _STATIC_KEY_SAFE_RE.fullmatch(key)
         or "%" in key
@@ -1462,19 +1535,354 @@ def _validate_static_object_key(key: str, build_sha: str) -> None:
         or ".." in key
         or "//" in key
         or any(part in {"", ".", ".."} for part in key.split("/"))
-        or not (key.startswith("static/immutable/") or key.startswith(f"static/{build_sha}/"))
     ):
         raise ValueError(f"Unsafe static object key: {key!r}")
 
 
-def _expected_static_base_key(asset_path: str, build_sha: str) -> str:
+def _expected_static_base_key(asset_path: str, identity_sha256: str | None) -> str:
     _validate_static_asset_path(asset_path)
     rel = asset_path[1:]
-    is_immutable = (rel.startswith("_next/static/") and not rel.startswith("_next/static/fla-static-build/")) or bool(
-        _VERSIONED_DUCKDB_CORE.fullmatch(rel)
+    if _is_immutable_static_rel(rel):
+        return f"static/immutable/{rel}"
+    if not isinstance(identity_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", identity_sha256):
+        raise ValueError(f"Mutable static asset {asset_path!r} needs a valid identity sha256")
+    return f"static/hash/{identity_sha256[:16]}/{rel}"
+
+
+def static_fos_state_path(inventory_path: Path) -> Path:
+    return inventory_path.parent / STATIC_FOS_STATE_FILE
+
+
+def _format_utc_z(dt: datetime.datetime | None = None) -> str:
+    value = (dt or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_utc_z(raw: str) -> datetime.datetime:
+    parsed = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.UTC)
+    return parsed.astimezone(datetime.UTC)
+
+
+def _prune_retired_ledger(
+    ledger: list[dict[str, Any]],
+    *,
+    now: datetime.datetime,
+    days: int = STATIC_FOS_MIN_BILLED_DAYS,
+) -> list[dict[str, Any]]:
+    cutoff = now.astimezone(datetime.UTC) - datetime.timedelta(days=days)
+    kept: list[dict[str, Any]] = []
+    for entry in ledger:
+        if not isinstance(entry, dict):
+            continue
+        key = entry.get("key")
+        size = entry.get("size")
+        deleted_at = entry.get("deleted_at")
+        if not isinstance(key, str) or type(size) is not int or size < 0 or not isinstance(deleted_at, str):
+            continue
+        try:
+            ts = _parse_utc_z(deleted_at)
+        except ValueError:
+            continue
+        if ts >= cutoff:
+            kept.append({"key": key, "size": size, "deleted_at": _format_utc_z(ts)})
+    return kept
+
+
+def _load_static_fos_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.exists():
+        return {"retained_builds": [], "retired_ledger": [], "cumulative_class_a_ops": 0}
+    raw = json.loads(state_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Invalid static FOS state file: {state_path}")
+    retained = raw.get("retained_builds", [])
+    ledger = raw.get("retired_ledger", [])
+    cumulative = raw.get("cumulative_class_a_ops", 0)
+    if not isinstance(retained, list) or not isinstance(ledger, list) or type(cumulative) is not int or cumulative < 0:
+        raise ValueError(f"Invalid static FOS state contents: {state_path}")
+    validated_retained: list[dict[str, Any]] = []
+    for entry in retained:
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("build_sha"), str)
+            or not re.fullmatch(r"[a-f0-9]{40}", entry["build_sha"])
+            or not isinstance(entry.get("objects"), dict)
+        ):
+            raise ValueError(f"Invalid retained_builds entry in {state_path}")
+        objs: dict[str, int] = {}
+        for k, v in entry["objects"].items():
+            if not isinstance(k, str) or type(v) is not int or v < 0:
+                raise ValueError(f"Invalid retained object entry in {state_path}")
+            _validate_static_object_key(k)
+            objs[k] = v
+        validated_retained.append({"build_sha": entry["build_sha"], "objects": objs})
+    return {
+        "retained_builds": validated_retained,
+        "retired_ledger": list(ledger),
+        "cumulative_class_a_ops": cumulative,
+    }
+
+
+def _manifest_objects_and_bytes(manifest: Mapping[str, Any]) -> tuple[dict[str, int], int, int]:
+    assets = manifest.get("assets")
+    if not isinstance(assets, list):
+        raise ValueError("Static manifest assets must be a list")
+    objects: dict[str, int] = {}
+    immutable_bytes = 0
+    hashed_bytes = 0
+    for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValueError("Invalid static manifest entry")
+        variants = asset.get("variants")
+        if not isinstance(variants, dict):
+            raise ValueError("Invalid static manifest entry")
+        for variant in variants.values():
+            if not isinstance(variant, dict):
+                raise ValueError("Invalid static variant entry")
+            key = variant.get("key")
+            size = variant.get("size")
+            if not isinstance(key, str) or type(size) is not int or size < 0:
+                raise ValueError("Invalid static variant entry")
+            _validate_static_object_key(key)
+            if key in objects:
+                continue
+            objects[key] = size
+            if key.startswith("static/immutable/"):
+                immutable_bytes += size
+            elif key.startswith("static/hash/"):
+                hashed_bytes += size
+    return objects, immutable_bytes, hashed_bytes
+
+
+def _parse_list_objects_v2(xml_bytes: bytes) -> tuple[list[tuple[str, int]], bool, str | None]:
+    text = xml_bytes.decode("utf-8")
+    upper = text.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
+        raise APIError("FOS ListObjectsV2 returned disallowed XML declaration")
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        raise APIError("FOS ListObjectsV2 returned invalid XML") from exc
+
+    def _local(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    items: list[tuple[str, int]] = []
+    is_truncated = False
+    next_token: str | None = None
+    for child in root:
+        name = _local(child.tag)
+        if name == "Contents":
+            key: str | None = None
+            size: int | None = None
+            for field in child:
+                fname = _local(field.tag)
+                if fname == "Key" and field.text is not None:
+                    key = field.text
+                elif fname == "Size" and field.text is not None and field.text.isdigit():
+                    size = int(field.text)
+            if key is not None and size is not None:
+                items.append((key, size))
+        elif name == "IsTruncated" and child.text is not None:
+            is_truncated = child.text.strip().lower() == "true"
+        elif name == "NextContinuationToken" and child.text:
+            next_token = child.text.strip()
+    return items, is_truncated, next_token
+
+
+def _build_static_fos_usage(
+    *,
+    updated_at: str,
+    immutable_bytes: int,
+    hashed_bytes: int,
+    object_count: int,
+    retired_30d_bytes: int,
+    put_ops: int,
+    head_ops: int,
+    list_ops: int,
+    delete_ops: int,
+    cumulative_class_a_ops: int,
+) -> dict[str, Any]:
+    active_bytes = immutable_bytes + hashed_bytes
+    # FOS bills PUT, LIST, and DELETE as Class A; HEAD is Class B (see shared/pricing_manifest.json).
+    last_deploy_class_a_ops = put_ops + list_ops + delete_ops
+    return {
+        "schema_version": 1,
+        "updated_at": updated_at,
+        "active_bytes": active_bytes,
+        "immutable_bytes": immutable_bytes,
+        "hashed_bytes": hashed_bytes,
+        "object_count": object_count,
+        "retired_30d_bytes": retired_30d_bytes,
+        "billed_floor_bytes": active_bytes + retired_30d_bytes,
+        "last_deploy_class_a_ops": last_deploy_class_a_ops,
+        "cumulative_class_a_ops": cumulative_class_a_ops,
+        "last_deploy_put_ops": put_ops,
+        "last_deploy_head_ops": head_ops,
+        "last_deploy_list_ops": list_ops,
+        "last_deploy_delete_ops": delete_ops,
+        "min_billed_days": STATIC_FOS_MIN_BILLED_DAYS,
+    }
+
+
+def _write_static_fos_usage(api: Any, config_store_id: str, usage: Mapping[str, Any]) -> None:
+    encoded = json.dumps(usage, sort_keys=True, separators=(",", ":"))
+    if len(encoded.encode("utf-8")) > CONFIG_STORE_MAX_ITEM_BYTES:
+        raise ValueError(f"static_fos_usage exceeds {CONFIG_STORE_MAX_ITEM_BYTES} bytes")
+    endpoint = f"{_stores.STORE_ENDPOINTS['config']}/{config_store_id}"
+    _put_config_items(api, endpoint, {}, {STATIC_FOS_USAGE_CONFIG_KEY: encoded})
+
+
+def prune_static_assets(
+    api: Any,
+    *,
+    name: str,
+    bucket: str,
+    region: str,
+    state_path: Path,
+    active_build_sha: str,
+    active_objects: Mapping[str, int],
+    keep_builds: int = STATIC_FOS_DEFAULT_KEEP_BUILDS,
+    put_ops: int = 0,
+    transport: httpx.BaseTransport | None = None,
+    now: datetime.datetime | None = None,
+) -> dict[str, Any]:
+    """Delete unreferenced `static/` objects older than `keep_builds` and update the 30-day ledger."""
+    if type(keep_builds) is not int or keep_builds < 1:
+        raise ValueError("keep_builds must be an integer >= 1")
+    if not isinstance(bucket, str) or not _STATIC_BUCKET_RE.fullmatch(bucket):
+        raise ValueError(f"Invalid static FOS bucket name: {bucket!r}")
+    if region not in FOS_REGIONS:
+        raise ValueError(f"Unsupported FOS region: {region}")
+    if not re.fullmatch(r"[a-f0-9]{40}", active_build_sha):
+        raise ValueError("Static FOS pruning needs a 40-character lowercase active build SHA")
+    if not active_objects:
+        raise ValueError("Refusing to prune static assets with an empty active manifest")
+    if type(put_ops) is not int or put_ops < 0:
+        raise ValueError("put_ops must be a non-negative integer")
+    validated_active: dict[str, int] = {}
+    for key, size in active_objects.items():
+        if not isinstance(key, str) or not key.startswith("static/") or type(size) is not int or size < 0:
+            raise ValueError(f"Invalid active static object entry: {key!r}")
+        _validate_static_object_key(key)
+        validated_active[key] = size
+
+    now_dt = (now or datetime.datetime.now(datetime.UTC)).astimezone(datetime.UTC)
+    now_iso = _format_utc_z(now_dt)
+    state = _load_static_fos_state(state_path)
+    retained = [entry for entry in state["retained_builds"] if entry["build_sha"] != active_build_sha]
+    new_retained = [{"build_sha": active_build_sha, "objects": validated_active}, *retained][:keep_builds]
+    keep_keys: set[str] = set()
+    for entry in new_retained:
+        keep_keys.update(entry["objects"].keys())
+
+    retired_ledger = _prune_retired_ledger(state["retired_ledger"], now=now_dt)
+    cumulative_class_a_ops = state["cumulative_class_a_ops"]
+    list_ops = 0
+    delete_ops = 0
+    deleted_count = 0
+    deleted_bytes = 0
+    completed = False
+
+    prune_desc = f"{STATIC_FOS_PRUNE_DESC_PREFIX}{name}"
+    temp_key = _create_temp_fos_key(
+        api,
+        description=prune_desc,
+        permission="read-write-objects",
+        buckets=[bucket],
     )
-    prefix = "static/immutable" if is_immutable else f"static/{build_sha}"
-    return f"{prefix}/{rel}"
+    try:
+        listed: dict[str, int] = {}
+        continuation_token: str | None = None
+        seen_tokens: set[str] = set()
+        while True:
+            params: dict[str, str] = {"list-type": "2", "prefix": "static/"}
+            if continuation_token is not None:
+                params["continuation-token"] = continuation_token
+            list_resp = _s3_request(
+                "GET",
+                region,
+                bucket,
+                "",
+                access_key=temp_key["access_key"],
+                secret_key=temp_key["secret_key"],
+                query_params=params,
+                transport=transport,
+                attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
+            )
+            if list_resp.status_code != 200:
+                raise APIError(
+                    f"Static FOS ListObjectsV2 failed with status {list_resp.status_code}",
+                    status=list_resp.status_code,
+                )
+            list_ops += 1
+            page_items, is_truncated, next_token = _parse_list_objects_v2(list_resp.content)
+            for obj_key, obj_size in page_items:
+                if obj_key.startswith("static/"):
+                    listed[obj_key] = obj_size
+            if not is_truncated:
+                break
+            if not next_token or next_token in seen_tokens:
+                raise APIError("Static FOS ListObjectsV2 returned an invalid continuation token")
+            seen_tokens.add(next_token)
+            continuation_token = next_token
+
+        for obj_key, obj_size in sorted(listed.items()):
+            if obj_key in keep_keys:
+                continue
+            if not obj_key.startswith("static/") or not _STATIC_KEY_SAFE_RE.fullmatch(obj_key):
+                LOG.warning(
+                    json.dumps(
+                        {
+                            "timestamp": now_iso,
+                            "event": "static_fos.prune_skipped_invalid_key",
+                        }
+                    )
+                )
+                continue
+            del_resp = _s3_request(
+                "DELETE",
+                region,
+                bucket,
+                obj_key,
+                access_key=temp_key["access_key"],
+                secret_key=temp_key["secret_key"],
+                transport=transport,
+                attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
+            )
+            if del_resp.status_code not in {200, 204, 404}:
+                raise APIError(
+                    f"Static FOS DELETE failed with status {del_resp.status_code}",
+                    status=del_resp.status_code,
+                )
+            delete_ops += 1
+            if del_resp.status_code in {200, 204}:
+                deleted_count += 1
+                deleted_bytes += obj_size
+                retired_ledger.append({"key": obj_key, "size": obj_size, "deleted_at": now_iso})
+        completed = True
+    finally:
+        _delete_fos_key(api, temp_key["access_key"])
+        if completed or list_ops or delete_ops:
+            retired_ledger = _prune_retired_ledger(retired_ledger, now=now_dt)
+            updated_state = {
+                "retained_builds": new_retained if completed else state["retained_builds"],
+                "retired_ledger": retired_ledger,
+                "cumulative_class_a_ops": cumulative_class_a_ops + put_ops + list_ops + delete_ops,
+            }
+            _save(state_path, updated_state)
+
+    retired_30d_bytes = sum(entry["size"] for entry in retired_ledger)
+    return {
+        "list_ops": list_ops,
+        "delete_ops": delete_ops,
+        "deleted_count": deleted_count,
+        "deleted_bytes": deleted_bytes,
+        "retired_30d_bytes": retired_30d_bytes,
+        "retained_builds": len(new_retained),
+        "cumulative_class_a_ops": cumulative_class_a_ops + put_ops + list_ops + delete_ops,
+    }
 
 
 def _open_regular_file(path: Path) -> io.BufferedReader:
@@ -1576,7 +1984,9 @@ def upload_static_assets(
             variants = asset.get("variants")
             if not isinstance(asset_path, str) or not isinstance(content_type, str) or not isinstance(variants, dict):
                 raise ValueError("Invalid static manifest entry")
-            expected_base_key = _expected_static_base_key(asset_path, build_sha)
+            identity_variant = variants.get("identity")
+            identity_sha = identity_variant.get("sha256") if isinstance(identity_variant, dict) else None
+            expected_base_key = _expected_static_base_key(asset_path, identity_sha)
             if "key" in asset and asset.get("key") != expected_base_key:
                 raise ValueError(f"Static manifest key does not match asset path: {asset.get('key')!r}")
             ext = Path(asset_path).suffix.lower()
@@ -1609,7 +2019,7 @@ def upload_static_assets(
                 suffix = "" if encoding is None else ".br" if encoding == "br" else ".gz"
                 if key != f"{expected_base_key}{suffix}":
                     raise ValueError(f"Static variant key does not match asset path: {key!r}")
-                _validate_static_object_key(key, build_sha)
+                _validate_static_object_key(key)
                 if key in seen_keys:
                     raise ValueError(f"Duplicate static object key in manifest: {key!r}")
                 seen_keys.add(key)
@@ -1631,17 +2041,24 @@ def upload_static_assets(
         )
         uploaded = 0
         skipped = 0
+        head_ops = 0
+        put_ops = 0
         try:
             for key, content_type, encoding, expected_sha, expected_size, member in plan:
                 arcname = member.name
                 cached_data: bytes | None = None
+                entry_archive = archive
+                entry_member = member
+                entry_arcname = arcname
+                entry_expected_size = expected_size
+                entry_expected_sha = expected_sha
 
                 def _read_entry(
-                    _archive: tarfile.TarFile = archive,
-                    _member: tarfile.TarInfo = member,
-                    _arcname: str = arcname,
-                    _expected_size: int = expected_size,
-                    _expected_sha: str = expected_sha,
+                    _archive: tarfile.TarFile = entry_archive,
+                    _member: tarfile.TarInfo = entry_member,
+                    _arcname: str = entry_arcname,
+                    _expected_size: int = entry_expected_size,
+                    _expected_sha: str = entry_expected_sha,
                 ) -> bytes:
                     nonlocal cached_data
                     if cached_data is None:
@@ -1664,6 +2081,7 @@ def upload_static_assets(
                     transport=transport,
                     attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
                 )
+                head_ops += 1
                 if head_resp.status_code == 200:
                     if _head_matches_variant(
                         head_resp,
@@ -1695,6 +2113,7 @@ def upload_static_assets(
                     transport=transport,
                     attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
                 )
+                put_ops += 1
                 if not (200 <= put_resp.status_code < 300):
                     raise APIError(
                         f"Static FOS PUT failed with status {put_resp.status_code}",
@@ -1703,7 +2122,7 @@ def upload_static_assets(
                 uploaded += 1
         finally:
             _delete_fos_key(api, temp_key["access_key"])
-    return {"uploaded": uploaded, "skipped": skipped}
+    return {"uploaded": uploaded, "skipped": skipped, "put_ops": put_ops, "head_ops": head_ops}
 
 
 def prepare_front(
@@ -1976,8 +2395,11 @@ def deploy(
     announce: Callable[[str], None] | None = None,
     static_assets: Path | None = None,
     static_manifest: Path | None = None,
+    keep_builds: int = STATIC_FOS_DEFAULT_KEEP_BUILDS,
     s3_transport: httpx.BaseTransport | None = None,
 ) -> dict[str, Any]:
+    if type(keep_builds) is not int or keep_builds < 1:
+        raise ValueError("keep_builds must be an integer >= 1")
     root = REPO_ROOT
     provenance = verify_provenance(root, package)
     with _open_static_inputs(package, provenance, static_assets, static_manifest) as (
@@ -2038,6 +2460,7 @@ def deploy(
         frozen_front = _git(root, "show", f"{provenance['build_sha']}:{subdir}/vcl/front/main.vcl")
         early_hints = _wasm_deploy.load_early_hints(package, provenance)
         static_fos_region: str | None = None
+        upload_stats: dict[str, int] | None = None
         if loaded_manifest is not None and static_archive_stream is not None:
             front_draft = _ensure_draft_version(api, inventory["services"]["front"]["id"])
             inventory = ensure_static_fos(api, inventory_path, name, front_version=front_draft, transport=s3_transport)
@@ -2088,11 +2511,58 @@ def deploy(
         inventory["activated"] = True
         _save(inventory_path, inventory)
         result = purge_html(api, inventory_path)
-        if loaded_manifest is not None:
+        if loaded_manifest is not None and upload_stats is not None:
             front_id = result["services"]["front"]["id"]
             api.request("POST", f"/service/{front_id}/purge/fla-static")
             result["static_purged"] = True
             _save(inventory_path, result)
+            static_meta = result["static_fos"]
+            active_objects, immutable_bytes, hashed_bytes = _manifest_objects_and_bytes(loaded_manifest)
+            prune_stats = prune_static_assets(
+                api,
+                name=name,
+                bucket=static_meta["bucket"],
+                region=static_meta["region"],
+                state_path=static_fos_state_path(inventory_path),
+                active_build_sha=provenance["build_sha"],
+                active_objects=active_objects,
+                keep_builds=keep_builds,
+                put_ops=upload_stats["put_ops"],
+                transport=s3_transport,
+            )
+            LOG.info(
+                json.dumps(
+                    {
+                        "timestamp": _format_utc_z(),
+                        "event": "static_fos.pruned",
+                        **prune_stats,
+                    }
+                )
+            )
+            usage = _build_static_fos_usage(
+                updated_at=_format_utc_z(),
+                immutable_bytes=immutable_bytes,
+                hashed_bytes=hashed_bytes,
+                object_count=len(active_objects),
+                retired_30d_bytes=prune_stats["retired_30d_bytes"],
+                put_ops=upload_stats["put_ops"],
+                head_ops=upload_stats["head_ops"],
+                list_ops=prune_stats["list_ops"],
+                delete_ops=prune_stats["delete_ops"],
+                cumulative_class_a_ops=prune_stats["cumulative_class_a_ops"],
+            )
+            config_store_id = result.get("stores", {}).get("config", {}).get("id")
+            if isinstance(config_store_id, str) and config_store_id:
+                _write_static_fos_usage(api, config_store_id, usage)
+            else:
+                LOG.warning(
+                    json.dumps(
+                        {
+                            "timestamp": _format_utc_z(),
+                            "event": "static_fos.usage_skipped_no_config_store",
+                        }
+                    )
+                )
         return result
 
 
@@ -2289,17 +2759,18 @@ def _config_items_map(raw: Any) -> dict[str, str]:
 
 
 def _put_config_items(api: Any, endpoint: str, existing: Mapping[str, str], updates: Mapping[str, str]) -> None:
-    """Writes Config Store items, then rewrites the runtime's cached bundle to match them."""
+    """Writes Config Store items, then rewrites the runtime's cached bundle when bundled keys change."""
     for key, value in updates.items():
         api.request("PUT", f"{endpoint}/item/{key}", {"item_value": value}, form=True)
-    merged = {**existing, **updates}
-    bundle = {key: merged[key] for key in BUNDLED_CONFIG_KEYS if key in merged}
-    api.request(
-        "PUT",
-        f"{endpoint}/item/{CONFIG_BUNDLE_KEY}",
-        {"item_value": json.dumps(bundle, sort_keys=True, separators=(",", ":"))},
-        form=True,
-    )
+    if any(key in BUNDLED_CONFIG_KEYS for key in updates):
+        merged = {**existing, **updates}
+        bundle = {key: merged[key] for key in BUNDLED_CONFIG_KEYS if key in merged}
+        api.request(
+            "PUT",
+            f"{endpoint}/item/{CONFIG_BUNDLE_KEY}",
+            {"item_value": json.dumps(bundle, sort_keys=True, separators=(",", ":"))},
+            form=True,
+        )
 
 
 def _discover_existing_domains(
@@ -2989,6 +3460,7 @@ def main(argv: list[str] | None = None) -> int:
     release.add_argument("--package", type=Path, required=True)
     release.add_argument("--static-assets", type=Path)
     release.add_argument("--static-manifest", type=Path)
+    release.add_argument("--keep-builds", type=int, default=STATIC_FOS_DEFAULT_KEEP_BUILDS)
     release.add_argument("--inventory", type=Path)
     release.add_argument("--dry-run", action="store_true")
     upload_static = subcommands.add_parser(
@@ -3128,6 +3600,7 @@ def main(argv: list[str] | None = None) -> int:
                 announce=print_setup_code,
                 static_assets=args.static_assets,
                 static_manifest=args.static_manifest,
+                keep_builds=args.keep_builds,
             )
             print(json.dumps(result, indent=2))
             return 0
@@ -3179,6 +3652,36 @@ def main(argv: list[str] | None = None) -> int:
                         archive_file=static_archive_stream,
                         manifest=manifest,
                     )
+                    state_path = static_fos_state_path(args.inventory)
+                    state = _load_static_fos_state(state_path)
+                    now_dt = datetime.datetime.now(datetime.UTC)
+                    now_iso = _format_utc_z(now_dt)
+                    retired_ledger = _prune_retired_ledger(state["retired_ledger"], now=now_dt)
+                    cumulative_class_a_ops = state["cumulative_class_a_ops"] + stats["put_ops"]
+                    _save(
+                        state_path,
+                        {
+                            "retained_builds": state["retained_builds"],
+                            "retired_ledger": retired_ledger,
+                            "cumulative_class_a_ops": cumulative_class_a_ops,
+                        },
+                    )
+                    active_objects, immutable_bytes, hashed_bytes = _manifest_objects_and_bytes(manifest)
+                    config_store_id = inventory.get("stores", {}).get("config", {}).get("id")
+                    if isinstance(config_store_id, str) and config_store_id:
+                        usage = _build_static_fos_usage(
+                            updated_at=now_iso,
+                            immutable_bytes=immutable_bytes,
+                            hashed_bytes=hashed_bytes,
+                            object_count=len(active_objects),
+                            retired_30d_bytes=sum(entry["size"] for entry in retired_ledger),
+                            put_ops=stats["put_ops"],
+                            head_ops=stats["head_ops"],
+                            list_ops=0,
+                            delete_ops=0,
+                            cumulative_class_a_ops=cumulative_class_a_ops,
+                        )
+                        _write_static_fos_usage(api, config_store_id, usage)
             print(json.dumps(stats, indent=2))
             return 0
         if args.command == "recover":

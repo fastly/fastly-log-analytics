@@ -4,6 +4,7 @@ import {
   COMPACT_RUM_GZ_BYTES_PER_LINE,
   DEFAULT_COMPACTION,
   DEFAULT_INPUTS,
+  DEFAULT_STATIC_ASSETS,
   DEFAULT_UNITS,
   LIST_PRICE_RATES,
   SUMMARY_BASE_BYTES,
@@ -16,6 +17,7 @@ import {
   clockIntervalS,
   measureEstimate,
   rawFilesPerDay,
+  staticAssetsFromUsage,
   summaryBytes,
   IDLE_WRITE_BATCH,
   idleIngestKvClassAPerDay,
@@ -23,6 +25,8 @@ import {
   type EstimateMeasurements,
   type UnitCosts,
 } from "./estimate";
+import { BYTES_PER_GB, STATIC_ASSETS_DEFAULTS, parseStaticFosUsage } from "./pricing";
+import { LIST_RATES } from "./rates";
 import { INGEST_LIMITS } from "./ingestShape";
 import {
   billedVcpuForExecutions,
@@ -82,7 +86,15 @@ describe("estimateMonthly", () => {
       LIST_PRICE_RATES,
     );
     const labels = (id: string) => line(est, id).parts?.map((p) => p.label);
-    expect(est.lines.map((l) => l.id)).toEqual(["storage", "delivery", "compute", "kv", "secrets", "config"]);
+    expect(est.lines.map((l) => l.id)).toEqual([
+      "storage",
+      "static_assets",
+      "delivery",
+      "compute",
+      "kv",
+      "secrets",
+      "config",
+    ]);
     expect(labels("storage")).toEqual(["Storage", "Class A", "Class B"]);
     expect(labels("delivery")).toEqual(["Egress", "Requests"]);
     expect(labels("compute")).toEqual(["Requests", "vCPU"]);
@@ -1456,5 +1468,114 @@ describe("session scorer in the Cloud monthly estimate", () => {
     // Exact to the single request: no double-count from summaries/segments/RUM/compaction.
     expect(est.totals.frontRequests).toBeCloseTo(30 * DAY_REQS, 0);
     expect(delivery.parts?.find((p) => p.label === "Egress")?.usd ?? 0).toBeGreaterThan(190);
+  });
+});
+
+describe("app static assets (FOS) in Cloud estimate", () => {
+  const zeroTraffic = {
+    ...DEFAULT_INPUTS,
+    requestsPerDay: 0,
+    edgeRequestsPerDay: 0,
+    rumPageviewsPerDay: 0,
+  };
+
+  it("includes static assets at canonical decimal list rates even for a zero-service base", () => {
+    const est = estimateMonthly(zeroTraffic, zeroUnits, LIST_PRICE_RATES, {
+      ...DEFAULT_COMPACTION,
+      enabled: false,
+    });
+    const assets = line(est, "static_assets");
+    expect(BYTES_PER_GB).toBe(1_000_000_000);
+    expect(DEFAULT_STATIC_ASSETS.minBilledDays).toBe(LIST_RATES.min_billed_days);
+    expect(assets.label).toBe("App static assets (FOS)");
+    const expectedStorage = (STATIC_ASSETS_DEFAULTS.billedFloorBytes / 1e9) * LIST_RATES.storage_rate_per_gb_month;
+    const expectedClassA = (STATIC_ASSETS_DEFAULTS.lastDeployClassAOps / 1_000) * LIST_RATES.class_a_rate_per_1k;
+    expect(assets.parts?.find((p) => p.label === "Storage")?.usd).toBeCloseTo(expectedStorage, 10);
+    expect(assets.parts?.find((p) => p.label === "Class A (deploy)")?.usd).toBeCloseTo(expectedClassA, 10);
+    expect(assets.parts?.find((p) => p.label === "Class B (HEAD)")?.usd).toBe(0);
+    expect(assets.usd).toBeCloseTo(expectedStorage + expectedClassA, 10);
+    expect(est.total).toBeCloseTo(assets.usd, 10);
+    expect(assets.detail).toContain("0.081 GB-mo (654 objs, 30d min)");
+
+    const disabled = estimateMonthly(
+      zeroTraffic,
+      zeroUnits,
+      LIST_PRICE_RATES,
+      { ...DEFAULT_COMPACTION, enabled: false },
+      undefined,
+      { ...DEFAULT_STATIC_ASSETS, enabled: false },
+    );
+    expect(disabled.lines.some((l) => l.id === "static_assets")).toBe(false);
+    expect(disabled.total).toBe(0);
+  });
+
+  it("prefills billed_floor_bytes, retired bytes, and deploy ops from static_fos_usage and respects custom rates", () => {
+    const rawUsage = {
+      schema_version: 1,
+      updated_at: "2027-01-01T12:00:00Z",
+      active_bytes: 100_000_000,
+      immutable_bytes: 90_000_000,
+      hashed_bytes: 10_000_000,
+      object_count: 720,
+      retired_30d_bytes: 50_000_000,
+      billed_floor_bytes: 150_000_000,
+      last_deploy_class_a_ops: 725,
+      cumulative_class_a_ops: 1_450,
+      last_deploy_put_ops: 720,
+      last_deploy_head_ops: 40,
+      last_deploy_list_ops: 2,
+      last_deploy_delete_ops: 3,
+      min_billed_days: 30,
+    };
+    const parsed = parseStaticFosUsage(rawUsage);
+    expect(parsed).not.toBeNull();
+    const measured = measureEstimate({
+      ...base,
+      billing: { ...billing, staticFosUsage: parsed },
+    });
+    expect(measured.staticFosUsage).toEqual(parsed);
+    expect(measured.staticAssets).toMatchObject({
+      enabled: true,
+      billedFloorBytes: 150_000_000,
+      retired30dBytes: 50_000_000,
+      objectCount: 720,
+      classAOpsPerDeploy: 725,
+      headOpsPerDeploy: 40,
+      measured: true,
+    });
+    const customRates = {
+      ...LIST_PRICE_RATES,
+      storage_rate_per_gb_month: 0.04,
+      class_a_rate_per_1k: 0.005,
+      class_b_rate_per_10k: 0.008,
+    };
+    const est = estimateMonthly(
+      zeroTraffic,
+      zeroUnits,
+      customRates,
+      { ...DEFAULT_COMPACTION, enabled: false },
+      undefined,
+      measured.staticAssets,
+    );
+    const assets = line(est, "static_assets");
+    expect(assets.detail).toContain("0.150 GB-mo");
+    expect(assets.detail).toContain("incl. 0.050 GB retired");
+    expect(assets.usd).toBeCloseTo(
+      0.15 * 0.04 + (725 / 1_000) * 0.005 + (40 / 10_000) * 0.008,
+      10,
+    );
+  });
+
+  it("falls back to measured per-build defaults when static_fos_usage is absent", () => {
+    const measured = measureEstimate({ ...base, billing: { ...billing, staticFosUsage: null } });
+    expect(measured.staticFosUsage).toBeNull();
+    expect(measured.staticAssets).toEqual({
+      ...DEFAULT_STATIC_ASSETS,
+      minBilledDays: base.minBilledDays,
+    });
+    expect(staticAssetsFromUsage(undefined, 45)).toEqual({
+      ...DEFAULT_STATIC_ASSETS,
+      minBilledDays: 45,
+    });
   });
 });

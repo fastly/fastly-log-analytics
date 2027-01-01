@@ -266,3 +266,198 @@ export function billedVcpuForExecutions(
   const usd = (billedMs / 1000) * excessVcpuRate(settings);
   return { billedMs, usd };
 }
+
+export const STATIC_FOS_USAGE_KEY = "static_fos_usage";
+
+export const STATIC_ASSETS_DEFAULTS = {
+  activeBytes: 80_770_249,
+  immutableBytes: 72_548_139,
+  hashedBytes: 8_222_110,
+  objectCount: 654,
+  retired30dBytes: 0,
+  billedFloorBytes: 80_770_249,
+  lastDeployClassAOps: 654,
+  lastDeployPutOps: 654,
+  lastDeployHeadOps: 0,
+  lastDeployListOps: 0,
+  lastDeployDeleteOps: 0,
+  deploysPerMonth: 1,
+  minBilledDays: LIST_RATES.min_billed_days,
+} as const;
+
+export interface StaticFosUsage {
+  schema_version: 1;
+  updated_at: string;
+  active_bytes: number;
+  immutable_bytes: number;
+  hashed_bytes: number;
+  object_count: number;
+  retired_30d_bytes: number;
+  billed_floor_bytes: number;
+  last_deploy_class_a_ops: number;
+  cumulative_class_a_ops: number;
+  last_deploy_put_ops: number;
+  last_deploy_head_ops: number;
+  last_deploy_list_ops: number;
+  last_deploy_delete_ops: number;
+  min_billed_days: number;
+}
+
+const STATIC_FOS_KEYS = [
+  "schema_version",
+  "updated_at",
+  "active_bytes",
+  "immutable_bytes",
+  "hashed_bytes",
+  "object_count",
+  "retired_30d_bytes",
+  "billed_floor_bytes",
+  "last_deploy_class_a_ops",
+  "cumulative_class_a_ops",
+  "last_deploy_put_ops",
+  "last_deploy_head_ops",
+  "last_deploy_list_ops",
+  "last_deploy_delete_ops",
+  "min_billed_days",
+] as const;
+
+const MAX_STATIC_FOS_BYTES = 1_000_000_000_000_000;
+const MAX_STATIC_FOS_OPS = 1_000_000_000;
+const MAX_STATIC_FOS_MIN_DAYS = 3_650;
+const UTC_Z_RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+function parseBoundedInt(record: Record<string, unknown>, key: string, max: number): number | null {
+  const value = record[key];
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > max) {
+    return null;
+  }
+  return value;
+}
+
+/** Parses and strictly validates non-secret `fla_config` `static_fos_usage` metadata. */
+export function parseStaticFosUsage(raw: unknown): StaticFosUsage | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (keys.length !== STATIC_FOS_KEYS.length) return null;
+  for (const key of keys) {
+    if (!(STATIC_FOS_KEYS as readonly string[]).includes(key)) return null;
+  }
+  if (record.schema_version !== 1) return null;
+  if (
+    typeof record.updated_at !== "string" ||
+    !UTC_Z_RFC3339_RE.test(record.updated_at) ||
+    !Number.isFinite(Date.parse(record.updated_at))
+  ) {
+    return null;
+  }
+  const active_bytes = parseBoundedInt(record, "active_bytes", MAX_STATIC_FOS_BYTES);
+  const immutable_bytes = parseBoundedInt(record, "immutable_bytes", MAX_STATIC_FOS_BYTES);
+  const hashed_bytes = parseBoundedInt(record, "hashed_bytes", MAX_STATIC_FOS_BYTES);
+  const object_count = parseBoundedInt(record, "object_count", MAX_STATIC_FOS_OPS);
+  const retired_30d_bytes = parseBoundedInt(record, "retired_30d_bytes", MAX_STATIC_FOS_BYTES);
+  const billed_floor_bytes = parseBoundedInt(record, "billed_floor_bytes", MAX_STATIC_FOS_BYTES);
+  const last_deploy_class_a_ops = parseBoundedInt(record, "last_deploy_class_a_ops", MAX_STATIC_FOS_OPS);
+  const cumulative_class_a_ops = parseBoundedInt(record, "cumulative_class_a_ops", MAX_STATIC_FOS_OPS);
+  const last_deploy_put_ops = parseBoundedInt(record, "last_deploy_put_ops", MAX_STATIC_FOS_OPS);
+  const last_deploy_head_ops = parseBoundedInt(record, "last_deploy_head_ops", MAX_STATIC_FOS_OPS);
+  const last_deploy_list_ops = parseBoundedInt(record, "last_deploy_list_ops", MAX_STATIC_FOS_OPS);
+  const last_deploy_delete_ops = parseBoundedInt(record, "last_deploy_delete_ops", MAX_STATIC_FOS_OPS);
+  const min_billed_days = parseBoundedInt(record, "min_billed_days", MAX_STATIC_FOS_MIN_DAYS);
+  if (
+    active_bytes === null ||
+    immutable_bytes === null ||
+    hashed_bytes === null ||
+    object_count === null ||
+    retired_30d_bytes === null ||
+    billed_floor_bytes === null ||
+    last_deploy_class_a_ops === null ||
+    cumulative_class_a_ops === null ||
+    last_deploy_put_ops === null ||
+    last_deploy_head_ops === null ||
+    last_deploy_list_ops === null ||
+    last_deploy_delete_ops === null ||
+    min_billed_days === null ||
+    min_billed_days < 1
+  ) {
+    return null;
+  }
+  if (billed_floor_bytes !== active_bytes + retired_30d_bytes) return null;
+  if (immutable_bytes + hashed_bytes > active_bytes) return null;
+  if (last_deploy_class_a_ops !== last_deploy_put_ops + last_deploy_list_ops + last_deploy_delete_ops) {
+    return null;
+  }
+  if (cumulative_class_a_ops < last_deploy_class_a_ops) return null;
+  return {
+    schema_version: 1,
+    updated_at: record.updated_at,
+    active_bytes,
+    immutable_bytes,
+    hashed_bytes,
+    object_count,
+    retired_30d_bytes,
+    billed_floor_bytes,
+    last_deploy_class_a_ops,
+    cumulative_class_a_ops,
+    last_deploy_put_ops,
+    last_deploy_head_ops,
+    last_deploy_list_ops,
+    last_deploy_delete_ops,
+    min_billed_days,
+  };
+}
+
+export interface StaticAssetsPeriodSummary {
+  billed_gb: number;
+  active_gb: number;
+  retired_30d_gb: number;
+  billed_gb_hours: number;
+  storage_usd: number;
+  last_deploy_class_a_ops: number;
+  last_deploy_head_ops: number;
+  last_deploy_class_a_usd: number;
+  last_deploy_class_b_usd: number;
+  cumulative_class_a_ops: number;
+  cumulative_class_a_usd: number;
+  object_count: number;
+  min_billed_days: number;
+  updated_at: string;
+  cdn_miss_gets_note: string;
+}
+
+export const STATIC_CDN_MISS_GETS_NOTE =
+  "Static CDN-miss Class B GETs are included in front Platform Metrics and not broken out separately.";
+
+export function priceStaticFosUsage(
+  usage: StaticFosUsage,
+  rates: {
+    storage_rate_per_gb_month: number;
+    class_a_rate_per_1k: number;
+    class_b_rate_per_10k: number;
+  },
+  hours: number,
+): StaticAssetsPeriodSummary {
+  const safeHours = Number.isFinite(hours) && hours > 0 ? hours : 0;
+  const months = safeHours / 720;
+  const billed_gb = usage.billed_floor_bytes / BYTES_PER_GB;
+  const active_gb = usage.active_bytes / BYTES_PER_GB;
+  const retired_30d_gb = usage.retired_30d_bytes / BYTES_PER_GB;
+  const billed_gb_hours = billed_gb * safeHours;
+  return {
+    billed_gb,
+    active_gb,
+    retired_30d_gb,
+    billed_gb_hours,
+    storage_usd: billed_gb * months * rates.storage_rate_per_gb_month,
+    last_deploy_class_a_ops: usage.last_deploy_class_a_ops,
+    last_deploy_head_ops: usage.last_deploy_head_ops,
+    last_deploy_class_a_usd: (usage.last_deploy_class_a_ops / 1_000) * rates.class_a_rate_per_1k,
+    last_deploy_class_b_usd: (usage.last_deploy_head_ops / 10_000) * rates.class_b_rate_per_10k,
+    cumulative_class_a_ops: usage.cumulative_class_a_ops,
+    cumulative_class_a_usd: (usage.cumulative_class_a_ops / 1_000) * rates.class_a_rate_per_1k,
+    object_count: usage.object_count,
+    min_billed_days: usage.min_billed_days,
+    updated_at: usage.updated_at,
+    cdn_miss_gets_note: STATIC_CDN_MISS_GETS_NOTE,
+  };
+}

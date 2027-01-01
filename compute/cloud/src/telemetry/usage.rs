@@ -802,6 +802,111 @@ pub(crate) const FRONT_QUERY_FIELDS: [&str; 4] = [
     "kv_store_class_b_operations",
 ];
 
+pub const STATIC_FOS_USAGE_KEY: &str = "static_fos_usage";
+const MAX_STATIC_FOS_USAGE_JSON_BYTES: usize = 4_096;
+const MAX_STATIC_FOS_BYTES: u64 = 1_000_000_000_000_000;
+const MAX_STATIC_FOS_OPS: u64 = 1_000_000_000;
+const MAX_STATIC_FOS_MIN_DAYS: u64 = 3_650;
+
+/// Non-secret install-level static UI asset accounting read from `fla_config` `static_fos_usage`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticFosUsage {
+    pub schema_version: u32,
+    pub updated_at: String,
+    pub active_bytes: u64,
+    pub immutable_bytes: u64,
+    pub hashed_bytes: u64,
+    pub object_count: u64,
+    pub retired_30d_bytes: u64,
+    pub billed_floor_bytes: u64,
+    pub last_deploy_class_a_ops: u64,
+    pub cumulative_class_a_ops: u64,
+    pub last_deploy_put_ops: u64,
+    pub last_deploy_head_ops: u64,
+    pub last_deploy_list_ops: u64,
+    pub last_deploy_delete_ops: u64,
+    pub min_billed_days: u64,
+}
+
+/// Parses and validates `static_fos_usage` strictly; returns `None` when malformed or out of bounds.
+pub fn parse_static_fos_usage(raw: &str) -> Option<StaticFosUsage> {
+    if raw.is_empty() || raw.len() > MAX_STATIC_FOS_USAGE_JSON_BYTES {
+        return None;
+    }
+    let parsed: StaticFosUsage = serde_json::from_str(raw).ok()?;
+    if parsed.schema_version != 1 {
+        return None;
+    }
+    if !parsed.updated_at.ends_with('Z')
+        || time::OffsetDateTime::parse(
+            &parsed.updated_at,
+            &time::format_description::well_known::Rfc3339,
+        )
+        .is_err()
+    {
+        return None;
+    }
+    if [
+        parsed.active_bytes,
+        parsed.immutable_bytes,
+        parsed.hashed_bytes,
+        parsed.retired_30d_bytes,
+        parsed.billed_floor_bytes,
+    ]
+    .iter()
+    .any(|&v| v > MAX_STATIC_FOS_BYTES)
+    {
+        return None;
+    }
+    if [
+        parsed.object_count,
+        parsed.last_deploy_class_a_ops,
+        parsed.cumulative_class_a_ops,
+        parsed.last_deploy_put_ops,
+        parsed.last_deploy_head_ops,
+        parsed.last_deploy_list_ops,
+        parsed.last_deploy_delete_ops,
+    ]
+    .iter()
+    .any(|&v| v > MAX_STATIC_FOS_OPS)
+    {
+        return None;
+    }
+    if !(1..=MAX_STATIC_FOS_MIN_DAYS).contains(&parsed.min_billed_days) {
+        return None;
+    }
+    if parsed.active_bytes.checked_add(parsed.retired_30d_bytes) != Some(parsed.billed_floor_bytes)
+    {
+        return None;
+    }
+    if parsed
+        .immutable_bytes
+        .checked_add(parsed.hashed_bytes)
+        .is_none_or(|sum| sum > parsed.active_bytes)
+    {
+        return None;
+    }
+    // HEAD is Class B per shared/pricing_manifest.json; Class A is strictly PUT + LIST + DELETE.
+    let expected_class_a = parsed
+        .last_deploy_put_ops
+        .checked_add(parsed.last_deploy_list_ops)
+        .and_then(|sum| sum.checked_add(parsed.last_deploy_delete_ops))?;
+    if parsed.last_deploy_class_a_ops != expected_class_a {
+        return None;
+    }
+    if parsed.cumulative_class_a_ops < parsed.last_deploy_class_a_ops {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Reads optional `static_fos_usage` from `fla_config`, returning `None` when absent, unreadable, or invalid.
+pub fn read_static_fos_usage(runtime: &impl Runtime) -> Option<StaticFosUsage> {
+    let raw = runtime.config(STATIC_FOS_USAGE_KEY).ok().flatten()?;
+    parse_static_fos_usage(&raw)
+}
+
 pub fn compute_billing(runtime: &impl Runtime, from: u64, to: u64) -> Value {
     match runtime.compute_billing(from, to) {
         Ok(mut billing) => {
@@ -2112,5 +2217,82 @@ mod billing_tests {
         );
         assert_eq!(mixed_empty["status"], "partial");
         assert_eq!(mixed_empty["available"], true);
+    }
+
+    #[test]
+    fn static_fos_usage_validates_schema_bounds_and_class_a_invariant() {
+        let valid = json!({
+            "schema_version": 1,
+            "updated_at": "2027-01-01T12:00:00Z",
+            "active_bytes": 80_770_249,
+            "immutable_bytes": 72_548_139,
+            "hashed_bytes": 8_222_110,
+            "object_count": 654,
+            "retired_30d_bytes": 0,
+            "billed_floor_bytes": 80_770_249,
+            "last_deploy_class_a_ops": 655,
+            "cumulative_class_a_ops": 655,
+            "last_deploy_put_ops": 654,
+            "last_deploy_head_ops": 12,
+            "last_deploy_list_ops": 1,
+            "last_deploy_delete_ops": 0,
+            "min_billed_days": 30
+        });
+        let parsed = super::parse_static_fos_usage(&valid.to_string()).expect("valid payload");
+        assert_eq!(parsed.billed_floor_bytes, 80_770_249);
+        assert_eq!(parsed.last_deploy_class_a_ops, 655);
+        assert_eq!(parsed.last_deploy_head_ops, 12);
+
+        let mut retired = valid.clone();
+        retired["active_bytes"] = json!(0);
+        retired["immutable_bytes"] = json!(0);
+        retired["hashed_bytes"] = json!(0);
+        retired["retired_30d_bytes"] = json!(500);
+        retired["billed_floor_bytes"] = json!(500);
+        assert!(super::parse_static_fos_usage(&retired.to_string()).is_some());
+
+        let mut cases = Vec::new();
+        let mut wrong_version = valid.clone();
+        wrong_version["schema_version"] = json!(2);
+        cases.push(wrong_version);
+        let mut with_secret = valid.clone();
+        with_secret["api_token"] = json!("sentinel-secret-value");
+        cases.push(with_secret);
+        let mut non_utc = valid.clone();
+        non_utc["updated_at"] = json!("2027-01-01T12:00:00+02:00");
+        cases.push(non_utc);
+        let mut bad_floor = valid.clone();
+        bad_floor["retired_30d_bytes"] = json!(100);
+        cases.push(bad_floor);
+        let mut bad_subtotals = valid.clone();
+        bad_subtotals["immutable_bytes"] = json!(80_770_250);
+        cases.push(bad_subtotals);
+        let mut head_in_class_a = valid.clone();
+        head_in_class_a["last_deploy_class_a_ops"] = json!(667);
+        head_in_class_a["cumulative_class_a_ops"] = json!(667);
+        cases.push(head_in_class_a);
+        let mut cumulative_lt_last = valid.clone();
+        cumulative_lt_last["cumulative_class_a_ops"] = json!(1);
+        cases.push(cumulative_lt_last);
+        let mut zero_days = valid.clone();
+        zero_days["min_billed_days"] = json!(0);
+        cases.push(zero_days);
+        let mut negative_bytes = valid.clone();
+        negative_bytes["active_bytes"] = json!(-1);
+        cases.push(negative_bytes);
+        let mut float_ops = valid.clone();
+        float_ops["object_count"] = json!(654.5);
+        cases.push(float_ops);
+
+        for bad in cases {
+            assert!(
+                super::parse_static_fos_usage(&bad.to_string()).is_none(),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(super::parse_static_fos_usage("").is_none());
+        assert!(super::parse_static_fos_usage("{").is_none());
+        let oversized = " ".repeat(super::MAX_STATIC_FOS_USAGE_JSON_BYTES + 1);
+        assert!(super::parse_static_fos_usage(&oversized).is_none());
     }
 }

@@ -2933,6 +2933,8 @@ def _make_static_bundle(tmp_path: Path, build_sha: str) -> tuple[Path, Path, dic
 
     archive_path = tmp_path / "static-assets.tar.gz"
     manifest_path = tmp_path / "static-manifest.json"
+    asn_raw = b"1\tFastly\n"
+    asn_hash = hashlib.sha256(asn_raw).hexdigest()[:16]
     entries = [
         (
             "/_next/static/chunks/app.js",
@@ -2963,10 +2965,10 @@ def _make_static_bundle(tmp_path: Path, build_sha: str) -> tuple[Path, Path, dic
         ),
         (
             "/geo/asn-names.tsv",
-            f"static/{build_sha}/geo/asn-names.tsv",
+            f"static/hash/{asn_hash}/geo/asn-names.tsv",
             False,
             "text/tab-separated-values; charset=utf-8",
-            b"1\tFastly\n",
+            asn_raw,
             None,
             b"br-tsv",
         ),
@@ -3007,13 +3009,26 @@ def _make_static_bundle(tmp_path: Path, build_sha: str) -> tuple[Path, Path, dic
     return archive_path, manifest_path, manifest
 
 
-def test_static_fos_vcl_rendering_validation_and_falco_lint() -> None:
+def test_static_fos_vcl_rendering_validation_and_falco_lint(tmp_path: Path) -> None:
     sha = "d" * 40
+    asn_sha = hashlib.sha256(b"1\tFastly\n").hexdigest()
+    asn_hash = asn_sha[:16]
     manifest = {
         "assets": [
             {"path": "/_next/static/chunks/app.js", "variants": {"identity": {}, "gzip": {}, "br": {}}},
             {"path": "/_next/static/chunks/tiny.js", "variants": {"identity": {}}},
-            {"path": "/geo/asn-names.tsv", "variants": {"identity": {}, "br": {}}},
+            {
+                "path": "/duckdb/1.33.1/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm",
+                "variants": {"identity": {}, "gzip": {}, "br": {}},
+            },
+            {
+                "path": "/geo/asn-names.tsv",
+                "key": f"static/hash/{asn_hash}/geo/asn-names.tsv",
+                "variants": {
+                    "identity": {"sha256": asn_sha, "key": f"static/hash/{asn_hash}/geo/asn-names.tsv"},
+                    "br": {"key": f"static/hash/{asn_hash}/geo/asn-names.tsv.br"},
+                },
+            },
             {"path": "/_next/static/media/font.woff2", "variants": {"identity": {}}},
         ]
     }
@@ -3022,8 +3037,11 @@ def test_static_fos_vcl_rendering_validation_and_falco_lint() -> None:
         "/_next/static/chunks/tiny.js": "",
         "/geo/asn-names.tsv": "br",
     }
+    hashes = provision.static_fos_hashes_from_manifest(manifest)
+    assert hashes == {"/geo/asn-names.tsv": asn_hash}
     rendered = provision.load_vcl(True, build_sha=sha, static_fos_region="eu-central-1", static_manifest=manifest)
-    assert f'set req.http.x-fla-static-build = "{sha}";' in rendered
+    assert "sub fla_static_fos_rewrite {" in rendered
+    assert f'"/geo/asn-names.tsv": "{asn_hash}",' in rendered
     assert "set req.backend = F_fos_eu_central_1;" in rendered
     assert 'set req.http.x-fla-static-backend = "1";' in rendered
     assert '"/_next/static/chunks/tiny.js": "",' in rendered
@@ -3036,8 +3054,45 @@ def test_static_fos_vcl_rendering_validation_and_falco_lint() -> None:
         provision.static_fos_vcl(variants={'/_next/static/a"; error 600; "': ""})
     with pytest.raises(ValueError, match="Unsafe static"):
         provision.static_fos_vcl(variants={"/_next/static/./a.js": ""})
+    with pytest.raises(ValueError, match="Invalid static content hash"):
+        provision.static_fos_vcl(hashes={"/geo/asn-names.tsv": "not-16-hex"})
     with pytest.raises(ValueError, match="Unsupported static FOS region"):
         provision.static_fos_vcl(region="mars-1")
+
+    # Execute the generated rewrite table under falco test.
+    vcl_file = tmp_path / "gen_static.vcl"
+    test_file = tmp_path / "gen_static.test.vcl"
+    vcl_file.write_text(
+        'table fla_front_auth {\n  "front_key": "test-front-key",\n}\n'
+        "table fla_fos_buckets {}\n"
+        "table fla_fos_credentials {}\n"
+        'table fla_static_fos {\n  "bucket": "fos-test-static",\n  "region": "us-east-1",\n'
+        '  "ak": "fixture-ak",\n  "sk": "fixture-sk",\n}\n'
+        'backend F_fos_us_east_1 {\n  .host = "us-east-1.object.fastlystorage.app";\n  .port = "443";\n}\n'
+        + provision.load_vcl(False, build_sha=sha, static_fos_region="us-east-1", static_manifest=manifest)
+    )
+    test_file.write_text(
+        "// @scope: recv\n"
+        "sub generated_rewrite_maps_mutable_and_fails_closed {\n"
+        '  testing.inject_variable("req.is_ssl", true);\n'
+        '  set req.http.Fastly-Orig-Accept-Encoding = "br, gzip";\n'
+        '  set req.url = "/geo/asn-names.tsv";\n'
+        '  testing.call_subroutine("vcl_recv");\n'
+        "  assert.not_error();\n"
+        f'  assert.equal(req.url, "/static/hash/{asn_hash}/geo/asn-names.tsv.br");\n'
+        '  set req.url = "/geo/unmapped.tsv";\n'
+        '  testing.call_subroutine("vcl_recv");\n'
+        "  assert.error(623);\n"
+        "}\n"
+    )
+    result = subprocess.run(
+        ["falco", "test", "-f", "*.test.vcl", str(vcl_file)],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.stdout + result.stderr)
+    assert "1 passed, 0 failed" in output
 
 
 class _SyntheticStaticFOSAPI(SyntheticDeployAPI):
@@ -3054,6 +3109,7 @@ class _SyntheticStaticFOSAPI(SyntheticDeployAPI):
             "fla_flush_clock": {"name": "fla_flush_clock"},
         }
         self.front_versions = [{"number": 2, "active": True, "locked": True}]
+        self.config_items: dict[str, str] = {}
         self.key_seq = 0
 
     def request(self, method, path, payload=None, *, form=False):
@@ -3134,6 +3190,11 @@ class _SyntheticStaticFOSAPI(SyntheticDeployAPI):
         if path.endswith("/purge/fla-static") and method == "POST":
             self.calls.append((method, path, payload, form))
             return {"status": "ok"}
+        if path.startswith("/resources/stores/config/") and "/item/" in path and method == "PUT":
+            self.calls.append((method, path, payload, form))
+            key = path.split("/item/", 1)[1]
+            self.config_items[key] = payload["item_value"]
+            return {"item_key": key}
         return super().request(method, path, payload, form=form)
 
 
@@ -3224,11 +3285,13 @@ def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_t
             if key in objects:
                 entry = objects[key]
                 data = entry["data"]
+                etag = entry["etag"]
                 assert isinstance(data, bytes)
+                assert isinstance(etag, str)
                 headers = {
                     "Content-Length": str(len(data)),
                     "Content-Type": str(entry["content_type"]),
-                    "ETag": f'"{entry["etag"]}"',
+                    "ETag": f'"{etag}"',
                 }
                 if entry["content_encoding"] is not None:
                     headers["Content-Encoding"] = str(entry["content_encoding"])
@@ -3277,8 +3340,10 @@ def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_t
         "gzip",
         hashlib.sha256(b"gz-wasm").hexdigest(),
     ) in puts
+    asn_raw = b"1\tFastly\n"
+    asn_hash = hashlib.sha256(asn_raw).hexdigest()[:16]
     assert (
-        f"static/{sha}/geo/asn-names.tsv.br",
+        f"static/hash/{asn_hash}/geo/asn-names.tsv.br",
         "text/tab-separated-values; charset=utf-8",
         "br",
         hashlib.sha256(b"br-tsv").hexdigest(),
@@ -3301,7 +3366,7 @@ def test_upload_static_assets_head_skips_sets_mime_encoding_retries_and_cleans_t
         manifest=manifest,
         transport=httpx.MockTransport(handler),
     )
-    assert stats2 == {"uploaded": 0, "skipped": 9}
+    assert stats2 == {"uploaded": 0, "skipped": 9, "put_ops": 0, "head_ops": 9}
 
 
 def test_ensure_static_fos_rejects_non_write_only_dictionary(inventory_path: Path) -> None:
@@ -3422,7 +3487,7 @@ def test_upload_static_assets_rejects_bad_buckets_types_keys_sizes_and_head_mism
         "static/immutable/_next/static/chunks/a.js\n",
     ):
         with pytest.raises(ValueError, match="Unsafe static object key"):
-            provision._validate_static_object_key(bad_key, sha)
+            provision._validate_static_object_key(bad_key)
 
     # Disallowed / CR-LF / extension-mismatched content_type.
     for bad_ct in ("text/html", "application/javascript\r\nX-Inject: 1", "application/wasm"):
@@ -3500,7 +3565,7 @@ def test_upload_static_assets_rejects_bad_buckets_types_keys_sizes_and_head_mism
                 lambda r, h=head_headers: httpx.Response(200, headers=h) if r.method == "HEAD" else httpx.Response(200)
             ),
         )
-        assert stats == {"uploaded": 1, "skipped": 0}, head_headers
+        assert stats == {"uploaded": 1, "skipped": 0, "put_ops": 1, "head_ops": 1}, head_headers
 
     etag_ok_stats = provision.upload_static_assets(
         api,
@@ -3524,7 +3589,7 @@ def test_upload_static_assets_rejects_bad_buckets_types_keys_sizes_and_head_mism
             )
         ),
     )
-    assert etag_ok_stats == {"uploaded": 0, "skipped": 1}
+    assert etag_ok_stats == {"uploaded": 0, "skipped": 1, "put_ops": 0, "head_ops": 1}
 
 
 def test_open_static_inputs_requires_both_digests_and_refuses_symlinks(package: Path, tmp_path: Path) -> None:
@@ -3693,11 +3758,26 @@ def test_deploy_uploads_static_before_activation_and_purges_after_readiness(
         lambda root, *args: real_main_vcl if args[0] == "show" else orig_git(root, *args),
     )
 
+    s3_objects: dict[str, int] = {}
+
     def s3_handler(request: httpx.Request) -> httpx.Response:
         if request.method == "HEAD":
             return httpx.Response(404)
-        events.append(f"s3:{request.method}")
-        return httpx.Response(200)
+        if request.method == "GET" and request.url.params.get("list-type") == "2":
+            events.append("s3:LIST")
+            body = "".join(f"<Contents><Key>{k}</Key><Size>{v}</Size></Contents>" for k, v in s3_objects.items())
+            xml = f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>{body}</ListBucketResult>'
+            return httpx.Response(200, content=xml.encode(), headers={"Content-Type": "application/xml"})
+        if request.method == "PUT":
+            events.append("s3:PUT")
+            if "/static/" in request.url.path:
+                key = "static/" + request.url.path.split("/static/", 1)[1]
+                s3_objects[key] = len(request.content)
+            return httpx.Response(200)
+        if request.method == "DELETE":
+            events.append("s3:DELETE")
+            return httpx.Response(204)
+        raise AssertionError(f"Unexpected S3 request: {request.method} {request.url}")
 
     result = provision.deploy(
         api,
@@ -3710,9 +3790,196 @@ def test_deploy_uploads_static_before_activation_and_purges_after_readiness(
     assert api.dict_items["dict-fla_static_fos"]["build_sha"] == sha
     assert api.dict_items["dict-fla_static_fos"]["prev_build_sha"] == "f" * 40
     first_activate = next(i for i, e in enumerate(events) if e.startswith("activate:"))
-    assert all(i < first_activate for i, e in enumerate(events) if e.startswith("s3:"))
-    assert events[-2:] == ["purge:fla-html", "purge:fla-static"]
+    assert all(i < first_activate for i, e in enumerate(events) if e == "s3:PUT")
+    purge_static_idx = events.index("purge:fla-static")
+    list_idx = events.index("s3:LIST")
+    assert events[purge_static_idx - 1] == "purge:fla-html"
+    assert list_idx > purge_static_idx
     uploaded_vcl = next(fields["content"] for _, path, fields, _ in api.calls if path.endswith("/vcl/main"))
-    assert f'set req.http.x-fla-static-build = "{sha}";' in uploaded_vcl
+    asn_hash = hashlib.sha256(b"1\tFastly\n").hexdigest()[:16]
+    assert "sub fla_static_fos_rewrite {" in uploaded_vcl
+    assert f'"/geo/asn-names.tsv": "{asn_hash}",' in uploaded_vcl
     assert "set req.backend = F_fos_us_east_1;" in uploaded_vcl
     assert '"/_next/static/chunks/tiny.js": "",' in uploaded_vcl
+    assert "fla_config_bundle" not in api.config_items
+    usage_raw = api.config_items["static_fos_usage"]
+    assert len(usage_raw.encode("utf-8")) < 8000
+    usage = json.loads(usage_raw)
+    assert set(usage.keys()) == {
+        "schema_version",
+        "updated_at",
+        "active_bytes",
+        "immutable_bytes",
+        "hashed_bytes",
+        "object_count",
+        "retired_30d_bytes",
+        "billed_floor_bytes",
+        "last_deploy_class_a_ops",
+        "cumulative_class_a_ops",
+        "last_deploy_put_ops",
+        "last_deploy_head_ops",
+        "last_deploy_list_ops",
+        "last_deploy_delete_ops",
+        "min_billed_days",
+    }
+    assert usage["schema_version"] == 1
+    assert usage["min_billed_days"] == 30
+    assert usage["updated_at"].endswith("Z")
+    assert usage["object_count"] == 9
+    assert usage["active_bytes"] == usage["immutable_bytes"] + usage["hashed_bytes"]
+    assert usage["retired_30d_bytes"] == 0
+    assert usage["billed_floor_bytes"] == usage["active_bytes"]
+    assert usage["last_deploy_put_ops"] == 9
+    assert usage["last_deploy_head_ops"] == 9
+    assert usage["last_deploy_list_ops"] == 1
+    assert usage["last_deploy_delete_ops"] == 0
+    assert usage["last_deploy_class_a_ops"] == 10  # PUT (9) + LIST (1) + DELETE (0), NOT HEAD (9)!
+    assert usage["cumulative_class_a_ops"] == 10
+    for forbidden in (
+        result["static_fos"]["bucket"],
+        result["static_fos"]["region"],
+        "ak-",
+        "sk-",
+        "front.example",
+        "static/",
+    ):
+        assert forbidden not in usage_raw
+    state_path = provision.static_fos_state_path(inventory_path)
+    assert state_path.is_file()
+    assert (state_path.stat().st_mode & 0o777) == 0o600
+    state_path.unlink(missing_ok=True)
+
+
+def test_prune_static_assets_retains_keep_builds_tracks_30d_ledger_and_guards_bucket(
+    tmp_path: Path,
+) -> None:
+    import datetime
+
+    state_path = tmp_path / "static-fos-state.json"
+    t0 = datetime.datetime(2026, 10, 1, 12, 0, 0, tzinfo=datetime.UTC)
+    old_key = "static/hash/0000000000000001/favicon.ico"
+    b1_key = "static/hash/1111111111111111/favicon.ico"
+    b2_key = "static/hash/2222222222222222/favicon.ico"
+    b3_key = "static/hash/3333333333333333/favicon.ico"
+    shared_key = "static/immutable/_next/static/chunks/shared.js"
+    invalid_static_key = "static/not-valid/../evil"
+    outside_key = "processed/request/keep.parquet"
+
+    # Empty active manifest refuses before creating any temp key or calling S3.
+    api = _SyntheticStaticFOSAPI()
+    with pytest.raises(ValueError, match="empty active manifest"):
+        provision.prune_static_assets(
+            api,
+            name="team-a",
+            bucket="team-a-static-abc",
+            region="us-east-1",
+            state_path=state_path,
+            active_build_sha="3" * 40,
+            active_objects={},
+            keep_builds=2,
+            transport=httpx.MockTransport(lambda _r: pytest.fail("must not call S3")),
+            now=t0,
+        )
+    assert api.access_keys == []
+    assert not any(path.startswith("/resources/object-storage/") for _, path, *_ in api.calls)
+
+    # Seed state with two previous builds (b2 newest, b1 older) and one 31-day-old + one 5-day-old retired entry.
+    state_path.write_text(
+        json.dumps(
+            {
+                "retained_builds": [
+                    {"build_sha": "2" * 40, "objects": {b2_key: 200, shared_key: 500}},
+                    {"build_sha": "1" * 40, "objects": {b1_key: 100, shared_key: 500}},
+                ],
+                "retired_ledger": [
+                    {"key": "static/hash/aaaaaaaaaaaaaaaa/old.ico", "size": 999, "deleted_at": "2026-08-31T11:59:59Z"},
+                    {
+                        "key": "static/hash/bbbbbbbbbbbbbbbb/recent.ico",
+                        "size": 40,
+                        "deleted_at": "2026-09-26T12:00:00Z",
+                    },
+                ],
+                "cumulative_class_a_ops": 7,
+            }
+        )
+    )
+
+    list_calls = 0
+    deleted: list[str] = []
+
+    def s3_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal list_calls
+        assert request.headers["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=")
+        if request.method == "GET":
+            assert request.url.params.get("list-type") == "2"
+            assert request.url.params.get("prefix") == "static/"
+            list_calls += 1
+            if list_calls == 1:
+                xml = (
+                    '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    "<IsTruncated>true</IsTruncated>"
+                    "<NextContinuationToken>page/2</NextContinuationToken>"
+                    f"<Contents><Key>{old_key}</Key><Size>10</Size></Contents>"
+                    f"<Contents><Key>{b1_key}</Key><Size>100</Size></Contents>"
+                    f"<Contents><Key>{outside_key}</Key><Size>900</Size></Contents>"
+                    "</ListBucketResult>"
+                )
+            else:
+                assert request.url.params.get("continuation-token") == "page/2"
+                xml = (
+                    '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+                    "<IsTruncated>false</IsTruncated>"
+                    f"<Contents><Key>{b2_key}</Key><Size>200</Size></Contents>"
+                    f"<Contents><Key>{b3_key}</Key><Size>300</Size></Contents>"
+                    f"<Contents><Key>{shared_key}</Key><Size>500</Size></Contents>"
+                    f"<Contents><Key>{invalid_static_key}</Key><Size>50</Size></Contents>"
+                    "</ListBucketResult>"
+                )
+            return httpx.Response(200, content=xml.encode(), headers={"Content-Type": "application/xml"})
+        if request.method == "DELETE":
+            key = request.url.path.split("/team-a-static-abc/", 1)[1]
+            deleted.append(key)
+            return httpx.Response(204)
+        raise AssertionError(f"Unexpected S3 method {request.method}")
+
+    stats = provision.prune_static_assets(
+        api,
+        name="team-a",
+        bucket="team-a-static-abc",
+        region="us-east-1",
+        state_path=state_path,
+        active_build_sha="3" * 40,
+        active_objects={b3_key: 300, shared_key: 500},
+        keep_builds=2,
+        put_ops=3,
+        transport=httpx.MockTransport(s3_handler),
+        now=t0,
+    )
+    assert api.access_keys == []
+    assert deleted == [old_key, b1_key]
+    assert b2_key not in deleted
+    assert b3_key not in deleted
+    assert shared_key not in deleted
+    assert outside_key not in deleted
+    assert invalid_static_key not in deleted
+    assert stats == {
+        "list_ops": 2,
+        "delete_ops": 2,
+        "deleted_count": 2,
+        "deleted_bytes": 110,
+        "retired_30d_bytes": 150,  # 40 (recent) + 10 (old_key) + 100 (b1_key); 999 (>30d) dropped!
+        "retained_builds": 2,
+        "cumulative_class_a_ops": 14,  # 7 + put(3) + list(2) + delete(2)
+    }
+    saved = json.loads(state_path.read_text())
+    assert [entry["build_sha"] for entry in saved["retained_builds"]] == ["3" * 40, "2" * 40]
+    assert len(saved["retired_ledger"]) == 3
+    assert all(entry["deleted_at"].endswith("Z") for entry in saved["retired_ledger"])
+    assert (state_path.stat().st_mode & 0o777) == 0o600
+
+
+def test_deploy_rejects_keep_builds_less_than_one(package: Path, inventory_path: Path) -> None:
+    _deploy_inventory(inventory_path)
+    api = _SyntheticStaticFOSAPI()
+    with pytest.raises(ValueError, match="keep_builds"):
+        provision.deploy(api, inventory_path, package, "team-a", keep_builds=0)

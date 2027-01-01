@@ -698,27 +698,47 @@ def test_cloud_build_caches_scorer_and_stabilizes_compute_common_mtimes(
 
 
 def test_classify_static_object_key_separates_immutable_and_mutable_paths() -> None:
-    sha = "b" * 40
-    assert release.classify_static_object_key("_next/static/chunks/abc123.js", sha) == (
+    content_sha = "b" * 64
+    short_hash = content_sha[:16]
+    assert release.classify_static_object_key("_next/static/chunks/abc123.js", content_sha) == (
         "static/immutable/_next/static/chunks/abc123.js",
         True,
     )
-    assert release.classify_static_object_key("duckdb/1.33.1/duckdb-eh.wasm", sha) == (
+    assert release.classify_static_object_key("duckdb/1.33.1/duckdb-eh.wasm", content_sha) == (
         "static/immutable/duckdb/1.33.1/duckdb-eh.wasm",
+        True,
+    )
+    assert release.classify_static_object_key(
+        "duckdb/1.33.1/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm",
+        content_sha,
+    ) == (
+        "static/immutable/duckdb/1.33.1/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm",
         True,
     )
     for mutable in (
         "_next/static/fla-static-build/_buildManifest.js",
-        "duckdb/1.33.1/extensions/v1.5.4/wasm_eh/parquet.duckdb_extension.wasm",
         "geo/world.topo.json",
+        "geo/asn-names.tsv",
+        "geo/cbsa.geojson",
         "maplibre-gl-worker.mjs",
+        "maplibre-gl-shared.mjs",
         "favicon.ico",
         "fastly.svg",
     ):
-        assert release.classify_static_object_key(mutable, sha) == (f"static/{sha}/{mutable}", False)
+        assert release.classify_static_object_key(mutable, content_sha) == (
+            f"static/hash/{short_hash}/{mutable}",
+            False,
+        )
+    assert release.classify_static_object_key("favicon.ico", short_hash) == (
+        f"static/hash/{short_hash}/favicon.ico",
+        False,
+    )
+    for bad_hash in ("a" * 40, "B" * 16, "not-hex"):
+        with pytest.raises(ValueError, match="content hash"):
+            release.classify_static_object_key("favicon.ico", bad_hash)
     for bad in ("../secret", "_next/static/%2e%2e/x", "geo//world.topo.json", "index.html", "dashboard.txt"):
         with pytest.raises(ValueError):
-            release.classify_static_object_key(bad, sha)
+            release.classify_static_object_key(bad, content_sha)
 
 
 def test_package_static_assets_excludes_html_rsc_and_precompresses_variants(tmp_path: Path) -> None:
@@ -739,11 +759,15 @@ def test_package_static_assets_excludes_html_rsc_and_precompresses_variants(tmp_
     (out / "_next/static/media/font.woff2").write_bytes(b"wOF2binary")
     (out / "duckdb/1.2.3/duckdb-eh.wasm").write_bytes(b"\x00asm" + b"A" * 1024)
     (out / "duckdb/1.2.3/extensions/v1/wasm_eh/parquet.duckdb_extension.wasm").write_bytes(b"\x00asm" + b"B" * 1024)
-    (out / "geo/asn-names.tsv").write_text("1\tFastly\n" * 100)
-    (out / "maplibre-gl-worker.mjs").write_text("export {};\n" * 100)
+    asn_bytes = b"1\tFastly\n" * 100
+    worker_bytes = b"export {};\n" * 100
+    favicon_bytes = b"\x00\x00\x01\x00"
+    svg_bytes = b"<svg>" + b" " * 200 + b"</svg>"
+    (out / "geo/asn-names.tsv").write_bytes(asn_bytes)
+    (out / "maplibre-gl-worker.mjs").write_bytes(worker_bytes)
     (out / "maplibre-gl-worker-dev.mjs").write_text("dev")
-    (out / "favicon.ico").write_bytes(b"\x00\x00\x01\x00")
-    (out / "fastly.svg").write_text("<svg>" + " " * 200 + "</svg>")
+    (out / "favicon.ico").write_bytes(favicon_bytes)
+    (out / "fastly.svg").write_bytes(svg_bytes)
 
     archive_bytes, manifest_bytes = release.package_static_assets(out, sha, cache_dir, pkg_dir)
     manifest = json.loads(manifest_bytes)
@@ -759,11 +783,26 @@ def test_package_static_assets_excludes_html_rsc_and_precompresses_variants(tmp_
     assert set(by_path["/_next/static/media/font.woff2"]["variants"]) == {"identity"}
     assert by_path["/duckdb/1.2.3/duckdb-eh.wasm"]["content_type"] == "application/wasm"
     assert by_path["/duckdb/1.2.3/duckdb-eh.wasm"]["immutable"] is True
-    assert by_path["/duckdb/1.2.3/extensions/v1/wasm_eh/parquet.duckdb_extension.wasm"]["immutable"] is False
-    assert by_path["/geo/asn-names.tsv"]["content_type"] == "text/tab-separated-values; charset=utf-8"
-    assert by_path["/maplibre-gl-worker.mjs"]["content_type"] == "application/javascript"
-    assert by_path["/favicon.ico"]["content_type"] == "image/x-icon"
-    assert by_path["/fastly.svg"]["content_type"] == "image/svg+xml"
+    ext_entry = by_path["/duckdb/1.2.3/extensions/v1/wasm_eh/parquet.duckdb_extension.wasm"]
+    assert ext_entry["immutable"] is True
+    assert ext_entry["key"] == "static/immutable/duckdb/1.2.3/extensions/v1/wasm_eh/parquet.duckdb_extension.wasm"
+
+    for rel_path, raw_bytes, expected_ct in (
+        ("/geo/asn-names.tsv", asn_bytes, "text/tab-separated-values; charset=utf-8"),
+        ("/maplibre-gl-worker.mjs", worker_bytes, "application/javascript"),
+        ("/favicon.ico", favicon_bytes, "image/x-icon"),
+        ("/fastly.svg", svg_bytes, "image/svg+xml"),
+    ):
+        entry = by_path[rel_path]
+        expected_hash = hashlib.sha256(raw_bytes).hexdigest()[:16]
+        expected_base = f"static/hash/{expected_hash}{rel_path}"
+        assert entry["immutable"] is False
+        assert entry["content_type"] == expected_ct
+        assert entry["key"] == expected_base
+        for variant_name, variant in entry["variants"].items():
+            suffix = "" if variant_name == "identity" else ".gz" if variant_name == "gzip" else ".br"
+            assert variant["key"] == f"{expected_base}{suffix}"
+            assert variant["key"].startswith(f"static/hash/{expected_hash}/")
 
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as archive:
         names = set(archive.getnames())
