@@ -2672,7 +2672,7 @@ def test_heatmap_v2_flattened_minute_branch_chdb_parity(monkeypatch: pytest.Monk
     min_rows = [
         _asn_min_row(hour_dt, "broadband", 4.0, [10000.0, 20000.0], [2.0, 2.0], [-1500.0], 3),
         _asn_min_row(min_dt, "broadband", 3.0, [8000.0, 16000.0], [1.0, 2.0], [-2000.0], 3),
-        _asn_min_row(min_dt + timedelta(minutes=1), "mobile", 2.0, [12000.0], [2.0], [3000.0], 2),
+        _asn_min_row(min_dt + timedelta(minutes=1), "mobile", 2.0, [12000.0], [2.0], [-0.0], 2),
         _asn_min_row(min_dt + timedelta(minutes=2), "", 1.0, [15000.0], [1.0], [0.0], 3),
     ]
     hr_rows = [
@@ -2766,10 +2766,12 @@ def test_heatmap_v2_flattened_minute_branch_chdb_parity(monkeypatch: pytest.Monk
         hyb_sql = hyb_client.matching("/* hs_network:heatmap_v2 */")[0]
         hyb_min_before = hyb_sql.split("FROM network_minute_dimensions", 1)[0].rsplit("UNION ALL", 1)[-1]
         hyb_min_after = hyb_sql.split("FROM network_minute_dimensions", 1)[1].split("UNION ALL", 1)[0]
-        assert "sumMap" not in hyb_min_before
-        assert "GROUP BY asn, bucket_ts" not in hyb_min_after
+        assert "sumMap" in hyb_min_before
+        assert "rtt_cong_sk_v)" not in hyb_min_before
+        assert "cong_m.1" in hyb_min_before
+        assert "GROUP BY asn, bucket_ts" in hyb_min_after
 
-        # Minute + raw only (flattened minute, no hourly plan).
+        # Minute + raw only (pre-aggregated minute, no hourly plan).
         _clear_caches()
         min_client = _ChdbClient(db)
         min_resp = network_health(
@@ -2781,10 +2783,14 @@ def test_heatmap_v2_flattened_minute_branch_chdb_parity(monkeypatch: pytest.Monk
             hourly_plan_fn=lambda _g: None,
         )
         min_sql = min_client.matching("/* hs_network:heatmap_v2 */")[0]
-        min_before = min_sql.split("FROM network_minute_dimensions", 1)[0].rsplit("FROM (", 1)[-1]
+        min_head = min_sql.split("FROM network_minute_dimensions", 1)[0]
+        min_before = min_head.rsplit("FROM (", 1)[-1]
+        min_wrap = min_head.rsplit("FROM (", 2)[-2]
         min_after = min_sql.split("FROM network_minute_dimensions", 1)[1].split("UNION ALL", 1)[0]
-        assert "sumMap" not in min_before
-        assert "GROUP BY asn, bucket_ts" not in min_after
+        assert "sumMap" in min_before
+        assert "rtt_cong_sk_v)" not in min_before
+        assert "cong_m.1" in min_wrap
+        assert "GROUP BY asn, bucket_ts" in min_after
 
         d_hyb = hyb_resp.model_dump(mode="json")
         d_min = min_resp.model_dump(mode="json")
@@ -2792,7 +2798,7 @@ def test_heatmap_v2_flattened_minute_branch_chdb_parity(monkeypatch: pytest.Monk
             d.pop("section_timings", None)
             d.pop("debug_queries", None)
         assert d_hyb == d_min
-        assert hyb_resp.heatmap[0].buckets[0].rtt_congestion_us is not None
+        assert hyb_resp.heatmap[0].buckets[0].rtt_congestion_us == 0.0
 
 
 @pytest.mark.no_postgres
@@ -2874,3 +2880,309 @@ def test_scatter_bursty_idle_24h_with_est_rows_runs_single_sliced_query() -> Non
     assert len(rows_40) == 120
     assert len(calls_40) == 3
     assert "BY _sl" not in calls_40[2]
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+@pytest.mark.parametrize("sem_ver", [2, 3])
+def test_pop_transport_v2_fusion_parity_and_explain_chdb(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int, sem_ver: int
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale import network_hourly_rollup as nhr
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setattr(hs_network, "visible_publication_fence_sql", lambda *_a, **_kw: "1=1")
+
+    base_events = _sample_events()
+    hour_dt = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    hour_ts = int(hour_dt.timestamp())
+    min_start = datetime(2026, 12, 25, 11, 0, tzinfo=UTC)
+    raw_dt = datetime(2026, 12, 25, 11, 3, 20, tzinfo=UTC)
+    gen = 44556677
+
+    # Move base events into 10:00 (for sealed hour) + 11:00..11:02 (for minute tail) + 11:03:20 (for raw edge).
+    ev_hour = [
+        {**ev, "timestamp": (hour_dt + timedelta(seconds=idx * 10)).isoformat()}
+        for idx, ev in enumerate(base_events[:4])
+    ]
+    ev_min = [
+        {**ev, "timestamp": (min_start + timedelta(minutes=idx % 3, seconds=10)).isoformat()}
+        for idx, ev in enumerate(base_events[4:])
+    ]
+    ev_min.append(
+        {
+            **base_events[0],
+            "event_id": "no-pop-ev",
+            "timestamp": (min_start + timedelta(minutes=1, seconds=30)).isoformat(),
+            "pop": "",
+        }
+    )
+    ev_raw = [{**base_events[1], "event_id": "edge-raw-1", "timestamp": raw_dt.isoformat(), "pop": "LAX", "proto": "3"}]
+    all_events = [*ev_hour, *ev_min, *ev_raw]
+
+    dim_rows = _build_v2_dim_rows([*ev_hour, *ev_min], batch_id=_BID_1, sem_ver=sem_ver)
+    if sem_ver >= 3:
+        sk_cols = ("tcp_rtt", "ttfb", "rtt_min", "rtt_cong", "rtt_var", "throughput")
+        w_cols = (
+            "requests",
+            "errors",
+            "tcp_rtt_count",
+            "ploss_count",
+            "bytes",
+            "cache_hits",
+            "cache_cacheable",
+            "delivery_rate_sum",
+            "delivery_rate_count",
+            "non_tq_count",
+            "retrans_pos_count",
+            "retrans_unverified_count",
+            "tcp_count",
+            "ttfb_count",
+            "tcp_rtt_sum",
+            "ploss_sum",
+        )
+        dim_rows = [
+            {
+                **r,
+                **{f"w_{c}": float(r[c]) if r.get(c) is not None else None for c in w_cols},
+                **{f"{c}_sk_wf": [float(w) for w in r[f"{c}_sk_w"]] for c in sk_cols},
+            }
+            for r in dim_rows
+        ]
+
+    hr_base = _build_v2_dim_rows(ev_hour, batch_id=_BID_1, sem_ver=3)
+    hr_rows = [
+        {
+            "service_id": _SVC,
+            "bucket_start": hour_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "dimension": r["dimension"],
+            "value": r["value"],
+            "c_speed": r["c_speed"],
+            "generation": gen,
+            "requests": float(r["requests"]),
+            "errors": float(r["errors"]),
+            "tcp_rtt_count": float(r["tcp_rtt_count"]),
+            "tcp_rtt_sum": r["tcp_rtt_sum"],
+            "ploss_sum": r["ploss_sum"],
+            "ploss_count": float(r["ploss_count"]),
+            "bytes": float(r["bytes"]),
+            "cache_hits": float(r["cache_hits"]),
+            "cache_cacheable": float(r["cache_cacheable"]),
+            "delivery_rate_sum": float(r["delivery_rate_sum"]),
+            "delivery_rate_count": float(r["delivery_rate_count"]),
+            "non_tq_count": float(r["non_tq_count"]),
+            "retrans_pos_count": float(r["retrans_pos_count"]),
+            "retrans_unverified_count": float(r["retrans_unverified_count"]),
+            "tcp_count": float(r["tcp_count"]),
+            "ttfb_count": float(r["ttfb_count"]),
+            "lat": r["lat"],
+            "lon": r["lon"],
+            "tcp_rtt_sk_v": r["tcp_rtt_sk_v"],
+            "tcp_rtt_sk_wf": [float(w) for w in r["tcp_rtt_sk_w"]],
+            "ttfb_sk_v": r["ttfb_sk_v"],
+            "ttfb_sk_wf": [float(w) for w in r["ttfb_sk_w"]],
+            "rtt_min_sk_v": r["rtt_min_sk_v"],
+            "rtt_min_sk_wf": [float(w) for w in r["rtt_min_sk_w"]],
+            "rtt_cong_sk_v": r["rtt_cong_sk_v"],
+            "rtt_cong_sk_wf": [float(w) for w in r["rtt_cong_sk_w"]],
+            "rtt_var_sk_v": r["rtt_var_sk_v"],
+            "rtt_var_sk_wf": [float(w) for w in r["rtt_var_sk_w"]],
+            "throughput_sk_v": r["throughput_sk_v"],
+            "throughput_sk_wf": [float(w) for w in r["throughput_sk_w"]],
+        }
+        for r in hr_base
+    ]
+
+    hp = hs_network._NetworkHourlyPlan(
+        clean_pairs=((hour_ts, gen),),
+        minute_spans=((int(min_start.timestamp()), int((min_start + timedelta(minutes=3)).timestamp())),),
+    )
+    pure_hp = hs_network._NetworkHourlyPlan(clean_pairs=((hour_ts, gen),), minute_spans=())
+
+    def _explain_reads(db: Any, sql: str, params: dict[str, Any]) -> int:
+        bound = {
+            k: v.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3] if isinstance(v, datetime) else str(v) for k, v in params.items()
+        }
+        res = json.loads(str(db.query(f"EXPLAIN actions=0 {sql}", "JSON", params=bound)))
+        text = "\n".join(row.get("explain", "") for row in res.get("data", []))
+        return text.count("ReadFromMergeTree")
+
+    with Session() as db:
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        _seed_db(db, all_events, dim_rows=dim_rows, include_agg_rows=False, batch_ids=(_BID_1,))
+        db.query(
+            f"INSERT INTO {nhr.NETWORK_HOURLY_V1_TABLE} FORMAT JSONEachRow\n"
+            + "\n".join(json.dumps(r) for r in hr_rows)
+        )
+        # Seed marker so _resolve_network_hourly_plan sees hour_dt as clean.
+        db.query(
+            f"INSERT INTO {nhr.NETWORK_HOURLY_V1_MARKER_TABLE} "
+            "(service_id, bucket_start, generation, source_digest, source_rows, source_requests, built_at, source_w_requests) "
+            f"VALUES ('{_SVC}', toDateTime('{hour_dt.strftime('%Y-%m-%d %H:%M:%S')}', 'UTC'), {gen}, 'd', 1, 1, 1, 1.0)"
+        )
+
+        cases = [
+            (
+                "minute_only",
+                "2026-12-25T11:00:00Z",
+                "2026-12-25T11:03:00Z",
+                hs_network._NetworkV2Plan("v2", (), (), has_pre_v3=(sem_ver < 3)),
+                None,
+                1,
+            ),
+            (
+                "hybrid",
+                "2026-12-25T10:00:00Z",
+                "2026-12-25T11:03:00Z",
+                hs_network._NetworkV2Plan("v2", (), (), has_pre_v3=(sem_ver < 3)),
+                hp,
+                2,
+            ),
+            (
+                "minute_edges",
+                "2026-12-25T11:00:00Z",
+                "2026-12-25T11:03:45Z",
+                hs_network._NetworkV2Plan(
+                    "v2",
+                    (),
+                    ((datetime(2026, 12, 25, 11, 3, tzinfo=UTC), datetime(2026, 12, 25, 11, 3, 45, tzinfo=UTC)),),
+                    has_pre_v3=(sem_ver < 3),
+                ),
+                None,
+                2,
+            ),
+            (
+                "hybrid_edges",
+                "2026-12-25T10:00:00Z",
+                "2026-12-25T11:03:45Z",
+                hs_network._NetworkV2Plan(
+                    "v2",
+                    (),
+                    ((datetime(2026, 12, 25, 11, 3, tzinfo=UTC), datetime(2026, 12, 25, 11, 3, 45, tzinfo=UTC)),),
+                    has_pre_v3=(sem_ver < 3),
+                ),
+                hp,
+                3,
+            ),
+        ]
+
+        for label, s_iso, e_iso, v2_plan, h_plan, expected_reads in cases:
+            s_dt = datetime.fromisoformat(s_iso.replace("Z", "+00:00"))
+            e_dt = datetime.fromisoformat(e_iso.replace("Z", "+00:00"))
+            monkeypatch.setattr(hs_network, "_resolve_network_v2_plan", lambda *_a, _p=v2_plan, **_kw: _p)
+            monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, _h=h_plan, **_kw: _h)
+
+            _clear_caches()
+            ref_client = _ChdbClient(db)
+            ref_pop = get_pop_health(_svc(ref_client), s_dt, e_dt)
+            ref_tr = get_transport_metrics(_svc(ref_client), s_iso, e_iso)
+
+            _clear_caches()
+            fused_client = _ChdbClient(db)
+            req = NetworkBundleRequest(start_time=s_iso, end_time=e_iso, sections=["pop_health", "transport"])
+            b_resp = network_bundle(_svc(fused_client), req, s_iso, e_iso)
+
+            pt_calls = [(sql, p) for sql, p in fused_client.calls if "/* hs_network:pop_transport_v2 */" in sql]
+            assert len(pt_calls) == 1, f"{label}: expected 1 fused call, got {len(pt_calls)}"
+            assert fused_client.matching("/* hs_network:pop_v2 */") == []
+            assert fused_client.matching("/* hs_network:transport_v2 */") == []
+            assert _explain_reads(db, pt_calls[0][0], pt_calls[0][1]) == expected_reads, label
+
+            fused_pop = [item.model_dump(mode="json") for item in (b_resp.pop_health or [])]
+            solo_pop = [item.model_dump(mode="json") for item in ref_pop.data]
+            assert fused_pop == solo_pop, label
+            fused_tr = b_resp.transport.model_dump(mode="json") if b_resp.transport else {}
+            solo_tr = ref_tr.model_dump(mode="json")
+            for d in (fused_tr, solo_tr):
+                d.pop("section_timings", None)
+                d.pop("cache", None)
+            assert fused_tr == solo_tr, label
+
+        # Pure hourly stays unfused (separate pop_v2 and transport_v2).
+        pure_plan = hs_network._NetworkV2Plan("v2", (), (), has_pre_v3=(sem_ver < 3))
+        monkeypatch.setattr(hs_network, "_resolve_network_v2_plan", lambda *_a, **_kw: pure_plan)
+        monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: pure_hp)
+        _clear_caches()
+        pure_client = _ChdbClient(db)
+        network_bundle(
+            _svc(pure_client),
+            NetworkBundleRequest(
+                start_time="2026-12-25T10:00:00Z",
+                end_time="2026-12-25T11:00:00Z",
+                sections=["pop_health", "transport"],
+            ),
+            "2026-12-25T10:00:00Z",
+            "2026-12-25T11:00:00Z",
+        )
+        assert pure_client.matching("/* hs_network:pop_transport_v2 */") == []
+        assert len(pure_client.matching("/* hs_network:pop_v2 */")) == 1
+        assert len(pure_client.matching("/* hs_network:transport_v2 */")) == 1
+
+        # gap_spans non-empty must NOT fuse (transport_v2 rejects gap_spans).
+        gap_plan = hs_network._NetworkV2Plan(
+            "v2",
+            ((datetime(2026, 12, 25, 11, 1, tzinfo=UTC), datetime(2026, 12, 25, 11, 2, tzinfo=UTC)),),
+            (),
+            has_pre_v3=(sem_ver < 3),
+        )
+        monkeypatch.setattr(hs_network, "_resolve_network_v2_plan", lambda *_a, **_kw: gap_plan)
+        monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
+        _clear_caches()
+        gap_client = _ChdbClient(db)
+        network_bundle(
+            _svc(gap_client),
+            NetworkBundleRequest(
+                start_time="2026-12-25T11:00:00Z",
+                end_time="2026-12-25T11:03:00Z",
+                sections=["pop_health", "transport"],
+            ),
+            "2026-12-25T11:00:00Z",
+            "2026-12-25T11:03:00Z",
+        )
+        assert gap_client.matching("/* hs_network:pop_transport_v2 */") == []
+        assert len(gap_client.matching("/* hs_network:pop_v2 */")) == 1
+        assert gap_client.matching("/* hs_network:transport_v2 */") == []
+
+        # Partial-warm cache (only pop cached) must NOT fuse.
+        min_plan = hs_network._NetworkV2Plan("v2", (), (), has_pre_v3=(sem_ver < 3))
+        monkeypatch.setattr(hs_network, "_resolve_network_v2_plan", lambda *_a, **_kw: min_plan)
+        monkeypatch.setattr(hs_network, "_resolve_network_hourly_plan", lambda *_a, **_kw: None)
+        _clear_caches()
+        warm_client = _ChdbClient(db)
+        get_pop_health(
+            _svc(warm_client),
+            datetime(2026, 12, 25, 11, 0, tzinfo=UTC),
+            datetime(2026, 12, 25, 11, 3, tzinfo=UTC),
+        )
+        warm_client.calls.clear()
+        network_bundle(
+            _svc(warm_client),
+            NetworkBundleRequest(
+                start_time="2026-12-25T11:00:00Z",
+                end_time="2026-12-25T11:03:00Z",
+                sections=["pop_health", "transport"],
+            ),
+            "2026-12-25T11:00:00Z",
+            "2026-12-25T11:03:00Z",
+        )
+        assert warm_client.matching("/* hs_network:pop_transport_v2 */") == []
+        assert len(warm_client.matching("/* hs_network:transport_v2 */")) == 1
+
+        # Single section or filtered bundle must NOT fuse.
+        _clear_caches()
+        solo_sec_client = _ChdbClient(db)
+        network_bundle(
+            _svc(solo_sec_client),
+            NetworkBundleRequest(
+                start_time="2026-12-25T11:00:00Z",
+                end_time="2026-12-25T11:03:00Z",
+                sections=["pop_health"],
+            ),
+            "2026-12-25T11:00:00Z",
+            "2026-12-25T11:03:00Z",
+        )
+        assert solo_sec_client.matching("/* hs_network:pop_transport_v2 */") == []
+        assert len(solo_sec_client.matching("/* hs_network:pop_v2 */")) == 1

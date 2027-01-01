@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from dataclasses import field as _dc_field
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from backend.core.cache_state import ch_outcome_in, ch_ratio_predicates, ratio_value
 from backend.core.cache_state import classify as _classify_cache_state
@@ -3280,23 +3280,30 @@ def network_health(
                 "if(c_speed != '', [toString(c_speed)], CAST([], 'Array(String)')) AS sp_k, "
                 "if(c_speed != '', [tcp_rtt_count], CAST([], 'Array(Float64)')) AS sp_v"
             )
-            asn_minute_raw_sel = (
+            asn_minute_sel = (
                 "toInt32OrNull(value) AS asn, "
                 f"{bucket_expr_dim} AS bucket_ts, "
-                f"{_net_col('tcp_rtt_count')} AS i_reqs, "
-                f"{_net_col('tcp_rtt_sum', is_float=True)} AS rtt_sum, "
-                f"{_net_col('ploss_sum', is_float=True)} AS p_sum, "
-                f"{_net_col('ploss_count')} AS p_cnt, "
-                f"{_net_col('errors')} AS i_errs, "
-                f"{_net_col('requests')} AS i_total_reqs, "
-                f"throughput_sk_v AS tp_v, {_net_sk_wf('throughput', v3_only=v3_only)} AS tp_w, "
-                f"tcp_rtt_sk_v AS rtt_v, {_net_sk_wf('tcp_rtt', v3_only=v3_only)} AS rtt_w, "
-                f"rtt_min_sk_v AS min_v, {_net_sk_wf('rtt_min', v3_only=v3_only)} AS min_w, "
-                f"arrayMap(_v -> {_f64_order_key_expr('_v')}, rtt_cong_sk_v) AS cong_v, "
-                f"{_net_sk_wf('rtt_cong', v3_only=v3_only)} AS cong_w, "
-                f"rtt_var_sk_v AS var_v, {_net_sk_wf('rtt_var', v3_only=v3_only)} AS var_w, "
-                "if(c_speed != '', [toString(c_speed)], CAST([], 'Array(String)')) AS sp_k, "
-                f"if(c_speed != '', [{_net_col('tcp_rtt_count')}], CAST([], 'Array(Float64)')) AS sp_v"
+                f"sum({_net_col('tcp_rtt_count')}) AS i_reqs, "
+                f"sum({_net_col('tcp_rtt_sum', is_float=True)}) AS rtt_sum, "
+                f"sum({_net_col('ploss_sum', is_float=True)}) AS p_sum, "
+                f"sum({_net_col('ploss_count')}) AS p_cnt, "
+                f"sum({_net_col('errors')}) AS i_errs, "
+                f"sum({_net_col('requests')}) AS i_total_reqs, "
+                f"{_weighted_sketch_map_sql('throughput', v3_only=v3_only, raw_float=True)} AS tp_m, "
+                f"{_weighted_sketch_map_sql('tcp_rtt', v3_only=v3_only, raw_float=True)} AS rtt_m, "
+                f"{_weighted_sketch_map_sql('rtt_min', v3_only=v3_only, raw_float=True)} AS min_m, "
+                f"{_weighted_sketch_map_sql('rtt_cong', v3_only=v3_only, raw_float=True)} AS cong_m, "
+                f"{_weighted_sketch_map_sql('rtt_var', v3_only=v3_only, raw_float=True)} AS var_m, "
+                f"sumMapIf([toString(c_speed)], [{_net_col('tcp_rtt_count')}], c_speed != '') AS sp_m"
+            )
+            asn_map_unpack_cols = (
+                "asn, bucket_ts, i_reqs, rtt_sum, p_sum, p_cnt, i_errs, i_total_reqs, "
+                "tp_m.1 AS tp_v, tp_m.2 AS tp_w, "
+                "rtt_m.1 AS rtt_v, rtt_m.2 AS rtt_w, "
+                "min_m.1 AS min_v, min_m.2 AS min_w, "
+                f"arrayMap(_v -> {_f64_order_key_expr('_v')}, cong_m.1) AS cong_v, cong_m.2 AS cong_w, "
+                "var_m.1 AS var_v, var_m.2 AS var_w, "
+                "sp_m.1 AS sp_k, sp_m.2 AS sp_v"
             )
             if raw_spans or hourly_for_buckets:
                 geo_dim_src = (
@@ -4468,21 +4475,25 @@ def network_health(
                                     f"{v2_gap_excl}"
                                 )
                                 minute_branch = (
-                                    f"SELECT {asn_minute_raw_sel} FROM network_minute_dimensions "
+                                    f"SELECT {asn_map_unpack_cols} FROM ("
+                                    f"SELECT {asn_minute_sel} FROM network_minute_dimensions "
                                     f"PREWHERE service_id={{service_id:String}} AND {minute_bounds}{dim_prewhere_sql} "
                                     f"AND {dim_prewhere} "
-                                    f"WHERE {net_fence}{dim_extra_sql}"
+                                    f"WHERE {net_fence}{dim_extra_sql} "
+                                    "GROUP BY asn, bucket_ts)"
                                 )
                                 b_asn_dim_src = f"{hourly_branch} UNION ALL {minute_branch}"
                             else:
                                 b_asn_dim_src = hourly_branch
                         else:
                             b_asn_dim_src = (
-                                f"SELECT {asn_minute_raw_sel} "
+                                f"SELECT {asn_map_unpack_cols} FROM ("
+                                f"SELECT {asn_minute_sel} "
                                 "FROM network_minute_dimensions "
                                 f"PREWHERE service_id={{service_id:String}} AND {v2_dim_bounds}{dim_prewhere_sql} "
                                 f"AND dimension = 'asn' AND value IN ({bucket_asn_str_in}) "
-                                f"WHERE {net_fence}{dim_extra_sql}"
+                                f"WHERE {net_fence}{dim_extra_sql} "
+                                "GROUP BY asn, bucket_ts)"
                             )
                         if raw_spans:
                             raw_pre_sql = f" AND {raw_prewhere_extra}" if raw_prewhere_extra else ""
@@ -6258,6 +6269,289 @@ def network_quality(
         _finish_top_asn(None)
 
 
+_PopTransportV2Fn = Callable[
+    [_NetworkHourlyPlan | None, HighScaleSections, str],
+    list[dict[str, Any]] | None,
+]
+
+
+def _pop_health_memo_key(service: HighScaleService, start: datetime, end: datetime, filters: Any, table: str) -> str:
+    return service_digest_key(
+        service.service_id,
+        {
+            "ep": "hs_pop_health",
+            "cid": client_cache_token(service.client),
+            "s": normalize_cache_bound(start),
+            "e": normalize_cache_bound(end),
+            "f": serialize_filters_for_key(filters or {}),
+            "rt": table,
+        },
+    )
+
+
+def _transport_memo_key(service: HighScaleService, start: datetime, end: datetime, filters: Any, table: str) -> str:
+    return service_digest_key(
+        service.service_id,
+        {
+            "ep": "hs_transport_metrics",
+            "cid": client_cache_token(service.client),
+            "s": normalize_cache_bound(start),
+            "e": normalize_cache_bound(end),
+            "f": serialize_filters_for_key(filters or {}),
+            "t": request_aggregates_read_table(),
+            "rt": table,
+        },
+    )
+
+
+def _build_pop_transport_v2_sql(
+    *,
+    client: Any,
+    service_id: str,
+    table: str,
+    start: datetime,
+    end: datetime,
+    v2_plan: _NetworkV2Plan,
+    hourly_plan: _NetworkHourlyPlan | None,
+) -> tuple[str, dict[str, Any], Literal["projection", "mixed"]] | None:
+    edges = v2_plan.edges
+    if hourly_plan is not None and not edges and not hourly_plan.minute_spans:
+        return None
+    net_fence = visible_publication_fence_sql("network_dimensions", client=client, service_id=service_id)
+    v3_only = not v2_plan.has_pre_v3
+    dim_prewhere = "dimension IN ('pop', 'summary', 'proto') AND (dimension != 'pop' OR value != '')"
+    pt_params: dict[str, Any] = {"service_id": service_id, "start": start, "end": end}
+    outer_select = (
+        "SELECT dimension, value, "
+        "toUInt64(round(requests)) AS requests, "
+        "toUInt64(round(errors)) AS errors, "
+        f"if(dimension = 'pop', {_weighted_sketch_merge_single_sql('rtt_m', 0.5, raw_float=True, tot_col='rtt_m_tot', cs_col='rtt_m_cs')}, CAST(NULL, 'Nullable(Float64)')) AS p50_rtt_us, "
+        f"if(dimension = 'summary', {_weighted_sketch_merge_q_sql('rtt_m', (0.50, 0.90, 0.95, 0.99), raw_float=True, tot_col='rtt_m_tot', cs_col='rtt_m_cs')}, CAST([], 'Array(Float64)')) AS rtt_quants, "
+        f"if(dimension = 'pop', {_weighted_sketch_merge_single_sql('ttfb_m', 0.95, scale=' * 1000.0', raw_float=True, tot_col='ttfb_m_tot', cs_col='ttfb_m_cs')}, CAST(NULL, 'Nullable(Float64)')) AS p95_ttfb_ms, "
+        "toUInt64(round(cache_hits)) AS cache_hits, "
+        "toUInt64(round(cache_cacheable)) AS cache_cacheable, "
+        "toUInt64(round(bandwidth_bytes)) AS bandwidth_bytes, "
+        "avg_retrans, avg_ploss_pct, avg_del_rate_mbps "
+        "FROM ("
+        "SELECT dimension, value, requests, errors, rtt_m, ttfb_m, "
+        "arraySum(rtt_m.2) AS rtt_m_tot, arrayCumSum(rtt_m.2) AS rtt_m_cs, "
+        "arraySum(ttfb_m.2) AS ttfb_m_tot, arrayCumSum(ttfb_m.2) AS ttfb_m_cs, "
+        "cache_hits, cache_cacheable, bandwidth_bytes, "
+        "avg_retrans, avg_ploss_pct, avg_del_rate_mbps FROM ("
+    )
+    rtt_map_sql = _weighted_sketch_map_sql(
+        "tcp_rtt", cond="dimension IN ('pop', 'summary')", v3_only=v3_only, raw_float=True
+    )
+    ttfb_map_sql = _weighted_sketch_map_sql("ttfb", cond="dimension = 'pop'", v3_only=v3_only, raw_float=True)
+    if edges or hourly_plan is not None:
+        pt_hourly_sel = (
+            "dimension, value, requests, errors, "
+            "if(dimension IN ('pop', 'summary'), tcp_rtt_sk_v, CAST([], 'Array(Float64)')) AS rtt_v, "
+            "if(dimension IN ('pop', 'summary'), tcp_rtt_sk_wf, CAST([], 'Array(Float64)')) AS rtt_w, "
+            "if(dimension = 'pop', ttfb_sk_v, CAST([], 'Array(Float64)')) AS ttfb_v, "
+            "if(dimension = 'pop', ttfb_sk_wf, CAST([], 'Array(Float64)')) AS ttfb_w, "
+            "cache_hits, cache_cacheable, bytes AS bandwidth_bytes, "
+            "non_tq_count AS non_tq, retrans_unverified_count AS unver, "
+            "retrans_pos_count AS rt_pos, tcp_count AS tcp_n, "
+            "ploss_sum AS pl_sum, ploss_count AS pl_cnt, "
+            "delivery_rate_sum AS dr_sum, delivery_rate_count AS dr_cnt"
+        )
+        pt_minute_sel = (
+            "dimension, value, "
+            f"sum({_net_col('requests')}) AS requests, "
+            f"sum({_net_col('errors')}) AS errors, "
+            f"{rtt_map_sql} AS rtt_m, "
+            f"{ttfb_map_sql} AS ttfb_m, "
+            f"sum({_net_col('cache_hits')}) AS cache_hits, "
+            f"sum({_net_col('cache_cacheable')}) AS cache_cacheable, "
+            f"sum({_net_col('bytes')}) AS bandwidth_bytes, "
+            f"sum({_net_col('non_tq_count')}) AS non_tq, "
+            f"sum({_net_col('retrans_unverified_count')}) AS unver, "
+            f"sum({_net_col('retrans_pos_count')}) AS rt_pos, "
+            f"sum({_net_col('tcp_count')}) AS tcp_n, "
+            f"sum({_net_col('ploss_sum', is_float=True)}) AS pl_sum, "
+            f"sum({_net_col('ploss_count')}) AS pl_cnt, "
+            f"sum({_net_col('delivery_rate_sum', is_float=True)}) AS dr_sum, "
+            f"sum({_net_col('delivery_rate_count')}) AS dr_cnt"
+        )
+        pt_wrap_cols = (
+            "dimension, value, requests, errors, rtt_m.1 AS rtt_v, rtt_m.2 AS rtt_w, "
+            "ttfb_m.1 AS ttfb_v, ttfb_m.2 AS ttfb_w, "
+            "cache_hits, cache_cacheable, bandwidth_bytes, "
+            "non_tq, unver, rt_pos, tcp_n, pl_sum, pl_cnt, dr_sum, dr_cnt"
+        )
+        if hourly_plan is not None:
+            pt_dim_src = _network_v2_dim_union_sql(
+                hourly_plan,
+                hourly_select=pt_hourly_sel,
+                minute_select=pt_minute_sel,
+                dim_prewhere=dim_prewhere,
+                minute_fence=net_fence,
+                group_by="dimension, value",
+                hourly_group_by="",
+                minute_wrap_select=pt_wrap_cols,
+            )
+        else:
+            int_s, int_e, _ = _network_v2_split_minutes(ensure_utc(start), ensure_utc(end))
+            pt_params["net_int_start"] = int_s
+            pt_params["net_int_end"] = int_e
+            pt_dim_src = (
+                f"SELECT {pt_wrap_cols} FROM ("
+                f"SELECT {pt_minute_sel} "
+                "FROM network_minute_dimensions "
+                "PREWHERE service_id={service_id:String} "
+                "AND bucket_start >= {net_int_start:DateTime64(3)} AND bucket_start < {net_int_end:DateTime64(3)} "
+                f"AND {dim_prewhere} "
+                f"WHERE {net_fence} "
+                "GROUP BY dimension, value)"
+            )
+        if edges:
+            is_v2 = _is_v2_table(table)
+            pop_raw_pop_col = "`_cf_pop`" if is_v2 else "custom_fields['pop']"
+            del_rate_expr = (
+                "toFloat64(`_cf_delivery_rate`)" if is_v2 else "toFloat64OrNull(custom_fields['delivery_rate'])"
+            )
+            retrans_pos = "`_cf_retrans` > 0" if is_v2 else "toFloat64OrNull(trimBoth(custom_fields['retrans'])) > 0"
+            status_expr = _status_expr(table)
+            rtt_expr = _rtt_expr(table)
+            ttfb_expr = _ttfb_expr(table)
+            ploss_expr = _ploss_expr(table)
+            resp_bytes_i64 = _resp_bytes_i64_expr(table)
+            proto_clean_expr = _proto_clean_sql("custom_fields['proto']")
+            tcp = "custom_fields['transport'] = 'tcp'"
+            raw_time_pred = _network_v2_raw_pred(edges, pt_params)
+            raw_fact_fence = visible_publication_fence_sql("request", client=client, service_id=service_id, table=table)
+            pt_raw_src = (
+                "SELECT dimension, value, requests, errors, "
+                f"{_sk_slot_keys_to_mid_expr('rtt_m.1')} AS rtt_v, rtt_m.2 AS rtt_w, "
+                f"{_sk_slot_keys_to_mid_expr('ttfb_m.1')} AS ttfb_v, ttfb_m.2 AS ttfb_w, "
+                "cache_hits, cache_cacheable, bandwidth_bytes, "
+                "non_tq, unver, rt_pos, tcp_n, pl_sum, pl_cnt, dr_sum, dr_cnt FROM ("
+                "SELECT tupleElement(_dp, 1) AS dimension, tupleElement(_dp, 2) AS value, "
+                "sum(_sample_weight) AS requests, sum(err_v) AS errors, "
+                "sumMapIf([rtt_s], [_sample_weight], tupleElement(_dp, 1) IN ('pop', 'summary') AND rtt_ok) AS rtt_m, "
+                "sumMapIf([ttfb_s], [_sample_weight], tupleElement(_dp, 1) = 'pop' AND ttfb_ok) AS ttfb_m, "
+                "sum(hit_v) AS cache_hits, sum(cach_v) AS cache_cacheable, sum(bytes_v) AS bandwidth_bytes, "
+                "sum(non_tq_v) AS non_tq, sum(unver_v) AS unver, sum(rt_pos_v) AS rt_pos, sum(tcp_v) AS tcp_n, "
+                "sum(pl_v) AS pl_sum, sum(pl_c) AS pl_cnt, sum(dr_v) AS dr_sum, sum(dr_c) AS dr_cnt "
+                "FROM ("
+                "SELECT _sample_weight, err_v, rtt_ok, ttfb_ok, "
+                f"if(rtt_ok, {_sk_slot_expr('rtt_val')}, toInt32(0)) AS rtt_s, "
+                f"if(ttfb_ok, {_sk_slot_expr('ttfb_val')}, toInt32(0)) AS ttfb_s, "
+                "hit_v, cach_v, bytes_v, non_tq_v, unver_v, rt_pos_v, tcp_v, pl_v, pl_c, dr_v, dr_c, _dps "
+                "FROM ("
+                f"WITH {_sample_weight_expr(table)} AS _sample_weight, "
+                f"ifNull({rtt_expr} > 0 AND isFinite({rtt_expr}), 0) AS rtt_ok, "
+                f"toFloat64(if(rtt_ok, ifNull({rtt_expr}, 0.0), 0.0)) AS rtt_val, "
+                f"ifNull({ttfb_expr} > 0 AND isFinite({ttfb_expr}), 0) AS ttfb_ok, "
+                f"toFloat64(if(ttfb_ok, ifNull({ttfb_expr}, 0.0), 0.0)) AS ttfb_val "
+                "SELECT _sample_weight, "
+                f"if({status_expr} >= 500, _sample_weight, toFloat64(0)) AS err_v, "
+                "rtt_ok, rtt_val, ttfb_ok, ttfb_val, "
+                f"if({_HIT_RATIO_NUM}, _sample_weight, toFloat64(0)) AS hit_v, "
+                f"if({_HIT_RATIO_DEN}, _sample_weight, toFloat64(0)) AS cach_v, "
+                f"toFloat64(greatest(0, {resp_bytes_i64})) * _sample_weight AS bytes_v, "
+                "if(custom_fields['transport'] NOT IN ('tcp', 'quic'), _sample_weight, toFloat64(0)) AS non_tq_v, "
+                f"if({tcp} AND bitAnd(capture_v1, {capture_mask('retrans_verified')}) = 0, _sample_weight, toFloat64(0)) AS unver_v, "
+                f"if({tcp} AND {retrans_pos}, _sample_weight, toFloat64(0)) AS rt_pos_v, "
+                f"if({tcp}, _sample_weight, toFloat64(0)) AS tcp_v, "
+                f"ifNull({ploss_expr}, 0.0) * _sample_weight AS pl_v, "
+                f"if({ploss_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS pl_c, "
+                f"ifNull({del_rate_expr}, 0.0) * _sample_weight AS dr_v, "
+                f"if({del_rate_expr} IS NOT NULL, _sample_weight, toFloat64(0)) AS dr_c, "
+                f"if({pop_raw_pop_col} != '', [tuple('pop', {pop_raw_pop_col}), tuple('summary', ''), tuple('proto', {proto_clean_expr})], "
+                f"[tuple('summary', ''), tuple('proto', {proto_clean_expr})]) AS _dps "
+                f"FROM {table} "
+                f"PREWHERE service_id={{service_id:String}} AND {raw_time_pred} AND {raw_fact_fence}"
+                ")) ARRAY JOIN _dps AS _dp "
+                "GROUP BY dimension, value)"
+            )
+            pt_union = f"{pt_dim_src} UNION ALL {pt_raw_src}"
+            pt_cte = f"WITH CAST([{HIST_BOUNDS_SQL}] AS Array(Int64)) AS _hist_bounds "
+            source: Literal["projection", "mixed"] = "mixed"
+        else:
+            pt_union = pt_dim_src
+            pt_cte = ""
+            source = "projection"
+        sql = (
+            f"/* hs_network:pop_transport_v2 */ {pt_cte}{outer_select}"
+            "SELECT dimension, value, "
+            "sum(requests) AS requests, sum(errors) AS errors, "
+            "sumMapIf(rtt_v, rtt_w, dimension IN ('pop', 'summary')) AS rtt_m, "
+            "sumMapIf(ttfb_v, ttfb_w, dimension = 'pop') AS ttfb_m, "
+            "sum(cache_hits) AS cache_hits, sum(cache_cacheable) AS cache_cacheable, "
+            "sum(bandwidth_bytes) AS bandwidth_bytes, "
+            "if(sum(non_tq) = 0 AND sum(unver) = 0, "
+            "sum(rt_pos) * 100.0 / nullIf(sum(tcp_n), 0), NULL) AS avg_retrans, "
+            "sum(pl_sum) / nullIf(sum(pl_cnt), 0) * 100.0 AS avg_ploss_pct, "
+            "sum(dr_sum) / nullIf(sum(dr_cnt), 0) * 8.0 / 1e6 AS avg_del_rate_mbps "
+            f"FROM ({pt_union}) GROUP BY dimension, value))"
+        )
+        return sql, pt_params, source
+    sql = (
+        f"/* hs_network:pop_transport_v2 */ {outer_select}"
+        "SELECT dimension, value, "
+        f"sum({_net_col('requests')}) AS requests, "
+        f"sum({_net_col('errors')}) AS errors, "
+        f"{rtt_map_sql} AS rtt_m, "
+        f"{ttfb_map_sql} AS ttfb_m, "
+        f"sum({_net_col('cache_hits')}) AS cache_hits, "
+        f"sum({_net_col('cache_cacheable')}) AS cache_cacheable, "
+        f"sum({_net_col('bytes')}) AS bandwidth_bytes, "
+        f"if(sum({_net_col('non_tq_count')}) = 0 AND sum({_net_col('retrans_unverified_count')}) = 0, "
+        f"sum({_net_col('retrans_pos_count')}) * 100.0 / nullIf(sum({_net_col('tcp_count')}), 0), NULL) AS avg_retrans, "
+        f"sum({_net_col('ploss_sum', is_float=True)}) / nullIf(sum({_net_col('ploss_count')}), 0) * 100.0 AS avg_ploss_pct, "
+        f"sum({_net_col('delivery_rate_sum', is_float=True)}) / nullIf(sum({_net_col('delivery_rate_count')}), 0) * 8.0 / 1e6 AS avg_del_rate_mbps "
+        "FROM network_minute_dimensions "
+        "PREWHERE service_id={service_id:String} "
+        "AND bucket_start >= {start:DateTime64(3)} AND bucket_start < {end:DateTime64(3)} "
+        f"AND {dim_prewhere} "
+        f"WHERE {net_fence} "
+        "GROUP BY dimension, value))"
+    )
+    return sql, pt_params, "projection"
+
+
+def _shape_transport_v2_rows(
+    tr_rows: list[dict[str, Any]],
+    *,
+    req_col: str = "total_reqs",
+    bytes_col: str = "total_bytes",
+    proto_col: str = "proto_clean",
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    r_raw_v2: Mapping[str, Any] = next(
+        (row for row in tr_rows if str(row.get("dimension") or "") == "summary"),
+        {},
+    )
+    quants = r_raw_v2.get("rtt_quants")
+    q_vals = (
+        [float(x) / 1000.0 if x is not None else None for x in quants]
+        if isinstance(quants, (list, tuple)) and len(quants) == 4
+        else [None, None, None, None]
+    )
+    r = {
+        **r_raw_v2,
+        "total_reqs": int(round(float(r_raw_v2.get(req_col) or 0.0))),
+        "total_bytes": int(round(float(r_raw_v2.get(bytes_col) or 0.0))),
+        "rtt_p50": q_vals[0],
+        "rtt_p90": q_vals[1],
+        "rtt_p95": q_vals[2],
+        "rtt_p99": q_vals[3],
+    }
+    p_rows = [
+        {"proto_clean": proto_name, "reqs": reqs}
+        for proto_name, reqs in sorted(
+            (
+                (str(row.get(proto_col) or "Other"), int(round(float(row.get(req_col) or 0.0))))
+                for row in tr_rows
+                if str(row.get("dimension") or "") == "proto"
+            ),
+            key=lambda pair: (-pair[1], pair[0]),
+        )
+    ]
+    return r, p_rows
+
+
 def get_pop_health(
     service: HighScaleService,
     start_time: datetime | None,
@@ -6268,6 +6562,7 @@ def get_pop_health(
     pop_fact_fut: Future[tuple[list[dict[str, Any]], int] | None] | None = None,
     v2_plan: _NetworkV2Plan = _NET_UNSET,
     hourly_plan_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = None,
+    pop_transport_v2_fn: _PopTransportV2Fn | None = None,
 ) -> PopHealthListResponse:
     table = request_facts_read_table()
     end = end_time or datetime.now(UTC)
@@ -6275,21 +6570,9 @@ def get_pop_health(
     start, end = (ensure_utc(dt) for dt in (start, end))
     filter_sql, filter_params = _filter_clause(service.service_id, filters, table=table)
     is_real_ch = is_real_clickhouse_client(service.client)
-    memo_key: str | None = None
-    if is_real_ch:
-        memo_key = service_digest_key(
-            service.service_id,
-            {
-                "ep": "hs_pop_health",
-                "cid": client_cache_token(service.client),
-                "s": normalize_cache_bound(start),
-                "e": normalize_cache_bound(end),
-                "f": serialize_filters_for_key(filters or {}),
-                "rt": table,
-            },
-        )
-        if (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
-            return PopHealthListResponse.with_telemetry(**cached)
+    memo_key: str | None = _pop_health_memo_key(service, start, end, filters, table) if is_real_ch else None
+    if memo_key is not None and (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
+        return PopHealthListResponse.with_telemetry(**cached)
 
     def _compute_pop_health() -> dict[str, Any]:
         if memo_key is not None and (cached_inner := _network_memo.get_with_telemetry(memo_key)) is not None:
@@ -6503,15 +6786,31 @@ def get_pop_health(
                     "ORDER BY requests DESC"
                 )
 
-            def _run_pop_v2() -> Any:
-                with _v2_fanout_sem:
-                    return service.client.execute(pop_v2_sql, pop_params)
+            pt_rows: list[dict[str, Any]] | None = None
+            if (
+                pop_transport_v2_fn is not None
+                and pop_v2_plan.status == "v2"
+                and not pop_v2_plan.gap_spans
+                and not pop_pure_hourly
+            ):
+                pt_rows = pop_transport_v2_fn(pop_hourly_plan, trace, "pop_health")
+            if pt_rows is not None:
+                rows = sorted(
+                    ({**row, "pop": row.get("value")} for row in pt_rows if str(row.get("dimension") or "") == "pop"),
+                    key=lambda r: int(r.get("requests") or 0),
+                    reverse=True,
+                )
+            else:
 
-            rows = trace.run(
-                "pop_health",
-                _run_pop_v2,
-                source="mixed" if pop_raw_spans else "projection",
-            )
+                def _run_pop_v2() -> Any:
+                    with _v2_fanout_sem:
+                        return service.client.execute(pop_v2_sql, pop_params)
+
+                rows = trace.run(
+                    "pop_health",
+                    _run_pop_v2,
+                    source="mixed" if pop_raw_spans else "projection",
+                )
             approx_meta = _network_approximation(1, approximate_quantiles=True)
         elif is_real_ch:
             pop_span_s = (end - start).total_seconds()
@@ -6946,6 +7245,7 @@ def get_transport_metrics(
     active_minutes_fn: Callable[[], str] | None = None,
     v2_plan: _NetworkV2Plan = _NET_UNSET,
     hourly_plan_fn: Callable[[tuple[tuple[datetime, datetime], ...]], _NetworkHourlyPlan | None] | None = None,
+    pop_transport_v2_fn: _PopTransportV2Fn | None = None,
 ) -> TransportMetrics:
     start, end = parse_time_window(start_time, end_time, utc=True)
     table = request_facts_read_table()
@@ -6959,18 +7259,7 @@ def get_transport_metrics(
     try:
         memo_key: str | None = None
         if is_real_ch and start_time is not None and end_time is not None:
-            memo_key = service_digest_key(
-                service.service_id,
-                {
-                    "ep": "hs_transport_metrics",
-                    "cid": client_cache_token(service.client),
-                    "s": normalize_cache_bound(start),
-                    "e": normalize_cache_bound(end),
-                    "f": serialize_filters_for_key(filters or {}),
-                    "t": request_aggregates_read_table(),
-                    "rt": table,
-                },
-            )
+            memo_key = _transport_memo_key(service, start, end, filters, table)
             if (cached := _network_memo.get_with_telemetry(memo_key)) is not None:
                 _finish_pop_fact(None)
                 return TransportMetrics(**_with_transport_settings(service.service_id, cached))
@@ -7191,45 +7480,25 @@ def get_transport_metrics(
                         "GROUP BY dimension, proto_clean)"
                     )
 
-                def _run_tr_v2() -> Any:
-                    with _v2_fanout_sem:
-                        return service.client.execute(tr_v2_sql, tr_params)
-
-                tr_rows = trace.run(
-                    "summary",
-                    _run_tr_v2,
-                    source="mixed" if tr_edges else "projection",
-                )
-                r_raw_v2: Mapping[str, Any] = next(
-                    (row for row in tr_rows if str(row.get("dimension") or "") == "summary"),
-                    {},
-                )
-                quants = r_raw_v2.get("rtt_quants")
-                q_vals = (
-                    [float(x) / 1000.0 if x is not None else None for x in quants]
-                    if isinstance(quants, (list, tuple)) and len(quants) == 4
-                    else [None, None, None, None]
-                )
-                r = {
-                    **r_raw_v2,
-                    "total_reqs": int(round(float(r_raw_v2.get("total_reqs") or 0.0))),
-                    "total_bytes": int(round(float(r_raw_v2.get("total_bytes") or 0.0))),
-                    "rtt_p50": q_vals[0],
-                    "rtt_p90": q_vals[1],
-                    "rtt_p95": q_vals[2],
-                    "rtt_p99": q_vals[3],
-                }
-                p_rows = [
-                    {"proto_clean": proto_name, "reqs": reqs}
-                    for proto_name, reqs in sorted(
-                        (
-                            (str(row.get("proto_clean") or "Other"), int(round(float(row.get("total_reqs") or 0.0))))
-                            for row in tr_rows
-                            if str(row.get("dimension") or "") == "proto"
-                        ),
-                        key=lambda pair: (-pair[1], pair[0]),
+                pt_rows: list[dict[str, Any]] | None = None
+                if pop_transport_v2_fn is not None and not tr_pure_hourly:
+                    pt_rows = pop_transport_v2_fn(tr_hourly_plan, trace, "summary")
+                if pt_rows is not None:
+                    r, p_rows = _shape_transport_v2_rows(
+                        pt_rows, req_col="requests", bytes_col="bandwidth_bytes", proto_col="value"
                     )
-                ]
+                else:
+
+                    def _run_tr_v2() -> Any:
+                        with _v2_fanout_sem:
+                            return service.client.execute(tr_v2_sql, tr_params)
+
+                    tr_rows = trace.run(
+                        "summary",
+                        _run_tr_v2,
+                        source="mixed" if tr_edges else "projection",
+                    )
+                    r, p_rows = _shape_transport_v2_rows(tr_rows)
             elif is_real_ch:
                 scale_factor = _hs_effective_network_stride(service.client, service.service_id, start, end)
                 hash_clause = _network_time_sample_clause(scale_factor, start=start, end=end)
@@ -7673,6 +7942,81 @@ def network_bundle(
             shared_window_rows_fn: Callable[[], float | None] | None = (
                 _shared_window_rows if (bundle_unfiltered and eff_start is not None and eff_end is not None) else None
             )
+            pt_table = request_facts_read_table()
+            pt_both_cold = True
+            if bundle_start is not None and bundle_end is not None:
+                pt_pop_key = _pop_health_memo_key(service, bundle_start, bundle_end, req.filters, pt_table)
+                pt_tr_key = _transport_memo_key(service, bundle_start, bundle_end, req.filters, pt_table)
+                pt_both_cold = (
+                    _network_memo.get_with_telemetry(pt_pop_key) is None
+                    and _network_memo.get_with_telemetry(pt_tr_key) is None
+                )
+            fuse_pop_transport = (
+                bundle_unfiltered
+                and want_pop
+                and want_transport
+                and bundle_v2_plan.status == "v2"
+                and not bundle_v2_plan.gap_spans
+                and eff_start is not None
+                and eff_end is not None
+                and pt_both_cold
+            )
+            pt_lock = threading.Lock()
+            pt_slot: list[Future[tuple[list[dict[str, Any]] | None, Literal["projection", "mixed"]]]] = []
+
+            def _shared_pop_transport_v2(
+                hourly_plan: _NetworkHourlyPlan | None,
+                caller_trace: HighScaleSections,
+                section_name: str,
+            ) -> list[dict[str, Any]] | None:
+                if (
+                    eff_start is None
+                    or eff_end is None
+                    or (hourly_plan is not None and not bundle_v2_plan.edges and not hourly_plan.minute_spans)
+                ):
+                    return None
+                with pt_lock:
+                    if pt_slot:
+                        fut = pt_slot[0]
+                        owner = False
+                    else:
+                        fut = Future()
+                        pt_slot.append(fut)
+                        owner = True
+                if not owner:
+                    rows, src = fut.result()
+                    if rows is not None:
+                        caller_trace.run(section_name, lambda: None, source=src)
+                    return rows
+                built = _build_pop_transport_v2_sql(
+                    client=service.client,
+                    service_id=service.service_id,
+                    table=pt_table,
+                    start=eff_start,
+                    end=eff_end,
+                    v2_plan=bundle_v2_plan,
+                    hourly_plan=hourly_plan,
+                )
+                if built is None:
+                    fut.set_result((None, "projection"))
+                    return None
+                pt_sql, pt_params, pt_src = built
+                try:
+
+                    def _exec_pt() -> list[dict[str, Any]]:
+                        with _v2_fanout_sem:
+                            return service.client.execute(pt_sql, pt_params)
+
+                    rows = caller_trace.run(section_name, _exec_pt, source=pt_src)
+                except Exception as exc:
+                    fut.set_exception(exc)
+                    raise
+                fut.set_result((rows, pt_src))
+                return rows
+
+            shared_pop_transport_v2_fn: _PopTransportV2Fn | None = (
+                _shared_pop_transport_v2 if fuse_pop_transport else None
+            )
             bundle_specs: tuple[tuple[str, bool, Callable[[], Any]], ...] = (
                 (
                     "health",
@@ -7718,6 +8062,7 @@ def network_bundle(
                         pop_fact_fut=pop_fact_fut,
                         v2_plan=shared_v2_plan,
                         hourly_plan_fn=shared_hourly_fn,
+                        pop_transport_v2_fn=shared_pop_transport_v2_fn,
                     ),
                 ),
                 (
@@ -7732,6 +8077,7 @@ def network_bundle(
                         active_minutes_fn=shared_active_fn,
                         v2_plan=shared_v2_plan,
                         hourly_plan_fn=shared_hourly_fn,
+                        pop_transport_v2_fn=shared_pop_transport_v2_fn,
                     ),
                 ),
             )
