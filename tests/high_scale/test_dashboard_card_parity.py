@@ -2879,6 +2879,7 @@ def test_dashboard_watermark_error_propagates_and_finishes_ua_sink(monkeypatch: 
         lambda *_a, **_kw: {
             "ua": SimpleNamespace(top_values=(("curl/8", 5),), request_count=5),
             "status": SimpleNamespace(top_values=(("200", 5),), request_count=5),
+            "cache": SimpleNamespace(top_values=(("HIT", 5),), request_count=5),
         },
     )
     monkeypatch.setattr(hs_dashboard, "_time_series", lambda *_a, **_kw: [])

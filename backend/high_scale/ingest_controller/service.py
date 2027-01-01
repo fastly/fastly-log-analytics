@@ -2232,7 +2232,9 @@ def _assets_rollup_rows(
             if verdict is cov_empty:
                 _discard_spec(spec_fut)
                 return ([], [])
-            assert isinstance(verdict, list)
+            if not isinstance(verdict, list):
+                _discard_spec(spec_fut)
+                return None
             uncovered_ranges = verdict
             if not uncovered_ranges:
                 return _split_combined_rows(spec_fut.result())
@@ -2244,7 +2246,8 @@ def _assets_rollup_rows(
             return None
         if verdict is cov_empty:
             return ([], [])
-        assert isinstance(verdict, list)
+        if not isinstance(verdict, list):
+            return None
         uncovered_ranges = verdict
 
     if uncovered_ranges:
