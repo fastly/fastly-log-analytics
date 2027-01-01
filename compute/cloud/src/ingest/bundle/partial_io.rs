@@ -563,6 +563,37 @@ pub(super) fn is_part_key(head: &str, candidate: &str) -> bool {
         .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Calls `f` with every possible head key for which [`is_part_key(head, candidate)`] is true.
+/// Tagged keys (`-t{hex16}-p{i}`) yield both the untagged base and the literal stem so heads
+/// whose own stem ends in `-t{hex16}` stay exact.
+pub(super) fn for_each_part_head(candidate: &str, mut f: impl FnMut(&str)) {
+    let Some(stem) = candidate.strip_suffix(".parquet") else {
+        return;
+    };
+    let Some((prefix, digits)) = stem.rsplit_once("-p") else {
+        return;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let mut head = String::with_capacity(prefix.len() + ".parquet".len());
+    head.push_str(prefix);
+    head.push_str(".parquet");
+    f(&head);
+    if let Some((before_t, tag)) = prefix.rsplit_once("-t") {
+        if tag.len() == 16
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            head.clear();
+            head.push_str(before_t);
+            head.push_str(".parquet");
+            f(&head);
+        }
+    }
+}
+
 /// A partial that can never be read as it is, so a build skips it rather than retrying it.
 pub(super) fn unreadable(error: &str) -> bool {
     matches!(error, "cdn_body_too_large" | "get_body_too_large")
@@ -2231,5 +2262,24 @@ mod tests {
             head,
             "p/year=2027/month=01/day=15/partial=c3-n9-h00000000000000ab-t0123456789abcdef-p2.parquet"
         ));
+        let heads = |candidate: &str| {
+            let mut out = Vec::new();
+            for_each_part_head(candidate, |h| out.push(h.to_owned()));
+            out
+        };
+        assert_eq!(heads(&part_key(head, 1)), vec![head.to_owned()]);
+        assert_eq!(
+            heads(&tagged),
+            vec![
+                "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-t0123456789abcdef.parquet"
+                    .to_owned(),
+                head.to_owned(),
+            ]
+        );
+        assert!(heads(head).is_empty());
+        assert!(heads(
+            "p/year=2027/month=01/day=15/partial=c2-n9-h00000000000000ab-t0123456789abcdef-p.parquet"
+        )
+        .is_empty());
     }
 }

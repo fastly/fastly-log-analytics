@@ -1331,9 +1331,7 @@ fn execute_compact_run<R: Runtime>(
                     run.state.handoff = None;
                     if run.changed && run.remaining() > run.tail {
                         let value = serde_json::to_value(&run.state).map_err(|e| e.to_string())?;
-                        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len()
-                            > MAX_STATE_BYTES
-                        {
+                        if super::coordinator::try_json_len_bytes(&value)? > MAX_STATE_BYTES {
                             return Err("compact_state_limit".into());
                         }
                         match run.write(&value, false) {
@@ -1604,7 +1602,7 @@ fn execute_compact_run<R: Runtime>(
         true
     };
     if should_write {
-        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MAX_STATE_BYTES {
+        if super::coordinator::try_json_len_bytes(&value)? > MAX_STATE_BYTES {
             return Err("compact_state_limit".into());
         }
         let written = if run.remaining() > run.tail {
@@ -2269,7 +2267,7 @@ enum Outcome {
 impl<R: Runtime> Run<'_, '_, R> {
     fn save(&mut self) -> Result<(), String> {
         let value = serde_json::to_value(&self.state).map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MAX_STATE_BYTES {
+        if super::coordinator::try_json_len_bytes(&value)? > MAX_STATE_BYTES {
             return Err("compact_state_limit".into());
         }
         self.write(&value, true)

@@ -5,3 +5,4 @@ language = "rust"
 
 [scripts]
 build = "AR_wasm32_wasip1=\"${AR_wasm32_wasip1:-$(command -v llvm-ar || echo $(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-ar)}\" cargo build --locked --release --target wasm32-wasip1 --bin fastly-log-analytics-cloud && mkdir -p bin && cp \"${CARGO_TARGET_DIR:-../target}/wasm32-wasip1/release/fastly-log-analytics-cloud.wasm\" bin/main.wasm"
+post_build = "if command -v wasm-opt >/dev/null 2>&1; then wasm-opt --all-features -O3 ./bin/main.wasm -o ./bin/main.wasm.opt && mv ./bin/main.wasm.opt ./bin/main.wasm; else echo 'wasm-opt (binaryen) not installed; skipping wasm size optimization'; fi"

@@ -467,6 +467,13 @@ pub(super) fn json_len_bytes<T: Serialize + ?Sized>(value: &T) -> usize {
     serde_json::to_writer(&mut counter, value).map_or(usize::MAX, |()| counter.0)
 }
 
+pub(super) fn try_json_len_bytes<T: Serialize + ?Sized>(value: &T) -> Result<usize, String> {
+    let mut counter = CountingWriter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map(|()| counter.0)
+        .map_err(|e| e.to_string())
+}
+
 fn json_len(text: &str) -> usize {
     let mut counter = CountingWriter(0);
     serde_json::to_writer(&mut counter, text).map_or(text.len() * 6 + 2, |()| counter.0)
@@ -3952,6 +3959,10 @@ mod tests {
         let value = json!({"k": "a\"b\\c\n", "n": [1, 2, 3], "ok": true});
         assert_eq!(
             json_len_bytes(&value),
+            serde_json::to_vec(&value).unwrap().len()
+        );
+        assert_eq!(
+            try_json_len_bytes(&value).unwrap(),
             serde_json::to_vec(&value).unwrap().len()
         );
         assert_eq!(

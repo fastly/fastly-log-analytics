@@ -763,7 +763,7 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
     let pending = |work: &mut Preparing| -> Result<Value, String> {
         work.touched = runtime.now();
         let value = serde_json::to_value(work).map_err(|e| e.to_string())?;
-        if serde_json::to_vec(&value).map_err(|e| e.to_string())?.len() > MANIFEST_LIMIT {
+        if super::coordinator::try_json_len_bytes(&value)? > MANIFEST_LIMIT {
             return Err("catalog_preparation_too_large".into());
         }
         let existing_gen = match &record {
@@ -851,7 +851,7 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
             .get(hour)
             .is_some_and(|p| p.prove_empty || p.summary_keys.is_some());
         let mut work_bytes = if track_sizes {
-            serde_json::to_vec(&work).map_err(|e| e.to_string())?.len()
+            super::coordinator::try_json_len_bytes(&work)?
         } else {
             0
         };
@@ -1109,10 +1109,7 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                 );
                 if merged.files.len() + merged.replaces.len() <= MAX_BLOCK_ENTRIES
                     && merged.summaries.len() <= MAX_BLOCK_SUMMARIES
-                    && serde_json::to_vec(&merged)
-                        .map_err(|e| e.to_string())?
-                        .len()
-                        <= MANIFEST_LIMIT
+                    && super::coordinator::try_json_len_bytes(&merged)? <= MANIFEST_LIMIT
                 {
                     block = merged;
                 }
@@ -1141,7 +1138,7 @@ pub fn prepare_reserving_with_attempt<R: Runtime>(
                     .as_ref()
                     .is_some_and(|keys| chunk_summary_keys.iter().any(|k| !keys.contains(*k)));
                 let fits = if needs_insert {
-                    let base = serde_json::to_vec(&work).map_err(|e| e.to_string())?.len();
+                    let base = super::coordinator::try_json_len_bytes(&work)?;
                     let extra: usize = work.proofs[hour].summary_keys.as_ref().map_or(0, |keys| {
                         let mut unseen = BTreeSet::new();
                         chunk_summary_keys
