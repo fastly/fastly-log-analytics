@@ -452,26 +452,55 @@ def test_has_unpublished_batch_in_hour_ignores_retired_and_blocks_active() -> No
         )
         is True
     )
-    # Overflow past LIMIT 200 triggers the NOT IN follow-up query instead of silently returning False.
-    overflow_retired = frozenset(f"00000000-0000-5000-8000-{i:012x}" for i in range(200))
+    # Overflow past LIMIT 200 re-scans with a bounded LIMIT and scalar params only (never Array(UUID)).
+    from backend.core.clickhouse.params import _parameter
+
+    overflow_retired = frozenset(f"00000000-0000-5000-8000-{i:012x}" for i in range(205))
+    sorted_retired = sorted(overflow_retired)
     queries: list[str] = []
 
-    def overflow_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
-        queries.append(sql)
-        if "SELECT DISTINCT toString(batch_id)" in sql:
-            return [{"batch_id": bid} for bid in sorted(overflow_retired)]
-        return [{"found": 1}]
+    def _recording_handler(result_for_second: list[dict[str, Any]]):
+        def handler(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            for value in params.values():
+                _parameter(value)
+            queries.append(sql)
+            if f"LIMIT {hr._UNPUBLISHED_BATCH_SCAN_LIMIT}" in sql:
+                return [{"batch_id": bid} for bid in sorted_retired[:200]]
+            return result_for_second
+
+        return handler
 
     assert (
         hr.has_unpublished_batch_in_hour(
-            _FakeClient(overflow_handler),
+            _FakeClient(_recording_handler([{"batch_id": bid} for bid in sorted_retired])),
+            "svc-1",
+            hour,
+            retired_batch_uuids=overflow_retired,
+        )
+        is False
+    )
+    assert (
+        hr.has_unpublished_batch_in_hour(
+            _FakeClient(
+                _recording_handler([{"batch_id": bid} for bid in sorted_retired[:200]] + [{"batch_id": active_c}])
+            ),
             "svc-1",
             hour,
             retired_batch_uuids=overflow_retired,
         )
         is True
     )
-    assert any("Array(UUID)" in sql and "NOT IN" in sql for sql in queries)
+    assert (
+        hr.has_unpublished_batch_in_hour(
+            _FakeClient(_recording_handler([{"batch_id": f"00000000-0000-5000-8000-{i:012x}"} for i in range(206)])),
+            "svc-1",
+            hour,
+            retired_batch_uuids=overflow_retired,
+        )
+        is True
+    )
+    assert all("Array(UUID)" not in sql for sql in queries)
+    assert any(f"LIMIT {len(overflow_retired) + 1}" in sql for sql in queries)
 
 
 @pytest.mark.no_postgres
