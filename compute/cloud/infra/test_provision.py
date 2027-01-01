@@ -4007,6 +4007,97 @@ def test_put_config_items_preserves_static_fos_usage_in_bundle() -> None:
     assert "static_fos_usage" not in api.config_items
 
 
+def test_upload_static_assets_caps_concurrent_large_puts_and_uses_extended_write_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import tarfile
+    import threading
+    import time
+
+    sha = "d" * 40
+    large_size = provision.STATIC_FOS_LARGE_PUT_BYTES + 16
+    archive_path = tmp_path / "large-assets.tar.gz"
+    assets: list[dict[str, object]] = []
+    with tarfile.open(archive_path, "w:gz") as tf:
+        for idx in range(4):
+            rel = f"_next/static/chunks/large-{idx}.js"
+            key = f"static/immutable/{rel}"
+            payload = (f"// chunk-{idx}\n".encode() + b"x" * large_size)[:large_size]
+            info = tarfile.TarInfo(name=f"objects/{key}")
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+            assets.append(
+                {
+                    "path": f"/{rel}",
+                    "content_type": "application/javascript",
+                    "key": key,
+                    "variants": {
+                        "identity": {
+                            "key": key,
+                            "archive_path": f"objects/{key}",
+                            "sha256": hashlib.sha256(payload).hexdigest(),
+                            "size": len(payload),
+                            "content_encoding": None,
+                        }
+                    },
+                }
+            )
+    manifest = {"version": 1, "build_sha": sha, "assets": assets}
+
+    seen_timeouts: list[float | httpx.Timeout] = []
+    real_http_client = provision._http_client
+
+    def spy_http_client(
+        *,
+        timeout: float | httpx.Timeout,
+        transport: httpx.BaseTransport | None = None,
+        limits: httpx.Limits | None = None,
+    ) -> httpx.Client:
+        seen_timeouts.append(timeout)
+        return real_http_client(timeout=timeout, transport=transport, limits=limits)
+
+    monkeypatch.setattr(provision, "_http_client", spy_http_client)
+
+    lock = threading.Lock()
+    active_puts = 0
+    max_active_puts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal active_puts, max_active_puts
+        if request.method == "HEAD":
+            return httpx.Response(404)
+        if request.method == "PUT":
+            with lock:
+                active_puts += 1
+                max_active_puts = max(max_active_puts, active_puts)
+            try:
+                time.sleep(0.05)
+                return httpx.Response(200)
+            finally:
+                with lock:
+                    active_puts -= 1
+        raise AssertionError(f"Unexpected method {request.method}")
+
+    api = _SyntheticStaticFOSAPI()
+    stats = provision.upload_static_assets(
+        api,
+        name="team-a",
+        bucket="team-a-static-abc",
+        region="us-east-1",
+        archive_path=archive_path,
+        manifest=manifest,
+        transport=httpx.MockTransport(handler),
+        max_workers=4,
+    )
+    assert stats == {"uploaded": 4, "skipped": 0, "put_ops": 4, "head_ops": 4}
+    assert max_active_puts <= provision.STATIC_FOS_LARGE_PUT_WORKERS
+    assert len(seen_timeouts) == 1
+    assert isinstance(seen_timeouts[0], httpx.Timeout)
+    assert seen_timeouts[0].write == 300.0
+
+
 def test_upload_static_assets_runs_concurrent_keepalive_requests_and_cleans_up_on_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -2890,7 +2890,7 @@ def _dashboard_aggregates(
                                         "mapApply((k, v) -> (k, toUInt64(round(v))), "
                                         f"sumMapIf(map(`_lc_{f}`, _w), `_lc_{f}` != '')) AS `_m_{f}`"
                                         if weighted
-                                        else f"countMapIf(`_lc_{f}`, `_lc_{f}` != '') AS `_m_{f}`"
+                                        else f"sumMapIf(map(`_lc_{f}`, toUInt64(1)), `_lc_{f}` != '') AS `_m_{f}`"
                                     )
                                     for f in low_card_fields
                                 ]

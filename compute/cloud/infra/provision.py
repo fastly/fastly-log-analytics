@@ -100,6 +100,9 @@ STATIC_FOS_DEFAULT_KEEP_BUILDS = 2
 CONFIG_STORE_MAX_ITEM_BYTES = 8000
 STATIC_FOS_UPLOAD_ATTEMPTS = 3
 STATIC_FOS_UPLOAD_WORKERS = 8
+STATIC_FOS_LARGE_PUT_BYTES = 512 * 1024
+STATIC_FOS_LARGE_PUT_WORKERS = 2
+STATIC_FOS_UPLOAD_TIMEOUT = httpx.Timeout(connect=30.0, read=120.0, write=300.0, pool=120.0)
 STATIC_FOS_BUCKET_ATTEMPTS = 5
 STATIC_COMPRESSIBLE_EXTS = frozenset({".wasm", ".js", ".mjs", ".css", ".json", ".geojson", ".topojson", ".tsv", ".svg"})
 MAX_ASSET_BYTES = 64 * 1024 * 1024
@@ -181,7 +184,7 @@ API_RETRY_BASE_DELAY_S = 1.0
 
 def _http_client(
     *,
-    timeout: float,
+    timeout: float | httpx.Timeout,
     transport: httpx.BaseTransport | None = None,
     limits: httpx.Limits | None = None,
 ) -> httpx.Client:
@@ -2108,6 +2111,7 @@ def upload_static_assets(
             if plan:
                 workers = max(1, min(max_workers, len(plan)))
                 pool_limits = httpx.Limits(max_connections=workers, max_keepalive_connections=workers)
+                large_put_sem = threading.Semaphore(STATIC_FOS_LARGE_PUT_WORKERS)
                 tar_lock = threading.Lock()
                 abort = threading.Event()
 
@@ -2163,20 +2167,23 @@ def upload_static_assets(
                     if abort.is_set():
                         return 0, 0, 1, 0
                     data = _read_entry()
-                    put_resp = _s3_request(
-                        "PUT",
-                        region,
-                        bucket,
-                        key,
-                        access_key=temp_key["access_key"],
-                        secret_key=temp_key["secret_key"],
-                        body=data,
-                        content_type=content_type,
-                        content_encoding=encoding,
-                        extra_headers={"x-amz-meta-sha256": expected_sha},
-                        client=_client,
-                        attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
-                    )
+                    with large_put_sem if expected_size >= STATIC_FOS_LARGE_PUT_BYTES else contextlib.nullcontext():
+                        if abort.is_set():
+                            return 0, 0, 1, 0
+                        put_resp = _s3_request(
+                            "PUT",
+                            region,
+                            bucket,
+                            key,
+                            access_key=temp_key["access_key"],
+                            secret_key=temp_key["secret_key"],
+                            body=data,
+                            content_type=content_type,
+                            content_encoding=encoding,
+                            extra_headers={"x-amz-meta-sha256": expected_sha},
+                            client=_client,
+                            attempts=STATIC_FOS_UPLOAD_ATTEMPTS,
+                        )
                     if not (200 <= put_resp.status_code < 300):
                         abort.set()
                         raise APIError(
@@ -2185,7 +2192,11 @@ def upload_static_assets(
                         )
                     return 1, 0, 1, 1
 
-                with _http_client(timeout=120.0, transport=transport, limits=pool_limits) as s3_client:
+                with _http_client(
+                    timeout=STATIC_FOS_UPLOAD_TIMEOUT,
+                    transport=transport,
+                    limits=pool_limits,
+                ) as s3_client:
                     first_exc: BaseException | None = None
                     with ThreadPoolExecutor(max_workers=workers) as pool:
                         futures = [pool.submit(_upload_one, item, s3_client) for item in plan]

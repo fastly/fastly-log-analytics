@@ -3273,7 +3273,7 @@ def test_edge_facts_prewhere_low_card_map_and_ua_only_limit_chdb_parity(monkeypa
                 assert "WHERE batch_id IN (SELECT batch_id FROM high_scale_batch_publications" in sql, sql
                 pre_part = sql.split("WHERE batch_id IN", 1)[0]
                 assert "high_scale_batch_publications" not in pre_part, sql
-            low_sqls = [s for s in fact_sqls if ("sumMapIf(" if weighted_mode else "countMapIf(") in s]
+            low_sqls = [s for s in fact_sqls if ("sumMapIf(map(" if weighted_mode else "sumMapIf(map(") in s]
             assert len(low_sqls) == 1
             assert "ARRAY JOIN" not in low_sqls[0]
             assert "OVER (" not in low_sqls[0]
