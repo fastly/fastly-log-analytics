@@ -3187,6 +3187,7 @@ def test_query_non_visible_batches_stale_unmerged_rows_avoid_final_and_filter_do
             assert {(r["domain"], r["batch_id"]) for r in req_res} == {("request", live_req_id)}
             assert all("FINAL" not in q for q in queries)
             assert all("PREWHERE service_id = {service_id:String}" in q for q in queries)
+            assert all("WHERE batch_id IN (" not in q for q in queries)
         finally:
             c.close()
             db.query("USE default")

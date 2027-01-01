@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeGuard
 
-from cachetools import LRUCache
+from cachetools import LRUCache, TTLCache
 
 from backend.core.clickhouse.constants import (
     PERFORMANCE_DIMENSIONS_V2_TABLE,
@@ -72,6 +72,12 @@ PublicationRef = tuple[str, str, str]
 PublicationReceipts = Callable[[str, AbstractSet[PublicationRef]], Mapping[PublicationRef, Mapping[str, Any]]]
 
 _MAX_DUPLICATE_ORPHAN_ROWS = 100_000
+_MAX_DUPLICATE_ORPHAN_CHECKS_PER_SWEEP = 5
+_DUPLICATE_ORPHAN_NEGATIVE_BACKOFF_S: tuple[float, ...] = (300.0, 900.0, 3600.0, 21600.0)
+_DUPLICATE_ORPHAN_BACKOFF_MAXSIZE = 32768
+_DUPLICATE_ORPHAN_STATS_TIMEOUT_S = "60"
+_VISIBLE_RECEIPT_CACHE_TTL_S = 1800.0
+_VISIBLE_RECEIPT_CACHE_MAXSIZE = 32768
 _MAX_RETIRED_RECEIPTS_PER_SWEEP = 500
 _MIN_RETIRE_PENDING_AGE_S = 60.0
 _NIL_EVENT_ID = "00000000-0000-0000-0000-000000000000"
@@ -214,10 +220,12 @@ _NO_ROWS_MAX_CHUNKS_PER_SWEEP = 2
 _REQUEST_AGGREGATE_TABLES = frozenset({"request_aggregates", "request_aggregates_v2"})
 _NO_ROWS_TIMEOUT_BACKOFF_S = 600.0
 _NO_ROWS_TIMEOUT_BACKOFF_MAX_S = 3600.0
-_NO_ROWS_SLOW_SCAN_THRESHOLD_S = 2.0
+_NO_ROWS_SLOW_SCAN_THRESHOLD_S = 0.5
 _NO_ROWS_SLOW_BACKOFF_MIN_S = 30.0
 _NO_ROWS_SLOW_BACKOFF_MAX_S = 300.0
 _NO_ROWS_SLOW_BACKOFF_MULTIPLIER = 10.0
+_NO_ROWS_PRESENT_CACHE_TTL_S = 900.0
+_NO_ROWS_PRESENT_CACHE_MAXSIZE = 32768
 _DUPLICATE_ORPHAN_WINDOW_PAD = timedelta(seconds=1)
 
 
@@ -254,6 +262,11 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
 def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table(s); fail closed otherwise."""
     frozen_empty: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
+    known_present: TTLCache[tuple[str, str, str], bool] = TTLCache(
+        maxsize=_NO_ROWS_PRESENT_CACHE_MAXSIZE,
+        ttl=_NO_ROWS_PRESENT_CACHE_TTL_S,
+        timer=lambda: time.monotonic(),
+    )
     retry_after: dict[tuple[str, str], float] = {}
     timeout_failures: dict[tuple[str, str], int] = {}
     chunk_cursors: dict[tuple[str, str], str] = {}
@@ -334,6 +347,8 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
         for table in tables:
             frozen = _is_frozen_v1_table(table)
             cache_key = (service_id, table, uid)
+            if cache_key in known_present:
+                return False
             if frozen and cache_key in frozen_empty:
                 continue
             if retry_after.get((service_id, table), 0.0) > time.monotonic():
@@ -354,6 +369,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
             if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
                 return False
             if int(rows[0]["row_count"]) != 0:
+                known_present[cache_key] = True
                 return False
             if frozen:
                 frozen_empty[cache_key] = True
@@ -365,6 +381,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
         *,
         max_chunks: int | None = None,
         checked_out: set[str] | None = None,
+        chunks_used_out: dict[str, int] | None = None,
     ) -> frozenset[str]:
         if max_chunks is not None and max_chunks <= 0:
             raise ValueError("max_chunks must be positive")
@@ -388,7 +405,9 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                     break
                 chunk = ordered[start : start + _NO_ROWS_BLOOM_PROBE_THRESHOLD]
                 end = start + len(chunk)
-                remaining = set(chunk)
+                remaining = {
+                    uid for uid in chunk if not any((service_id, table, uid) in known_present for table in tables)
+                }
                 chunk_ok = True
                 queried = False
                 for table in tables:
@@ -406,7 +425,11 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         chunk_ok = False
                         break
                     param_batch_ids = "[" + ",".join(f"'{bid}'" for bid in sorted(to_query)) + "]"
-                    queried = True
+                    if not queried:
+                        queried = True
+                        chunks_used += 1
+                        if chunks_used_out is not None:
+                            chunks_used_out[domain] = chunks_used
                     started = time.monotonic()
                     try:
                         rows = _execute_table_query(
@@ -430,6 +453,8 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         chunk_ok = False
                         break
                     present = {str(r["batch_id_str"]) for r in rows}
+                    for uid in present:
+                        known_present[(service_id, table, uid)] = True
                     if frozen:
                         for uid in to_query - present:
                             frozen_empty[(service_id, table, uid)] = True
@@ -439,8 +464,6 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 if checked_out is not None:
                     checked_out.update(chunk)
                 empty_uuids.update(remaining)
-                if queried:
-                    chunks_used += 1
                 start = end
                 if max_chunks is not None:
                     if start < len(ordered):
@@ -451,6 +474,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
 
     batches_with_no_rows._supports_max_chunks = True  # type: ignore[attr-defined]
     batches_with_no_rows._supports_checked_out = True  # type: ignore[attr-defined]
+    batches_with_no_rows._supports_chunks_used = True  # type: ignore[attr-defined]
     has_no_rows.batch = batches_with_no_rows  # type: ignore[attr-defined]
     return has_no_rows
 
@@ -491,25 +515,50 @@ def _receipt_visible_in_full(receipt: Mapping[str, Any], rows: int) -> bool:
     )
 
 
+def _fetch_publication_receipts(
+    client: Any,
+    service_id: str,
+    refs: Sequence[PublicationRef],
+    columns: str,
+) -> dict[PublicationRef, Mapping[str, Any]]:
+    by_group: dict[tuple[str, str], list[str]] = {}
+    for domain, generation, uid in sorted({(d, g, str(uuid.UUID(u))) for d, g, u in refs}):
+        by_group.setdefault((domain, generation), []).append(uid)
+    found: dict[PublicationRef, Mapping[str, Any]] = {}
+    for (domain, generation), uids in by_group.items():
+        for start in range(0, len(uids), _VISIBLE_RECEIPTS_CHUNK_SIZE):
+            chunk = uids[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
+            param_batch_ids = "[" + ",".join(f"'{uid}'" for uid in chunk) + "]"
+            rows = client.execute(
+                f"SELECT domain, generation, batch_id, {columns}"
+                f"FROM {_PUBLICATION_TABLE} "
+                "PREWHERE service_id={service_id:String} AND domain={domain:String} "
+                "AND generation={generation:String} "
+                "WHERE batch_id IN {batch_ids:Array(String)} "
+                "GROUP BY domain, generation, batch_id",
+                {
+                    "service_id": service_id,
+                    "domain": domain,
+                    "generation": generation,
+                    "batch_ids": param_batch_ids,
+                },
+            )
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, Mapping):
+                    continue
+                found[(str(row["domain"]), str(row["generation"]), str(row["batch_id"]))] = row
+    return found
+
+
 def clickhouse_publication_receipts(client: Any) -> PublicationReceipts:
     """Read every version of each publication's ClickHouse receipt; one with no receipt is absent from the result."""
 
     def receipts(service_id: str, refs: AbstractSet[PublicationRef]) -> dict[PublicationRef, Mapping[str, Any]]:
-        ordered = sorted((domain, generation, str(uuid.UUID(uid))) for domain, generation, uid in refs)
-        found: dict[PublicationRef, Mapping[str, Any]] = {}
-        for start in range(0, len(ordered), _VISIBLE_RECEIPTS_CHUNK_SIZE):
-            chunk = ordered[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
-            names = {value: f"v_{i}" for i, value in enumerate(sorted({v for d, g, _ in chunk for v in (d, g)}))}
-            keys = ", ".join(f"({{{names[d]}:String}}, {{{names[g]}:String}}, '{uid}')" for d, g, uid in chunk)
-            rows = client.execute(
-                f"SELECT domain, generation, batch_id, {_RECEIPT_COLUMNS}"
-                "FROM high_scale_batch_publications "
-                f"WHERE service_id={{service_id:String}} AND (domain, generation, batch_id) IN ({keys}) "
-                "GROUP BY domain, generation, batch_id",
-                {"service_id": service_id, **{name: value for value, name in names.items()}},
-            )
-            found.update({(str(r["domain"]), str(r["generation"]), str(r["batch_id"])): r for r in rows})
-        return found
+        if not refs:
+            return {}
+        return _fetch_publication_receipts(client, service_id, sorted(refs), _RECEIPT_COLUMNS)
 
     return receipts
 
@@ -518,6 +567,11 @@ def clickhouse_batch_is_duplicate_orphan(
     client: Any, *, max_rows: int = _MAX_DUPLICATE_ORPHAN_ROWS
 ) -> DuplicateOrphanChecker:
     """Verify a pending ``request`` batch's rows are 100% duplicated in other visible batches; fail closed otherwise."""
+
+    def _execute_bounded(sql: str, params: dict[str, Any]) -> Any:
+        if is_real_clickhouse_client(client):
+            return client.execute(sql, params, settings={"max_execution_time": _DUPLICATE_ORPHAN_STATS_TIMEOUT_S})
+        return client.execute(sql, params)
 
     def is_duplicate_orphan(service_id: str, domain: str, generation: str, batch_uuid: str) -> bool:
         if domain != "request" or not service_id or not generation or max_rows <= 0:
@@ -540,12 +594,12 @@ def clickhouse_batch_is_duplicate_orphan(
 
         saw_any_rows = False
         for table in tables:
-            stats = client.execute(
+            stats = _execute_bounded(
                 "SELECT count() AS total_rows, "
                 f"countIf(trimBoth(ifNull(toString(event_id), '')) IN ('', '{_NIL_EVENT_ID}')) AS invalid_rows, "
                 "min(event_timestamp) AS min_ts, max(event_timestamp) AS max_ts "
                 f"FROM `{table}` "
-                "WHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
+                "PREWHERE service_id={service_id:String} AND batch_id={batch_id:UUID}",
                 {"service_id": service_id, "batch_id": uid},
             )
             if not isinstance(stats, list) or len(stats) != 1 or not isinstance(stats[0], dict):
@@ -617,7 +671,7 @@ def clickhouse_batch_is_duplicate_orphan(
                     ")) AS unmatched_rows FROM orphan"
                 )
                 check_params = {"service_id": service_id, "batch_id": uid}
-            check = client.execute(check_sql, check_params)
+            check = _execute_bounded(check_sql, check_params)
             if not isinstance(check, list) or len(check) != 1 or not isinstance(check[0], dict):
                 return False
             orphan_rows = check[0].get("orphan_rows")
@@ -884,23 +938,8 @@ class BatchReceiptRetirer:
             ref: known_receipts[ref] for ref in ordered if known_receipts is not None and ref in known_receipts
         }
         missing = [ref for ref in ordered if ref not in found]
-        for start in range(0, len(missing), _VISIBLE_RECEIPTS_CHUNK_SIZE):
-            chunk = missing[start : start + _VISIBLE_RECEIPTS_CHUNK_SIZE]
-            names = {value: f"v_{i}" for i, value in enumerate(sorted({v for d, g, _ in chunk for v in (d, g)}))}
-            keys = ", ".join(f"({{{names[d]}:String}}, {{{names[g]}:String}}, '{uid}')" for d, g, uid in chunk)
-            rows = self._client.execute(
-                f"SELECT domain, generation, batch_id, {_RETIRE_RECEIPT_COLUMNS} "
-                f"FROM {_PUBLICATION_TABLE} "
-                f"WHERE service_id={{service_id:String}} AND (domain, generation, batch_id) IN ({keys}) "
-                "GROUP BY domain, generation, batch_id",
-                {"service_id": service_id, **{name: value for value, name in names.items()}},
-            )
-            if not isinstance(rows, list):
-                continue
-            for row in rows:
-                if not isinstance(row, Mapping):
-                    continue
-                found[(str(row["domain"]), str(row["generation"]), str(row["batch_id"]))] = row
+        if missing:
+            found.update(_fetch_publication_receipts(self._client, service_id, missing, f"{_RETIRE_RECEIPT_COLUMNS} "))
 
         now = datetime.now(UTC)
         to_insert: list[tuple[Any, ...]] = []
@@ -1000,10 +1039,19 @@ class PublicationReaper:
         self._clock = clock
         self._last_run: dict[str, float] = {}
         self._next_interval: dict[str, float] = {}
+        self._zero_progress_sweeps: dict[str, int] = {}
         self._cursor: dict[str, tuple[datetime, str] | None] = {}
         self._pending_cursor: dict[str, tuple[datetime, str] | None] = {}
         self._retire_domain_cursors: dict[str, dict[str, tuple[str, str]]] = {}
         self._retire_domain_turn: dict[str, int] = {}
+        self._dup_orphan_backoff: LRUCache[tuple[str, str, str, str], tuple[datetime | str | None, int, float]] = (
+            LRUCache(maxsize=_DUPLICATE_ORPHAN_BACKOFF_MAXSIZE)
+        )
+        self._confirmed_visible_receipts: TTLCache[tuple[str, str, str, str], int] = TTLCache(
+            maxsize=_VISIBLE_RECEIPT_CACHE_MAXSIZE,
+            ttl=_VISIBLE_RECEIPT_CACHE_TTL_S,
+            timer=self._clock,
+        )
 
     def maybe_reap(self, service_id: str) -> ReapResult | None:
         now = self._clock()
@@ -1112,19 +1160,29 @@ class PublicationReaper:
             retired_receipts=retired_receipts,
             retired_receipts_by_domain=dict(sorted(retired_receipts_by_domain.items())),
         )
-        self._update_next_interval(service_id, combined)
+        self._update_next_interval(service_id, combined, pages=pages)
         return combined
 
-    def _update_next_interval(self, service_id: str, result: ReapResult) -> None:
-        has_more_work = (
-            self._cursor.get(service_id) is not None
-            or self._pending_cursor.get(service_id) is not None
-            or result.applied > 0
+    def _update_next_interval(self, service_id: str, result: ReapResult, *, pages: int = 1) -> None:
+        made_progress = (
+            result.applied > 0
             or result.reconciled_applied > 0
             or result.promoted_applied > 0
             or result.abandoned_applied > 0
             or result.retired_receipts > 0
         )
+        has_cursor = self._cursor.get(service_id) is not None or self._pending_cursor.get(service_id) is not None
+        if made_progress:
+            self._zero_progress_sweeps.pop(service_id, None)
+            has_more_work = True
+        elif has_cursor:
+            # Multi-page drains or >2 consecutive zero-progress single-page sweeps fall back to interval_seconds.
+            streak = self._zero_progress_sweeps.get(service_id, 0) + max(1, pages)
+            self._zero_progress_sweeps[service_id] = streak
+            has_more_work = pages == 1 and streak <= 2
+        else:
+            self._zero_progress_sweeps.pop(service_id, None)
+            has_more_work = False
         self._next_interval[service_id] = (
             min(_CATCHUP_INTERVAL_SECONDS, self._interval_seconds) if has_more_work else self._interval_seconds
         )
@@ -1157,25 +1215,83 @@ class PublicationReaper:
                 },
             )
 
-    def _is_duplicate_orphan(self, service_id: str, domain: str, generation: str, batch_id: str) -> bool:
+    @staticmethod
+    def _normalize_updated_at(updated_at: Any) -> datetime | str | None:
+        if updated_at is None:
+            return None
+        parsed = _parse_utc_timestamp(updated_at)
+        return parsed if parsed is not None else str(updated_at)
+
+    def _record_dup_orphan_negative(
+        self,
+        key: tuple[str, str, str, str],
+        norm_updated_at: datetime | str | None,
+        prev_failures: int,
+    ) -> None:
+        failures = prev_failures + 1
+        backoff_s = _DUPLICATE_ORPHAN_NEGATIVE_BACKOFF_S[
+            min(failures - 1, len(_DUPLICATE_ORPHAN_NEGATIVE_BACKOFF_S) - 1)
+        ]
+        self._dup_orphan_backoff[key] = (norm_updated_at, failures, self._clock() + backoff_s)
+
+    def _check_duplicate_orphan(
+        self,
+        service_id: str,
+        domain: str,
+        generation: str,
+        batch_id: str,
+        *,
+        updated_at: Any = None,
+    ) -> tuple[bool, bool, bool]:
+        """Return ``(matched, attempted, timed_out)`` with per-batch negative exponential backoff."""
         if self._duplicate_orphan_checker is None or domain != "request":
-            return False
+            return False, False, False
+        key = (service_id, domain, generation, batch_id)
+        norm_updated_at = self._normalize_updated_at(updated_at)
+        now = self._clock()
+        entry = self._dup_orphan_backoff.get(key)
+        prev_failures = 0
+        if entry is not None:
+            entry_updated_at, entry_failures, retry_after = entry
+            if entry_updated_at == norm_updated_at:
+                if now < retry_after:
+                    return False, False, False
+                prev_failures = entry_failures
+            else:
+                self._dup_orphan_backoff.pop(key, None)
+
         batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
         try:
             matched = bool(self._duplicate_orphan_checker(service_id, domain, generation, batch_uuid))
-        except Exception:
+        except Exception as exc:
+            self._record_dup_orphan_negative(key, norm_updated_at, prev_failures)
+            timed_out = _is_timeout_error(exc)
             logger.warning(
                 "high-scale publication reaper duplicate-orphan check failed",
-                extra={"service_id": service_id, "domain": domain, "batch_id": batch_id},
+                extra={"service_id": service_id, "domain": domain, "batch_id": batch_id, "timed_out": timed_out},
                 exc_info=True,
             )
-            return False
+            return False, True, timed_out
         if matched:
+            self._dup_orphan_backoff.pop(key, None)
             logger.info(
                 "high-scale publication reaper matched duplicate orphan batch",
                 extra={"service_id": service_id, "domain": domain, "batch_id": batch_id, "batch_uuid": batch_uuid},
             )
-        return matched
+            return True, True, False
+        self._record_dup_orphan_negative(key, norm_updated_at, prev_failures)
+        return False, True, False
+
+    def _is_duplicate_orphan(
+        self,
+        service_id: str,
+        domain: str,
+        generation: str,
+        batch_id: str,
+        *,
+        updated_at: Any = None,
+    ) -> bool:
+        return self._check_duplicate_orphan(service_id, domain, generation, batch_id, updated_at=updated_at)[0]
 
     def _republished_siblings(self, service_id: str, candidates: Mapping[str, Mapping[str, Any]]) -> frozenset[str]:
         """The candidates derived from ``request`` whose every source is visible again in the same domain."""
@@ -1240,18 +1356,25 @@ class PublicationReaper:
         visible = [
             row for row in related if row["status"] == "visible" and row["visible_rows"] == row["expected_rows"] > 0
         ]
-        receipts = read_receipts(
-            service_id,
-            frozenset(
-                {ref(batch_id, info) for batch_id, info in orphans.items()}
-                | {ref(row["batch_id"], row) for row in visible}
-            ),
-        )
-        confirmed = [
-            row
-            for row in visible
-            if _receipt_visible_in_full(receipts.get(ref(row["batch_id"], row), {}), row["visible_rows"])
-        ]
+        orphan_refs = {ref(batch_id, info) for batch_id, info in orphans.items()}
+        cached_visible_rows: dict[PublicationRef, int] = {}
+        uncached_visible_refs: set[PublicationRef] = set()
+        for row in visible:
+            r = ref(row["batch_id"], row)
+            if self._confirmed_visible_receipts.get((service_id, *r)) == row["visible_rows"]:
+                cached_visible_rows[r] = row["visible_rows"]
+            else:
+                uncached_visible_refs.add(r)
+        to_fetch = orphan_refs | uncached_visible_refs
+        receipts = read_receipts(service_id, frozenset(to_fetch)) if to_fetch else {}
+        confirmed: list[Mapping[str, Any]] = []
+        for row in visible:
+            r = ref(row["batch_id"], row)
+            if r in cached_visible_rows:
+                confirmed.append(row)
+            elif _receipt_visible_in_full(receipts.get(r, {}), row["visible_rows"]):
+                self._confirmed_visible_receipts[(service_id, *r)] = row["visible_rows"]
+                confirmed.append(row)
         complete_attempts = {attempt(row) for row in confirmed if row["domain"] == "request" and matches_ledger(row)}
         covered: dict[str, set[str]] = {}
         for row in confirmed:
@@ -1275,6 +1398,7 @@ class PublicationReaper:
         candidates: Sequence[tuple[str, str, str]],
         *,
         max_chunks: int | None = _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
+        chunks_used_out: dict[str, int] | None = None,
     ) -> tuple[set[str], set[str]]:
         if self._zero_rows_checker is None or not candidates:
             return set(), set()
@@ -1290,6 +1414,7 @@ class PublicationReaper:
             checked_by_domain: dict[str, AbstractSet[str]] = {}
             supports_budget = bool(getattr(batch_fn, "_supports_max_chunks", False))
             supports_checked = bool(getattr(batch_fn, "_supports_checked_out", False))
+            supports_chunks_used = bool(getattr(batch_fn, "_supports_chunks_used", False))
             for dom, dom_uuids in by_domain.items():
                 dom_checked: set[str] = set()
                 kwargs: dict[str, Any] = {}
@@ -1297,6 +1422,8 @@ class PublicationReaper:
                     kwargs["max_chunks"] = max_chunks
                 if supports_checked:
                     kwargs["checked_out"] = dom_checked
+                if chunks_used_out is not None and supports_chunks_used:
+                    kwargs["chunks_used_out"] = chunks_used_out
                 try:
                     empty_by_domain[dom] = batch_fn(service_id, {dom: dom_uuids}, **kwargs)
                     checked_by_domain[dom] = dom_checked if supports_checked else dom_uuids
@@ -1391,6 +1518,7 @@ class PublicationReaper:
         *,
         newly_retired_zero_row: Sequence[tuple[str, str, str]],
         grace_seconds: float,
+        zero_row_chunks_used: Mapping[str, int] | None = None,
     ) -> dict[str, int]:
         if self._receipt_retirer is None or self._zero_rows_checker is None:
             return {}
@@ -1486,11 +1614,16 @@ class PublicationReaper:
                                 known_receipts[(dom, row["generation"], uid)] = row
                         empty_pairs: set[tuple[str, str]] = set()
                         checked_by_dom: dict[str, set[str]] = {}
-                        if matched_uids:
+                        remaining_chunks = (
+                            max(0, _NO_ROWS_MAX_CHUNKS_PER_SWEEP - zero_row_chunks_used.get(dom, 0))
+                            if zero_row_chunks_used is not None
+                            else _NO_ROWS_MAX_CHUNKS_PER_SWEEP
+                        )
+                        if matched_uids and remaining_chunks > 0:
                             empty_pairs = self._zero_rows_for_uuids(
                                 service_id,
                                 {dom: matched_uids},
-                                max_chunks=_NO_ROWS_MAX_CHUNKS_PER_SWEEP,
+                                max_chunks=remaining_chunks,
                                 checked_out=checked_by_dom,
                             )
                         checked_uids = checked_by_dom.get(dom, set())
@@ -1827,11 +1960,13 @@ class PublicationReaper:
         promoted_list: list[str] = []
         promote_rows_by_batch: dict[str, int] = {}
         zero_row_batches: set[str] = set()
+        zero_row_chunks_used: dict[str, int] = {}
         if zero_row_checks:
             zero_row_batches, checked_batches = self._zero_rows_for_batches(
                 service_id,
                 [(batch_id, info["domain"], info["generation"]) for batch_id, info, _disp in zero_row_checks],
                 max_chunks=None if abandon_after_seconds is not None else _NO_ROWS_MAX_CHUNKS_PER_SWEEP,
+                chunks_used_out=zero_row_chunks_used,
             )
             republished_siblings = self._republished_siblings(
                 service_id,
@@ -1842,14 +1977,38 @@ class PublicationReaper:
                 },
             )
             promotion_checks: list[tuple[str, dict[str, Any]]] = []
+            dup_orphan_checks = 0
+            dup_orphan_timed_out = False
             for batch_id, info, disposition in zero_row_checks:
                 if batch_id not in checked_batches:
                     kept["clickhouse_rows_unverified"] += 1
                     unprovable.append(batch_id)
                 elif batch_id not in zero_row_batches:
-                    if batch_id in republished_siblings or self._is_duplicate_orphan(
-                        service_id, info["domain"], info["generation"], batch_id
+                    dup_matched = False
+                    if batch_id in republished_siblings:
+                        dup_matched = True
+                    elif (
+                        self._duplicate_orphan_checker is not None
+                        and info["domain"] == "request"
+                        and not dup_orphan_timed_out
+                        and dup_orphan_checks < _MAX_DUPLICATE_ORPHAN_CHECKS_PER_SWEEP
                     ):
+                        dup_matched, attempted, timed_out = self._check_duplicate_orphan(
+                            service_id,
+                            info["domain"],
+                            info["generation"],
+                            batch_id,
+                            updated_at=info.get("updated_at"),
+                        )
+                        if attempted:
+                            dup_orphan_checks += 1
+                        if timed_out:
+                            dup_orphan_timed_out = True
+                            logger.warning(
+                                "high-scale publication reaper aborted remaining duplicate-orphan checks after timeout",
+                                extra={"service_id": service_id, "domain": info["domain"], "batch_id": batch_id},
+                            )
+                    if dup_matched:
                         direct_proven.append(batch_id)
                     elif (
                         self._batch_promoter is not None
@@ -1928,6 +2087,7 @@ class PublicationReaper:
                     for b in sorted({*superseded, *abandoned} & zero_row_batches)
                 ],
                 grace_seconds=grace_seconds,
+                zero_row_chunks_used=zero_row_chunks_used,
             )
             if apply and self._receipt_retirer is not None and self._zero_rows_checker is not None
             else {}

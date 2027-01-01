@@ -1198,20 +1198,14 @@ def test_pending_publication_manifests_keyset_pagination_and_unblocked_reap_page
     assert all(seed.status(bid) == "superseded" for bid in provable_direct)
     assert all(seed.status(bid) == "pending" for bid in stuck_direct)
 
-    # Once caught up (cursors None and no changes), normal interval_seconds (60s) resumes.
-    idle = None
-    for _ in range(5):
-        now[0] += 5.0
-        candidate = reaper.maybe_reap(seed.sid)
-        if (
-            candidate is not None
-            and candidate.cursor is None
-            and candidate.pending_cursor is None
-            and candidate.applied == 0
-        ):
-            idle = candidate
-            break
-    assert idle is not None
+    # Once zero-progress sweeps persist (or cursors drain with no changes), normal interval_seconds (60s) resumes.
+    if reaper._next_interval[seed.sid] != 60.0:
+        for _ in range(5):
+            now[0] += 5.0
+            candidate = reaper.maybe_reap(seed.sid)
+            if candidate is not None and candidate.applied == 0 and reaper._next_interval[seed.sid] == 60.0:
+                break
+    assert reaper._next_interval[seed.sid] == 60.0
     now[0] += 30.0
     assert reaper.maybe_reap(seed.sid) is None
     now[0] += 31.0
@@ -1474,6 +1468,7 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
 
     calls.clear()
     single_counts.update(request_aggregates_v2=0, request_aggregates=2)
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker("svc-b", "request_aggregate", b3) is False
     assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
@@ -1481,11 +1476,13 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
     for bad_table, checked in (("request_aggregates_v2", 1), ("request_aggregates", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": "bad"}]}
+        checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
         assert checker("svc-b", "request_aggregate", b3) is False
         assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
 
     override = {}
     calls.clear()
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker.batch("svc-b", {"request_aggregate": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
     assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
     assert calls[1][2] is not None
@@ -1493,16 +1490,19 @@ def test_clickhouse_batch_has_no_rows_dual_write_checks_v1_and_v2(monkeypatch: p
     assert b1 in calls[1][2]["batch_ids"] and b3 in calls[1][2]["batch_ids"]
 
     calls.clear()
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker.batch("svc-b", {"request_aggregate": {b1}}) == frozenset()  # type: ignore[attr-defined]
     assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"]
 
     calls.clear()
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker.batch("svc-b", {"request_aggregate": {b2}}) == frozenset()  # type: ignore[attr-defined]
     assert [t for t, _, _ in calls] == ["request_aggregates_v2"]
 
     for bad_table, checked in (("request_aggregates_v2", 1), ("request_aggregates", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": 0}]}
+        checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
         assert checker.batch("svc-b", {"request_aggregate": {b1, b3}}) == frozenset()  # type: ignore[attr-defined]
         assert [t for t, _, _ in calls] == ["request_aggregates_v2", "request_aggregates"][:checked]
 
@@ -1544,6 +1544,7 @@ def test_clickhouse_batch_has_no_rows_request_facts_dual_write_checks_v1_and_v2(
     assert [t for t, _ in calls] == ["request_facts_v2"]
 
     calls.clear()
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker.batch("svc-r", {"request": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
     assert [t for t, _ in calls] == ["request_facts_v2", "request_facts"]
 
@@ -1595,6 +1596,7 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
 
     calls.clear()
     single_counts.update(performance_minute_dimensions_v2=0, performance_minute_dimensions=2)
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker("svc-b", "performance_dimensions", b3) is False
     assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
 
@@ -1602,6 +1604,7 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
     for bad_table, checked in (("performance_minute_dimensions_v2", 1), ("performance_minute_dimensions", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": "bad"}]}
+        checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
         assert checker("svc-b", "performance_dimensions", b3) is False
         assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][
             :checked
@@ -1609,6 +1612,7 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
 
     override = {}
     calls.clear()
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker.batch("svc-b", {"performance_dimensions": {b1, b2, b3}}) == frozenset({b3})  # type: ignore[attr-defined]
     assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
     assert calls[1][2] is not None
@@ -1616,16 +1620,19 @@ def test_clickhouse_batch_has_no_rows_perf_dims_dual_write_checks_v1_and_v2(monk
     assert b1 in calls[1][2]["batch_ids"] and b3 in calls[1][2]["batch_ids"]
 
     calls.clear()
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker.batch("svc-b", {"performance_dimensions": {b1}}) == frozenset()  # type: ignore[attr-defined]
     assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"]
 
     calls.clear()
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
     assert checker.batch("svc-b", {"performance_dimensions": {b2}}) == frozenset()  # type: ignore[attr-defined]
     assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2"]
 
     for bad_table, checked in (("performance_minute_dimensions_v2", 1), ("performance_minute_dimensions", 2)):
         calls.clear()
         override = {bad_table: [{"row_count": 0}]}
+        checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
         assert checker.batch("svc-b", {"performance_dimensions": {b1, b3}}) == frozenset()  # type: ignore[attr-defined]
         assert [t for t, _, _ in calls] == ["performance_minute_dimensions_v2", "performance_minute_dimensions"][
             :checked
@@ -1914,7 +1921,7 @@ class _ChdbParamClient:
                 if ch_type.startswith("DateTime64") and hasattr(val, "strftime"):
                     ts = val.strftime("%Y-%m-%d %H:%M:%S.") + f"{val.microsecond // 1000:03d}"
                     return f"toDateTime64('{ts}', 3, 'UTC')"
-                if ch_type == "Array(UUID)":
+                if ch_type in {"Array(UUID)", "Array(String)"}:
                     return str(val)
                 escaped = str(val).replace("\\", "\\\\").replace("'", "\\'")
                 if ch_type == "UUID":
@@ -4895,3 +4902,489 @@ def test_retire_receipts_rotates_domains_and_stops_cursor_on_budget_exhaustion(m
         assert c3 == {"assets_dims": 1, "request": 1}
     finally:
         session.close()
+
+
+@pytest.mark.no_postgres
+def test_duplicate_orphan_checker_prewhere_stats_and_timeout_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    from uuid import UUID
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    uid = str(UUID(int=99))
+    seen: list[tuple[str, object]] = []
+
+    class _RealLikeClient:
+        _http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            seen.append((sql, settings))
+            if len(seen) == 1:
+                return [
+                    {
+                        "receipt_rows": 1,
+                        "visible_receipt_rows": 0,
+                        "latest_publication_state": "pending",
+                        "latest_visible_rows": 0,
+                        "latest_quorum_acked": 0,
+                    }
+                ]
+            if len(seen) == 2:
+                return [
+                    {
+                        "total_rows": 1,
+                        "invalid_rows": 0,
+                        "min_ts": "2026-12-28 06:10:17.843",
+                        "max_ts": "2026-12-28 06:10:17.843",
+                    }
+                ]
+            return [{"orphan_rows": 1, "unmatched_rows": 0}]
+
+    assert publication_reaper.clickhouse_batch_is_duplicate_orphan(_RealLikeClient())("svc-a", "request", "1", uid)
+    assert "PREWHERE service_id={service_id:String} AND batch_id={batch_id:UUID}" in seen[1][0]
+    assert seen[1][1] == {"max_execution_time": "60"}
+    assert seen[2][1] == {"max_execution_time": "60"}
+
+
+@pytest.mark.no_postgres
+def test_reaper_duplicate_orphan_negative_backoff_reset_cap_and_timeout_short_circuit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import UTC, datetime
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    clock = [1000.0]
+    ts1 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    ts2 = datetime(2026, 12, 1, 12, 5, tzinfo=UTC)
+    batch_ids = [f"b-req-{i}" for i in range(7)]
+
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ("request",)
+    control.committed_archive_manifests.return_value = []
+    control.publication_manifest_states.return_value = {}
+    control.archive_manifest_domains_for_service.return_value = []
+    control.archive_manifest_source_states.return_value = {}
+    control.archive_manifest_domains.return_value = {}
+    rows = [
+        {
+            "batch_id": bid,
+            "domain": "request",
+            "generation": "1",
+            "expected_rows": 5,
+            "age_seconds": 7200.0,
+            "updated_at": ts1,
+            "source_keys": (f"raw/req/{bid}.gz",),
+        }
+        for bid in batch_ids
+    ]
+    control.pending_publication_manifests.return_value = rows
+    control.source_statuses_for_keys.return_value = {f"raw/req/{bid}.gz": "appended" for bid in batch_ids}
+
+    calls: list[str] = []
+    raise_timeout_for: set[str] = set()
+    uuid_to_bid = {publication_batch_uuid("svc-a", "request", "1", bid): bid for bid in batch_ids}
+
+    def _dup_check(_sid: str, _dom: str, _gen: str, uid: str) -> bool:
+        bid = uuid_to_bid[uid]
+        calls.append(bid)
+        if bid in raise_timeout_for:
+            raise TimeoutError("clickhouse timed out")
+        return False
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: False,
+        duplicate_orphan_checker=_dup_check,
+        clock=lambda: clock[0],
+    )
+
+    # Sweep 1: capped at 5 checks; batches 0..4 enter 5m (300s) backoff.
+    res1 = reaper.reap("svc-a", apply=False, grace_seconds=300.0)
+    assert calls == batch_ids[:5]
+    assert res1.kept == {"clickhouse_rows_present": 7}
+
+    # Sweep 2 inside 300s: skips backed-off 0..4 and checks remaining 5..6.
+    calls.clear()
+    clock[0] = 1010.0
+    reaper.reap("svc-a", apply=False, grace_seconds=300.0)
+    assert calls == batch_ids[5:]
+
+    # Updating updated_at on batch 0 resets its backoff immediately.
+    calls.clear()
+    rows[0]["updated_at"] = ts2
+    reaper.reap("svc-a", apply=False, grace_seconds=300.0)
+    assert calls == [batch_ids[0]]
+
+    # Exponential backoff progression on batch 0: 300s -> 900s -> 3600s -> 21600s.
+    reaper_exp = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        duplicate_orphan_checker=_dup_check,
+        clock=lambda: clock[0],
+    )
+    calls.clear()
+    clock[0] = 0.0
+    assert reaper_exp._is_duplicate_orphan("svc-a", "request", "1", batch_ids[0], updated_at=ts1) is False
+    for wait_s in (300.0, 900.0, 3600.0, 21600.0):
+        clock[0] += wait_s - 1.0
+        assert reaper_exp._is_duplicate_orphan("svc-a", "request", "1", batch_ids[0], updated_at=ts1) is False
+        assert len(calls) == 1
+        calls.clear()
+        clock[0] += 1.0
+        assert reaper_exp._is_duplicate_orphan("svc-a", "request", "1", batch_ids[0], updated_at=ts1) is False
+        assert len(calls) == 1
+
+    # Timeout short-circuits remaining duplicate-orphan checks in the same sweep.
+    calls.clear()
+    clock[0] = 10000.0
+    raise_timeout_for.add(batch_ids[1])
+    reaper_to = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=lambda _s, _d, _u: False,
+        duplicate_orphan_checker=_dup_check,
+        clock=lambda: clock[0],
+    )
+    res_to = reaper_to.reap("svc-a", apply=False, grace_seconds=300.0)
+    assert calls == batch_ids[:2]
+    assert res_to.kept == {"clickhouse_rows_present": 7}
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_caches_present_ttl_and_low_slow_threshold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from uuid import UUID
+
+    b_empty, b_present = str(UUID(int=91)), str(UUID(int=92))
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    now = 100.0
+    monkeypatch.setattr(publication_reaper.time, "monotonic", lambda: now)
+    calls: list[str] = []
+    durations: list[float] = []
+    present_ids: set[str] = {b_present}
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            nonlocal now
+            calls.append(sql)
+            if durations:
+                now += durations.pop(0)
+            if "row_count" in sql:
+                uid = (params or {}).get("batch_id", "")
+                return [{"row_count": 3 if uid in present_ids else 0}]
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": bid} for bid in present_ids if bid in raw_ids]
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client())
+    chunks_used: dict[str, int] = {}
+    assert checker.batch("svc-p", {"request": {b_empty, b_present}}, chunks_used_out=chunks_used) == frozenset(
+        {b_empty}
+    )  # type: ignore[attr-defined]
+    assert len(calls) == 1
+    assert chunks_used == {"request": 1}
+
+    # Within 15 min TTL, b_present is answered from cache with zero ClickHouse queries and 0 chunks used.
+    calls.clear()
+    chunks_used.clear()
+    now = 999.0
+    assert checker.batch("svc-p", {"request": {b_present}}, chunks_used_out=chunks_used) == frozenset()  # type: ignore[attr-defined]
+    assert calls == []
+    assert chunks_used == {}
+    assert checker("svc-p", "request", b_present) is False
+    assert calls == []
+
+    # After 15 min TTL expires, re-queries ClickHouse (fail-closed -> self-healing).
+    now = 1001.0
+    present_ids.clear()
+    assert checker("svc-p", "request", b_present) is True
+    assert len(calls) == 1
+
+    # 1.2s scan triggers the lowered 0.5s slow-scan threshold -> 30s backoff floor.
+    calls.clear()
+    durations.append(1.2)
+    assert checker.batch("svc-p", {"request": {b_empty}}) == frozenset({b_empty})  # type: ignore[attr-defined]
+    assert len(calls) == 1
+    now += 29.0
+    assert checker.batch("svc-p", {"request": {b_empty}}) == frozenset()  # type: ignore[attr-defined]
+    assert len(calls) == 1
+
+
+@pytest.mark.no_postgres
+def test_publication_receipts_and_retirer_group_by_domain_generation_prewhere() -> None:
+    from uuid import UUID
+
+    u1, u2, u3 = (str(UUID(int=i)) for i in (101, 102, 103))
+    seen: list[tuple[str, dict]] = []
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None):
+            seen.append((sql, dict(params or {})))
+            dom = (params or {})["domain"]
+            gen = (params or {})["generation"]
+            return [
+                {
+                    "domain": dom,
+                    "generation": gen,
+                    "batch_id": u1 if dom == "request" else u3,
+                    "receipt_rows": 1,
+                    "visible_receipt_rows": 0,
+                    "latest_publication_state": "pending",
+                    "latest_expected_rows": 1,
+                    "latest_visible_rows": 0,
+                    "latest_quorum_acked": 0,
+                    "latest_batch_digest": "d",
+                    "latest_manifest_version": 1,
+                }
+            ]
+
+        def insert_rows(self, table: str, columns: list[str], rows: list[tuple]) -> int:  # noqa: ARG002
+            return len(rows)
+
+    refs = {("request", "1", u1), ("request", "1", u2), ("assets_dims", "2", u3)}
+    lookup = publication_reaper.clickhouse_publication_receipts(_Client())
+    found = lookup("svc-r", frozenset(refs))
+    assert set(found) == {("request", "1", u1), ("assets_dims", "2", u3)}
+    assert len(seen) == 2
+    for sql, params in seen:
+        assert (
+            "PREWHERE service_id={service_id:String} AND domain={domain:String} "
+            "AND generation={generation:String} WHERE batch_id IN {batch_ids:Array(String)}"
+        ) in sql
+        assert params["service_id"] == "svc-r"
+
+    seen.clear()
+    retirer = publication_reaper.clickhouse_batch_receipt_retirer(_Client())
+    assert retirer.retire_receipts("svc-r", sorted(refs)) == {"assets_dims": 1, "request": 1}
+    assert len(seen) == 2
+    assert all("PREWHERE service_id={service_id:String} AND domain={domain:String}" in sql for sql, _ in seen)
+
+
+@pytest.mark.no_postgres
+def test_prove_republished_siblings_caches_confirmed_visible_receipts_with_ttl() -> None:
+    clock = [100.0]
+    control = MagicMock()
+    control.publications_sharing_sources.return_value = [
+        {
+            "batch_id": "b-req-sup",
+            "domain": "request",
+            "generation": "1",
+            "status": "superseded",
+            "expected_rows": 3,
+            "visible_rows": 0,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-req-vis",
+            "domain": "request",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 3,
+            "visible_rows": 3,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-dom-vis",
+            "domain": "value_summary",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 2,
+            "visible_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+    ]
+    control.source_accepted_rows.return_value = {"raw/a": 3}
+
+    seen_refs: list[frozenset[tuple[str, str, str]]] = []
+    req_vis_uid = publication_batch_uuid("svc-c", "request", "2", "b-req-vis")
+    dom_vis_uid = publication_batch_uuid("svc-c", "value_summary", "2", "b-dom-vis")
+    orphan_uid = publication_batch_uuid("svc-c", "value_summary", "1", "b-orphan")
+    receipt_map = {
+        ("request", "2", req_vis_uid): {
+            "receipt_rows": 2,
+            "visible_receipt_rows": 1,
+            "latest_publication_state": "visible",
+            "latest_expected_rows": 3,
+            "latest_visible_rows": 3,
+            "latest_quorum_acked": 1,
+        },
+        ("value_summary", "2", dom_vis_uid): {
+            "receipt_rows": 2,
+            "visible_receipt_rows": 1,
+            "latest_publication_state": "visible",
+            "latest_expected_rows": 2,
+            "latest_visible_rows": 2,
+            "latest_quorum_acked": 1,
+        },
+        ("value_summary", "1", orphan_uid): {
+            "receipt_rows": 1,
+            "visible_receipt_rows": 0,
+            "latest_publication_state": "pending",
+            "latest_expected_rows": 2,
+            "latest_visible_rows": 0,
+            "latest_quorum_acked": 0,
+        },
+    }
+
+    def _read_receipts(_sid: str, refs):
+        seen_refs.append(frozenset(refs))
+        return {r: receipt_map[r] for r in refs if r in receipt_map}
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        publication_receipts=_read_receipts,
+        clock=lambda: clock[0],
+    )
+    siblings = {
+        "b-orphan": {
+            "domain": "value_summary",
+            "generation": "1",
+            "expected_rows": 2,
+            "source_keys": ("raw/a",),
+        }
+    }
+    assert reaper._prove_republished_siblings("svc-c", siblings, _read_receipts) == frozenset({"b-orphan"})
+    assert seen_refs[0] == frozenset(
+        {("request", "2", req_vis_uid), ("value_summary", "2", dom_vis_uid), ("value_summary", "1", orphan_uid)}
+    )
+
+    # Within 30m TTL, only the orphan receipt is re-fetched; visible replacement receipts are cached.
+    clock[0] = 1000.0
+    assert reaper._prove_republished_siblings("svc-c", siblings, _read_receipts) == frozenset({"b-orphan"})
+    assert seen_refs[1] == frozenset({("value_summary", "1", orphan_uid)})
+
+    # After 30m TTL expires, visible replacement receipts are re-fetched.
+    clock[0] = 1901.0
+    assert reaper._prove_republished_siblings("svc-c", siblings, _read_receipts) == frozenset({"b-orphan"})
+    assert seen_refs[2] == frozenset(
+        {("request", "2", req_vis_uid), ("value_summary", "2", dom_vis_uid), ("value_summary", "1", orphan_uid)}
+    )
+
+
+@pytest.mark.no_postgres
+def test_zero_progress_cursors_fall_back_from_catchup_interval() -> None:
+    from datetime import UTC, datetime
+
+    ts = datetime(2026, 12, 31, tzinfo=UTC)
+    clock = [100.0]
+    reaper = PublicationReaper(
+        control=MagicMock(),
+        visible_receipts=_no_receipts,
+        interval_seconds=60.0,
+        clock=lambda: clock[0],
+    )
+    reaper.reap = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda *_a, **_kw: publication_reaper.ReapResult((), {}, 0, 10, None, pending_cursor=(ts, "p1"))
+    )
+
+    # drain_bounded spending multiple zero-progress pages backs off immediately to interval_seconds (60s).
+    res = reaper.drain_bounded("svc-stuck", max_pages=3)
+    assert res is not None
+    assert res.pending_cursor == (ts, "p1")
+    assert reaper._next_interval["svc-stuck"] == 60.0
+
+    # Two consecutive zero-progress single-page sweeps also back off to 60s.
+    reaper2 = PublicationReaper(
+        control=MagicMock(),
+        visible_receipts=_no_receipts,
+        interval_seconds=60.0,
+        clock=lambda: clock[0],
+    )
+    reaper2.reap = MagicMock(  # type: ignore[method-assign]
+        side_effect=lambda *_a, **_kw: publication_reaper.ReapResult((), {}, 0, 10, None, pending_cursor=(ts, "p1"))
+    )
+    assert reaper2.maybe_reap("svc-stuck2") is not None
+    assert reaper2._next_interval["svc-stuck2"] == 5.0
+    clock[0] += 5.0
+    assert reaper2.maybe_reap("svc-stuck2") is not None
+    assert reaper2._next_interval["svc-stuck2"] == 5.0
+    clock[0] += 5.0
+    assert reaper2.maybe_reap("svc-stuck2") is not None
+    assert reaper2._next_interval["svc-stuck2"] == 60.0
+
+
+@pytest.mark.no_postgres
+def test_reap_does_not_let_retire_receipts_double_spend_zero_row_chunks() -> None:
+    from datetime import UTC, datetime
+    from uuid import UUID
+
+    now = datetime(2026, 12, 31, 8, 0, tzinfo=UTC)
+    sid = "svc-budget"
+    b_ids = [f"b-req-{i}" for i in range(60)]
+    old_uids = [str(UUID(int=500 + i)) for i in range(5)]
+
+    control = MagicMock()
+    control.pending_publication_domains.return_value = ("request",)
+    control.committed_archive_manifests.return_value = []
+    control.publication_manifest_states.return_value = {}
+    control.archive_manifest_domains_for_service.return_value = []
+    control.archive_manifest_source_states.return_value = {}
+    control.archive_manifest_domains.return_value = {}
+    control.pending_publication_manifests.return_value = [
+        {
+            "batch_id": bid,
+            "domain": "request",
+            "generation": "1",
+            "expected_rows": 5,
+            "age_seconds": 7200.0,
+            "updated_at": now,
+            "source_keys": (f"raw/req/{bid}.gz",),
+        }
+        for bid in b_ids
+    ]
+    control.source_statuses_for_keys.return_value = {f"raw/req/{bid}.gz": "appended" for bid in b_ids}
+    control.retired_publication_batch_uuids.return_value = frozenset(old_uids)
+
+    zero_calls: list[str] = []
+
+    def _zero_single(_s: str, _d: str, _u: str) -> bool:
+        return False
+
+    def _zero_batch(
+        _s: str,
+        by_domain: dict[str, set[str]],
+        *,
+        max_chunks: int | None = None,  # noqa: ARG001
+        checked_out: set[str] | None = None,
+        chunks_used_out: dict[str, int] | None = None,
+    ) -> frozenset[str]:
+        dom, uids = next(iter(by_domain.items()))
+        zero_calls.append(f"{dom}:{len(uids)}")
+        if checked_out is not None:
+            checked_out.update(sorted(uids)[:50])
+        if chunks_used_out is not None:
+            chunks_used_out[dom] = 2
+        return frozenset()
+
+    _zero_batch._supports_max_chunks = True  # type: ignore[attr-defined]
+    _zero_batch._supports_checked_out = True  # type: ignore[attr-defined]
+    _zero_batch._supports_chunks_used = True  # type: ignore[attr-defined]
+    _zero_single.batch = _zero_batch  # type: ignore[attr-defined]
+
+    retirer = MagicMock()
+    retirer.list_pending_receipts.return_value = (
+        [
+            {
+                "domain": "request",
+                "generation": "1",
+                "batch_id": uid,
+                "earliest_updated_at": now,
+            }
+            for uid in old_uids
+        ],
+        None,
+    )
+    retirer.retire_receipts.return_value = {}
+
+    reaper = PublicationReaper(
+        control=control,
+        visible_receipts=_no_receipts,
+        zero_rows_checker=_zero_single,
+        receipt_retirer=retirer,
+    )
+    res = reaper.reap(sid, apply=True, grace_seconds=300.0)
+    assert res.retired_receipts == 0
+    assert zero_calls == ["request:60"]
+    retirer.retire_receipts.assert_not_called()
+    assert sid not in reaper._retire_domain_cursors or "request" not in reaper._retire_domain_cursors[sid]
