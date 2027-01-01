@@ -7886,11 +7886,11 @@ def test_r73_url_cache_and_geo_overflow_fallback_and_empty_short_circuit() -> No
 
     big_urls = [
         {"url": f"/u/{i:06d}/{'x' * 60}", "c_w_hit": 0, "c_w_total": 10, "p_w_pass": 0, "p_w_total": 10}
-        for i in range(1200)
+        for i in range(4000)
     ]
     big_cities = [
         {"g_city": 0, "country": "US", "city": f"City{'x' * 40}{i:05d}", "region": "ST", "w_cnt": 10, "w_err": 0}
-        for i in range(1500)
+        for i in range(4500)
     ]
     ov_client = _BatchFakeClient({"batch_url_cache": big_urls, "batch_geo": big_cities})
     _run(ov_client)
@@ -8176,3 +8176,207 @@ def test_r74_beaconing_cand_p_in_prewhere_explain(
         assert all("multiSearchAnyCaseInsensitive" not in ln for ln in pre_lines), plan
         rows = json.loads(str(db.query(rewritten, "JSON", params=bound)))["data"]
         assert any(r["entity"] == ip for r in rows)
+
+
+def test_r75_url_cache_and_geo_multichunk_budget_chdb_parity(tmp_path: Path) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    from backend.core.clickhouse.params import _parameter
+    from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+    svc = "svc-r75-multichunk"
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_start = datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    w_end = datetime(2026, 12, 20, 16, 0, tzinfo=UTC)
+
+    # Combined country+city wire bytes over 256 KiB must fall back even when each part alone fits.
+    mixed_ov_rows = [
+        {"g_city": 1, "country": f"C{i:04d}{'z' * 55}", "city": "", "region": "", "w_cnt": 10, "w_err": 0}
+        for i in range(1500)
+    ] + [
+        {"g_city": 0, "country": "US", "city": f"City{'y' * 40}{i:05d}", "region": "ST", "w_cnt": 10, "w_err": 0}
+        for i in range(3000)
+    ]
+    assert (
+        batches._json_array_wire_bytes(
+            list(
+                dict.fromkeys(
+                    [r["country"] for r in mixed_ov_rows if r["g_city"] == 1]
+                    + [r["country"] for r in mixed_ov_rows if r["g_city"] == 0]
+                )
+            )
+        )
+        < batches._CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES
+    )
+    assert (
+        batches._json_zip_wire_bytes(
+            [(r["country"], r["city"], r["region"]) for r in mixed_ov_rows if r["g_city"] == 0]
+        )
+        < batches._CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES
+    )
+    assert batches._build_geo_baseline(
+        {"new_country_traffic", "new_city_traffic"},
+        mixed_ov_rows,
+        filter_clause="",
+        baseline_hours=4.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    ) == (None, True)
+
+    def _fmt(v: Any) -> str:
+        return f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v)
+
+    def _query(db: Any, sql: str, params: dict[str, Any], analyzer: int) -> list[dict[str, Any]]:
+        bound = {k: _fmt(v) for k, v in params.items()}
+        out = str(db.query(f"{sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=bound))
+        return json.loads(out)["data"]
+
+    with chdb_session.Session(path=str(tmp_path / "r75_multichunk")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        for stmt in clickhouse_single_node_ddl():
+            db.query(stmt)
+        db.query(
+            "INSERT INTO high_scale_batch_publications "
+            "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+            "quorum_acked, publication_state, manifest_version) VALUES "
+            f"('{b_vis}','{svc}','request',1,'d',1,1,1,'visible',1)"
+        )
+        # 3,000 URLs (7-8 MISS rows each -> ~111 KiB, 2 chunks) and 4,500 cities (5 rows each -> ~119 KiB, 2 chunks).
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, batch_id, publication_state, event_id, event_timestamp, url, country, custom_fields) "
+            f"SELECT '{svc}', '{b_vis}', 'visible', "
+            "toUUID(concat('00000000-0000-0000-0000-', lpad(toString(number), 12, '0'))), "
+            "toDateTime64('2026-12-20 13:00:00.000', 3, 'UTC'), "
+            "concat('/api/v1/catalog/product/item/', lpad(toString(number % 3000), 6, '0')), "
+            "'US', "
+            "map('cache', 'MISS', 'city', concat('City Name ', lpad(toString(number % 4500), 4, '0')), 'region', 'CA', 'status', '200') "
+            "FROM numbers(22500)"
+        )
+        # Seed baseline + window signals so both detectors emit non-empty results across the chunked IN sets.
+        signal_rows = (
+            [
+                f"('{svc}','{b_vis}','visible','a0000000-0000-0000-0000-{i:012d}','2026-12-20 09:00:00','/api/v1/catalog/product/item/000001','US',{{'cache':'HIT','city':'City Name 0001','region':'CA','status':'200'}})"
+                for i in range(25)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','b0000000-0000-0000-0000-{i:012d}','2026-12-20 13:10:00','/api/v1/catalog/product/item/000001','US',{{'cache':'MISS','city':'City Name 0001','region':'CA','status':'500'}})"
+                for i in range(10)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','c0000000-0000-0000-0000-{i:012d}','2026-12-20 09:00:00','/api/v1/catalog/product/item/002999','US',{{'cache':'MISS','city':'City Name 0002','region':'CA','status':'200'}})"
+                for i in range(55)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','e0000000-0000-0000-0000-{i:012d}','2026-12-20 09:00:00','/api/v1/catalog/product/item/000002','US',{{'cache':'MISS','city':'City Name 4499','region':'CA','status':'200'}})"
+                for i in range(9)
+            ]
+            + [
+                f"('{svc}','{b_vis}','visible','d0000000-0000-0000-0000-{i:012d}','2026-12-20 13:10:00','/api/v1/catalog/product/item/002999','US',{{'cache':'PASS','city':'City Name 4499','region':'CA','status':'200'}})"
+                for i in range(25)
+            ]
+        )
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, batch_id, publication_state, event_id, event_timestamp, url, country, custom_fields) VALUES "
+            + ",".join(signal_rows)
+        )
+        params: dict[str, Any] = {
+            "service_id": svc,
+            "baseline_start": b_start,
+            "window_start": w_start,
+            "window_end": w_end,
+            "baseline_hours": 4.0,
+            "window_hours": 4.0,
+        }
+        uc_active = {"cache_collapse", "cacheability_regression"}
+        geo_active = {"new_country_traffic", "new_city_traffic", "city_surges", "city_error_spikes"}
+
+        old_uc, _ = batches._build_url_cache(
+            uc_active,
+            present={"url", "cache"},
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=4.0,
+            window_hours=4.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=w_end,
+        )
+        uc_w, _ = batches._build_url_cache_window(
+            uc_active, filter_clause="", window_hours=4.0, window_start=w_start, window_end=w_end
+        )
+        old_g, _ = batches._build_geo(
+            geo_active,
+            present={"country", "city", "region", "status"},
+            rollup_span=None,
+            filter_clause="",
+            baseline_hours=4.0,
+            window_hours=4.0,
+            baseline_start=b_start,
+            window_start=w_start,
+            window_end=w_end,
+        )
+        geo_w, _ = batches._build_geo_window(
+            geo_active, filter_clause="", window_hours=4.0, window_start=w_start, window_end=w_end
+        )
+
+        for analyzer in (0, 1):
+            old_uc_r = _query(db, old_uc, params, analyzer)
+            uc_w_r = _query(db, uc_w, params, analyzer)
+            assert len(uc_w_r) == 3000
+            uc_spec, uc_ov = batches._build_url_cache_baseline(
+                uc_active,
+                uc_w_r,
+                filter_clause="",
+                baseline_hours=4.0,
+                baseline_start=b_start,
+                window_start=w_start,
+            )
+            assert not uc_ov and uc_spec is not None
+            assert "arrayConcat(" in uc_spec[0]
+            assert len(uc_spec[0].encode("utf-8")) < 8192
+            uc_param_sizes = [len(_parameter(v).encode("utf-8")) for v in uc_spec[1].values()]
+            assert all(sz <= batches._CANDIDATE_JSON_MAX_WIRE_BYTES for sz in uc_param_sizes)
+            assert (
+                batches._CANDIDATE_JSON_MAX_WIRE_BYTES
+                < sum(uc_param_sizes)
+                <= batches._CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES
+            )
+            uc_b_r = _query(db, uc_spec[0], {**params, **uc_spec[1]}, analyzer)
+            new_uc_r = batches._merge_url_cache_phase2(uc_active, uc_w_r, uc_b_r)
+            got_uc = batches._extract_url_cache(new_uc_r, uc_active, window_hours=4.0, baseline_hours=4.0)
+            exp_uc = batches._extract_url_cache(old_uc_r, uc_active, window_hours=4.0, baseline_hours=4.0)
+            assert got_uc == exp_uc
+            assert {r[0] for r in got_uc["cache_collapse"]} == {"/api/v1/catalog/product/item/000001"}
+            assert {r[0] for r in got_uc["cacheability_regression"]} == {"/api/v1/catalog/product/item/002999"}
+
+            old_g_r = _query(db, old_g, params, analyzer)
+            geo_w_r = _query(db, geo_w, params, analyzer)
+            city_rows = [r for r in geo_w_r if int(r["g_city"]) == 0]
+            assert len(city_rows) == 4500
+            geo_spec, geo_ov = batches._build_geo_baseline(
+                geo_active,
+                geo_w_r,
+                filter_clause="",
+                baseline_hours=4.0,
+                baseline_start=b_start,
+                window_start=w_start,
+            )
+            assert not geo_ov and geo_spec is not None
+            assert "arrayConcat(arrayZip(" in geo_spec[0]
+            assert len(geo_spec[0].encode("utf-8")) < 8192
+            geo_param_sizes = [len(_parameter(v).encode("utf-8")) for v in geo_spec[1].values()]
+            assert all(sz <= batches._CANDIDATE_JSON_MAX_WIRE_BYTES for sz in geo_param_sizes)
+            assert (
+                batches._CANDIDATE_JSON_MAX_WIRE_BYTES
+                < sum(geo_param_sizes)
+                <= batches._CANDIDATE_JSON_TOTAL_MAX_WIRE_BYTES
+            )
+            geo_b_r = _query(db, geo_spec[0], {**params, **geo_spec[1]}, analyzer)
+            new_g_r = batches._merge_geo_phase2(geo_active, geo_w_r, geo_b_r, window_hours=4.0, baseline_hours=4.0)
+            got_g = batches._extract_geo(new_g_r, geo_active, window_hours=4.0, baseline_hours=4.0)
+            exp_g = batches._extract_geo(old_g_r, geo_active, window_hours=4.0, baseline_hours=4.0)
+            assert got_g == exp_g
+            assert {r[1] for r in got_g["city_error_spikes"]} == {"City Name 0001"}
+            assert {r[1] for r in got_g["city_surges"]} == {"City Name 4499"}
