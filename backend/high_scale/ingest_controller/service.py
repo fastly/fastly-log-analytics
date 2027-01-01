@@ -2106,23 +2106,146 @@ def _assets_rollup_rows(
               )
         ) AS hs_agg
     """
-    cov_rows = service.client.execute(cov_sql, params)
-    if not cov_rows:
-        return None
-    cov = cov_rows[0]
-    uncovered_ranges = _assets_uncovered_ranges(cov, full_start, full_end)
-    if uncovered_ranges is None:
-        return None
-    if int(cov.get("dim_rows") or 0) == 0:
-        return None if (edge_params or uncovered_ranges) else ([], [])
-    raw_seconds = sum((hi - lo).total_seconds() for lo, hi in uncovered_ranges)
-    if "edge_start" in edge_params:
-        raw_seconds += (full_start - ensure_utc(edge_params["edge_start"])).total_seconds()
-    if "edge_end" in edge_params:
-        raw_seconds += (ensure_utc(edge_params["edge_end"]) - full_end).total_seconds()
-    total_seconds = (ensure_utc(end_dt) - ensure_utc(start_dt)).total_seconds()
-    if total_seconds <= 0 or raw_seconds * 2 > total_seconds:
-        return None
+
+    def _rollup_union_legs(dims_w: str, hs_w: str) -> list[str]:
+        return [
+            (
+                "SELECT 'dim' AS kind, toString(asset_type) AS out_asset_type, toString(cache_status) AS cache_status, "
+                "toString(content_encoding_norm) AS content_encoding_norm, is_compressed, is_compressible, "
+                "missing_ttl, missing_encoding, requests, bytes, '' AS url, toInt32(0) AS status, "
+                "toFloat64(0) AS ttl_sum, toUInt64(0) AS ttl_count "
+                f"FROM {ASSETS_DIMS_TABLE} WHERE {dims_w}"
+            ),
+            (
+                "SELECT toString(kind) AS kind, toString(asset_type) AS out_asset_type, '' AS cache_status, "
+                "'' AS content_encoding_norm, toUInt8(0) AS is_compressed, toUInt8(0) AS is_compressible, "
+                "toUInt64(0) AS missing_ttl, toUInt64(0) AS missing_encoding, requests, bytes, "
+                "url, status, ttl_sum, ttl_count "
+                f"FROM {ASSETS_HOTSPOTS_TABLE} WHERE {hs_w}"
+            ),
+        ]
+
+    def _build_combined_sql(legs: list[str], *, tag: str) -> str:
+        union_sql = " UNION ALL ".join(legs)
+        return f"""
+        /* {tag} */
+        SELECT kind, out_asset_type AS asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
+               toInt64(out_missing_ttl) AS missing_ttl, toInt64(out_missing_encoding) AS missing_encoding,
+               toInt64(out_requests) AS requests, toInt64(out_bytes) AS bytes, url, metric_float,
+               toInt64(out_bytes) AS total_bytes, status
+        FROM (
+            SELECT kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
+                   out_missing_ttl, out_missing_encoding, out_requests, out_bytes, url, metric_float, status,
+                   row_number() OVER (
+                       PARTITION BY kind
+                       ORDER BY multiIf(
+                           kind = 'large', out_bytes,
+                           kind = 'low_ttl', out_requests,
+                           toUInt64(0)
+                       ) DESC, url ASC
+                   ) AS rn
+            FROM (
+                SELECT
+                    kind,
+                    out_asset_type,
+                    cache_status,
+                    content_encoding_norm,
+                    is_compressed,
+                    is_compressible,
+                    sum(missing_ttl) AS out_missing_ttl,
+                    sum(missing_encoding) AS out_missing_encoding,
+                    sum(requests) AS out_requests,
+                    sum(bytes) AS out_bytes,
+                    url,
+                    multiIf(
+                        kind = 'large', toFloat64(sum(bytes)) / nullIf(toFloat64(sum(requests)), 0.0),
+                        kind = 'low_ttl', sum(ttl_sum) / nullIf(toFloat64(sum(ttl_count)), 0.0),
+                        toFloat64(0)
+                    ) AS metric_float,
+                    status
+                FROM ({union_sql})
+                GROUP BY kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible, url, status
+            )
+            WHERE (kind = 'dim' AND out_requests > 0)
+               OR (kind = 'large' AND url != '' AND metric_float >= 10240)
+               OR (kind = 'low_ttl' AND url != '' AND isNotNull(metric_float) AND metric_float < 3600)
+        )
+        WHERE kind = 'dim' OR rn <= 20
+        ORDER BY kind ASC, rn ASC
+    """
+
+    def _split_combined_rows(rows: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return (
+            [d for d in rows if d.get("kind") == "dim"],
+            [d for d in rows if d.get("kind") in ("large", "low_ttl")],
+        )
+
+    cov_fallback = object()
+    cov_empty = object()
+
+    def _evaluate_coverage(cov_rows: list[dict[str, Any]]) -> list[tuple[datetime, datetime]] | object:
+        if not cov_rows:
+            return cov_fallback
+        cov = cov_rows[0]
+        uncovered = _assets_uncovered_ranges(cov, full_start, full_end)
+        if uncovered is None:
+            return cov_fallback
+        if int(cov.get("dim_rows") or 0) == 0:
+            return cov_fallback if (edge_params or uncovered) else cov_empty
+        raw_seconds = sum((hi - lo).total_seconds() for lo, hi in uncovered)
+        if "edge_start" in edge_params:
+            raw_seconds += (full_start - ensure_utc(edge_params["edge_start"])).total_seconds()
+        if "edge_end" in edge_params:
+            raw_seconds += (ensure_utc(edge_params["edge_end"]) - full_end).total_seconds()
+        total_seconds = (ensure_utc(end_dt) - ensure_utc(start_dt)).total_seconds()
+        if total_seconds <= 0 or raw_seconds * 2 > total_seconds:
+            return cov_fallback
+        return uncovered
+
+    def _discard_spec(spec_fut: Any) -> None:
+        if spec_fut.cancel():
+            return
+        try:
+            spec_fut.result()
+        except Exception:
+            logger.debug("discarded speculative assets rollup query failed", exc_info=True)
+
+    uncovered_ranges: list[tuple[datetime, datetime]]
+    if not edge_params:
+        # Pure-rollup top-20 cannot be merged with partial-minute edges without risking rank/threshold drift.
+        from backend.utils.telemetry.metrics import get_queries
+
+        spec_sql = _build_combined_sql(_rollup_union_legs(dims_where, hs_where), tag="assets:rollup_speculative")
+        get_queries()
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="hs-assets-rollup") as pool:
+            cov_fut = pool.submit(contextvars.copy_context().run, service.client.execute, cov_sql, params)
+            spec_fut = pool.submit(contextvars.copy_context().run, service.client.execute, spec_sql, params)
+            try:
+                cov_rows = cov_fut.result()
+            except Exception:
+                _discard_spec(spec_fut)
+                raise
+            verdict = _evaluate_coverage(cov_rows)
+            if verdict is cov_fallback:
+                _discard_spec(spec_fut)
+                return None
+            if verdict is cov_empty:
+                _discard_spec(spec_fut)
+                return ([], [])
+            assert isinstance(verdict, list)
+            uncovered_ranges = verdict
+            if not uncovered_ranges:
+                return _split_combined_rows(spec_fut.result())
+            _discard_spec(spec_fut)
+    else:
+        cov_rows = service.client.execute(cov_sql, params)
+        verdict = _evaluate_coverage(cov_rows)
+        if verdict is cov_fallback:
+            return None
+        if verdict is cov_empty:
+            return ([], [])
+        assert isinstance(verdict, list)
+        uncovered_ranges = verdict
 
     if uncovered_ranges:
         gap_bucket_preds = [
@@ -2141,22 +2264,7 @@ def _assets_rollup_rows(
     # Also exclude uncovered dim minutes from hotspots to prevent double-counting if hotspots landed alone or concurrently.
     rollup_hs_where = f"{hs_where}{gap_exclude_sql}"
 
-    union_legs = [
-        (
-            "SELECT 'dim' AS kind, toString(asset_type) AS out_asset_type, toString(cache_status) AS cache_status, "
-            "toString(content_encoding_norm) AS content_encoding_norm, is_compressed, is_compressible, "
-            "missing_ttl, missing_encoding, requests, bytes, '' AS url, toInt32(0) AS status, "
-            "toFloat64(0) AS ttl_sum, toUInt64(0) AS ttl_count "
-            f"FROM {ASSETS_DIMS_TABLE} WHERE {rollup_dims_where}"
-        ),
-        (
-            "SELECT toString(kind) AS kind, toString(asset_type) AS out_asset_type, '' AS cache_status, "
-            "'' AS content_encoding_norm, toUInt8(0) AS is_compressed, toUInt8(0) AS is_compressible, "
-            "toUInt64(0) AS missing_ttl, toUInt64(0) AS missing_encoding, requests, bytes, "
-            "url, status, ttl_sum, ttl_count "
-            f"FROM {ASSETS_HOTSPOTS_TABLE} WHERE {rollup_hs_where}"
-        ),
-    ]
+    union_legs = _rollup_union_legs(rollup_dims_where, rollup_hs_where)
     raw_preds: list[str] = []
     if "edge_start" in edge_params:
         raw_preds.append(
@@ -2250,58 +2358,8 @@ def _assets_rollup_rows(
                 OR (grouping(_ttl_url) = 0 AND _ttl_url != '')"""
         )
 
-    union_sql = " UNION ALL ".join(union_legs)
-    combined_sql = f"""
-        /* assets:rollup_combined */
-        SELECT kind, out_asset_type AS asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
-               toInt64(out_missing_ttl) AS missing_ttl, toInt64(out_missing_encoding) AS missing_encoding,
-               toInt64(out_requests) AS requests, toInt64(out_bytes) AS bytes, url, metric_float,
-               toInt64(out_bytes) AS total_bytes, status
-        FROM (
-            SELECT kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible,
-                   out_missing_ttl, out_missing_encoding, out_requests, out_bytes, url, metric_float, status,
-                   row_number() OVER (
-                       PARTITION BY kind
-                       ORDER BY multiIf(
-                           kind = 'large', out_bytes,
-                           kind = 'low_ttl', out_requests,
-                           toUInt64(0)
-                       ) DESC, url ASC
-                   ) AS rn
-            FROM (
-                SELECT
-                    kind,
-                    out_asset_type,
-                    cache_status,
-                    content_encoding_norm,
-                    is_compressed,
-                    is_compressible,
-                    sum(missing_ttl) AS out_missing_ttl,
-                    sum(missing_encoding) AS out_missing_encoding,
-                    sum(requests) AS out_requests,
-                    sum(bytes) AS out_bytes,
-                    url,
-                    multiIf(
-                        kind = 'large', toFloat64(sum(bytes)) / nullIf(toFloat64(sum(requests)), 0.0),
-                        kind = 'low_ttl', sum(ttl_sum) / nullIf(toFloat64(sum(ttl_count)), 0.0),
-                        toFloat64(0)
-                    ) AS metric_float,
-                    status
-                FROM ({union_sql})
-                GROUP BY kind, out_asset_type, cache_status, content_encoding_norm, is_compressed, is_compressible, url, status
-            )
-            WHERE (kind = 'dim' AND out_requests > 0)
-               OR (kind = 'large' AND url != '' AND metric_float >= 10240)
-               OR (kind = 'low_ttl' AND url != '' AND isNotNull(metric_float) AND metric_float < 3600)
-        )
-        WHERE kind = 'dim' OR rn <= 20
-        ORDER BY kind ASC, rn ASC
-    """
-    rows = service.client.execute(combined_sql, params)
-    return (
-        [d for d in rows if d.get("kind") == "dim"],
-        [d for d in rows if d.get("kind") in ("large", "low_ttl")],
-    )
+    combined_sql = _build_combined_sql(union_legs, tag="assets:rollup_combined")
+    return _split_combined_rows(service.client.execute(combined_sql, params))
 
 
 def assets_aggregates(

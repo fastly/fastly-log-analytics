@@ -2802,3 +2802,144 @@ def test_source_extents_partition_cache_chdb_parity(analyzer: int) -> None:
         assert rb["request"][0] == 1
     finally:
         session.close()
+
+
+def test_dashboard_watermark_overlaps_aggregates_and_time_series(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    monkeypatch.setattr(hs_dashboard, "_HS_DASHBOARD_CACHE_TTL", 60.0)
+    monkeypatch.setattr(hs_dashboard, "can_use_hourly_rollup", lambda *_a, **_kw: None)
+
+    wm = _watermark()
+    # Barrier of 3 proves watermark, aggregates_batch, and time_series all run concurrently.
+    barrier = threading.Barrier(3, timeout=3.0)
+    wm_calls = 0
+
+    def _wm_fn() -> ServingWatermark:
+        nonlocal wm_calls
+        wm_calls += 1
+        barrier.wait()
+        return wm
+
+    def _fake_batch(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+        batch_wm = kwargs["watermark"]
+        batch_wm.validate()
+        assert batch_wm.service_id == "svc-wm-par" and batch_wm.domain == "request"
+        barrier.wait()
+        return {
+            "cache": SimpleNamespace(top_values=(("HIT", 12),), request_count=12),
+            "status": SimpleNamespace(top_values=(("200", 12),), request_count=12),
+        }
+
+    def _fake_ts(*_args: Any, **_kwargs: Any) -> list[Any]:
+        barrier.wait()
+        return [hs_dashboard.TimeSeriesPoint(time="2026-09-14T00:00:00+00:00", value=12.0)]
+
+    monkeypatch.setattr(hs_dashboard, "query_clickhouse_aggregates_batch", _fake_batch)
+    monkeypatch.setattr(hs_dashboard, "_time_series", _fake_ts)
+
+    client = FakeRealCHClient(lambda _sql, _params=None: [], pending=_PENDING_SNAPSHOTS["empty"])
+    svc = HighScaleService("svc-wm-par", client, b"secret", _wm_fn)
+    resp = aggregates(
+        svc, AggregatesRequest(fields=["cache"], include_time_series=True, include_map_data=False), _START, _END
+    )
+
+    assert wm_calls == 1
+    assert resp.total_rows == 12
+    assert resp.earliest_log_at == wm.coverage_start.isoformat()
+    assert resp.latest_log_at == wm.coverage_end.isoformat()
+    assert any(t.get("section") == "dashboard.watermark" for t in resp.section_timings)
+    assert len(resp.time_series) == 1 and resp.time_series[0].value == 12.0
+
+    # Warm cache hit must not invoke watermark_for again.
+    cached_resp = aggregates(
+        svc, AggregatesRequest(fields=["cache"], include_time_series=True, include_map_data=False), _START, _END
+    )
+    assert wm_calls == 1
+    assert cached_resp.earliest_log_at == wm.coverage_start.isoformat()
+    assert cached_resp.latest_log_at == wm.coverage_end.isoformat()
+
+
+def test_dashboard_watermark_error_propagates_and_finishes_ua_sink(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import Future
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    monkeypatch.setattr(hs_dashboard, "_HS_DASHBOARD_CACHE_TTL", 60.0)
+    monkeypatch.setattr(hs_dashboard, "can_use_hourly_rollup", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        hs_dashboard,
+        "query_clickhouse_aggregates_batch",
+        lambda *_a, **_kw: {
+            "ua": SimpleNamespace(top_values=(("curl/8", 5),), request_count=5),
+            "status": SimpleNamespace(top_values=(("200", 5),), request_count=5),
+        },
+    )
+    monkeypatch.setattr(hs_dashboard, "_time_series", lambda *_a, **_kw: [])
+
+    def _boom() -> ServingWatermark:
+        raise RuntimeError("wm down")
+
+    client = FakeRealCHClient(lambda _sql, _params=None: [], pending=_PENDING_SNAPSHOTS["empty"])
+    svc = HighScaleService("svc-wm-err", client, b"secret", _boom)
+    sink: Future[list[tuple[str, int]] | None] = Future()
+    with pytest.raises(RuntimeError, match="wm down"):
+        hs_dashboard._dashboard_aggregates(
+            svc,
+            AggregatesRequest(fields=["ua"], include_time_series=False, include_map_data=False),
+            _START,
+            _END,
+            ua_rows_sink=sink,
+        )
+    assert sink.done()
+
+
+def test_dashboard_filtered_watermark_overlaps_fact_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from backend.high_scale import dashboard as hs_dashboard
+
+    hs_dashboard._dashboard_memo.cache.clear()
+    hs_dashboard._dashboard_memo._telemetry_cache.clear()
+    monkeypatch.setattr(hs_dashboard, "_HS_DASHBOARD_CACHE_TTL", 60.0)
+
+    wm = _watermark()
+    barrier = threading.Barrier(2, timeout=3.0)
+
+    def _wm_fn() -> ServingWatermark:
+        barrier.wait()
+        return wm
+
+    def _handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if "min_sample_prob" in sql:
+            return [{"min_sample_prob": 1.0}]
+        if "AS nn_total" in sql:
+            barrier.wait()
+            return [{"v": "HIT", "c": 3, "nn_total": 3}]
+        if "AS c FROM" in sql:
+            return [{"c": 3}]
+        return []
+
+    client = FakeRealCHClient(_handler, pending=_PENDING_SNAPSHOTS["empty"])
+    svc = HighScaleService("svc-wm-filt", client, b"secret", _wm_fn)
+    resp = aggregates(
+        svc,
+        AggregatesRequest(
+            fields=["cache"],
+            filters={"country": FilterSpec(mode="include", values=["US"])},
+            include_time_series=False,
+            include_map_data=False,
+        ),
+        _START,
+        _END,
+    )
+    assert resp.total_rows == 3
+    assert resp.earliest_log_at == wm.coverage_start.isoformat()
+    assert resp.latest_log_at == wm.coverage_end.isoformat()
+    assert any(t.get("section") == "dashboard.watermark" for t in resp.section_timings)

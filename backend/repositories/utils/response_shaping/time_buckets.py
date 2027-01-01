@@ -104,13 +104,15 @@ def clamp_bucket_seconds(
     *,
     max_buckets: int = 8640,
 ) -> int:
-    """Floor ``bucket_seconds`` so the time span contains at most ``max_buckets`` buckets."""
+    """Round ``bucket_seconds`` up to a multiple of itself so the span contains at most ``max_buckets`` buckets."""
     st = _coerce_utc_datetime(start_time)
     et = _coerce_utc_datetime(end_time)
-    if st is None or et is None:
+    if st is None or et is None or bucket_seconds <= 0 or max_buckets <= 0:
         return bucket_seconds
     span_secs = max(1, int((et - st).total_seconds()))
-    return max(bucket_seconds, span_secs // max_buckets) or bucket_seconds
+    denom = max_buckets * bucket_seconds
+    step = ((span_secs + denom - 1) // denom) * bucket_seconds
+    return max(bucket_seconds, step)
 
 
 def generate_epoch_aligned_buckets(

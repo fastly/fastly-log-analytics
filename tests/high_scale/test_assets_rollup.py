@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,12 +62,14 @@ class _ChdbRealClient:
     def __init__(self, sess: Any) -> None:
         self.sess = sess
         self.calls: list[str] = []
+        self._lock = threading.Lock()
         self._http = SimpleNamespace(_transport=object())
 
     def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-        self.calls.append(sql)
         bound = _bind_sql(sql, dict(params or {}))
-        raw = str(self.sess.query(bound, "JSONEachRow")).splitlines()
+        with self._lock:
+            self.calls.append(sql)
+            raw = str(self.sess.query(bound, "JSONEachRow")).splitlines()
         return [json.loads(line) for line in raw if line.strip()]
 
 
@@ -578,9 +581,11 @@ def test_assets_memo_key_separates_flag_state(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "true")
     hs_service.assets_aggregates(svc, req, "2026-12-20T10:00:00Z", "2026-12-20T10:05:00Z")
     cov_calls = [s for s in calls if "assets:rollup_coverage" in s]
+    spec_calls = [s for s in calls if "assets:rollup_speculative" in s]
     combined_calls = [s for s in calls if "assets:rollup_combined" in s]
     assert len(cov_calls) == 1
-    assert len(combined_calls) == 1
+    assert len(spec_calls) == 1
+    assert len(combined_calls) == 0
     cov_sql = cov_calls[0]
     assert cov_sql.count(ASSETS_DIMS_TABLE) == 1
     assert cov_sql.count(ASSETS_HOTSPOTS_TABLE) == 1
@@ -588,7 +593,7 @@ def test_assets_memo_key_separates_flag_state(monkeypatch: pytest.MonkeyPatch) -
     assert cov_sql.count("high_scale_batch_publications") == 4
     assert "hs_dirty_buckets" in cov_sql
     assert f"groupUniqArray({hs_service._ASSETS_MAX_UNCOVERED_MINUTES + 1})(" in cov_sql
-    assert "kind = 'dim' AND out_requests > 0" in combined_calls[0]
+    assert "kind = 'dim' AND out_requests > 0" in spec_calls[0]
     assert hs_service.visible_publication_fence_sql("assets_dims") in cov_sql
     assert hs_service.visible_publication_fence_sql("assets_hotspots") in cov_sql
     assert hs_service.visible_publication_fence_sql("request_aggregate") in cov_sql
@@ -627,7 +632,10 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
         client.calls.clear()
         rollup_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start, end)
-        assert any("assets:rollup_combined" in s for s in client.calls) is expect_rollup
+        if expect_rollup:
+            assert any("assets:rollup_speculative" in s or "assets:rollup_combined" in s for s in client.calls)
+        else:
+            assert not any("assets:rollup_combined" in s for s in client.calls)
         assert any("assets:combined" in s for s in client.calls) is (not expect_rollup)
         assert _normalized_payload(rollup_res) == _normalized_payload(raw_res)
 
@@ -726,7 +734,8 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     _clear_assets_memo()
     client.calls.clear()
     hs_service.assets_aggregates(svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z")
-    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert any("assets:rollup_speculative" in s for s in client.calls)
+    assert not any("assets:rollup_combined" in s for s in client.calls)
     assert not any("assets:combined" in s for s in client.calls)
 
     # Recent pending assets_hotspots batch with rows in the query window excludes only that minute via raw gap fill.
@@ -786,7 +795,8 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
     rollup_stale = hs_service.assets_aggregates(
         svc, AssetsRequest(filters={}), "2026-12-20T10:01:00Z", "2026-12-20T10:03:00Z"
     )
-    assert any("assets:rollup_combined" in s for s in client.calls)
+    assert any("assets:rollup_speculative" in s for s in client.calls)
+    assert not any("assets:rollup_combined" in s for s in client.calls)
     assert _normalized_payload(rollup_stale) == _normalized_payload(raw_stale)
 
     # Empty-URL-only minute stays on rollup with exact parity (no sentinel leak).
@@ -819,7 +829,8 @@ def test_assets_rollup_chdb_parity_edges_and_fallbacks(monkeypatch: pytest.Monke
         monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
         client.calls.clear()
         rollup_eu = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), s_ts, e_ts)
-        assert any("assets:rollup_combined" in s for s in client.calls)
+        assert any("assets:rollup_speculative" in s for s in client.calls)
+        assert not any("assets:rollup_combined" in s for s in client.calls)
         assert not any("assets:combined" in s for s in client.calls)
         assert _normalized_payload(rollup_eu) == _normalized_payload(raw_eu)
 
@@ -1138,9 +1149,10 @@ def test_assets_rollup_excludes_pending_hotspot_buckets_instead_of_full_fallback
         }
     )
     assert ok_res == ([], [])
-    assert "PREWHERE updated_at >= now() - INTERVAL 300 SECOND" in ok_calls[0]
-    assert "hs_dirty_buckets" in ok_calls[0]
-    assert ok_calls[0].count(ASSETS_HOTSPOTS_TABLE) == 1
+    cov_sql = next(s for s in ok_calls if "assets:rollup_coverage" in s)
+    assert "PREWHERE updated_at >= now() - INTERVAL 300 SECOND" in cov_sql
+    assert "hs_dirty_buckets" in cov_sql
+    assert cov_sql.count(ASSETS_HOTSPOTS_TABLE) == 1
     combined = next(s for s in ok_calls if "assets:rollup_combined" in s)
     assert "2026-12-20 10:15:00" in combined
     assert "2026-12-20 10:17:00" in combined
@@ -1208,7 +1220,10 @@ def test_assets_rollup_large_gap_single_legacy_and_mixed_chdb_parity(monkeypatch
         monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
         client.calls.clear()
         rollup_res = hs_service.assets_aggregates(svc, AssetsRequest(filters={}), start_iso, end_iso)
-        assert any("assets:rollup_combined" in s for s in client.calls) is expect_rollup
+        if expect_rollup:
+            assert any("assets:rollup_speculative" in s or "assets:rollup_combined" in s for s in client.calls)
+        else:
+            assert not any("assets:rollup_combined" in s for s in client.calls)
         assert any("assets:combined" in s for s in client.calls) is (not expect_rollup)
         assert _normalized_payload(rollup_res) == _normalized_payload(raw_res)
         return rollup_res, list(client.calls)
@@ -1360,3 +1375,100 @@ def test_assets_rollup_large_gap_single_legacy_and_mixed_chdb_parity(monkeypatch
         + agg_16d_vals
     )
     _assert_rollup_matches_raw(svc, client, start_30d_iso, end_30d_iso, expect_rollup=False)
+
+
+def test_assets_rollup_speculative_parallel_and_stitch_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_ASSETS_ROLLUP_READ", "1")
+    start_dt = datetime(2026, 12, 20, 10, 0, tzinfo=UTC)
+    end_dt = datetime(2026, 12, 20, 10, 10, tzinfo=UTC)
+
+    # 1. Clean full-minute window runs coverage and speculative combined concurrently and reuses speculative rows.
+    barrier = threading.Barrier(2, timeout=3.0)
+    calls: list[str] = []
+    calls_lock = threading.Lock()
+    dim_row = {"kind": "dim", "asset_type": "JavaScript/CSS", "requests": 5}
+    hs_row = {"kind": "large", "url": "/a.js", "requests": 5, "bytes": 100000}
+
+    def _clean_handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        with calls_lock:
+            calls.append(sql)
+        if "assets:rollup_coverage" in sql:
+            barrier.wait()
+            return [{"dim_rows": 5, "uncovered_minutes": 0, "hs_dirty_minutes": 0}]
+        if "assets:rollup_speculative" in sql:
+            barrier.wait()
+            return [dim_row, hs_row]
+        raise AssertionError(f"unexpected SQL: {sql[:80]}")
+
+    svc = make_ch_test_service(
+        SimpleNamespace(execute=_clean_handler, _http=SimpleNamespace(_transport=object())), _SVC, b""
+    )
+    assert hs_service._assets_rollup_rows(svc, start_dt, end_dt) == ([dim_row], [hs_row])
+    assert any("assets:rollup_coverage" in s for s in calls)
+    assert any("assets:rollup_speculative" in s for s in calls)
+    assert not any("assets:rollup_combined" in s for s in calls)
+
+    # 2. Uncovered minute discards speculative result (even if it fails) and stitches via assets:rollup_combined.
+    calls.clear()
+    stitched_row = {"kind": "dim", "asset_type": "Image", "requests": 7}
+
+    def _gap_handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        with calls_lock:
+            calls.append(sql)
+        if "assets:rollup_coverage" in sql:
+            return [{"dim_rows": 5, "uncovered_minutes": 1, "uncovered_buckets": ["2026-12-20T10:02:00Z"]}]
+        if "assets:rollup_speculative" in sql:
+            raise RuntimeError("speculative boom")
+        if "assets:rollup_combined" in sql:
+            assert "2026-12-20 10:02:00" in sql
+            return [stitched_row]
+        raise AssertionError(f"unexpected SQL: {sql[:80]}")
+
+    svc_gap = make_ch_test_service(
+        SimpleNamespace(execute=_gap_handler, _http=SimpleNamespace(_transport=object())), _SVC, b""
+    )
+    assert hs_service._assets_rollup_rows(svc_gap, start_dt, end_dt) == ([stitched_row], [])
+    assert any("assets:rollup_combined" in s for s in calls)
+
+    # 3. Partial-minute edge skips speculative query and runs assets:rollup_combined with raw edge leg.
+    calls.clear()
+
+    def _edge_handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        calls.append(sql)
+        if "assets:rollup_coverage" in sql:
+            return [{"dim_rows": 5, "uncovered_minutes": 0, "hs_dirty_minutes": 0}]
+        if "assets:rollup_combined" in sql:
+            assert "edge_end" in sql
+            return [dim_row]
+        raise AssertionError(f"unexpected SQL: {sql[:80]}")
+
+    svc_edge = make_ch_test_service(
+        SimpleNamespace(execute=_edge_handler, _http=SimpleNamespace(_transport=object())), _SVC, b""
+    )
+    assert hs_service._assets_rollup_rows(svc_edge, start_dt, end_dt + timedelta(seconds=30)) == ([dim_row], [])
+    assert not any("assets:rollup_speculative" in s for s in calls)
+    assert any("assets:rollup_combined" in s for s in calls)
+
+    # 4. Coverage error propagates cleanly after discarding speculative query.
+    def _cov_err_handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if "assets:rollup_coverage" in sql:
+            raise RuntimeError("cov down")
+        return [dim_row]
+
+    svc_cov_err = make_ch_test_service(
+        SimpleNamespace(execute=_cov_err_handler, _http=SimpleNamespace(_transport=object())), _SVC, b""
+    )
+    with pytest.raises(RuntimeError, match="cov down"):
+        hs_service._assets_rollup_rows(svc_cov_err, start_dt, end_dt)
+
+    # 5. Speculative error propagates when coverage confirms the window is clean.
+    def _spec_err_handler(sql: str, _params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        if "assets:rollup_coverage" in sql:
+            return [{"dim_rows": 5, "uncovered_minutes": 0, "hs_dirty_minutes": 0}]
+        raise RuntimeError("spec down")
+
+    svc_spec_err = make_ch_test_service(
+        SimpleNamespace(execute=_spec_err_handler, _http=SimpleNamespace(_transport=object())), _SVC, b""
+    )
+    with pytest.raises(RuntimeError, match="spec down"):
+        hs_service._assets_rollup_rows(svc_spec_err, start_dt, end_dt)

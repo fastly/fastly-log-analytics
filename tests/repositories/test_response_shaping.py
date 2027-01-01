@@ -395,3 +395,25 @@ def test_scatter_rounds_two_decimals_and_normalizes_asn_handles() -> None:
     )
     assert db_mod.format_asn_label(4181, "TDS TELECOM, US") == "TDS TELECOM, US (4181)"
     assert db_mod.format_asn_label(29802, "HIVELOCITY, Inc., US") == "HIVELOCITY, Inc., US (29802)"
+
+
+def test_clamp_bucket_seconds_rounds_up_to_multiple() -> None:
+    from datetime import timedelta
+
+    base = datetime(2026, 11, 1, 0, 0, tzinfo=UTC)
+    assert rs.clamp_bucket_seconds(60, base, base + timedelta(days=29), max_buckets=8640) == 300
+    assert rs.clamp_bucket_seconds(60, base, base + timedelta(days=29, seconds=30), max_buckets=8640) == 300
+    assert rs.clamp_bucket_seconds(60, base, base + timedelta(days=30), max_buckets=8640) == 300
+    assert rs.clamp_bucket_seconds(60, base, base + timedelta(days=30, seconds=1), max_buckets=8640) == 360
+    assert rs.clamp_bucket_seconds(60, base, base, max_buckets=8640) == 60
+    assert rs.clamp_bucket_seconds(60, base, base - timedelta(seconds=10), max_buckets=8640) == 60
+    assert rs.clamp_bucket_seconds(60, base, base + timedelta(seconds=5), max_buckets=8640) == 60
+    assert rs.clamp_bucket_seconds(3600, base, base + timedelta(days=30), max_buckets=8640) == 3600
+    assert rs.clamp_bucket_seconds(0, base, base + timedelta(days=29), max_buckets=8640) == 0
+    assert rs.clamp_bucket_seconds(-60, base, base + timedelta(days=29), max_buckets=8640) == -60
+    assert rs.clamp_bucket_seconds(60, base, base + timedelta(days=29), max_buckets=0) == 60
+    assert rs.clamp_bucket_seconds(60, None, base + timedelta(days=29), max_buckets=8640) == 60
+    assert rs.clamp_bucket_seconds(60, base, None, max_buckets=8640) == 60
+    clamped = rs.clamp_bucket_seconds(60, base, base + timedelta(days=29), max_buckets=8640)
+    assert clamped % 60 == 0
+    assert (29 * 86400) // clamped <= 8640
