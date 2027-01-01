@@ -48,13 +48,13 @@ def test_base_cte_mixed_rollup_splits_batch_fence_chdb_parity(tmp_path: Any) -> 
     )
     assert src == "mixed"
     raw_part = cte.split("UNION ALL", 1)[0]
-    pre = raw_part.split(" PREWHERE ", 1)[1]
+    pre, raw_where = raw_part.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "batch_id" not in pre
     assert "high_scale_batch_publications" not in pre
     assert "service_id={service_id:String}" in pre
     assert "event_timestamp < {rollup_start:DateTime64(3)}" in pre
-    outer_where = cte.split(") AS eff) WHERE ", 1)[1]
-    assert "batch_id IN (SELECT batch_id FROM high_scale_batch_publications" in outer_where
+    assert "batch_id IN (SELECT batch_id FROM high_scale_batch_publications" in raw_where
+    assert "AND batch_id IN (SELECT batch_id FROM latest_markers) GROUP BY" in cte
 
     with chdb_session.Session(path=str(tmp_path / "chdb_mix")) as db:
         db.query("SET session_timezone = 'UTC'")
