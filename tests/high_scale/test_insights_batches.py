@@ -2087,7 +2087,7 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
 
         win_sql = dense_q["batch_window_url"][0]
         win_wins = _RANGE_RE_INS.findall(win_sql)
-        assert len(win_wins) == 2 and len(set(win_wins)) == 1
+        assert len(win_wins) == 1
         assert int(win_wins[0][1]) - int(win_wins[0][0]) == 180
         assert "toFloat64(20)" in win_sql
         assert "sumIf(n, elapsed IS NOT NULL) AS tl_total" in win_sql

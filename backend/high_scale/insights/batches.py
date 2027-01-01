@@ -1710,26 +1710,9 @@ def _build_window_url(
     tl_cte = ""
     if "tail_latency" in active:
         keep_preds.append("elapsed IS NOT NULL")
-        pk_scope, batch_fence = split_visible_fact_clauses("request", table=table)
-        tl_elapsed_non_empty = "isNotNull(`_cf_elapsed`)" if is_v2 else "custom_fields['elapsed'] != ''"
-        tl_sample = build_pk_time_sample_clause(
-            w_stride=w_stride,
-            window_only=True,
-            window_start=window_start,
-            window_end=window_end,
-        )
-        tl_where_parts = (
-            ([batch_fence] if batch_fence else [])
-            + ([f"({filter_clause})"] if filter_clause else [])
-            + ([] if is_v2 else [f"{COLUMNS['elapsed']} IS NOT NULL"])
-        )
-        tl_where = f"WHERE {' AND '.join(tl_where_parts)} " if tl_where_parts else ""
-        tl_qual_cnt = f"sum(toFloat64({w_stride}) * ({_sample_weight_sql(table)}))" if weighted else "count()"
+        tl_qual_cnt = "sum(n)" if weighted else "count()"
         tl_cte = (
-            f", tl_urls AS (SELECT url FROM {table} "
-            f"PREWHERE {pk_scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
-            f"AND event_timestamp < {{window_end:DateTime64(3)}}{tl_sample} AND {tl_elapsed_non_empty} "
-            f"{tl_where}GROUP BY url HAVING {tl_qual_cnt} >= 20)"
+            f", tl_urls AS (SELECT url FROM base WHERE elapsed IS NOT NULL GROUP BY url HAVING {tl_qual_cnt} >= 20)"
         )
         tl_cnt_expr = "sumIf(n, elapsed IS NOT NULL)" if weighted else "countIf(elapsed IS NOT NULL)"
         sel.extend(
