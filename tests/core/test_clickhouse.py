@@ -4827,6 +4827,8 @@ def test_query_non_visible_batches_fallback_forwards_in_order_setting_and_chdb_p
             assert "LIMIT 251" in seen_calls[0][0]
             assert seen_calls[0][1] is None
             assert seen_calls[1][1] == {"optimize_aggregation_in_order": "1"}
+            assert "AND publication_state = 'pending'" in seen_calls[1][0]
+            assert "WHERE (domain, generation, batch_id) IN (" in seen_calls[1][0]
             assert "30 DAY" not in seen_calls[1][0].upper()
             assert "PREWHERE updated_at" not in seen_calls[1][0]
         finally:
