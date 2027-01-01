@@ -343,12 +343,17 @@ def test_r47_window_url_prewhere_and_is_mob_chdb_parity(
             window_end=_NOW,
             row_sample_stride=2 if weighted else 1,
         )
-        assert "is_mob" in sql and "if(_is_img," in sql
-        pre = sql.split(" PREWHERE ", 1)[1].split(") SELECT ", 1)[0]
+        assert "is_mob" in sql
+        assert "if(_is_img," not in sql
+        assert "GROUP BY url HAVING (if(multiSearchAnyCaseInsensitive(url," in sql
+        assert ("sum(n) AS img_cnt" if weighted else "count() AS img_cnt") in sql
+        pres = [part.split(" WHERE ", 1)[0] for part in sql.split(" PREWHERE ")[1:]]
         if use_v2:
-            assert "isNotNull(`_cf_elapsed`)" in pre and "`_cf_status` = 200" in pre
+            assert any("isNotNull(`_cf_elapsed`)" in p for p in pres)
+            assert any("`_cf_status` = 200" in p for p in pres)
         else:
-            assert "toInt32OrNull(custom_fields['status']) = 200" in pre
+            assert any("custom_fields['elapsed'] != ''" in p for p in pres)
+            assert any("toInt32OrNull(custom_fields['status']) = 200" in p for p in pres)
         params = {"service_id": _SVC, "window_start": _W_START_1H, "window_end": _NOW}
         rows = _run(db, rewrite_materialized_cf(sql, params, use_cf=use_v2, table=table), params, analyzer=analyzer)
         by_url = {r["url"]: r for r in rows}

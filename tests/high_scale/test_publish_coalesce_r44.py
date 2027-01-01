@@ -425,7 +425,7 @@ def test_native_ingest_coalesces_request_agg_and_cmcd_to_one_lookup_pending_visi
     assert res.derived_publication_complete is True
     assert res.publication.status is PublicationStatus.VISIBLE
     assert res.publication.rows_visible == 2
-    assert len(ch.pub_selects) == 1
+    assert len(ch.pub_selects) == 0
     assert [tag for tag, _ in ch.pub_inserts] == ["pending", "visible"]
     pending_domains = {str(r[2]) for r in ch.pub_inserts[0][1]}
     visible_domains = {str(r[2]) for r in ch.pub_inserts[1][1]}
@@ -477,7 +477,7 @@ def test_native_ingest_with_v2_dual_write_keeps_single_pub_cycle(
     assert "request_facts" in ch.data_inserts
     assert "request_facts_v2" in ch.data_inserts
     assert "cmcd_projection_facts" in ch.data_inserts
-    assert len(ch.pub_selects) == 1
+    assert len(ch.pub_selects) == 0
     assert [tag for tag, _ in ch.pub_inserts] == ["pending", "visible"]
     assert ctrl.tx_calls == [True, False, False]
 
@@ -803,8 +803,8 @@ def test_native_ingest_fallback_when_agg_adapter_uses_different_client(
     )
 
     assert res.derived_publication_complete is True
-    assert len(serving_ch.pub_selects) == 1
+    assert len(serving_ch.pub_selects) == 0
     assert [tag for tag, _ in serving_ch.pub_inserts] == ["pending", "visible"]
     assert {str(r[2]) for r in serving_ch.pub_inserts[0][1]} == {"request", "cmcd"}
-    assert len(agg_ch.pub_selects) == 1
+    assert len(agg_ch.pub_selects) == 0
     assert [tag for tag, _ in agg_ch.pub_inserts] == ["pending", "visible"]

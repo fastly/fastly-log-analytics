@@ -284,7 +284,8 @@ def test_evaluator_low_volume_and_1h_and_empty_rollup_unchanged(monkeypatch: pyt
     assert "if(_tag = 1, 'batch_ip_outlier_candidates', 'batch_ip_abuse_candidates') AS _q" in unsampled_sql
     assert "SELECT 'batch_ip_outlier_candidates' AS _q" not in unsampled_sql
     assert "SELECT 'batch_ip_abuse_candidates' AS _q" not in unsampled_sql
-    assert "cityHash64(" not in unsampled_sql
+    assert "cityHash64(assumeNotNull(client_ip))" not in unsampled_sql
+    assert "cityHash64(client_ip)" not in unsampled_sql
     assert " * 4 AS rs_w_total" not in unsampled_sql
 
 

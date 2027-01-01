@@ -2580,7 +2580,16 @@ def test_register_high_scale_services_exposes_and_updates_clickhouse_watermark()
     assert wm.coverage_start == datetime(2026, 9, 1, tzinfo=UTC)
     assert wm.coverage_end == datetime(2026, 9, 12, tzinfo=UTC)
     assert wm.last_visible_event_id == "00000000-0000-0000-0000-000000000123"
-    fence = "GROUP BY generation, batch_id HAVING argMax(publication_state, manifest_version) = 'visible'"
+    fence = (
+        "batch_id NOT IN ("
+        "SELECT toUUID(batch_id) FROM high_scale_batch_publications "
+        "PREWHERE service_id={service_id:String} AND domain={wm_domain:String} "
+        "WHERE (domain, generation, batch_id) IN ("
+        "SELECT domain, generation, batch_id FROM high_scale_batch_publications "
+        "PREWHERE service_id={service_id:String} AND domain={wm_domain:String} AND publication_state='pending'"
+        ") GROUP BY domain, generation, batch_id "
+        "HAVING argMax(publication_state, manifest_version) != 'visible')"
+    )
     assert (
         len(client.calls) == 1
         and fence in client.calls[0]
