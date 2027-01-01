@@ -4739,3 +4739,445 @@ def test_query_non_visible_batches_excludes_retired_while_visible_fence_excludes
             c.close()
             db.query("USE default")
             db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("enable_analyzer", ["0", "1"])
+def test_query_non_visible_batches_fallback_forwards_in_order_setting_and_chdb_parity(
+    settings, monkeypatch, enable_analyzer: str
+) -> None:
+    from pathlib import Path
+
+    from chdb.session import Session
+
+    from backend.high_scale.archive.clickhouse_batch import prepare_schema_sql
+
+    stale_vis = [str(UUID(int=i + 1)) for i in range(140)]
+    stale_ret = [str(UUID(int=1000 + i)) for i in range(140)]
+    live_pending = str(UUID(int=2001))
+    reopened = str(UUID(int=2002))
+    retired_later = str(UUID(int=2003))
+    ddl = prepare_schema_sql(
+        Path("backend/high_scale/sql/publication_schema.sql").read_text(encoding="utf-8"), replicated=False
+    )
+    db_name = f"test_in_order_{enable_analyzer}_{uuid4().hex[:10]}"
+    seen_calls: list[tuple[str, dict[str, str] | None]] = []
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    with Session() as db:
+        db.query(f"CREATE DATABASE {db_name}")
+        try:
+            db.query(f"USE {db_name}")
+            for statement in filter(str.strip, ddl.split(";")):
+                db.query(statement)
+            cols = (
+                "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+                "quorum_acked, publication_state, manifest_version, updated_at)"
+            )
+            old_ts = "now64(3) - INTERVAL 10 MINUTE"
+            part1 = (
+                [f"('{bid}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, {old_ts})" for bid in stale_vis]
+                + [f"('{bid}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, {old_ts})" for bid in stale_ret]
+                + [
+                    f"('{live_pending}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, {old_ts})",
+                    f"('{reopened}', 'svc_a', 'request', '1', 'd', 1, 1, 1, 'visible', 1, {old_ts})",
+                    f"('{retired_later}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 1, {old_ts})",
+                ]
+            )
+            part2 = (
+                [f"('{bid}', 'svc_a', 'request', '1', 'd', 1, 1, 1, 'visible', 2, now64(3))" for bid in stale_vis]
+                + [f"('{bid}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'retired', 2, now64(3))" for bid in stale_ret]
+                + [
+                    f"('{reopened}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'pending', 2, now64(3))",
+                    f"('{retired_later}', 'svc_a', 'request', '1', 'd', 1, 0, 0, 'retired', 2, now64(3))",
+                ]
+            )
+            db.query(f"INSERT INTO high_scale_batch_publications {cols} VALUES " + ", ".join(part1))
+            db.query(f"INSERT INTO high_scale_batch_publications {cols} VALUES " + ", ".join(part2))
+
+            def _chdb_request(_op: str, *, data=None, settings=None):
+                seen_calls.append((data["query"], dict(settings) if settings else None))
+                sql = data["query"].replace("{service_id:String}", f"'{data['param_service_id']}'")
+                if "param_batch_ids" in data:
+                    sql = sql.replace("{batch_ids:Array(String)}", data["param_batch_ids"])
+                extra = [f"enable_analyzer = {enable_analyzer}"]
+                for k, v in (settings or {}).items():
+                    extra.append(f"{k} = {v}")
+                sql = f"{sql} SETTINGS {', '.join(extra)}"
+                return json.loads(str(db.query(sql, "JSON")))["data"]
+
+            monkeypatch.setattr(c, "_request", _chdb_request)
+            rows = c.query_non_visible_batches("svc_a")
+            expected_sql = (
+                "SELECT domain, generation, batch_id, max(manifest_version) AS latest_version, "
+                "argMax(updated_at, manifest_version) AS latest_updated_at "
+                "FROM high_scale_batch_publications FINAL WHERE service_id = 'svc_a' "
+                "GROUP BY domain, generation, batch_id "
+                f"HAVING argMax(publication_state, manifest_version) = 'pending' SETTINGS enable_analyzer = {enable_analyzer}"
+            )
+            final_rows = json.loads(str(db.query(expected_sql, "JSON")))["data"]
+            assert {(r["domain"], r["generation"], r["batch_id"], int(r["latest_version"])) for r in rows} == {
+                (r["domain"], r["generation"], r["batch_id"], int(r["latest_version"])) for r in final_rows
+            }
+            by_id = {r["batch_id"]: r for r in rows}
+            assert set(by_id) == {live_pending, reopened}
+            assert int(by_id[live_pending]["is_stale"]) == 1
+            assert int(by_id[reopened]["is_stale"]) == 0
+            assert by_id[live_pending]["latest_updated_at"] is not None
+            assert len(seen_calls) == 2
+            assert "LIMIT 251" in seen_calls[0][0]
+            assert seen_calls[0][1] is None
+            assert seen_calls[1][1] == {"optimize_aggregation_in_order": "1"}
+            assert "30 DAY" not in seen_calls[1][0].upper()
+            assert "PREWHERE updated_at" not in seen_calls[1][0]
+        finally:
+            c.close()
+            db.query("USE default")
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+@pytest.mark.no_postgres
+def test_query_non_visible_batches_forwards_in_order_over_http(settings) -> None:
+    seen_params: list[tuple[str, str | None]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = request.read().decode("utf-8", errors="ignore")
+        seen_params.append((body, request.url.params.get("optimize_aggregation_in_order")))
+        if "LIMIT 251" in body:
+            return response([{"batch_id": str(UUID(int=i + 1))} for i in range(251)])
+        return response([])
+
+    c = ch.ClickHouseClient(settings, transport=httpx.MockTransport(_handler))
+    try:
+        assert c.query_non_visible_batches("svc_http") == []
+    finally:
+        c.close()
+
+    assert len(seen_params) == 2
+    assert seen_params[0][1] is None
+    assert seen_params[1][1] == "1"
+
+
+@pytest.mark.no_postgres
+def test_query_non_visible_batches_caches_probe_overflow_until_expiry_or_invalidation(settings, monkeypatch) -> None:
+    queries: list[tuple[str, dict[str, str] | None]] = []
+    now = [1000.0]
+    monkeypatch.setattr(ch.client.time, "monotonic", lambda: now[0])
+
+    def _fake_request(_op: str, *, data=None, settings=None):
+        queries.append((data["query"], dict(settings) if settings else None))
+        if "LIMIT 251" in data["query"]:
+            return [{"batch_id": str(UUID(int=i + 1))} for i in range(251)]
+        return [
+            {
+                "domain": "request",
+                "generation": "1",
+                "batch_id": str(UUID(int=9999)),
+                "latest_version": 1,
+                "latest_updated_at": "2026-12-30 12:00:00.000",
+                "is_stale": 0,
+            }
+        ]
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    try:
+        monkeypatch.setattr(c, "_request", _fake_request)
+        c.query_non_visible_batches("svc_alpha")
+        assert len(queries) == 2 and "LIMIT 251" in queries[0][0]
+
+        # Within TTL: probe skipped, goes straight to fallback with optimize_aggregation_in_order=1.
+        queries.clear()
+        now[0] += ch.client._PUB_FENCE_PROBE_OVERFLOW_TTL_S - 1.0
+        c.query_non_visible_batches("svc_alpha")
+        assert len(queries) == 1
+        assert "LIMIT 251" not in queries[0][0]
+        assert queries[0][1] == {"optimize_aggregation_in_order": "1"}
+
+        # After TTL expiry: probe runs again and refreshes overflow entry.
+        queries.clear()
+        now[0] += 2.0
+        c.query_non_visible_batches("svc_alpha")
+        assert len(queries) == 2 and "LIMIT 251" in queries[0][0]
+
+        # Explicit invalidation clears cached overflow so next scan probes again.
+        queries.clear()
+        c._empty_stale_batches[("svc_alpha", "request", str(UUID(int=5)), 1)] = True
+        c._invalidate_empty_stale_batches("request_facts", {str(UUID(int=5))})
+        c.query_non_visible_batches("svc_alpha")
+        assert len(queries) == 2 and "LIMIT 251" in queries[0][0]
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_bg_refresh_uses_incremental_delta_fail_closed_and_advances_staleness(settings, monkeypatch) -> None:
+    b_keep = str(UUID(int=1))
+    b_vis = str(UUID(int=2))
+    b_stale_ver = str(UUID(int=3))
+    b_repub = str(UUID(int=4))
+    b_new = str(UUID(int=5))
+    b_ret = str(UUID(int=6))
+    t0 = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    clock_utc = [t0]
+    clock_mono = [1000.0]
+
+    class _FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock_utc[0] if tz is None else clock_utc[0].astimezone(tz)
+
+    monkeypatch.setattr(ch.client, "datetime", _FakeDateTime)
+    monkeypatch.setattr(ch.client.time, "monotonic", lambda: clock_mono[0])
+    monkeypatch.setattr(ch.client.random, "uniform", lambda _a, _b: 1.0)
+
+    calls: list[str] = []
+    delta_payload: list[dict] = []
+    full_payload: list[dict] = [
+        {
+            "domain": "request",
+            "generation": "1",
+            "batch_id": b_keep,
+            "latest_version": 1,
+            "latest_updated_at": t0.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "is_stale": 0,
+        },
+        {
+            "domain": "request",
+            "generation": "1",
+            "batch_id": b_vis,
+            "latest_version": 2,
+            "latest_updated_at": t0.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "is_stale": 0,
+        },
+        {
+            "domain": "request",
+            "generation": "1",
+            "batch_id": b_stale_ver,
+            "latest_version": 3,
+            "latest_updated_at": t0.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "is_stale": 0,
+        },
+        {
+            "domain": "request",
+            "generation": "1",
+            "batch_id": b_ret,
+            "latest_version": 1,
+            "latest_updated_at": t0.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+            "is_stale": 0,
+        },
+    ]
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    c._http._transport = httpx.BaseTransport()  # bypass MockTransport short-circuit
+    try:
+
+        def _fake_request(_op: str, *, data=None, settings=None):  # noqa: ARG001
+            sql = data["query"]
+            calls.append(sql)
+            if "PREWHERE updated_at >=" in sql:
+                return list(delta_payload)
+            if "LIMIT 251" in sql:
+                return [{"batch_id": r["batch_id"]} for r in full_payload]
+            return list(full_payload)
+
+        monkeypatch.setattr(c, "_request", _fake_request)
+        # Cold start runs full scan and anchors full reconcile window.
+        snap0 = c._get_pending_batches("svc_alpha")
+        assert snap0 is not None
+        assert set(snap0.by_domain["request"]) == {b_keep, b_vis, b_stale_ver, b_ret}
+        assert sum("PREWHERE updated_at >=" in q for q in calls) == 0
+
+        # Background refresh within full-reconcile window uses delta query only.
+        calls.clear()
+        clock_utc[0] = t0 + timedelta(seconds=40)
+        clock_mono[0] += 40.0
+        delta_payload.extend(
+            [
+                # Flips pending -> visible with newer version: removed.
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": b_vis,
+                    "state": "visible",
+                    "latest_version": 3,
+                    "latest_updated_at": clock_utc[0].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    "is_stale": 0,
+                },
+                # Flips pending -> retired with equal version: removed.
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": b_ret,
+                    "state": "retired",
+                    "latest_version": 1,
+                    "latest_updated_at": clock_utc[0].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    "is_stale": 0,
+                },
+                # Lower-version visible row must NOT drop cached v3 pending batch.
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": b_stale_ver,
+                    "state": "visible",
+                    "latest_version": 2,
+                    "latest_updated_at": clock_utc[0].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    "is_stale": 0,
+                },
+                # Previously visible batch re-published as pending: added.
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": b_repub,
+                    "state": "pending",
+                    "latest_version": 4,
+                    "latest_updated_at": clock_utc[0].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    "is_stale": 0,
+                },
+                # Brand-new pending batch: added.
+                {
+                    "domain": "request",
+                    "generation": "1",
+                    "batch_id": b_new,
+                    "state": "pending",
+                    "latest_version": 1,
+                    "latest_updated_at": clock_utc[0].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                    "is_stale": 0,
+                },
+            ]
+        )
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert len(calls) == 1 and "PREWHERE updated_at >=" in calls[0]
+        snap1 = c._pub_fence_cache["svc_alpha"][1]
+        assert snap1 is not None
+        assert set(snap1.by_domain["request"]) == {b_keep, b_stale_ver, b_repub, b_new}
+
+        # Advance past _pub_fence_stale_s with empty delta: untouched b_keep/b_stale_ver become stale via latest_updated_at.
+        calls.clear()
+        delta_payload.clear()
+        clock_utc[0] = t0 + timedelta(seconds=c._pub_fence_stale_s + 5)
+        clock_mono[0] += c._pub_fence_stale_s - 35.0
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert len(calls) == 1 and "PREWHERE updated_at >=" in calls[0]
+        raw_after = c._pub_fence_raw_non_visible["svc_alpha"][1]
+        assert raw_after[("request", "1", b_keep)][1] is True
+        assert raw_after[("request", "1", b_stale_ver)][1] is True
+        assert raw_after[("request", "1", b_new)][1] is False
+
+        # Backward wall-clock jump forces full reconcile.
+        calls.clear()
+        clock_utc[0] = t0
+        clock_mono[0] += 5.0
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert any("LIMIT 251" in q for q in calls)
+
+        # Past full-reconcile interval forces full reconcile.
+        calls.clear()
+        clock_utc[0] = t0 + timedelta(seconds=601)
+        clock_mono[0] += 601.0
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert any("LIMIT 251" in q for q in calls)
+
+        # Overflow (>250 delta rows) forces full reconcile.
+        calls.clear()
+        delta_payload.extend(
+            {
+                "domain": "request",
+                "generation": "1",
+                "batch_id": str(UUID(int=5000 + i)),
+                "state": "pending",
+                "latest_version": 1,
+                "latest_updated_at": clock_utc[0].strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+                "is_stale": 0,
+            }
+            for i in range(251)
+        )
+        clock_utc[0] += timedelta(seconds=10)
+        clock_mono[0] += 10.0
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert any("PREWHERE updated_at >=" in q for q in calls)
+        assert any("LIMIT 251" in q for q in calls)
+
+        # Invalidation clears anchor so next bg refresh runs full reconcile.
+        calls.clear()
+        delta_payload.clear()
+        c._empty_stale_batches[("svc_alpha", "request", b_keep, 1)] = True
+        c._invalidate_empty_stale_batches("request_facts", {b_keep})
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert all("PREWHERE updated_at >=" not in q for q in calls)
+        assert any("LIMIT 251" in q for q in calls)
+
+        # Error clears anchor: failed delta returns None, subsequent refresh runs full reconcile.
+        calls.clear()
+        monkeypatch.setattr(
+            c,
+            "_request",
+            lambda _op, *, data=None, settings=None: (
+                (_ for _ in ()).throw(RuntimeError("boom"))
+                if "PREWHERE updated_at >=" in data["query"]
+                else _fake_request(_op, data=data, settings=settings)
+            ),
+        )
+        clock_utc[0] += timedelta(seconds=10)
+        clock_mono[0] += 10.0
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert c._pub_fence_cache["svc_alpha"][1] is None
+        assert "svc_alpha" not in c._pub_fence_raw_non_visible
+        calls.clear()
+        monkeypatch.setattr(c, "_request", _fake_request)
+        c._refresh_pending_batches_bg("svc_alpha")
+        assert all("PREWHERE updated_at >=" not in q for q in calls)
+        assert any("LIMIT 251" in q for q in calls)
+    finally:
+        c.close()
+
+
+@pytest.mark.no_postgres
+def test_pub_fence_jitter_and_slow_scan_backoff_prevent_repeat_scans(settings, monkeypatch) -> None:
+    now = [1000.0]
+    compute_calls = 0
+    elapsed_step = [0.0]
+    bg_calls: list[str] = []
+    monkeypatch.setattr(ch.client.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(ch.client.random, "uniform", lambda _a, b: b)  # +20% jitter
+
+    c = ch.ClickHouseClient(settings, transport=_NoNetworkTransport())
+    c._http._transport = httpx.BaseTransport()  # bypass MockTransport short-circuit
+    try:
+
+        def _fake_compute(_sid: str) -> ch.PendingBatchSnapshot:
+            nonlocal compute_calls
+            compute_calls += 1
+            now[0] += elapsed_step[0]
+            ch.client._PENDING_BATCHES_TLS.raw_non_visible = {}
+            ch.client._PENDING_BATCHES_TLS.raw_updated_at = {}
+            ch.client._PENDING_BATCHES_TLS.did_full_scan = True
+            return ch.PendingBatchSnapshot(datetime.now(UTC), {"request": (_BATCH_A,)})
+
+        monkeypatch.setattr(c, "_compute_pending_batches", _fake_compute)
+        monkeypatch.setattr(c, "_refresh_pending_batches_bg", bg_calls.append)
+
+        # Cold scan is slow (15s): backoff = 15 * 10 = 150s, * 1.2 jitter = 180s; refresh_due = 30 * 1.2 = 36s.
+        elapsed_step[0] = 15.0
+        assert c._get_pending_batches("svc_alpha") is not None
+        assert compute_calls == 1
+        assert c._pub_fence_refresh_due["svc_alpha"] == pytest.approx(36.0)
+        assert c._pub_fence_retry_after["svc_alpha"] == pytest.approx(1015.0 + 180.0)
+
+        # Past nominal 30s (at +32s): jittered refresh_due (36s) holds off bg refresh.
+        now[0] = 1015.0 + 32.0
+        assert c._get_pending_batches("svc_alpha") is not None
+        assert bg_calls == []
+
+        # Past jittered refresh_due (36s) and even past max_age (120s): slow-scan backoff holds off repeat scan.
+        now[0] = 1015.0 + 150.0
+        assert c._get_pending_batches("svc_alpha") is not None
+        assert bg_calls == []
+        assert compute_calls == 1
+
+        # After backoff expires (180s): fast scan runs and clears retry_after.
+        elapsed_step[0] = 0.05
+        now[0] = 1015.0 + 181.0
+        assert c._get_pending_batches("svc_alpha") is not None
+        assert compute_calls == 2
+        assert "svc_alpha" not in c._pub_fence_retry_after
+    finally:
+        c.close()
