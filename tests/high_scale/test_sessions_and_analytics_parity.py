@@ -2771,3 +2771,392 @@ def test_sessions_ja4_dict_unobserved_ipv6_avoids_fallback_in_chdb(monkeypatch: 
                 assert [(s["ip"], s["ja4"]) for s in res2["sessions"]] == [(expect_ip, "j1")], (sid, res2)
         finally:
             db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def test_r79_packed_sessions_rewrite_cf_ja4_and_single_ja4_and_sample_prob_binding() -> None:
+    from backend.core.clickhouse.client import ClickHouseClient
+    from backend.high_scale import sessions as hs_sessions
+
+    client = object.__new__(ClickHouseClient)
+    client._ready_materialized_cf_keys = lambda *, table=None: frozenset({"ja4", "sample_prob"})  # type: ignore[method-assign]
+    base_s = 1_789_466_400
+    where = f"service_id = 's' AND event_timestamp >= toDateTime({base_s}, 'UTC')"
+
+    for allow_ipv6 in (False, True):
+        for end_s, end_ceil_s in (
+            (base_s + 1800, None),
+            (base_s + 3600, None),
+            (base_s + 7200, None),
+            (base_s + 1801, base_s + 1800),
+        ):
+            for ja4_values in ([""], ["j1"], ["", "j1"]):
+                packed = hs_sessions._build_packed_sessions_page_sql(
+                    where,
+                    ja4_values=ja4_values,
+                    base_s=base_s,
+                    end_s=end_s,
+                    end_ceil_s=end_ceil_s,
+                    sort_by="req_count",
+                    sort_dir="DESC",
+                    allow_ipv6=allow_ipv6,
+                    table="request_facts_v2",
+                    assume_bounds_enforced=True,
+                )
+                assert packed is not None
+                sql, params = packed
+                assert "SELECT *," not in sql
+                assert sql.count("`_cf_sample_prob`") == 1
+                assert "`_cf_sample_prob` AS _sp" in sql
+                if len(ja4_values) == 1:
+                    assert "transform(" not in sql
+                    assert "if(custom_fields['ja4'] = {jk0:String}, 0, 1)" in sql
+                rewritten = client.rewrite_publication_fence(sql, params)
+                assert "custom_fields['ja4']" not in rewritten
+                assert "`_cf_ja4`" in rewritten
+
+    # Keyed v4/v6 SQL also drops SELECT *, so rewrite_publication_fence rewrites custom_fields['ja4'].
+    arm = hs_sessions._RawSessionArm("event_timestamp", f"PREWHERE {where}", "scan_start", "end_time")
+    sources = hs_sessions._SessionPageSources("request_facts_v2", (arm,))
+    for ip_form in (hs_sessions._IP_FORM_V4, hs_sessions._IP_FORM_V6):
+        keyed_sql = hs_sessions._build_keyed_sessions_page_sql(
+            sources,
+            base_s=base_s,
+            end_s=base_s + 7200,
+            sort_by="session_start",
+            sort_dir="DESC",
+            ip_form=ip_form,
+            flag_ja4=True,
+            ja4_values=["", "j1"],
+        )
+        assert keyed_sql is not None
+        assert "SELECT *," not in keyed_sql
+        rewritten_keyed = client.rewrite_publication_fence(keyed_sql, {"kjd0": "", "kjd1": "j1"})
+        assert "custom_fields['ja4']" not in rewritten_keyed
+        assert "`_cf_ja4`" in rewritten_keyed
+
+
+def test_r79_packed_sessions_v2_binary_ipv4_extraction_parity_in_chdb() -> None:
+    import json
+    from uuid import uuid4
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.core.clickhouse.constants import REQUEST_FACTS_V2_CLIENT_IP_SQL
+    from backend.high_scale import sessions as hs_sessions
+
+    db_name = f"hs_r79_ip4_{uuid4().hex[:12]}"
+    cases = [
+        ("c_null", "NULL", True),
+        ("c_unspec", "toIPv6('::')", True),
+        ("c_mapped_zero", "toIPv6('::ffff:0.0.0.0')", True),
+        ("c_mapped_v4", "toIPv6('::ffff:10.20.30.40')", False),
+        ("c_loopback_v6", "toIPv6('::1')", True),
+        ("c_compat_v4", "toIPv6('::1.2.3.4')", True),
+        ("c_nat64", "toIPv6('64:ff9b::1.2.3.4')", True),
+        ("c_doc_v6", "toIPv6('2001:db8::1')", True),
+    ]
+    with chdb.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            db.query(
+                """
+                CREATE TABLE request_facts_v2 (
+                    service_id LowCardinality(String),
+                    event_timestamp DateTime64(3, 'UTC'),
+                    client_ip Nullable(IPv6),
+                    custom_fields Map(String, String),
+                    `_cf_ja4` LowCardinality(String),
+                    `_cf_sample_prob` Nullable(Float64)
+                ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+                """
+            )
+            values_sql = ", ".join(
+                f"('{sid}', '2026-09-15 10:05:00.000', {ip_sql}, {{}}, 'j1', NULL)" for sid, ip_sql, _ in cases
+            )
+            db.query(f"INSERT INTO request_facts_v2 VALUES {values_sql}")
+            base_s = int(datetime(2026, 9, 15, 10, 0, 0, tzinfo=UTC).timestamp())
+            end_s = base_s + 1800
+
+            for sid, _ip_sql, expect_fb in cases:
+                parity_q = (
+                    "WITH ifNull(client_ip, toIPv6('::')) AS _ip_nn, "
+                    "reinterpretAsUInt128(reinterpretAsFixedString(_ip_nn)) AS _ip128_raw "
+                    f"SELECT IPv4StringToNumOrDefault({REQUEST_FACTS_V2_CLIENT_IP_SQL}) AS old_num, "
+                    f"if(bitAnd(_ip128_raw, {hs_sessions._V4_MAPPED_MASK_SQL}) = {hs_sessions._V4_MAPPED_PREFIX_SQL}, "
+                    "toUInt32(byteSwap(_ip128_raw)), toUInt32(0)) AS new_num "
+                    f"FROM request_facts_v2 WHERE service_id = '{sid}'"
+                )
+                prow = json.loads(str(db.query(parity_q, "JSON")))["data"][0]
+                assert prow["new_num"] == prow["old_num"], sid
+
+                packed = hs_sessions._build_packed_sessions_page_sql(
+                    f"service_id = '{sid}'",
+                    ja4_values=["j1"],
+                    base_s=base_s,
+                    end_s=end_s,
+                    sort_by="ip",
+                    sort_dir="ASC",
+                    allow_ipv6=False,
+                    table="request_facts_v2",
+                    assume_bounds_enforced=True,
+                )
+                assert packed is not None
+                sql, params = packed
+                assert "REQUEST_FACTS_V2_CLIENT_IP_SQL" not in sql
+                assert "replaceRegexpOne" not in sql
+                assert "bitAnd(_ip_num," in sql
+                sql = (
+                    sql.replace("custom_fields['ja4']", "`_cf_ja4`")
+                    .replace("{jk0:String}", f"'{params['jk0']}'")
+                    .replace("{min_reqs_flag:UInt32}", "100")
+                    .replace("{min_4xx_pct_flag:Float64}", "40.0")
+                    .replace("{limit:UInt32}", "10")
+                    .replace("{offset:UInt32}", "0")
+                )
+                rows = json.loads(str(db.query(sql, "JSON")))["data"]
+                assert len(rows) == 1
+                assert bool(int(rows[0]["needs_fallback"])) is expect_fb, sid
+                if not expect_fb:
+                    assert rows[0]["ip"] == "10.20.30.40"
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")
+
+
+def test_r79_packed_single_pass_two_bucket_and_lex_ip_order_in_chdb() -> None:
+    import json
+    from uuid import uuid4
+
+    chdb = pytest.importorskip("chdb.session")
+    from backend.high_scale import sessions as hs_sessions
+
+    db_name = f"hs_r79_sp_{uuid4().hex[:12]}"
+    with chdb.Session() as db:
+        db.query("SET session_timezone='UTC'")
+        db.query(f"CREATE DATABASE {db_name}")
+        db.query(f"USE {db_name}")
+        try:
+            db.query(
+                """
+                CREATE TABLE request_facts_v2 (
+                    service_id LowCardinality(String),
+                    event_timestamp DateTime64(3, 'UTC'),
+                    client_ip Nullable(IPv6),
+                    custom_fields Map(String, String),
+                    `_cf_ja4` LowCardinality(String),
+                    `_cf_sample_prob` Nullable(Float64)
+                ) ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)
+                """
+            )
+            db.query(
+                """
+                INSERT INTO request_facts_v2 VALUES
+                ('s', '2026-09-15 10:00:00.000', toIPv6('::ffff:10.0.0.1'), {}, 'j1', 0.5),
+                ('s', '2026-09-15 10:00:00.000', toIPv6('::ffff:2.0.0.1'), {}, 'j1', 0.5),
+                ('s', '2026-09-15 10:00:00.000', toIPv6('::ffff:10.0.0.1'), {}, 'j1', 0.5),
+                ('s', '2026-09-15 10:00:00.000', toIPv6('::ffff:2.0.0.1'), {}, 'j1', 0.5),
+                ('s', '2026-09-15 10:29:59.999', toIPv6('::ffff:10.0.0.1'), {}, 'j1', 0.25),
+                ('s', '2026-09-15 10:30:00.000', toIPv6('::ffff:10.0.0.1'), {}, 'j1', 0.25),
+                ('s', '2026-09-15 10:00:00.500', toIPv6('::ffff:1.2.3.4'), {}, 'j2', 0.3),
+                ('s', '2026-09-15 10:30:01.000', toIPv6('::ffff:1.2.3.4'), {}, 'j2', 0.3),
+                ('s', '2026-09-15 10:15:00.000', toIPv6('::ffff:1.2.3.4'), {}, '', NULL),
+                ('s', '2026-09-15 10:00:00.000', toIPv6('::ffff:10.0.0.1'), {}, 'j3', 0.5),
+                ('s', '2026-09-15 10:00:00.000', toIPv6('::ffff:2.0.0.1'), {}, 'j3', 0.5),
+                ('s_v6', '2026-09-15 10:00:00.000', toIPv6('2001:db8::1'), {}, 'j1', 0.5),
+                ('s_v6', '2026-09-15 10:25:00.000', toIPv6('2001:db8::1'), {}, 'j1', 0.5),
+                ('s_v6', '2026-09-15 10:00:00.000', toIPv6('::ffff:10.0.0.1'), {}, 'j1', 0.5),
+                ('s_v6', '2026-09-15 10:00:00.000', toIPv6('::ffff:2.0.0.1'), {}, 'j1', 0.5),
+                ('s_oor', '2026-09-15 10:05:00.000', toIPv6('::ffff:1.2.3.4'), {}, 'j1', NULL),
+                ('s_oor', '2026-09-15 10:35:00.000', toIPv6('::ffff:1.2.3.4'), {}, 'j1', NULL),
+                ('s_oor', '2026-09-15 11:10:00.000', toIPv6('::ffff:1.2.3.4'), {}, 'j1', NULL)
+                """
+            )
+            base_s = int(datetime(2026, 9, 15, 10, 0, 0, tzinfo=UTC).timestamp())
+            ja4s = ["", "j1", "j2", "j3"]
+
+            def _run(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+                q = (
+                    sql.replace("custom_fields['ja4']", "`_cf_ja4`")
+                    .replace("{min_reqs_flag:UInt32}", "100")
+                    .replace("{min_4xx_pct_flag:Float64}", "40.0")
+                    .replace("{limit:UInt32}", "100")
+                    .replace("{offset:UInt32}", "0")
+                )
+                for k, v in params.items():
+                    q = q.replace(f"{{{k}:String}}", f"'{v}'")
+                return json.loads(str(db.query(q, "JSON")))["data"]
+
+            def _shape(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+                return [
+                    (
+                        r["ip"],
+                        ja4s[int(r["jid"])],
+                        r["session_start"],
+                        r["session_end"],
+                        int(r["req_count"]),
+                        int(r["sid"]),
+                        int(r["total_sessions"]),
+                        int(r["any_ja4"]),
+                        int(r["needs_fallback"]),
+                    )
+                    for r in rows
+                ]
+
+            for analyzer in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                for sid, allow_v6 in (("s", False), ("s_v6", True)):
+                    # <= 1800s: single-pass matches general 2-stage on the exact same bounded rows.
+                    w_30m = (
+                        f"service_id = '{sid}' "
+                        f"AND event_timestamp >= toDateTime({base_s}, 'UTC') "
+                        f"AND event_timestamp < toDateTime({base_s + 1800}, 'UTC')"
+                    )
+                    sp = hs_sessions._build_packed_sessions_page_sql(
+                        w_30m,
+                        ja4_values=ja4s,
+                        base_s=base_s,
+                        end_s=base_s + 1800,
+                        sort_by="req_count",
+                        sort_dir="DESC",
+                        allow_ipv6=allow_v6,
+                        table="request_facts_v2",
+                        assume_bounds_enforced=True,
+                    )
+                    ref = hs_sessions._build_packed_sessions_page_sql(
+                        w_30m,
+                        ja4_values=ja4s,
+                        base_s=base_s,
+                        end_s=base_s + 7200,
+                        sort_by="req_count",
+                        sort_dir="DESC",
+                        allow_ipv6=allow_v6,
+                        table="request_facts_v2",
+                        assume_bounds_enforced=True,
+                    )
+                    assert sp is not None and ref is not None
+                    assert "gap_buckets AS" not in sp[0]
+                    assert "pair_2b AS" not in sp[0]
+                    assert "arraySort(" not in sp[0]
+                    assert "gap_buckets AS" in ref[0]
+                    assert _shape(_run(*sp)) == _shape(_run(*ref))
+
+                    # end_s = base_s + 1801 with end_ceil_s = base_s + 1800 also selects single-pass.
+                    sp_ceil = hs_sessions._build_packed_sessions_page_sql(
+                        w_30m,
+                        ja4_values=ja4s,
+                        base_s=base_s,
+                        end_s=base_s + 1801,
+                        end_ceil_s=base_s + 1800,
+                        sort_by="req_count",
+                        sort_dir="DESC",
+                        allow_ipv6=allow_v6,
+                        table="request_facts_v2",
+                        assume_bounds_enforced=True,
+                    )
+                    assert sp_ceil is not None and "gap_buckets AS" not in sp_ceil[0]
+                    assert _shape(_run(*sp_ceil)) == _shape(_run(*ref))
+
+                    # Lexicographic text ordering on tie: '10.0.0.1' < '2.0.0.1'.
+                    sp_rows = _run(*sp)
+                    j1_tie = [
+                        r["ip"] for r in sp_rows if ja4s[int(r["jid"])] == "j1" and r["ip"] in ("10.0.0.1", "2.0.0.1")
+                    ]
+                    if sid == "s":
+                        j3_tie = [r["ip"] for r in sp_rows if ja4s[int(r["jid"])] == "j3"]
+                        assert j3_tie == ["10.0.0.1", "2.0.0.1"]
+                    else:
+                        assert j1_tie == ["10.0.0.1", "2.0.0.1"]
+
+                    # EXPLAIN verifies Window step holds no formatted IP strings and scans MergeTree once.
+                    q_exp = (
+                        sp[0]
+                        .replace("custom_fields['ja4']", "`_cf_ja4`")
+                        .replace("{min_reqs_flag:UInt32}", "100")
+                        .replace("{min_4xx_pct_flag:Float64}", "40.0")
+                        .replace("{limit:UInt32}", "100")
+                        .replace("{offset:UInt32}", "0")
+                    )
+                    for k, v in sp[1].items():
+                        q_exp = q_exp.replace(f"{{{k}:String}}", f"'{v}'")
+                    plan = str(db.query("EXPLAIN header=1 " + q_exp))
+                    assert plan.count("ReadFromMergeTree") == 1
+                    win_lines: list[str] = []
+                    lines = plan.splitlines()
+                    for idx, line in enumerate(lines):
+                        if "Window (Window step" in line:
+                            win_lines = lines[idx : idx + 15]
+                            break
+                    assert win_lines
+                    assert not any("IPv4NumToString" in ln or "IPv6NumToString" in ln for ln in win_lines)
+
+                    # 1800 < span <= 3600: two_bucket_split_ms matches general 2-stage identically.
+                    w_60m = (
+                        f"service_id = '{sid}' "
+                        f"AND event_timestamp >= toDateTime({base_s}, 'UTC') "
+                        f"AND event_timestamp < toDateTime({base_s + 3600}, 'UTC')"
+                    )
+                    tb = hs_sessions._build_packed_sessions_page_sql(
+                        w_60m,
+                        ja4_values=ja4s,
+                        base_s=base_s,
+                        end_s=base_s + 3600,
+                        sort_by="req_count",
+                        sort_dir="DESC",
+                        allow_ipv6=allow_v6,
+                        table="request_facts_v2",
+                        assume_bounds_enforced=True,
+                    )
+                    ref_60m = hs_sessions._build_packed_sessions_page_sql(
+                        w_60m,
+                        ja4_values=ja4s,
+                        base_s=base_s,
+                        end_s=base_s + 7200,
+                        sort_by="req_count",
+                        sort_dir="DESC",
+                        allow_ipv6=allow_v6,
+                        table="request_facts_v2",
+                        assume_bounds_enforced=True,
+                    )
+                    assert tb is not None and ref_60m is not None
+                    assert "pair_2b AS" in tb[0]
+                    assert "arraySort(" not in tb[0]
+                    assert _shape(_run(*tb)) == _shape(_run(*ref_60m))
+
+                    # Single-JA4 exact semantics: known 'j1' returns 0 for j1 rows and fallback=1 for others.
+                    sp_one = hs_sessions._build_packed_sessions_page_sql(
+                        w_30m,
+                        ja4_values=["j1"],
+                        base_s=base_s,
+                        end_s=base_s + 1800,
+                        sort_by="ip",
+                        sort_dir="ASC",
+                        allow_ipv6=allow_v6,
+                        table="request_facts_v2",
+                        assume_bounds_enforced=True,
+                    )
+                    assert sp_one is not None and "transform(" not in sp_one[0]
+                    one_rows = _run(*sp_one)
+                    assert (
+                        any(int(r["needs_fallback"]) == 1 for r in one_rows)
+                        if sid == "s"
+                        else all(int(r["needs_fallback"]) == 0 for r in one_rows)
+                    )
+
+                # Guarded (assume_bounds_enforced=False) single-pass and 2-bucket flag out-of-range rows.
+                for end_off in (1800, 3600):
+                    guarded = hs_sessions._build_packed_sessions_page_sql(
+                        "service_id = 's_oor'",
+                        ja4_values=ja4s,
+                        base_s=base_s,
+                        end_s=base_s + end_off,
+                        sort_by="req_count",
+                        sort_dir="DESC",
+                        allow_ipv6=False,
+                        table="request_facts_v2",
+                        assume_bounds_enforced=False,
+                    )
+                    assert guarded is not None
+                    g_rows = _run(*guarded)
+                    assert g_rows and int(g_rows[0]["needs_fallback"]) == 1
+        finally:
+            db.query(f"DROP DATABASE IF EXISTS {db_name}")

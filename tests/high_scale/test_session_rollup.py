@@ -1508,7 +1508,9 @@ def test_packed_sessions_sql_assume_bounds_enforced_chdb_parity(monkeypatch: pyt
         )
         page_precise = next(s for s in client.calls if "/* sessions:page */" in s)
         assert "needs_fallback" in page_precise
-        assert "event_timestamp < toDateTime(" in page_precise
+        assert "max_s" not in page_precise
+        assert "event_timestamp < toDateTime(" not in page_precise
+        assert "event_timestamp >= {start_time:DateTime64(3)}" in page_precise
 
 
 def test_session_rollup_catches_overcount_gap_bucket(caplog: pytest.LogCaptureFixture) -> None:
