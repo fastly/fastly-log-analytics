@@ -756,8 +756,9 @@ def test_network_bundle_and_endpoints_stitch_partial_edges_on_v2_rollup(
 
     assert len(client.matching("/* network:v2_coverage */")) == 1
     assert any("UNION ALL" in s for s in client.matching("/* hs_network:quality_v2 */"))
-    assert any("UNION ALL" in s for s in client.matching("/* hs_network:transport_v2 */"))
-    assert any("UNION ALL" in s for s in client.matching("/* hs_network:pop_v2 */"))
+    assert any("UNION ALL" in s for s in client.matching("/* hs_network:pop_transport_v2 */"))
+    assert not client.matching("/* hs_network:transport_v2 */")
+    assert not client.matching("/* hs_network:pop_v2 */")
     assert any("UNION ALL" in s for s in client.matching("/* hs_network:heatmap_v2 */"))
     assert any("UNION ALL" in s for s in client.matching("/* hs_network:map_metro_v2 */"))
     assert not any("pop_reqs_map" in s for s in client.matching("FROM request_facts"))
