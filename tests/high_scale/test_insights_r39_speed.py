@@ -675,15 +675,16 @@ def test_r61_fused_lat_url_no_array_join_and_url_prefilter_chdb_parity(
         assert "ARRAY JOIN" not in fused_sql
         assert ">= 200000" in fused_sql
         url_branch = fused_sql.split("SELECT toUInt8(3) AS dim", 1)[1]
-        assert url_branch.count("AS url, ") == (1 if use_v2 else 2)
-        assert url_branch.count("GROUP BY url") == 2
+        assert url_branch.count("AS url, ") == 1
+        assert url_branch.count("GROUP BY url") == 1
         assert "HAVING count() >= 5" in url_branch
         assert "max(assumeNotNull(elapsed)) >= 200000" not in url_branch
         assert "WHERE cityHash64(url) IN (SELECT cityHash64(" in url_branch
+        assert "WHERE url IN (" not in url_branch
         assert " >= 200000" in url_branch
         if use_v2:
-            qual_part = url_branch.split("WHERE url IN (", 1)[1].split("WHERE cityHash64(url) IN (", 1)[0]
-            assert "toFloat64(`_cf_elapsed`)" not in qual_part
+            slow_part = url_branch.split("WHERE cityHash64(url) IN (", 1)[1].split("GROUP BY url", 1)[0]
+            assert "toFloat64(`_cf_elapsed`)" not in slow_part
         assert "SELECT if(dim = 3, 'batch_url_perf_candidates', 'batch_latency_dim_window') AS _q," in fused_sql
 
         lat_sql, _ = batches._build_latency_dim_window(

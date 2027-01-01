@@ -225,6 +225,7 @@ def test_r47_ip_abuse_v2_native_ip_status_and_active_probe_chdb_parity(
         assert probe_miss is not None
         miss_rows = _run(db, probe_miss[0], {**base_params, **probe_miss[1]}, analyzer=analyzer)
         assert len(miss_rows) == 1 and int(miss_rows[0]["c_cd"]) == 0 and int(miss_rows[0]["c_ce"]) == 0
+        assert miss_rows[0]["cd_ips"] == [] and miss_rows[0]["ce_ips"] == []
 
         probe_hit = batches._build_ip_abuse_active_probe(
             {"content_discovery", "credential_enumeration"}, [ip_v4, ip_cd, ip_v6], filter_clause=""
@@ -232,6 +233,67 @@ def test_r47_ip_abuse_v2_native_ip_status_and_active_probe_chdb_parity(
         assert probe_hit is not None
         hit_rows = _run(db, probe_hit[0], {**base_params, **probe_hit[1]}, analyzer=analyzer)
         assert len(hit_rows) == 1 and int(hit_rows[0]["c_cd"]) == 1 and int(hit_rows[0]["c_ce"]) == 1
+        assert set(hit_rows[0]["cd_ips"]) == {ip_cd}
+        assert set(hit_rows[0]["ce_ips"]) == {ip_v4}
+
+        # Sampled 24h window with verified_det_ips narrows cd/ce to exact probe subsets while keeping sh/od open.
+        p_vdet: dict[str, Any] = {}
+        sql_vdet, _ = batches._build_ip_abuse(
+            all_dets,
+            present=set(),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=24.0,
+            baseline_hours=2.0,
+            candidates={"ip": [ip_v4, ip_cd, ip_v6], "active": ["session_harvesting"]},
+            candidate_params=p_vdet,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+            verified_active={"content_discovery", "credential_enumeration", "session_harvesting"},
+            verified_det_ips={
+                "content_discovery": list(hit_rows[0]["cd_ips"]),
+                "credential_enumeration": list(hit_rows[0]["ce_ips"]),
+            },
+        )
+        assert "_in_c_cd" in sql_vdet and "_in_c_ce" in sql_vdet
+        assert "if(" in sql_vdet and "multiSearchAnyCaseInsensitive(url, [" in sql_vdet
+        vdet_rows = _run(db, sql_vdet, {**base_params, **p_vdet}, analyzer=analyzer)
+        p_novdet: dict[str, Any] = {}
+        sql_novdet, _ = batches._build_ip_abuse(
+            all_dets,
+            present=set(),
+            rollup_span=None,
+            filter_clause="",
+            window_hours=24.0,
+            baseline_hours=2.0,
+            candidates={"ip": [ip_v4, ip_cd, ip_v6], "active": ["session_harvesting"]},
+            candidate_params=p_novdet,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+            verified_active={"content_discovery", "credential_enumeration", "session_harvesting"},
+        )
+        novdet_rows = _run(db, sql_novdet, {**base_params, **p_novdet}, analyzer=analyzer)
+        assert batches._extract_ip_abuse(vdet_rows, all_dets, window_hours=24.0, baseline_hours=2.0) == (
+            batches._extract_ip_abuse(novdet_rows, all_dets, window_hours=24.0, baseline_hours=2.0)
+        )
+        vdet_by_ip = {r["ip"]: r for r in vdet_rows}
+        novdet_by_ip = {r["ip"]: r for r in novdet_rows}
+        assert set(vdet_by_ip) == set(novdet_by_ip)
+        for ip_k in vdet_by_ip:
+            if ip_k in hit_rows[0]["cd_ips"]:
+                assert int(vdet_by_ip[ip_k]["cd_w_404"]) == int(novdet_by_ip[ip_k]["cd_w_404"])
+            else:
+                assert int(vdet_by_ip[ip_k]["cd_w_404"]) == 0
+            if ip_k in hit_rows[0]["ce_ips"]:
+                for col in ("ce_w_denied", "ce_w_attempts", "ce_w_paths"):
+                    assert int(vdet_by_ip[ip_k][col]) == int(novdet_by_ip[ip_k][col])
+            else:
+                assert int(vdet_by_ip[ip_k]["ce_w_denied"]) == 0
+            for col in ("sh_w_sessions", "sh_w_reqs"):
+                assert int(vdet_by_ip[ip_k][col]) == int(novdet_by_ip[ip_k][col])
+        assert int(vdet_by_ip[ip_v4]["cd_w_total"]) == 0 and int(novdet_by_ip[ip_v4]["cd_w_total"]) > 0
 
         # Verified narrowed active set on 24h window activates lowcard PREWHERE + row filter.
         p_narrow: dict[str, Any] = {}
@@ -546,7 +608,8 @@ def test_r62_ip_abuse_per_detector_candidates_and_legacy_gate_chdb_parity(
         pre_gated = sql_gated.split(" PREWHERE ", 1)[1].split(pre_marker, 1)[0]
         assert ("`_cf_edge_sid` != ''" if use_v2 else "custom_fields['edge_sid'] != ''") in pre_gated
         assert ("`_cf_referer` IN ('', '-')" if use_v2 else "custom_fields['referer'] IN ('', '-')") in pre_gated
-        assert "if(" in sql_gated and "match(url, {auth_regex:String})" in sql_gated
+        assert "if(" in sql_gated and "multiSearchAnyCaseInsensitive(url, [" in sql_gated
+        assert "match(url, {auth_regex:String})" not in sql_gated
         assert "if(od_w_legacy_rows > 0," in sql_gated
         rows_gated = _run(db, sql_gated, {**base_params, **p_gated}, analyzer=analyzer)
 

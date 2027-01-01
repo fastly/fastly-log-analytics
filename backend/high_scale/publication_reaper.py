@@ -229,7 +229,7 @@ def _zero_row_check_tables(domain: str) -> tuple[str, ...]:
 
 
 _NO_ROWS_UNINDEXED_TIMEOUT_S = "120"
-_NO_ROWS_BLOOM_PROBE_THRESHOLD = 25
+_NO_ROWS_BLOOM_PROBE_THRESHOLD = 4
 _NO_ROWS_MAX_CHUNKS_PER_SWEEP = 2
 _REQUEST_AGGREGATE_TABLES = frozenset({"request_aggregates", "request_aggregates_v2"})
 _NO_ROWS_TIMEOUT_BACKOFF_S = 600.0
@@ -402,13 +402,17 @@ def clickhouse_batch_has_no_rows(client: Any, *, shared_present_store: Any | Non
         # Both cache and status are written first and deleted last (ROLLUP_HOUR_DIMENSIONS), matching the v2 PK prefix.
         if table in _REQUEST_AGGREGATE_TABLES:
             return (
-                f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
+                "SELECT toString(batch_id) AS batch_id_str FROM ("
+                f"SELECT DISTINCT batch_id FROM `{table}` "
                 f"PREWHERE service_id={{service_id:String}} AND dimension IN {ROLLUP_HOUR_DIMENSIONS} "
                 "AND batch_id IN {batch_ids:Array(UUID)}"
+                ")"
             )
         return (
-            f"SELECT DISTINCT toString(batch_id) AS batch_id_str FROM `{table}` "
+            "SELECT toString(batch_id) AS batch_id_str FROM ("
+            f"SELECT DISTINCT batch_id FROM `{table}` "
             "PREWHERE service_id={service_id:String} AND batch_id IN {batch_ids:Array(UUID)}"
+            ")"
         )
 
     def _has_batch_id_index(table: str) -> bool:
@@ -429,7 +433,7 @@ def clickhouse_batch_has_no_rows(client: Any, *, shared_present_store: Any | Non
         return batch_id_indexed.get(table, False)
 
     def _execute_table_query(table: str, sql: str, params: dict[str, Any], *, batch_size: int = 1) -> Any:
-        # bloom_filter(0.01) saturates past ~25 UUIDs, so large indexed probes need the same timeout budget.
+        # bloom_filter(0.01) false positives jump sharply past a handful of UUIDs; larger probes need the unindexed timeout budget.
         if is_real_clickhouse_client(client) and (
             not _has_batch_id_index(table) or batch_size > _NO_ROWS_BLOOM_PROBE_THRESHOLD
         ):

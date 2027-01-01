@@ -2180,9 +2180,7 @@ def test_ip_abuse_uses_string_status_multisearch_capture_v1_and_targeted_legacy_
     assert "multiSearchAnyCaseInsensitive(url, [" in cand_rewritten
     for token in AUTH_PATHS:
         assert f"'{token}'" in cand_rewritten
-    assert cand_rewritten.index("multiSearchAnyCaseInsensitive(url, [") < cand_rewritten.index(
-        "match(url, {auth_regex:String})"
-    )
+    assert "match(url, {auth_regex:String})" not in cand_rewritten
 
     sh_od_params: dict[str, Any] = {}
     sh_od_sql, _ = batches._build_ip_abuse(
@@ -2790,7 +2788,7 @@ def test_remaining_insights_row_count_sampling_exact_and_21m(monkeypatch: pytest
 
         lat_sql = dense_q["batch_latency_dim_window"][0]
         lat_wins = _RANGE_RE_INS.findall(lat_sql)
-        assert len(lat_wins) == 4 and len(set(lat_wins)) == 1
+        assert len(lat_wins) == 3 and len(set(lat_wins)) == 1
         assert int(lat_wins[0][1]) - int(lat_wins[0][0]) == 180
         assert "ARRAY JOIN" not in lat_sql
         assert "IN (SELECT custom_fields['city']" not in lat_sql
@@ -6896,23 +6894,22 @@ def test_r63_beaconing_grouping_sets_and_bot_tokens_chdb_parity(
     assert "bot_ua_regex" not in b_sql
     assert "multiSearchAnyCaseInsensitive(ua," in b_sql
     if use_v2:
-        assert b_sql.count("cand_ip AS (") == 1
-        assert b_sql.count("cand_fp AS (") == 1
-        assert "cand_p AS (" not in b_sql
-        assert (
-            "toInt64(toUnixTimestamp(max(event_timestamp))) - toInt64(toUnixTimestamp(min(event_timestamp)))) >= 12"
-            in b_sql
-        )
+        assert b_sql.count("cand_p AS (") == 1
+        assert "cand_ip AS (" not in b_sql
+        assert "cand_fp AS (" not in b_sql
+        assert "GROUP BY GROUPING SETS ((_ip), (_fp))" in b_sql
+        assert "(toInt64(toUnixTimestamp(max(_ts))) - toInt64(toUnixTimestamp(min(_ts)))) >= 12" in b_sql
         base_body = b_sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
         base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert "client_ip IN (SELECT _ip FROM cand_ip)" in base_pre
-        assert "IN (SELECT _fp FROM cand_fp)" in base_pre
+        assert "(_match_ip OR _match_fp)" in base_pre
+        assert "SELECT _g, _c_ip, _c_fp FROM cand_p" in base_body
+        assert base_body.count("SELECT _g, _c_ip, _c_fp FROM cand_p") == 2
         assert "batch_id" not in base_pre and "batch_id" in base_where
         meta_body = b_sql.split("meta AS (", 1)[1]
         assert "multiSearchAnyCaseInsensitive(ua," in meta_body
         assert "replaceRegexpOne(" not in b_sql.split("SELECT a.g_ip,", 1)[0]
         assert "replaceRegexpOne(" in b_sql.split("SELECT a.g_ip,", 1)[1]
-        assert b_sql.index("client_ip IN (SELECT _ip FROM cand_ip)") < b_sql.index("multiSearchAnyCaseInsensitive(ua,")
+        assert b_sql.index("(_match_ip OR _match_fp)") < b_sql.index("multiSearchAnyCaseInsensitive(ua,")
     else:
         assert b_sql.count("cand_p AS (") == 1
         expected_group = (
@@ -8184,19 +8181,16 @@ def test_r74_beaconing_cand_p_in_prewhere_explain(
     )
     assert src == "fact"
     if use_v2:
-        assert sql.index("cand_ip AS (") < sql.index("cand_fp AS (") < sql.index("base AS (") < sql.index("meta AS (")
+        assert sql.index("cand_p AS (") < sql.index("base AS (") < sql.index("meta AS (")
+        assert "cand_ip AS (" not in sql and "cand_fp AS (" not in sql
         base_body = sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
         base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-        assert "client_ip IN (SELECT _ip FROM cand_ip)" in base_pre
-        assert "IN (SELECT _fp FROM cand_fp)" in base_pre
+        assert "(_match_ip OR _match_fp)" in base_pre
+        assert "IN (SELECT _g, _c_ip, _c_fp FROM cand_p)" in base_body
         assert "batch_id" not in base_pre and "batch_id IN (" in base_where
         assert "multiSearchAnyCaseInsensitive" not in base_pre
         meta_body = sql.split("meta AS (", 1)[1]
-        assert (
-            "cand_ip" not in meta_body
-            and "cand_fp" not in meta_body
-            and "multiSearchAnyCaseInsensitive(ua," in meta_body
-        )
+        assert "cand_p" not in meta_body and "multiSearchAnyCaseInsensitive(ua," in meta_body
     else:
         assert sql.index("cand_p AS (") < sql.index("base AS (") < sql.index("meta AS (")
         base_body = sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
@@ -8504,6 +8498,8 @@ def test_r76_fused_lat_url_qual_urls_and_dim_prefilter_chdb_parity(
     assert f"GROUP BY url HAVING count() >= {min_url_cnt}" in url_branch
     assert "max(assumeNotNull(elapsed)) >= 200000" not in url_branch
     assert "WHERE cityHash64(url) IN (SELECT cityHash64(" in url_branch
+    assert "WHERE url IN (" not in url_branch
+    assert url_branch.count("GROUP BY url") == 1
     assert ("`_cf_elapsed` >= 200000" if use_v2 else ">= 200000") in url_branch
 
     lat_win_sql, _ = batches._build_latency_dim_window(
@@ -9293,8 +9289,10 @@ def test_r79_url_perf_cityhash_prefilter_and_no_retry_on_group_timeout(
     url_branch = fused_sql.split("SELECT toUInt8(3) AS dim", 1)[1]
     assert "SELECT cityHash64(url) FROM request_facts_v2" in url_branch
     assert "WHERE cityHash64(url) IN (SELECT cityHash64(url)" in url_branch
-    qual_part = url_branch.split("WHERE url IN (", 1)[1].split("WHERE cityHash64(url) IN (", 1)[0]
-    assert "toFloat64(`_cf_elapsed`)" not in qual_part
+    assert "WHERE url IN (" not in url_branch
+    assert url_branch.count("GROUP BY url") == 1
+    slow_part = url_branch.split("WHERE cityHash64(url) IN (", 1)[1].split("GROUP BY url", 1)[0]
+    assert "toFloat64(`_cf_elapsed`)" not in slow_part
 
     # Timeout (ch_code=159) in group_candidates must NOT retry individual candidate scans.
     group_calls: list[str] = []
@@ -9727,3 +9725,155 @@ def test_r80_ip_outlier_and_beaconing_defer_v2_ip_format_chdb_parity(
         rewritten = rewrite_materialized_cf(io_sql, params, use_cf=True, table="request_facts_v2")
         rows = json.loads(str(db.query(rewritten, "JSON", params=bound)))["data"]
         assert {r["ip"] for r in rows} == {"198.51.100.7", "2001:db8::42"}
+
+
+@pytest.mark.no_postgres
+@pytest.mark.parametrize("analyzer", [0, 1])
+@pytest.mark.parametrize("stride", [1, 2])
+def test_r81_beaconing_v2_fused_cand_p_unspec_and_null_ip_and_url_only_branch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, analyzer: int, stride: int
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.insights.sql_queries import rewrite_materialized_cf
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+
+    no_url_sql = batches._build_latency_and_url_perf_candidates_fused(
+        {"pop_latency_regression"},
+        set(),
+        filter_clause="",
+        window_hours=1.0,
+        window_start=w_start,
+        window_end=now,
+    )
+    no_url_branch = no_url_sql.split("SELECT toUInt8(3) AS dim", 1)[1]
+    assert "WHERE url IN (" not in no_url_branch
+    assert no_url_branch.count("GROUP BY url") == 1
+    assert "HAVING count() >= 5 AND w_total >= 5" in no_url_branch
+
+    bcn_sql, _ = batches._build_beaconing(
+        {"repeated_patterns", "repeated_patterns_fp"},
+        present={"ip", "ua", "ja4"},
+        rollup_span=None,
+        filter_clause="",
+        row_sample_stride=stride,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert bcn_sql.count("cand_p AS (") == 1
+    assert "cand_ip AS (" not in bcn_sql and "cand_fp AS (" not in bcn_sql
+
+    with Session(path=str(tmp_path / f"r81_bcn_{analyzer}_{stride}")) as db:
+        db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{b_vis}', 'visible', 1)")
+        db.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "client_ip Nullable(IPv6), custom_fields Map(String, String), "
+            "`_cf_ja4` LowCardinality(String), `_cf_ua` String"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+        )
+        t0 = int((w_start + timedelta(minutes=5)).timestamp())
+        # Pick a fingerprint whose cityHash64 % stride == 0 (for stride=1 any works).
+        fp_hit = next(
+            f"fp_hit_{i}"
+            for i in range(50)
+            if int(str(db.query(f"SELECT cityHash64('fp_hit_{i}') % {stride}", "TSV")).strip()) == 0
+        )
+        rows_sql: list[str] = []
+        # 15 periodic events every 10s with unspecified IPv6 `::` and empty fp (tests sentinel collision safety).
+        for i in range(15):
+            ts = datetime.fromtimestamp(t0 + i * 10, UTC).strftime("%Y-%m-%d %H:%M:%S.000")
+            rows_sql.append(f"('svc1', '{ts}', '{b_vis}', toIPv6('::'), map(), '', 'Mozilla')")
+        # 15 periodic events every 10s with NULL client_ip and matching LowCardinality(String) ja4.
+        for i in range(15):
+            ts = datetime.fromtimestamp(t0 + 200 + i * 10, UTC).strftime("%Y-%m-%d %H:%M:%S.000")
+            rows_sql.append(f"('svc1', '{ts}', '{b_vis}', NULL, map(), '{fp_hit}', 'Mozilla')")
+        db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(rows_sql))
+
+        params = {"service_id": "svc1", "window_start": w_start, "window_end": now}
+        bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in params.items()}
+        rewritten = rewrite_materialized_cf(bcn_sql, params, use_cf=True, table="request_facts_v2")
+        out = json.loads(str(db.query(rewritten, "JSON", params=bound)))["data"]
+        entities = {(int(r["g_ip"]), r["entity"]) for r in out}
+        assert (1, fp_hit) in entities
+        unspec_bucket = int(str(db.query(f"SELECT cityHash64('::') % {stride}", "TSV")).strip())
+        assert ((0, "::") in entities) == (unspec_bucket == 0)
+
+
+@pytest.mark.no_postgres
+def test_r81_evaluator_wires_active_probe_det_ips_on_sampled_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    monkeypatch.setattr("backend.config.load_config", lambda _sid: {})
+    monkeypatch.setattr("backend.config.active_log_field_ids", lambda _cfg: [*ALL_FIELDS, "edge"])
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    b_start = now - timedelta(hours=48)
+
+    class _ProbeFakeClient(_BatchFakeClient):
+        def __init__(self) -> None:
+            super().__init__(with_rollup=False)
+            self._http = SimpleNamespace(_transport=object())
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            marker = re.search(r"/\* insight:(\w+) \*/", sql)
+            name = marker.group(1) if marker else ""
+            if name == "group_candidates":
+                rows = super().execute(sql, params)
+                return [
+                    *rows,
+                    {
+                        "_q": "batch_ip_abuse_candidates",
+                        "_r": json.dumps({"k": "198.51.100.1", "c_cd": 1, "c_ce": 0, "c_sh": 1, "c_od": 0}),
+                    },
+                    {
+                        "_q": "batch_ip_abuse_candidates",
+                        "_r": json.dumps({"k": "198.51.100.2", "c_cd": 0, "c_ce": 0, "c_sh": 1, "c_od": 0}),
+                    },
+                ]
+            if name == "batch_ip_abuse_candidates":
+                self.calls.append((sql, params or {}))
+                return [
+                    {"k": "198.51.100.1", "c_cd": 1, "c_ce": 0, "c_sh": 1, "c_od": 0},
+                    {"k": "198.51.100.2", "c_cd": 0, "c_ce": 0, "c_sh": 1, "c_od": 0},
+                ]
+            if name == "batch_ip_abuse_active_probe":
+                self.calls.append((sql, params or {}))
+                return [{"c_cd": 1, "cd_ips": ["198.51.100.1"], "c_ce": 0, "ce_ips": []}]
+            return super().execute(sql, params)
+
+    evaluator._INSIGHTS_CACHE.clear()
+    evaluator._INSIGHTS_TELEMETRY_CACHE.clear()
+    evaluator._INSIGHTS_PARTIAL_CACHE.clear()
+    evaluator._INSIGHTS_HISTORY_CACHE.clear()
+    evaluator._INSIGHTS_COVERAGE_CACHE.clear()
+    evaluator._INSIGHTS_LAST_RESULT.clear()
+    evaluator._INSIGHTS_REFRESH_FAILURES.clear()
+    client = _ProbeFakeClient()
+    svc = SimpleNamespace(service_id="svc-r81-probe", client=client)
+    req = InsightsRequest(window_size_hrs=24.0, baseline_hours=24.0)
+    evaluator.insights_endpoint(svc, req, b_start.isoformat(), now.isoformat(), False)  # type: ignore[arg-type]
+
+    qs = {
+        m.group(1): (sql, params)
+        for sql, params in client.calls
+        if (m := re.search(r"/\* insight:(\w+) \*/", sql)) is not None
+    }
+    assert "batch_ip_abuse_active_probe" in qs
+    assert "batch_ip_abuse" in qs
+    probe_sql = qs["batch_ip_abuse_active_probe"][0]
+    assert "cd_ips" in probe_sql and "ce_ips" in probe_sql
+    assert "url" not in probe_sql
+    ia_sql, ia_params = qs["batch_ip_abuse"]
+    assert "_in_c_cd" in ia_sql
+    assert "cand_c_cd_0" in ia_params
+    assert "multiSearchAnyCaseInsensitive(url, [" not in ia_sql
