@@ -893,7 +893,7 @@ def test_rum_analytics_folds_counts_trends_pages_to_5_queries_with_tight_prewher
     for sql, _, _ in client.calls:
         assert "lower(country) IN ({flt_0_0:String})" in sql
         for pre_match in re.finditer(
-            r"FROM (rum_vitals_facts|rum_error_facts) PREWHERE (.*?) WHERE (pathname IN|req_id != '')",
+            r"FROM (rum_vitals_facts|rum_error_facts) PREWHERE (.*?) WHERE (?:batch_id IN .*? AND )?(pathname IN|req_id != '')",
             sql,
         ):
             pre_txt = pre_match.group(2)

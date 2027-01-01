@@ -359,7 +359,9 @@ def test_rum_analytics_unit_weight_fast_path_and_subsampled_fallback(
     assert not any("rum_analytics_vitals" in sql for sql in unit_calls)
 
     sampled_calls = _run_with_sampled([{"kind": "vitals"}])
-    sampled_ctp = next(sql for sql in sampled_calls if "rum_analytics_counts_trends_pages" in sql)
+    sampled_ctps = [sql for sql in sampled_calls if "rum_analytics_counts_trends_pages" in sql]
+    assert len(sampled_ctps) == 2
+    sampled_ctp = next(sql for sql in sampled_ctps if "maxMapIf(" in sql)
     assert "maxMapIf(" in sampled_ctp
     assert not any("rum_analytics_environments" in sql for sql in sampled_calls)
 
@@ -565,7 +567,11 @@ def test_rum_slowest_unsampled_subsampled_and_literal_probe(monkeypatch: pytest.
         client = _FakeRealCHClient(_handler)
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
             hs_rum.rum_analytics(_service(client, svc_id), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
-        return next((sql, p) for sql, p in client.calls if "/* rum_analytics_slowest */" in sql)
+        matches = [(sql, p) for sql, p in client.calls if "/* rum_analytics_slowest */" in sql]
+        if sampled_kinds:
+            return next((sql, p) for sql, p in matches if "sample_rate" in sql)
+        assert len(matches) == 1
+        return matches[0]
 
     sql_unit, params_unit = _run(
         sampled_kinds=[],
@@ -643,7 +649,12 @@ def test_rum_analytics_unit_weight_materialized_single_scan_and_partial_subsampl
         client = _FakeRealCHClient(_handler)
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
             hs_rum.rum_analytics(_service(client, svc_id), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
-        return next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+        matches = [sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql]
+        if sampled_kinds:
+            assert len(matches) == 2
+            return next(sql for sql in matches if "maxMapIf(" in sql)
+        assert len(matches) == 1
+        return matches[0]
 
     unit_sql = _run([], "svc-rum-unit-mcte")
     assert "sample_rate" not in unit_sql
@@ -733,3 +744,152 @@ def test_rum_analytics_folds_decomposed_ctp_rows_with_error_only_bucket_and_null
     assert res["trends"]["error_rate"] == [16.67, 100.0]
     assert [p["path"] for p in res["worst_pages"]] == ["/loaded", "/a-null", "/b-null"]
     assert res["environments"]["browsers"] == {"Chrome": 10}
+
+
+def test_rum_analytics_speculative_parallel_overlap_and_weighted_rerun(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    hs_rum._rum_memo.cache.clear()
+    hs_rum._rum_probe_memo.cache.clear()
+
+    def _run_case(
+        sampled_kinds: list[dict[str, Any]], svc_id: str, *, fail_rate: bool = False
+    ) -> tuple[dict[str, Any], list[str], int]:
+        lock = threading.Lock()
+        calls: list[str] = []
+        rate_release = threading.Event()
+        ctp_entered = threading.Event()
+        slowest_entered = threading.Event()
+        exc_entered = threading.Event()
+        active = 0
+        max_active = 0
+        ctp_seq = 0
+        slow_seq = 0
+
+        def _handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+            nonlocal active, max_active, ctp_seq, slow_seq
+            with lock:
+                calls.append(sql)
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                if "/* rum_analytics_sample_rate_probe */" in sql:
+                    # Wait until speculative ctp, slowest, and exceptions have all entered concurrently.
+                    assert ctp_entered.wait(timeout=2.0), "ctp_fut did not overlap with rate_fut"
+                    assert slowest_entered.wait(timeout=2.0), "slowest_fut did not overlap with rate_fut"
+                    assert exc_entered.wait(timeout=2.0), "exc_fut did not overlap with rate_fut"
+                    rate_release.set()
+                    if fail_rate:
+                        raise RuntimeError("rate probe boom")
+                    return sampled_kinds
+                if "/* rum_analytics_counts_trends_pages */" in sql:
+                    with lock:
+                        ctp_seq += 1
+                        is_weighted = "maxMapIf(" in sql
+                    if not is_weighted:
+                        ctp_entered.set()
+                        assert rate_release.wait(timeout=2.0)
+                    return [
+                        {
+                            "kind": "count",
+                            "beacons": 200 if is_weighted else 10,
+                            "views": 200 if is_weighted else 10,
+                            "pageviews": 200 if is_weighted else 10,
+                            "interactions": 0,
+                            "errors": 0,
+                            "sampled": 1 if is_weighted else 0,
+                        }
+                    ]
+                if "/* rum_analytics_slowest */" in sql:
+                    is_weighted = "sample_rate" in sql
+                    with lock:
+                        slow_seq += 1
+                    if not is_weighted:
+                        slowest_entered.set()
+                        assert rate_release.wait(timeout=2.0)
+                    return [
+                        {
+                            "kind": "url",
+                            "k": "/weighted" if is_weighted else "/unit",
+                            "requests": 20 if is_weighted else 2,
+                            "avg_ms": 100.0,
+                            "p50_ms": 100.0,
+                            "p95_ms": 100.0,
+                            "p99_ms": 100.0,
+                            "matched_requests": 0,
+                        }
+                    ]
+                if "/* rum_analytics_exceptions */" in sql:
+                    exc_entered.set()
+                    assert rate_release.wait(timeout=2.0)
+                    return []
+                return []
+            finally:
+                with lock:
+                    active -= 1
+
+        client = _FakeRealCHClient(_handler)
+        with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+            res = hs_rum.rum_analytics(_service(client, svc_id), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
+        assert active == 0
+        return res, calls, max_active
+
+    # Unsampled: all 4 queries overlap concurrently and neither ctp nor slowest reruns.
+    res_unit, calls_unit, max_active_unit = _run_case([], "svc-spec-unit")
+    assert max_active_unit == 4
+    assert len(calls_unit) == 4
+    assert res_unit["beacon_count"] == 10
+    assert res_unit["slowest_urls"][0]["url"] == "/unit"
+
+    # Sampled vitals: ctp reruns with maxMapIf and wins; slowest reuses its speculative unit-weight result.
+    res_vit, calls_vit, _ = _run_case([{"kind": "vitals"}], "svc-spec-vit")
+    assert sum("/* rum_analytics_counts_trends_pages */" in s for s in calls_vit) == 2
+    assert sum("/* rum_analytics_slowest */" in s for s in calls_vit) == 1
+    assert res_vit["beacon_count"] == 200
+    assert res_vit["estimated"] is True
+    assert res_vit["slowest_urls"][0]["url"] == "/unit"
+
+    # Sampled ttlb: slowest reruns with sample_rate and wins; ctp reuses its speculative unit-weight result.
+    res_ttlb, calls_ttlb, _ = _run_case([{"kind": "ttlb"}], "svc-spec-ttlb")
+    assert sum("/* rum_analytics_counts_trends_pages */" in s for s in calls_ttlb) == 1
+    assert sum("/* rum_analytics_slowest */" in s for s in calls_ttlb) == 2
+    assert res_ttlb["beacon_count"] == 10
+    assert res_ttlb["slowest_urls"][0]["url"] == "/weighted"
+    assert res_ttlb["slowest_urls"][0]["requests"] == 20
+
+    # Warm probe-memo hit for sampled vitals skips both rate_probe and speculative unit-weight ctp.
+    warm_calls: list[str] = []
+
+    def _warm_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        warm_calls.append(sql)
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [{"kind": "count", "beacons": 200, "pageviews": 200, "interactions": 0, "errors": 0, "sampled": 1}]
+        return []
+
+    warm_client = _FakeRealCHClient(_warm_handler)
+    # Seed the exact probe memo entry by calling with the same client cache token via a second memo-cleared run.
+    hs_rum._rum_probe_memo.cache.clear()
+    first_calls: list[str] = []
+
+    def _seed_handler(sql: str, _p: dict[str, Any]) -> list[dict[str, Any]]:
+        first_calls.append(sql)
+        if "/* rum_analytics_sample_rate_probe */" in sql:
+            return [{"kind": "vitals"}]
+        if "/* rum_analytics_counts_trends_pages */" in sql:
+            return [{"kind": "count", "beacons": 200, "pageviews": 200, "interactions": 0, "errors": 0, "sampled": 1}]
+        return []
+
+    warm_client._handler = _seed_handler
+    with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+        hs_rum.rum_analytics(_service(warm_client, "svc-spec-warm"), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
+        hs_rum._rum_memo.cache.clear()
+        warm_client._handler = _warm_handler
+        hs_rum.rum_analytics(_service(warm_client, "svc-spec-warm"), "2026-11-25T10:00:00Z", "2026-11-25T12:00:00Z")
+    assert not any("/* rum_analytics_sample_rate_probe */" in s for s in warm_calls)
+    warm_ctps = [s for s in warm_calls if "/* rum_analytics_counts_trends_pages */" in s]
+    assert len(warm_ctps) == 1 and "maxMapIf(" in warm_ctps[0]
+
+    # Rate probe failure propagates cleanly and waits for overlapped workers to finish.
+    with pytest.raises(RuntimeError, match="rate probe boom"):
+        _run_case([], "svc-spec-fail", fail_rate=True)

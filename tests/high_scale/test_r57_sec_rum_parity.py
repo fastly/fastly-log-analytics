@@ -743,7 +743,9 @@ def test_rum_3branch_parity_subsampled_and_req_edge_bounds_chdb(
         hs_rum._rum_probe_memo.cache.clear()
         with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
             sub_res = hs_rum.rum_analytics(svc, "2026-12-20T00:00:00Z", "2026-12-21T00:00:00Z")
-        ctp_sub = next(sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql)
+        ctp_subs = [sql for sql, _ in client.calls if "/* rum_analytics_counts_trends_pages */" in sql]
+        assert len(ctp_subs) == 2
+        ctp_sub = next(sql for sql in ctp_subs if "maxMapIf(" in sql)
         assert ctp_sub.count("FROM rum_vitals_facts") == 3
         assert "GROUP BY GROUPING SETS ((bucket_col), (pathname), ())" in ctp_sub
         assert "GROUP BY metric_name_l" in ctp_sub
@@ -752,3 +754,173 @@ def test_rum_3branch_parity_subsampled_and_req_edge_bounds_chdb(
         assert sub_res["estimated"] is True
         assert sub_res["beacon_count"] == 6
         assert sub_res["environments"]["browsers"]["Edge"] == 2
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+@pytest.mark.parametrize("use_v2", [False, True])
+def test_rum_slowest_split_fence_and_hour_prune_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    enable_analyzer: int,
+    use_v2: bool,
+) -> None:
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    if use_v2:
+        monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "1")
+    else:
+        monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", raising=False)
+    vis = str(UUID(int=40))
+    pend = str(UUID(int=41))
+    req_table = "request_facts_v2" if use_v2 else "request_facts"
+    with _isolated_chdb() as db:
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id String, domain String, generation String, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            "CREATE TABLE rum_vitals_facts ("
+            "service_id LowCardinality(String), event_id UUID, event_timestamp DateTime64(3, 'UTC'), "
+            "sample_rate Float64, batch_id UUID, publication_state Enum8('pending'=1,'visible'=2), "
+            "client_id String, request_event_id Nullable(UUID), req_id String, "
+            "metric_name LowCardinality(String), metric_value Float64, metric_rating LowCardinality(String), "
+            "pathname String, country LowCardinality(String), browser LowCardinality(String), "
+            "os LowCardinality(String), device LowCardinality(String), resource_url String, asn LowCardinality(String)"
+            ") ENGINE = MergeTree PARTITION BY toYYYYMMDD(event_timestamp) "
+            "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE rum_error_facts ("
+            "service_id LowCardinality(String), event_id UUID, event_timestamp DateTime64(3, 'UTC'), "
+            "sample_rate Float64, batch_id UUID, publication_state Enum8('pending'=1,'visible'=2), "
+            "client_id String, request_event_id Nullable(UUID), req_id String, "
+            "error_message String, error_file String, pathname String, country LowCardinality(String), "
+            "error_line UInt32, error_col UInt32, browser LowCardinality(String), "
+            "os LowCardinality(String), device LowCardinality(String)"
+            ") ENGINE = MergeTree PARTITION BY toYYYYMMDD(event_timestamp) "
+            "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), "
+                "_cf_rid String, _cf_elapsed Nullable(UInt64), _cf_asn Nullable(UInt32), batch_id UUID, "
+                "INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 4"
+                ") ENGINE = MergeTree PARTITION BY toYYYYMMDD(event_timestamp) "
+                "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) "
+                "SETTINGS index_granularity = 128"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), "
+                "_cf_rid String, _cf_elapsed String, _cf_asn LowCardinality(String), "
+                "batch_id UUID, publication_state Enum8('pending'=1,'visible'=2), "
+                "INDEX idx_mat_cf_rid _cf_rid TYPE bloom_filter(0.01) GRANULARITY 4"
+                ") ENGINE = MergeTree PARTITION BY toYYYYMMDD(event_timestamp) "
+                "ORDER BY (service_id, toStartOfHour(event_timestamp), event_timestamp) "
+                "SETTINGS index_granularity = 128"
+            )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('{vis}', 'svc-slow', 'rum_vitals', '1', 'visible', 1), "
+            f"('{pend}', 'svc-slow', 'rum_vitals', '1', 'pending', 1), "
+            f"('{vis}', 'svc-slow', 'rum_errors', '1', 'visible', 1), "
+            f"('{vis}', 'svc-slow', 'request', '1', 'visible', 1), "
+            f"('{pend}', 'svc-slow', 'request', '1', 'pending', 1)"
+        )
+        # 30 days of filler request_facts so sparse hour pruning is observable.
+        if use_v2:
+            db.query(
+                "INSERT INTO request_facts_v2 "
+                "SELECT 'svc-slow', toDateTime64('2026-11-01 00:00:00', 3, 'UTC') + INTERVAL (number * 432) SECOND, "
+                f"concat('fill_', toString(number)), 10000, 64512, '{vis}' FROM numbers(6000)"
+            )
+            db.query(
+                "INSERT INTO request_facts_v2 VALUES "
+                f"('svc-slow', toDateTime64('2026-11-05 09:58:00', 3, 'UTC'), 'r_prev_hr', 45000, 13335, '{vis}'), "
+                f"('svc-slow', toDateTime64('2026-11-25 11:00:30', 3, 'UTC'), 'r_next_hr', 85000, 15169, '{vis}'), "
+                f"('svc-slow', toDateTime64('2026-11-25 10:59:00', 3, 'UTC'), 'r_pend_req', 999000, 99999, '{pend}')"
+            )
+        else:
+            db.query(
+                "INSERT INTO request_facts "
+                "SELECT 'svc-slow', toDateTime64('2026-11-01 00:00:00', 3, 'UTC') + INTERVAL (number * 432) SECOND, "
+                f"concat('fill_', toString(number)), '10000', '64512', '{vis}', 'visible' FROM numbers(6000)"
+            )
+            db.query(
+                "INSERT INTO request_facts VALUES "
+                f"('svc-slow', toDateTime64('2026-11-05 09:58:00', 3, 'UTC'), 'r_prev_hr', '45000', '13335', '{vis}', 'visible'), "
+                f"('svc-slow', toDateTime64('2026-11-25 11:00:30', 3, 'UTC'), 'r_next_hr', '85000', '15169', '{vis}', 'visible'), "
+                f"('svc-slow', toDateTime64('2026-11-25 10:59:00', 3, 'UTC'), 'r_pend_req', '999000', '99999', '{pend}', 'visible')"
+            )
+        # Cross-hour boundary matches, blank-ASN backfill, empty req_id, and unpublished ttlb row.
+        db.query(
+            "INSERT INTO rum_vitals_facts VALUES "
+            f"('svc-slow', '{UUID(int=401)}', toDateTime64('2026-11-05 10:02:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r_prev_hr', 'ttlb', 120, '', '/p', 'US', 'Chrome', 'macOS', 'Desktop', '/api/prev', ''), "
+            f"('svc-slow', '{UUID(int=402)}', toDateTime64('2026-11-25 10:59:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r_next_hr', 'ttlb', 240, '', '/p', 'US', 'Chrome', 'macOS', 'Desktop', '/api/next', ''), "
+            f"('svc-slow', '{UUID(int=403)}', toDateTime64('2026-11-15 12:00:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, '', 'ttlb', 300, '', '/p', 'US', 'Chrome', 'macOS', 'Desktop', '/api/no-rid', 'AS13335'), "
+            f"('svc-slow', '{UUID(int=404)}', toDateTime64('2026-11-25 10:59:00', 3, 'UTC'), 1.0, '{vis}', 'visible', 'c1', NULL, 'r_pend_req', 'ttlb', 500, '', '/p', 'US', 'Chrome', 'macOS', 'Desktop', '/api/pend-req', ''), "
+            f"('svc-slow', '{UUID(int=405)}', toDateTime64('2026-11-20 12:00:00', 3, 'UTC'), 1.0, '{pend}', 'visible', 'c1', NULL, 'r_pend_v', 'ttlb', 700, '', '/p', 'US', 'Chrome', 'macOS', 'Desktop', '/api/pend-v', 'AS9999')"
+        )
+        client = _ChdbRealClient(db, enable_analyzer=enable_analyzer)
+        svc = _service(client, "svc-slow")
+        with patch("backend.repositories.utils.response_shaping.asn.resolve_asn_names_map", return_value={}):
+            res = hs_rum.rum_analytics(svc, "2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")
+
+        slow_sql, slow_params = next((sql, p) for sql, p in client.calls if "/* rum_analytics_slowest */" in sql)
+        req_part = slow_sql.split(f"FROM {req_table} PREWHERE ", 1)[1].split("GROUP BY _cf_rid", 1)[0]
+        req_pre, req_where_tail = req_part.split(" WHERE batch_id IN (", 1)
+        req_where = "batch_id IN (" + req_where_tail
+        assert "batch_id IN (" not in req_pre
+        assert "batch_id IN (" in req_where
+        assert "toStartOfHour(event_timestamp) IN (" in req_pre
+        vit_part = slow_sql.split("FROM rum_vitals_facts PREWHERE ", 1)[1].split("), req_edge AS", 1)[0]
+        vit_pre, vit_where_tail = vit_part.split(" WHERE batch_id IN (", 1)
+        vit_where = "batch_id IN (" + vit_where_tail
+        assert "batch_id IN (" not in vit_pre
+        assert "batch_id IN (" in vit_where
+
+        rendered_new = _bind_params(slow_sql, slow_params)
+        new_rows = list(
+            json.loads(str(db.query(f"{rendered_new}, enable_analyzer = {enable_analyzer}", "JSON")))["data"]
+        )
+        # Reconstruct legacy SQL (batch_fence inside PREWHERE, no toStartOfHour PK filter) and verify row-for-row parity.
+        vit_fence = vit_where.strip()
+        req_fence = req_where.strip()
+        req_pre_no_hour = req_pre.replace(hs_rum._REQ_EDGE_HOUR_PRUNE_SQL, "")
+        assert req_pre_no_hour != req_pre
+        legacy_unrendered = slow_sql.replace(
+            f"FROM rum_vitals_facts PREWHERE {vit_pre} WHERE {vit_where}",
+            f"FROM rum_vitals_facts PREWHERE {vit_pre} AND {vit_fence}",
+            1,
+        ).replace(
+            f"FROM {req_table} PREWHERE {req_pre} WHERE {req_where}",
+            f"FROM {req_table} PREWHERE {req_pre_no_hour} AND {req_fence}",
+            1,
+        )
+        assert legacy_unrendered != slow_sql
+        assert "toStartOfHour(event_timestamp) IN (" not in legacy_unrendered
+        assert legacy_unrendered.count(vit_fence) == 1
+        assert legacy_unrendered.count(req_fence) == 1
+        legacy_sql = _bind_params(legacy_unrendered, slow_params)
+        legacy_rows = list(
+            json.loads(str(db.query(f"{legacy_sql}, enable_analyzer = {enable_analyzer}", "JSON")))["data"]
+        )
+        assert new_rows == legacy_rows
+
+        explain = str(db.query(f"EXPLAIN indexes = 1 {rendered_new}, enable_analyzer = {enable_analyzer}"))
+        req_explain = explain.split(req_table, 1)[1]
+        parts_match = re.search(r"Parts: (\d+)/(\d+)", req_explain)
+        assert parts_match is not None
+        assert int(parts_match.group(1)) <= 4 and int(parts_match.group(2)) >= 30
+        assert "Filter column: batch_id IN" in explain
+
+        urls = {row["url"]: row for row in res["slowest_urls"]}
+        assert set(urls) == {"/api/prev", "/api/next", "/api/no-rid", "/api/pend-req"}
+        assert urls["/api/prev"]["edge_avg"] == 45.0
+        assert urls["/api/next"]["edge_avg"] == 85.0
+        assert urls["/api/no-rid"]["matched_requests"] == 0
+        assert urls["/api/pend-req"]["matched_requests"] == 0
+        asns = {row["asn"] for row in res["slowest_networks"]}
+        assert asns == {"AS13335", "AS15169"}
