@@ -789,3 +789,155 @@ def test_real_postgres_fail_sources_batch_backoff_deferred_and_completion_reset(
     cleared_ack = control.source(service_id, deferred.object_key)
     assert cleared_ack.failure_count == 0
     assert cleared_ack.retry_after is None
+
+
+def test_reaper_nonempty_cache_tombstone_race_and_prune(control: PostgresControlPlane) -> None:
+    table = "request_facts"
+    u_race = str(uuid4())
+    u_expired_present = str(uuid4())
+    u_expired_tombstone = str(uuid4())
+
+    t_before_delete = control.reaper_db_now()
+    assert control.mark_reaper_batches_present(table, [u_race.upper()], t_before_delete, ttl_s=21600.0) == 1
+    assert control.reaper_nonempty_lookup(table, [u_race]) == {u_race}
+    assert control.reaper_nonempty_lookup(table, [u_race.upper()]) == {u_race}
+
+    # Delete clears expires_at and records deleted_at after t_before_delete.
+    assert control.mark_reaper_batch_deleted((table,), u_race.upper()) == 1
+    assert control.reaper_nonempty_lookup(table, [u_race]) == set()
+
+    # In-flight probe started before deleted_at must NOT resurrect the row.
+    assert control.mark_reaper_batches_present(table, [u_race], t_before_delete, ttl_s=21600.0) == 0
+    assert control.reaper_nonempty_lookup(table, [u_race]) == set()
+
+    # Fresh probe started after deleted_at persists again.
+    t_after_delete = control.reaper_db_now()
+    assert control.mark_reaper_batches_present(table, [u_race], t_after_delete, ttl_s=21600.0) == 1
+    assert control.reaper_nonempty_lookup(table, [u_race]) == {u_race}
+
+    # Exact-timestamp or older probes cannot resurrect after a second delete.
+    assert control.mark_reaper_batch_deleted((table,), u_race) == 1
+    with control.transaction(read_only=True) as conn:
+        deleted_at = conn.execute(
+            "SELECT deleted_at FROM high_scale_reaper_nonempty_batches WHERE table_name=%s AND batch_uuid=%s",
+            (table, u_race),
+        ).fetchone()[0]
+    assert control.mark_reaper_batches_present(table, [u_race], deleted_at, ttl_s=21600.0) == 0
+    assert control.reaper_nonempty_lookup(table, [u_race]) == set()
+
+    # Expired active rows and expired tombstones are excluded and opportunistically pruned.
+    with control.transaction() as conn:
+        conn.execute(
+            "INSERT INTO high_scale_reaper_nonempty_batches (table_name, batch_uuid, expires_at, deleted_at) VALUES "
+            "(%s, %s, clock_timestamp() - interval '10 seconds', NULL), "
+            "(%s, %s, NULL, clock_timestamp() - interval '2 hours')",
+            (table, u_expired_present, table, u_expired_tombstone),
+        )
+    assert control.reaper_nonempty_lookup(table, [u_expired_present, u_expired_tombstone]) == set()
+    control.mark_reaper_batches_present(table, [str(uuid4())], control.reaper_db_now(), ttl_s=60.0)
+    with control.transaction(read_only=True) as conn:
+        remaining = {
+            row[0]
+            for row in conn.execute(
+                "SELECT batch_uuid FROM high_scale_reaper_nonempty_batches WHERE batch_uuid = ANY(%s::text[])",
+                ([u_expired_present, u_expired_tombstone],),
+            ).fetchall()
+        }
+    assert remaining == set()
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        control.mark_reaper_batches_present(table, [u_race], datetime(2026, 1, 1))
+    with pytest.raises(ValueError, match="positive"):
+        control.mark_reaper_batches_present(table, [u_race], t_after_delete, ttl_s=0)
+    with pytest.raises(ValueError, match="positive"):
+        control.mark_reaper_batch_deleted((table,), u_race, tombstone_ttl_s=0)
+
+
+def test_reaper_cross_pod_shared_present_cache_and_immediate_delete_invalidation(
+    control: PostgresControlPlane,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from backend.high_scale import publication_reaper
+    from backend.high_scale.archive.clickhouse_batch import publication_batch_uuid
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    sid = f"svc-r80-xpod-{uuid4().hex[:8]}"
+    bid_present = f"b-present-{uuid4().hex[:6]}"
+    bid_empty = f"b-empty-{uuid4().hex[:6]}"
+    u_present = publication_batch_uuid(sid, "request", "1", bid_present)
+    u_empty = publication_batch_uuid(sid, "request", "1", bid_empty)
+
+    class _FakeCH:
+        def __init__(self, present: set[str]) -> None:
+            self.present = present
+            self.queries: list[str] = []
+
+        def execute(self, sql: str, params: dict[str, Any] | None = None, *, settings=None):  # noqa: ARG002
+            self.queries.append(sql)
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": uid} for uid in sorted(self.present) if uid in raw_ids]
+
+    present_set = {u_present}
+    ch_a = _FakeCH(present_set)
+    ch_b = _FakeCH(present_set)
+
+    # Pod A probes ClickHouse once and records u_present in Postgres.
+    pod_a = publication_reaper.reaper_from_environment(control, ch_a)
+    assert pod_a is not None
+    empty_a, checked_a = pod_a._zero_rows_for_batches(
+        sid,
+        [(bid_present, "request", "1"), (bid_empty, "request", "1")],
+    )
+    assert empty_a == {bid_empty}
+    assert checked_a == {bid_present, bid_empty}
+    assert len(ch_a.queries) == 1
+    assert pod_a._zero_rows_nonempty_backoff == {}
+
+    # Pod B (brand-new PublicationReaper with empty L1 caches) skips ClickHouse completely for u_present.
+    pod_b = publication_reaper.reaper_from_environment(control, ch_b)
+    assert pod_b is not None
+    empty_b, checked_b = pod_b._zero_rows_for_batches(sid, [(bid_present, "request", "1")])
+    assert empty_b == set()
+    assert checked_b == {bid_present}
+    assert ch_b.queries == []
+    assert pod_b._zero_rows_nonempty_backoff == {}
+
+    # Same skip applies inside _retire_ch_receipts on Pod B.
+    retired: list[str] = []
+
+    class _Retirer:
+        def list_pending_receipts(self, _service_id: str, **_kwargs: Any):
+            if u_present in retired:
+                return [], None
+            return [{"domain": "request", "generation": "1", "batch_id": u_present, "latest_manifest_version": 1}], None
+
+        def retire_receipts(self, _service_id: str, refs, *, known_receipts=None):  # noqa: ARG002
+            for _dom, _gen, uid in refs:
+                retired.append(uid)
+            return {"request": len(refs)} if refs else {}
+
+    retire_control = MagicMock()
+    retire_control.retired_publication_batch_uuids.return_value = frozenset({u_present})
+    pod_b_retire = publication_reaper.PublicationReaper(
+        control=retire_control,
+        visible_receipts=lambda _s, _u: set(),
+        zero_rows_checker=publication_reaper.clickhouse_batch_has_no_rows(ch_b, shared_present_store=control),
+        receipt_retirer=_Retirer(),
+        shared_present_store=control,
+    )
+    assert pod_b_retire._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+    assert ch_b.queries == []
+    assert pod_b_retire._retire_nonempty_backoff == {}
+
+    # Cross-pod delete invalidates Pod B on its very next sweep (not masked for 6h by L1).
+    present_set.discard(u_present)
+    control.mark_reaper_batch_deleted(("request_facts",), u_present)
+    empty_b2, checked_b2 = pod_b._zero_rows_for_batches(sid, [(bid_present, "request", "1")])
+    assert empty_b2 == {bid_present}
+    assert checked_b2 == {bid_present}
+    assert len(ch_b.queries) == 1
+    assert pod_b_retire._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {"request": 1}
+    assert retired == [u_present]
+    assert len(ch_b.queries) == 2

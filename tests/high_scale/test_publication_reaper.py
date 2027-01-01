@@ -6627,3 +6627,74 @@ def test_r79_targeted_delete_invalidation_and_zero_rows_6h_backoff(monkeypatch: 
     assert batch_delete_global_generation() == global_before
     assert (sid, "request", "1", u_c) not in reaper._retire_nonempty_backoff
     assert (sid, "request", "1", u_d) in reaper._retire_nonempty_backoff
+
+
+@pytest.mark.no_postgres
+def test_clickhouse_batch_has_no_rows_shared_present_store_fails_open_and_orders_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from datetime import UTC, datetime
+
+    monkeypatch.delenv("HIGH_SCALE_REQUEST_FACTS_V2_DUAL_WRITE", raising=False)
+    sid = "svc-r80-failopen"
+    u_a = publication_batch_uuid(sid, "request", "1", "b-a")
+    u_b = publication_batch_uuid(sid, "request", "1", "b-b")
+    db_t1 = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    events: list[tuple[str, object]] = []
+
+    class _FailingStore:
+        def reaper_db_now(self) -> datetime:
+            events.append(("db_now", None))
+            raise RuntimeError("pg clock down")
+
+        def reaper_nonempty_lookup(self, table_name: str, batch_uuids) -> set[str]:
+            events.append(("lookup", (table_name, list(batch_uuids))))
+            raise RuntimeError("pg lookup down")
+
+        def mark_reaper_batches_present(self, table_name: str, batch_uuids, probe_started_at, ttl_s=21600.0) -> int:
+            events.append(("mark", (table_name, list(batch_uuids), probe_started_at, ttl_s)))
+            raise RuntimeError("pg write down")
+
+        def mark_reaper_batch_deleted(self, table_names, batch_uuid, tombstone_ttl_s=3600.0) -> int:
+            events.append(("delete", (list(table_names), batch_uuid, tombstone_ttl_s)))
+            return 0
+
+    class _Client:
+        def execute(self, sql: str, params: dict | None = None, *, settings=None):  # noqa: ARG002
+            events.append(("ch", sql))
+            if "count() AS row_count" in sql:
+                return [{"row_count": 3 if (params or {}).get("batch_id") == u_a else 0}]
+            raw_ids = (params or {}).get("batch_ids", "")
+            return [{"batch_id_str": u_a}] if u_a in raw_ids else []
+
+    checker = publication_reaper.clickhouse_batch_has_no_rows(_Client(), shared_present_store=_FailingStore())
+    with caplog.at_level("WARNING", logger=publication_reaper.logger.name):
+        assert checker.batch(sid, {"request": {u_a, u_b}}) == frozenset({u_b})  # type: ignore[attr-defined]
+        assert checker(sid, "request", u_a) is False
+    assert any("lookup failed" in rec.message for rec in caplog.records)
+    assert any("clock failed" in rec.message for rec in caplog.records)
+    # Without a DB clock timestamp, mark_reaper_batches_present must never be called.
+    assert not any(kind == "mark" for kind, _ in events)
+
+    # When lookup and clock work, mark failure still fails open and preserves exact non-empty verdict.
+    events.clear()
+    caplog.clear()
+
+    class _WriteFailStore(_FailingStore):
+        def reaper_db_now(self) -> datetime:
+            events.append(("db_now", None))
+            return db_t1
+
+        def reaper_nonempty_lookup(self, table_name: str, batch_uuids) -> set[str]:
+            events.append(("lookup", (table_name, list(batch_uuids))))
+            return set()
+
+    checker_write_fail = publication_reaper.clickhouse_batch_has_no_rows(
+        _Client(), shared_present_store=_WriteFailStore()
+    )
+    with caplog.at_level("WARNING", logger=publication_reaper.logger.name):
+        assert checker_write_fail.batch(sid, {"request": {u_a, u_b}}) == frozenset({u_b})  # type: ignore[attr-defined]
+    assert [kind for kind, _ in events] == ["lookup", "db_now", "ch", "mark"]
+    assert events[3][1] == ("request_facts", [u_a], db_t1, 21600.0)
+    assert any("write failed" in rec.message for rec in caplog.records)

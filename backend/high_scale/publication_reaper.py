@@ -323,7 +323,28 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
     return None
 
 
-def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
+_SHARED_PRESENT_STORE_METHODS = (
+    "reaper_db_now",
+    "reaper_nonempty_lookup",
+    "mark_reaper_batches_present",
+    "mark_reaper_batch_deleted",
+)
+
+
+def _shared_present_store(control: Any) -> Any | None:
+    if control is None:
+        return None
+    cls = type(control)
+    instance_dict = getattr(control, "__dict__", None)
+    if all(
+        callable(getattr(cls, name, None)) or (isinstance(instance_dict, Mapping) and callable(instance_dict.get(name)))
+        for name in _SHARED_PRESENT_STORE_METHODS
+    ):
+        return control
+    return None
+
+
+def clickhouse_batch_has_no_rows(client: Any, *, shared_present_store: Any | None = None) -> ZeroRowsChecker:
     """Verify ClickHouse has zero rows for ``batch_uuid`` on ``domain``'s target table(s); fail closed otherwise."""
     frozen_empty: LRUCache[tuple[str, str, str], bool] = LRUCache(maxsize=32768)
     known_present = _PresentBatchCache(
@@ -334,6 +355,48 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     timeout_failures: dict[tuple[str, str], int] = {}
     chunk_cursors: dict[tuple[str, str], str] = {}
     batch_id_indexed: dict[str, bool] | None = None
+
+    def _shared_db_now() -> datetime | None:
+        if shared_present_store is None:
+            return None
+        try:
+            return shared_present_store.reaper_db_now()
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper shared present cache clock failed; skipping cache write",
+                exc_info=True,
+            )
+            return None
+
+    def _shared_lookup(table: str, uids: Sequence[str]) -> set[str]:
+        if shared_present_store is None or not uids:
+            return set()
+        try:
+            return set(shared_present_store.reaper_nonempty_lookup(table, uids))
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper shared present cache lookup failed; falling back to ClickHouse",
+                extra={"table": table, "batches": len(uids)},
+                exc_info=True,
+            )
+            return set()
+
+    def _shared_mark_present(table: str, uids: AbstractSet[str], probe_started_at: datetime | None) -> None:
+        if shared_present_store is None or not uids or probe_started_at is None:
+            return
+        try:
+            shared_present_store.mark_reaper_batches_present(
+                table,
+                sorted(uids),
+                probe_started_at,
+                ttl_s=_NO_ROWS_PRESENT_CACHE_TTL_S,
+            )
+        except Exception:
+            logger.warning(
+                "high-scale publication reaper shared present cache write failed",
+                extra={"table": table, "batches": len(uids)},
+                exc_info=True,
+            )
 
     def _batches_query(table: str) -> str:
         # Both cache and status are written first and deleted last (ROLLUP_HOUR_DIMENSIONS), matching the v2 PK prefix.
@@ -407,16 +470,21 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
         if not tables:
             return False
         uid = str(uuid.UUID(batch_uuid))
+        if shared_present_store is not None:
+            for table in tables:
+                if uid in _shared_lookup(table, [uid]):
+                    return False
         for table in tables:
             frozen = _is_frozen_v1_table(table)
             cache_key = (service_id, table, uid)
-            if known_present.is_present(service_id, table, uid):
+            if shared_present_store is None and known_present.is_present(service_id, table, uid):
                 return False
             if frozen and cache_key in frozen_empty:
                 continue
             if retry_after.get((service_id, table), 0.0) > time.monotonic():
                 return False
             started = time.monotonic()
+            probe_started_at = _shared_db_now()
             with known_present.probe_scope():
                 try:
                     rows = _execute_table_query(
@@ -433,7 +501,10 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                 if len(rows) != 1 or not isinstance(rows[0].get("row_count"), int):
                     return False
                 if int(rows[0]["row_count"]) != 0:
-                    known_present.mark_present(service_id, table, uid)
+                    if shared_present_store is not None:
+                        _shared_mark_present(table, {uid}, probe_started_at)
+                    else:
+                        known_present.mark_present(service_id, table, uid)
                     return False
             if frozen:
                 frozen_empty[cache_key] = True
@@ -469,11 +540,18 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                     break
                 chunk = ordered[start : start + _NO_ROWS_BLOOM_PROBE_THRESHOLD]
                 end = start + len(chunk)
-                remaining = {
-                    uid
-                    for uid in chunk
-                    if not any(known_present.is_present(service_id, table, uid) for table in tables)
-                }
+                if shared_present_store is not None:
+                    remaining = set(chunk)
+                    for table in tables:
+                        if not remaining:
+                            break
+                        remaining.difference_update(_shared_lookup(table, sorted(remaining)))
+                else:
+                    remaining = {
+                        uid
+                        for uid in chunk
+                        if not any(known_present.is_present(service_id, table, uid) for table in tables)
+                    }
                 chunk_ok = True
                 queried = False
                 for table in tables:
@@ -497,6 +575,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                         if chunks_used_out is not None:
                             chunks_used_out[domain] = chunks_used
                     started = time.monotonic()
+                    probe_started_at = _shared_db_now()
                     with known_present.probe_scope():
                         try:
                             rows = _execute_table_query(
@@ -520,8 +599,11 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
                             chunk_ok = False
                             break
                         present = {str(r["batch_id_str"]) for r in rows}
-                        for uid in present:
-                            known_present.mark_present(service_id, table, uid)
+                        if shared_present_store is not None:
+                            _shared_mark_present(table, present, probe_started_at)
+                        else:
+                            for uid in present:
+                                known_present.mark_present(service_id, table, uid)
                     if frozen:
                         for uid in to_query - present:
                             frozen_empty[(service_id, table, uid)] = True
@@ -550,6 +632,7 @@ def clickhouse_batch_has_no_rows(client: Any) -> ZeroRowsChecker:
     batches_with_no_rows._supports_chunks_used = True  # type: ignore[attr-defined]
     has_no_rows.batch = batches_with_no_rows  # type: ignore[attr-defined]
     has_no_rows.invalidate = invalidate  # type: ignore[attr-defined]
+    has_no_rows._shared_present_store = shared_present_store  # type: ignore[attr-defined]
     return has_no_rows
 
 
@@ -1154,6 +1237,7 @@ class PublicationReaper:
         publication_receipts: PublicationReceipts | None = None,
         batch_promoter: DerivedBatchPromoter | None = None,
         receipt_retirer: BatchReceiptRetirer | None = None,
+        shared_present_store: Any | None = None,
         grace_seconds: float = 3600.0,
         max_age_seconds: float | None = None,
         interval_seconds: float = 600.0,
@@ -1168,6 +1252,7 @@ class PublicationReaper:
         self._publication_receipts = publication_receipts
         self._batch_promoter = batch_promoter
         self._receipt_retirer = receipt_retirer
+        self._shared_present_store = shared_present_store
         self.grace_seconds = grace_seconds
         self.max_age_seconds = max_age_seconds
         self._interval_seconds = interval_seconds
@@ -1199,6 +1284,13 @@ class PublicationReaper:
             maxsize=_VISIBLE_RECEIPT_CACHE_MAXSIZE,
             ttl=_VISIBLE_RECEIPT_CACHE_TTL_S,
             timer=self._clock,
+        )
+
+    def _uses_shared_present_store(self) -> bool:
+        # Shared Postgres state owns non-empty caching so local 6h L1 entries never mask cross-pod deletes.
+        return (
+            self._shared_present_store is not None
+            or getattr(self._zero_rows_checker, "_shared_present_store", None) is not None
         )
 
     def _on_batch_deleted(self, table: str, batch_uuid: str) -> None:
@@ -1654,6 +1746,7 @@ class PublicationReaper:
     ) -> tuple[set[str], set[str]]:
         if self._zero_rows_checker is None or not candidates:
             return set(), set()
+        use_local_backoff = not self._uses_shared_present_store()
         global_delete_gen = batch_delete_global_generation()
         now = self._clock()
         empty_batches: set[str] = set()
@@ -1665,15 +1758,18 @@ class PublicationReaper:
                 batch_uuid = publication_batch_uuid(service_id, domain, generation, batch_id)
                 version = batch_versions.get((batch_id, domain, generation)) if batch_versions is not None else None
                 cache_key = (service_id, domain, generation, batch_uuid)
-                entry = self._zero_rows_nonempty_backoff.get(cache_key)
-                if entry is not None:
-                    entry_version, entry_delete_gen, retry_after = entry
-                    if entry_version == version and entry_delete_gen == global_delete_gen and now < retry_after:
-                        checked_batches.add(batch_id)
-                        continue
-                    self._zero_rows_nonempty_backoff.pop(cache_key, None)
-                    if callable(invalidate_fn) and (entry_version != version or entry_delete_gen != global_delete_gen):
-                        invalidate_fn(service_id, domain, batch_uuid)
+                if use_local_backoff:
+                    entry = self._zero_rows_nonempty_backoff.get(cache_key)
+                    if entry is not None:
+                        entry_version, entry_delete_gen, retry_after = entry
+                        if entry_version == version and entry_delete_gen == global_delete_gen and now < retry_after:
+                            checked_batches.add(batch_id)
+                            continue
+                        self._zero_rows_nonempty_backoff.pop(cache_key, None)
+                        if callable(invalidate_fn) and (
+                            entry_version != version or entry_delete_gen != global_delete_gen
+                        ):
+                            invalidate_fn(service_id, domain, batch_uuid)
                 pending_candidates.append((batch_id, domain, generation, batch_uuid, version))
         if not pending_candidates:
             return empty_batches, checked_batches
@@ -1690,7 +1786,7 @@ class PublicationReaper:
             supports_budget = bool(getattr(batch_fn, "_supports_max_chunks", False))
             supports_checked = bool(getattr(batch_fn, "_supports_checked_out", False))
             supports_chunks_used = bool(getattr(batch_fn, "_supports_chunks_used", False))
-            can_cache_nonempty = supports_checked or max_chunks is None
+            can_cache_nonempty = use_local_backoff and (supports_checked or max_chunks is None)
             with self._backoff_probe_scope():
                 for dom, dom_uuids in by_domain.items():
                     dom_checked: set[str] = set()
@@ -1752,7 +1848,7 @@ class PublicationReaper:
                     empty_batches.add(batch_id)
                     with self._backoff_lock:
                         self._zero_rows_nonempty_backoff.pop(cache_key, None)
-                elif not self._was_deleted_during_probe(domain, batch_uuid):
+                elif use_local_backoff and not self._was_deleted_during_probe(domain, batch_uuid):
                     if confirmed_at is None:
                         confirmed_at = self._clock()
                     with self._backoff_lock:
@@ -1932,6 +2028,7 @@ class PublicationReaper:
                         probe_rows: list[tuple[PublicationRef, int | None]] = []
                         probe_uids: set[str] = set()
                         invalidate_fn = getattr(self._zero_rows_checker, "invalidate", None)
+                        use_local_backoff = not self._uses_shared_present_store()
                         with self._backoff_lock:
                             for row in dom_rows:
                                 gen = row["generation"]
@@ -1941,21 +2038,22 @@ class PublicationReaper:
                                     matched_refs.add(ref)
                                     manifest_version = self._receipt_manifest_version(row)
                                     cache_key = (service_id, dom, gen, uid)
-                                    entry = self._retire_nonempty_backoff.get(cache_key)
-                                    if entry is not None:
-                                        entry_version, entry_delete_gen, retry_after = entry
-                                        if (
-                                            entry_version == manifest_version
-                                            and entry_delete_gen == delete_gen
-                                            and now < retry_after
-                                        ):
-                                            backed_off_refs.add(ref)
-                                            continue
-                                        self._retire_nonempty_backoff.pop(cache_key, None)
-                                        if callable(invalidate_fn) and (
-                                            entry_version != manifest_version or entry_delete_gen != delete_gen
-                                        ):
-                                            invalidate_fn(service_id, dom, uid)
+                                    if use_local_backoff:
+                                        entry = self._retire_nonempty_backoff.get(cache_key)
+                                        if entry is not None:
+                                            entry_version, entry_delete_gen, retry_after = entry
+                                            if (
+                                                entry_version == manifest_version
+                                                and entry_delete_gen == delete_gen
+                                                and now < retry_after
+                                            ):
+                                                backed_off_refs.add(ref)
+                                                continue
+                                            self._retire_nonempty_backoff.pop(cache_key, None)
+                                            if callable(invalidate_fn) and (
+                                                entry_version != manifest_version or entry_delete_gen != delete_gen
+                                            ):
+                                                invalidate_fn(service_id, dom, uid)
                                     probe_rows.append((ref, manifest_version))
                                     probe_uids.add(uid)
                                     known_receipts[ref] = row
@@ -1984,7 +2082,7 @@ class PublicationReaper:
                                 if (p_dom, p_uid) in empty_pairs:
                                     with self._backoff_lock:
                                         self._retire_nonempty_backoff.pop(cache_key, None)
-                                elif not self._was_deleted_during_probe(p_dom, p_uid):
+                                elif use_local_backoff and not self._was_deleted_during_probe(p_dom, p_uid):
                                     if confirmed_at is None:
                                         confirmed_at = self._clock()
                                     with self._backoff_lock:
@@ -2680,14 +2778,16 @@ def reaper_from_environment(control: Any, clickhouse: Any) -> PublicationReaper 
     if os.getenv("HIGH_SCALE_PUBLICATION_REAPER_ENABLED", "1").strip().lower() not in {"1", "true", "yes", "on"}:
         return None
     raw_max_age = os.getenv("HIGH_SCALE_PUBLICATION_REAPER_MAX_AGE_SECONDS", "").strip()
+    shared_store = _shared_present_store(control)
     return PublicationReaper(
         control=control,
         visible_receipts=clickhouse_visible_receipts(clickhouse),
-        zero_rows_checker=clickhouse_batch_has_no_rows(clickhouse),
+        zero_rows_checker=clickhouse_batch_has_no_rows(clickhouse, shared_present_store=shared_store),
         duplicate_orphan_checker=clickhouse_batch_is_duplicate_orphan(clickhouse),
         publication_receipts=clickhouse_publication_receipts(clickhouse),
         batch_promoter=clickhouse_derived_batch_promoter(clickhouse),
         receipt_retirer=clickhouse_batch_receipt_retirer(clickhouse),
+        shared_present_store=shared_store,
         grace_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_GRACE_SECONDS", "300")),
         max_age_seconds=float(raw_max_age) if raw_max_age else None,
         interval_seconds=float(os.getenv("HIGH_SCALE_PUBLICATION_REAPER_INTERVAL_SECONDS", "60")),

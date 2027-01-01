@@ -6,8 +6,10 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
+import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -107,6 +109,9 @@ PRUNED_BILLING_AGE_DAYS = FOS_MINIMUM_BILLING_DAYS + ARCHIVE_EXPIRY_MARGIN_DAYS 
 CONSUMED_AUTHORIZATION_RETENTION_DAYS = 1
 ARCHIVED_MANIFEST_SOURCES_RETENTION_DAYS = 1
 SETTLED_PUBLICATION_RETENTION_DAYS = 7
+_REAPER_NONEMPTY_DEFAULT_TTL_S = 21600.0
+_REAPER_NONEMPTY_TOMBSTONE_TTL_S = 3600.0
+_REAPER_NONEMPTY_PRUNE_LIMIT = 200
 # Matches the 7-day lookback used by request accounting and size sampling queries.
 SOURCE_DELETED_ROLLUP_MIN_AGE_DAYS = 7
 _PUBLICATION_PARENT_DOMAINS: dict[str, str] = {
@@ -376,6 +381,26 @@ BEGIN
             autovacuum_vacuum_scale_factor = 0.02,
             autovacuum_analyze_scale_factor = 0.02
         );
+    END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS high_scale_reaper_nonempty_batches (
+    table_name TEXT NOT NULL,
+    batch_uuid TEXT NOT NULL,
+    expires_at TIMESTAMPTZ,
+    deleted_at TIMESTAMPTZ,
+    PRIMARY KEY (table_name, batch_uuid)
+);
+DO $$
+BEGIN
+    IF to_regclass('high_scale_reaper_nonempty_batches_expires_idx') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS high_scale_reaper_nonempty_batches_expires_idx
+            ON high_scale_reaper_nonempty_batches (expires_at)
+            WHERE expires_at IS NOT NULL;
+    END IF;
+    IF to_regclass('high_scale_reaper_nonempty_batches_deleted_idx') IS NULL THEN
+        CREATE INDEX IF NOT EXISTS high_scale_reaper_nonempty_batches_deleted_idx
+            ON high_scale_reaper_nonempty_batches (deleted_at)
+            WHERE expires_at IS NULL;
     END IF;
 END $$;
 CREATE TABLE IF NOT EXISTS high_scale_deletion_authorizations (
@@ -2304,6 +2329,102 @@ class PostgresControlPlane:
             if generation and batch_id:
                 out.add(publication_batch_uuid(service_id, domain, generation, batch_id))
         return frozenset(out)
+
+    def reaper_db_now(self) -> datetime:
+        """Return the Postgres wall clock used to order reaper probes against batch deletes."""
+        with self.transaction(read_only=True) as connection:
+            row = connection.execute("SELECT clock_timestamp() AS db_now").fetchone()
+        if row is None:
+            raise RuntimeError("Postgres clock_timestamp() returned no value")
+        value = _row_value(row, "db_now", 0)
+        if value is None:
+            raise RuntimeError("Postgres clock_timestamp() returned NULL")
+        return _parse_iso_or_dt(value)
+
+    def reaper_nonempty_lookup(self, table_name: str, batch_uuids: Sequence[str]) -> set[str]:
+        """Return batch UUIDs with an active, undeleted non-empty cache entry for ``table_name``."""
+        _require_text(table_name, "table_name")
+        normalized = sorted({uid for raw in batch_uuids if (uid := _normalize_reaper_batch_uuid(raw))})
+        if not normalized:
+            return set()
+        with self.transaction(read_only=True) as connection:
+            rows = connection.execute(
+                "SELECT batch_uuid FROM high_scale_reaper_nonempty_batches "
+                "WHERE table_name=%s AND batch_uuid = ANY(%s::text[]) "
+                "AND expires_at IS NOT NULL AND expires_at > clock_timestamp() "
+                "AND deleted_at IS NULL",
+                (table_name, normalized),
+            ).fetchall()
+        return {str(_row_value(row, "batch_uuid", 0)) for row in rows}
+
+    def mark_reaper_batches_present(
+        self,
+        table_name: str,
+        batch_uuids: Sequence[str],
+        probe_started_at: datetime,
+        ttl_s: float = _REAPER_NONEMPTY_DEFAULT_TTL_S,
+        *,
+        tombstone_ttl_s: float = _REAPER_NONEMPTY_TOMBSTONE_TTL_S,
+    ) -> int:
+        """Cache confirmed non-empty batches unless a delete tombstone at or after ``probe_started_at`` exists."""
+        _require_text(table_name, "table_name")
+        if probe_started_at.tzinfo is None:
+            raise ValueError("probe_started_at must be timezone-aware")
+        if not math.isfinite(ttl_s) or ttl_s <= 0:
+            raise ValueError("ttl_s must be positive")
+        if not math.isfinite(tombstone_ttl_s) or tombstone_ttl_s <= 0:
+            raise ValueError("tombstone_ttl_s must be positive")
+        normalized = sorted({uid for raw in batch_uuids if (uid := _normalize_reaper_batch_uuid(raw))})
+        if not normalized:
+            return 0
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                "INSERT INTO high_scale_reaper_nonempty_batches (table_name, batch_uuid, expires_at, deleted_at) "
+                "SELECT %s, uid, clock_timestamp() + make_interval(secs => %s), NULL "
+                "FROM unnest(%s::text[]) AS t(uid) "
+                "ON CONFLICT (table_name, batch_uuid) DO UPDATE SET "
+                "expires_at = GREATEST("
+                "COALESCE(high_scale_reaper_nonempty_batches.expires_at, EXCLUDED.expires_at), "
+                "EXCLUDED.expires_at"
+                "), "
+                "deleted_at = NULL "
+                "WHERE high_scale_reaper_nonempty_batches.deleted_at IS NULL "
+                "OR high_scale_reaper_nonempty_batches.deleted_at < %s",
+                (table_name, float(ttl_s), normalized, probe_started_at),
+            )
+            written = int(cursor.rowcount or 0)
+            _prune_expired_reaper_nonempty_batches(connection, tombstone_ttl_s=float(tombstone_ttl_s))
+            return written
+
+    def mark_reaper_batch_deleted(
+        self,
+        table_names: Sequence[str],
+        batch_uuid: str,
+        tombstone_ttl_s: float = _REAPER_NONEMPTY_TOMBSTONE_TTL_S,
+    ) -> int:
+        """Clear cached presence and record a delete tombstone preventing older probes from resurrecting it."""
+        uid = _normalize_reaper_batch_uuid(batch_uuid)
+        tables = sorted({str(t).strip() for t in table_names if str(t).strip()})
+        if not uid or not tables:
+            return 0
+        if not math.isfinite(tombstone_ttl_s) or tombstone_ttl_s <= 0:
+            raise ValueError("tombstone_ttl_s must be positive")
+        with self.transaction() as connection:
+            cursor = connection.execute(
+                "INSERT INTO high_scale_reaper_nonempty_batches (table_name, batch_uuid, expires_at, deleted_at) "
+                "SELECT tbl, %s, NULL, clock_timestamp() "
+                "FROM unnest(%s::text[]) AS t(tbl) "
+                "ON CONFLICT (table_name, batch_uuid) DO UPDATE SET "
+                "expires_at = NULL, "
+                "deleted_at = GREATEST("
+                "COALESCE(high_scale_reaper_nonempty_batches.deleted_at, EXCLUDED.deleted_at), "
+                "EXCLUDED.deleted_at"
+                ")",
+                (uid, tables),
+            )
+            written = int(cursor.rowcount or 0)
+            _prune_expired_reaper_nonempty_batches(connection, tombstone_ttl_s=float(tombstone_ttl_s))
+            return written
 
     def _retire_pending_publications(self, service_id: str, batch_ids: Sequence[str], status: str) -> int:
         _require_text(service_id, "service_id")
@@ -5047,6 +5168,29 @@ def _check_epoch(owner: OwnerEpochRecord, expected_epoch: int) -> None:
 def _check_epoch_value(actual: int, expected: int) -> None:
     if actual != expected:
         raise ValueError("owner epoch mismatch: stale owner epoch; owner epoch does not match fence")
+
+
+def _normalize_reaper_batch_uuid(batch_uuid: str) -> str:
+    raw = str(batch_uuid).strip()
+    if not raw:
+        return ""
+    try:
+        return str(uuid.UUID(raw))
+    except ValueError:
+        return raw.lower()
+
+
+def _prune_expired_reaper_nonempty_batches(connection: Any, *, tombstone_ttl_s: float) -> None:
+    connection.execute(
+        "DELETE FROM high_scale_reaper_nonempty_batches "
+        "WHERE ctid IN ("
+        "SELECT ctid FROM high_scale_reaper_nonempty_batches "
+        "WHERE (expires_at IS NOT NULL AND expires_at < clock_timestamp()) "
+        "OR (expires_at IS NULL AND deleted_at < clock_timestamp() - make_interval(secs => %s)) "
+        "LIMIT %s FOR UPDATE SKIP LOCKED"
+        ")",
+        (tombstone_ttl_s, _REAPER_NONEMPTY_PRUNE_LIMIT),
+    )
 
 
 def _source_object_id(service_id: str, domain: str, object_key: str, checksum: str) -> str:
