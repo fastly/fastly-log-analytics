@@ -3194,6 +3194,7 @@ def _count(granted: access.ConsoleAccess, table: str = "request_facts", where: s
 @pytest.mark.security_regression
 @_IT_GATE
 @pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.timeout(180)
 def test_each_identity_sees_only_its_own_service(clients: access.ConsoleClients, masked: bool) -> None:
     assert _count(_identity(clients, "svc-a", masked)) == 7
     assert _count(_identity(clients, "svc-b", masked)) == 7
@@ -3203,6 +3204,7 @@ def test_each_identity_sees_only_its_own_service(clients: access.ConsoleClients,
 @pytest.mark.security_regression
 @_IT_GATE
 @pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.timeout(180)
 def test_an_identity_reads_slo_rollups_only_through_its_own_service_view(
     clients: access.ConsoleClients, masked: bool
 ) -> None:
@@ -3220,6 +3222,7 @@ def test_an_identity_reads_slo_rollups_only_through_its_own_service_view(
 @pytest.mark.security_regression
 @_IT_GATE
 @pytest.mark.parametrize("masked", [True, False])
+@pytest.mark.timeout(180)
 def test_an_analyst_slo_query_runs_end_to_end_on_the_identity_and_honours_the_window(
     clients: access.ConsoleClients, masked: bool
 ) -> None:
@@ -3247,6 +3250,7 @@ def test_an_analyst_slo_query_runs_end_to_end_on_the_identity_and_honours_the_wi
         "WHERE 1 = 1 OR service_id = 'svc-b'",
     ],
 )
+@pytest.mark.timeout(180)
 def test_no_query_text_or_settings_override_can_cross_the_service_boundary(
     clients: access.ConsoleClients, tail: str
 ) -> None:
@@ -3257,6 +3261,7 @@ def test_no_query_text_or_settings_override_can_cross_the_service_boundary(
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_a_masked_identity_never_receives_a_client_ip_session_or_client_id(clients: access.ConsoleClients) -> None:
     granted = _identity(clients, "svc-a", True)
     rows = granted.client.execute(f"SELECT client_ip, custom_fields, url FROM {granted.tables['request_facts']} ORDER BY url")
@@ -3286,6 +3291,7 @@ def test_a_masked_identity_never_receives_a_client_ip_session_or_client_id(clien
         "extract(client_ip, '[0-9]+')",
     ],
 )
+@pytest.mark.timeout(180)
 def test_no_string_function_over_a_masked_view_can_recover_an_identifier(
     clients: access.ConsoleClients, expression: str
 ) -> None:
@@ -3296,6 +3302,7 @@ def test_no_string_function_over_a_masked_view_can_recover_an_identifier(
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_a_masked_rum_view_redacts_the_client_id(clients: access.ConsoleClients) -> None:
     granted = _identity(clients, "svc-a", True)
     rows = granted.client.execute(f"SELECT client_id, metric_name FROM {granted.tables['rum_vitals_facts']}")
@@ -3304,6 +3311,7 @@ def test_a_masked_rum_view_redacts_the_client_id(clients: access.ConsoleClients)
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_a_raw_identity_does_see_the_identifiers_its_invite_allows(clients: access.ConsoleClients) -> None:
     granted = _identity(clients, "svc-a", False)
     rows = granted.client.execute(
@@ -3315,6 +3323,7 @@ def test_a_raw_identity_does_see_the_identifiers_its_invite_allows(clients: acce
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_the_masked_identity_has_no_path_to_the_raw_data(clients: access.ConsoleClients) -> None:
     masked = _identity(clients, "svc-a", True)
     raw_view = access.console_tables("svc-a", masked=False)["request_facts"]
@@ -3331,6 +3340,7 @@ def test_the_masked_identity_has_no_path_to_the_raw_data(clients: access.Console
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_a_masked_view_that_does_not_mask_is_refused_by_the_identity_check(clients: access.ConsoleClients) -> None:
     raw = _identity(clients, "svc-a", False)
     with pytest.raises(RuntimeError, match="masking"):
@@ -3360,6 +3370,7 @@ def test_a_masked_view_that_does_not_mask_is_refused_by_the_identity_check(clien
         "SELECT count() FROM request_facts SETTINGS max_execution_time = 100000",
     ],
 )
+@pytest.mark.timeout(180)
 def test_the_database_itself_refuses_everything_outside_the_least_privilege_grant(
     clients: access.ConsoleClients, sql: str
 ) -> None:
@@ -3369,6 +3380,7 @@ def test_the_database_itself_refuses_everything_outside_the_least_privilege_gran
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_the_apps_own_privileged_user_still_sees_every_service(server: _Server) -> None:
     app_client = server.client("admin", "adminpw")
     try:
@@ -3379,6 +3391,7 @@ def test_the_apps_own_privileged_user_still_sees_every_service(server: _Server) 
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_the_per_user_and_result_size_ceilings_are_in_force_and_not_raisable(clients: access.ConsoleClients) -> None:
     client = _identity(clients, "svc-a", True).client
     rows = client.execute("SELECT name, value FROM system.settings WHERE name IN ('max_result_bytes', 'max_memory_usage_for_user')")
@@ -3390,6 +3403,7 @@ def test_the_per_user_and_result_size_ceilings_are_in_force_and_not_raisable(cli
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_the_whole_console_path_runs_end_to_end_as_the_masked_identity(clients: access.ConsoleClients) -> None:
     granted = _identity(clients, "svc-a", True)
     start, end = (NOW - timedelta(minutes=30)).isoformat(), (NOW + timedelta(minutes=1)).isoformat()
@@ -3403,6 +3417,7 @@ def test_the_whole_console_path_runs_end_to_end_as_the_masked_identity(clients: 
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_an_analyst_ip_query_through_the_console_returns_only_redacted_values(clients: access.ConsoleClients) -> None:
     granted = _identity(clients, "svc-a", True)
     start, end = (NOW - timedelta(minutes=30)).isoformat(), (NOW + timedelta(minutes=1)).isoformat()
@@ -3417,6 +3432,7 @@ def test_an_analyst_ip_query_through_the_console_returns_only_redacted_values(cl
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_a_tampered_view_is_repaired_by_the_next_provisioning_run(server: _Server) -> None:
     view = access.console_tables("svc-b", masked=True)["request_facts"]
     server.admin_sql(f"CREATE OR REPLACE VIEW {DB}.`{view}` AS SELECT * FROM {DB}.request_facts")
@@ -3444,6 +3460,7 @@ def test_a_tampered_view_is_repaired_by_the_next_provisioning_run(server: _Serve
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_provisioning_is_idempotent_and_rotating_the_secret_locks_out_the_old_credentials(server: _Server) -> None:
     admin = server.client("admin", "adminpw")
     new_secret = b"rotated-secret-" + b"y" * 32
@@ -3470,6 +3487,7 @@ def test_provisioning_is_idempotent_and_rotating_the_secret_locks_out_the_old_cr
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_the_probe_query_the_console_runs_first_is_allowed_for_the_identity(clients: access.ConsoleClients) -> None:
     client = _identity(clients, "svc-a", True).client
     rows = client.execute(
@@ -3480,6 +3498,7 @@ def test_the_probe_query_the_console_runs_first_is_allowed_for_the_identity(clie
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_a_column_added_to_a_base_table_later_is_invisible_to_both_identities_until_reprovisioning(
     server: _Server, clients: access.ConsoleClients
 ) -> None:
@@ -3495,6 +3514,7 @@ def test_a_column_added_to_a_base_table_later_is_invisible_to_both_identities_un
 
 @pytest.mark.security_regression
 @_IT_GATE
+@pytest.mark.timeout(180)
 def test_grants_a_pre_existing_identity_picked_up_elsewhere_are_revoked_on_the_next_provisioning(
     server: _Server,
 ) -> None:
@@ -3625,6 +3645,7 @@ def _chart_client(chart_server: dict, user: str, password: str) -> ClickHouseCli
 @pytest.mark.security_regression
 @_IT_GATE
 @_HELM_GATE
+@pytest.mark.timeout(180)
 def test_the_application_user_can_no_longer_mint_users_or_grants(chart_server: dict) -> None:
     app = _chart_client(chart_server, "fla_user", "apppw")
     try:
@@ -3645,6 +3666,7 @@ def test_the_application_user_can_no_longer_mint_users_or_grants(chart_server: d
 @pytest.mark.security_regression
 @_IT_GATE
 @_HELM_GATE
+@pytest.mark.timeout(180)
 def test_the_chart_rendered_provisioner_privileges_are_sufficient_to_provision(chart_server: dict) -> None:
     prov = _chart_client(chart_server, "fla_provisioner", "provpw")
     try:
@@ -3674,6 +3696,7 @@ def test_the_chart_rendered_provisioner_privileges_are_sufficient_to_provision(c
 @pytest.mark.security_regression
 @_IT_GATE
 @_HELM_GATE
+@pytest.mark.timeout(180)
 def test_the_provisioner_is_idempotent_and_the_app_user_still_cannot_read_what_it_created(chart_server: dict) -> None:
     prov = _chart_client(chart_server, "fla_provisioner", "provpw")
     try:
@@ -3686,6 +3709,7 @@ def test_the_provisioner_is_idempotent_and_the_app_user_still_cannot_read_what_i
 @pytest.mark.security_regression
 @_IT_GATE
 @_HELM_GATE
+@pytest.mark.timeout(180)
 def test_the_provisioner_has_no_privileges_outside_access_management_and_the_application_database(
     chart_server: dict,
 ) -> None:
