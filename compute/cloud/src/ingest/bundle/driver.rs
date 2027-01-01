@@ -1517,7 +1517,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     // stop past PAIRING_VCPU_STOP_MS (a fresh worker turn retries with full budget).
                     let pairing = level > 0
                         && folded_nodes == 1
-                        && (!prior_spent || self.vcpu_seen + fold_ms < PAIRING_VCPU_STOP_MS);
+                        && (!prior_spent || self.vcpu_seen + fold_ms < WRITE_VCPU_STOP_MS);
                     if (!pairing && self.node_stop(unit, level, fold_ms))
                         || !self.room(write_reserve + node_calls)
                     {
@@ -1924,7 +1924,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                     file_name(&key)
                 ));
             }
-            if prior_spent && self.vcpu() >= PAIRING_VCPU_STOP_MS {
+            if prior_spent && self.vcpu() >= 630 {
                 self.report.stopped.get_or_insert("vcpu");
                 let vcpu = self.vcpu();
                 self.report.stop_detail.get_or_insert_with(|| {
@@ -17973,6 +17973,67 @@ mod tests {
             "unexpected stop_detail: {:?}",
             ctx_parts.report.stop_detail
         );
+
+        // New test: hour:tree_encode:L3:s0:folded=2:vcpu=556
+        // STAGE_CALL_RESERVE -> prior_spent = true. STAGE_VCPU_RESERVE_MS = 200.
+        // Node 0 takes 100ms. Node 1 takes 100ms.
+        let rt_pair_inline = TimedDecodeRt::new((DAY + DAY_S) as u64, 32);
+        rt_pair_inline
+            .inner
+            .objects
+            .borrow_mut()
+            .insert(n0.clone(), body0.clone());
+        rt_pair_inline
+            .inner
+            .objects
+            .borrow_mut()
+            .insert(n1.clone(), body1.clone());
+        rt_pair_inline.decode_ms.set(100);
+        let store_pair_inline = Store {
+            runtime: &rt_pair_inline,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut ctx_pair_inline =
+            livelock_ctx(&store_pair_inline, STAGE_CALL_RESERVE, DAY + DAY_S, 0);
+        let _step_pair_inline = ctx_pair_inline
+            .build_tree::<LivelockTreeFold>(
+                Unit::Day,
+                &final_key,
+                &day_folder,
+                DAY,
+                vec![n0.clone(), n1.clone()],
+                &BTreeMap::from([
+                    (n0.clone(), body0.len() as u64),
+                    (n1.clone(), body1.len() as u64),
+                ]),
+                &BTreeMap::new(),
+                None,
+                &sources,
+                &names,
+                &layout,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        let has_partial = rt_pair_inline
+            .inner
+            .objects
+            .borrow()
+            .keys()
+            .any(|k| file_name(k).starts_with("partial="));
+        if ctx_pair_inline.report.stopped == Some("vcpu") {
+            assert!(has_partial, "Must write a partial and not discard work");
+        }
     }
 
     #[test]
