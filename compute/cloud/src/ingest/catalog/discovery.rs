@@ -906,7 +906,86 @@ fn upcoming(
     if let Some((_, key)) = state.days.get(state.day) {
         keys.push((key.clone(), MANIFEST_LIMIT));
     }
+    if state.summary && estimate < FILES_PAGE {
+        push_future_day_bundles(state, summary_bounds, &mut estimate, &mut keys);
+    }
     keys
+}
+
+/// Appends known bundle coverages for upcoming days without an in-bounds `day_bundle` so
+/// multi-day `view=summary` walks batch them in one round trip instead of stalling per day.
+fn push_future_day_bundles(
+    state: &State,
+    summary_bounds: (i64, i64),
+    estimate: &mut usize,
+    keys: &mut Vec<(String, usize)>,
+) {
+    for (day, _) in state.days.iter().skip(state.day) {
+        if *estimate >= FILES_PAGE {
+            return;
+        }
+        let day_end = day.saturating_add(86_400);
+        if *day >= day_end {
+            continue;
+        }
+        let has_day_bundle = state.day_bundles.contains_key(day)
+            && summary_bounds.0 <= *day
+            && summary_bounds.1 >= day_end;
+        if has_day_bundle {
+            continue;
+        }
+        let mut hours = BTreeSet::new();
+        for (&hour, _) in state.hour_bundles.range(*day..day_end) {
+            hours.insert(hour);
+        }
+        for (&hour, _) in state.open_bundles.range(*day..day_end) {
+            hours.insert(hour);
+        }
+        for (&quarter, _) in state.sub_bundles.range(*day..day_end) {
+            hours.insert(quarter.saturating_sub(quarter.rem_euclid(3600)));
+        }
+        for hour in hours {
+            if !(hour < state.to && hour.saturating_add(3600) > state.from.saturating_sub(3600))
+                || state.skip_hours.contains_key(&hour)
+            {
+                continue;
+            }
+            let selected =
+                if summary_bounds.0 <= hour && summary_bounds.1 >= hour.saturating_add(3600) {
+                    state.hour_bundles.get(&hour)
+                } else {
+                    None
+                }
+                .or_else(|| {
+                    (summary_bounds.0 <= hour)
+                        .then(|| state.open_bundles.get(&hour))
+                        .flatten()
+                });
+            if let Some(reference) = selected {
+                keys.push((reference.key.clone(), COVERAGE_LIMIT));
+                *estimate += 1;
+            } else {
+                for q_idx in 0..4u8 {
+                    let q =
+                        hour.saturating_add(i64::from(q_idx) * crate::ingest::bundle::QUARTER_S);
+                    let q_end = q.saturating_add(crate::ingest::bundle::QUARTER_S);
+                    if q >= summary_bounds.0
+                        && q_end <= summary_bounds.1
+                        && q >= state.from
+                        && q_end <= state.to
+                    {
+                        if let Some(reference) = state.sub_bundles.get(&q) {
+                            keys.push((reference.key.clone(), COVERAGE_LIMIT));
+                            *estimate += 1;
+                        }
+                    }
+                }
+            }
+            if *estimate >= FILES_PAGE {
+                return;
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10548,5 +10627,378 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn unbundled_multi_day_summary_walk_prefetches_hour_bundles_in_one_batch() {
+        use crate::shell::{CoreCacheEntry, CoreCacheError};
+        use std::cell::Cell;
+
+        struct ConcurrentCovRt {
+            inner: MockRt,
+            remaining: Cell<u32>,
+            batches: RefCell<Vec<Vec<String>>>,
+            cache: RefCell<BTreeMap<String, Vec<u8>>>,
+            cache_puts: Cell<u32>,
+        }
+        impl SetupStores for ConcurrentCovRt {
+            fn config_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.config_present(name)
+            }
+            fn secret_present(&self, name: &str) -> Result<bool, String> {
+                self.inner.secret_present(name)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for ConcurrentCovRt {
+            fn config(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.config(name)
+            }
+            fn secret(&self, name: &str) -> Result<Option<String>, String> {
+                self.inner.secret(name)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, r: bool) -> Result<Value, String> {
+                self.inner.checks(r)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_get_fresh(&self, key: &str, token: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get_fresh(key, token)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.remaining.get()
+            }
+            fn admin_fos_concurrent(&self) -> bool {
+                true
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(48)
+            }
+            fn linear_memory_high_water_bytes(&self) -> Option<u64> {
+                Some(64 * 1024 * 1024)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.remaining.set(self.remaining.get().saturating_sub(1));
+                self.inner.admin_fos(request)
+            }
+            fn admin_fos_many(
+                &self,
+                requests: Vec<FosRequest<'_>>,
+            ) -> Vec<Result<FosResponse, String>> {
+                self.batches.borrow_mut().push(
+                    requests
+                        .iter()
+                        .map(|r| r.key.trim_start_matches('/').to_owned())
+                        .collect(),
+                );
+                requests.into_iter().map(|r| self.admin_fos(r)).collect()
+            }
+            fn core_cache_put(
+                &self,
+                key: &str,
+                _surrogate_keys: &[&str],
+                _ttl: std::time::Duration,
+                body: Vec<u8>,
+                _meta: Vec<u8>,
+            ) -> Result<(), CoreCacheError> {
+                self.cache_puts.set(self.cache_puts.get() + 1);
+                self.cache.borrow_mut().insert(key.to_owned(), body);
+                Ok(())
+            }
+            fn core_cache_lookup(
+                &self,
+                key: &str,
+            ) -> Result<Option<CoreCacheEntry>, CoreCacheError> {
+                Ok(self
+                    .cache
+                    .borrow()
+                    .get(key)
+                    .map(|b| (b.clone(), Vec::new())))
+            }
+        }
+
+        let svc = test_service();
+        let day0 = day_start(BASE);
+        let mut objects = BTreeMap::new();
+        let mut days = BTreeMap::new();
+        let mut hour_bundles = BTreeMap::new();
+        let mut hb_keys = Vec::new();
+        let mut expected_files = BTreeSet::new();
+
+        for d_idx in 0..5i64 {
+            let day = day0 + d_idx * 86_400;
+            let mut hours = BTreeMap::new();
+            let mut summary_counts = BTreeMap::new();
+            for h_idx in 0..3i64 {
+                let hour = day + h_idx * 3600;
+                let win_key = format!(
+                    "processed/summary/request/{}summary={}-{}-p1s0-n10.parquet",
+                    crate::ingest::hour_dir(hour),
+                    hour,
+                    hour + 60
+                );
+                let hb_file = format!(
+                    "processed/summary_bundle/request/{}hour_bundle={:02}-c1-n10-h{:016x}.parquet",
+                    crate::ingest::day_dir(day),
+                    h_idx,
+                    hour
+                );
+                let cov = bundles::Coverage {
+                    file: Output {
+                        key: hb_file.clone(),
+                        rows: 10,
+                        bytes: 512,
+                        ..Default::default()
+                    },
+                    start: hour,
+                    end: hour + 3600,
+                    windows: BTreeSet::from([win_key.clone()]),
+                    hours: BTreeMap::new(),
+                    hour_window_counts: BTreeMap::new(),
+                    built_generation: 1,
+                    summary_index: None,
+                };
+                let cov_bytes = serde_json::to_vec(&cov).unwrap();
+                let cov_key = format!(
+                    "processed/_catalog/{}.json",
+                    compute_common::crypto::sha256_hex(&cov_bytes)
+                );
+                objects.insert(cov_key.clone(), cov_bytes);
+                hour_bundles.insert(
+                    hour,
+                    Reference {
+                        key: cov_key.clone(),
+                        generation: 1,
+                    },
+                );
+                hb_keys.push(cov_key);
+                expected_files.insert(hb_file);
+
+                let block = Block {
+                    version: VERSION,
+                    service_id: svc.service_id.clone(),
+                    generation: 1,
+                    hour,
+                    previous: None,
+                    files: Vec::new(),
+                    summaries: vec![Output {
+                        key: win_key,
+                        rows: 10,
+                        bytes: 128,
+                        ..Default::default()
+                    }],
+                    replaces: Vec::new(),
+                    committed_at: BTreeMap::new(),
+                };
+                let block_bytes = serde_json::to_vec(&block).unwrap();
+                let block_key = format!(
+                    "processed/_catalog/{}.json",
+                    compute_common::crypto::sha256_hex(&block_bytes)
+                );
+                objects.insert(block_key.clone(), block_bytes);
+                hours.insert(
+                    hour,
+                    Reference {
+                        key: block_key,
+                        generation: 1,
+                    },
+                );
+                summary_counts.insert(hour, 1);
+            }
+            let day_index = Day {
+                version: VERSION,
+                service_id: Some(svc.service_id.clone()),
+                hours,
+                summary_counts,
+                ..Default::default()
+            };
+            let day_bytes = serde_json::to_vec(&day_index).unwrap();
+            let day_key = format!(
+                "processed/_catalog/{}.json",
+                compute_common::crypto::sha256_hex(&day_bytes)
+            );
+            objects.insert(day_key.clone(), day_bytes);
+            days.insert(day, day_key);
+        }
+
+        // Add a 6th day with an in-bounds day_bundle whose hour_bundle must NOT be prefetched.
+        let day5 = day0 + 5 * 86_400;
+        let db_skip_hb = "processed/_catalog/skip-day-bundle-hb.json".to_owned();
+        let mut head_day_bundles = BTreeMap::new();
+        let mut head_hour_bundles = hour_bundles.clone();
+        head_hour_bundles.insert(
+            day5,
+            Reference {
+                key: db_skip_hb.clone(),
+                generation: 1,
+            },
+        );
+        head_day_bundles.insert(
+            day5,
+            Reference {
+                key: "processed/_catalog/day5-db.json".to_owned(),
+                generation: 1,
+            },
+        );
+        let mut upcoming_state = initial(
+            Head {
+                version: VERSION,
+                generation: 1,
+                days: days.clone(),
+                hour_bundles: head_hour_bundles,
+                day_bundles: head_day_bundles,
+                ..Default::default()
+            },
+            svc.service_id.clone(),
+            day0,
+            day5 + 86_400,
+            true,
+            BASE as u64,
+        );
+        upcoming_state
+            .days
+            .push((day5, "processed/_catalog/day5.json".into()));
+        upcoming_state.summary_bounds = Some((day0, day5 + 86_400));
+        upcoming_state.day_bundle_ready = true;
+        upcoming_state.day = 0;
+        let upcoming_keys: Vec<String> = upcoming(&upcoming_state, false, (day0, day5 + 86_400))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(!upcoming_keys.contains(&db_skip_hb));
+        for hb_key in &hb_keys {
+            assert!(
+                upcoming_keys.contains(hb_key),
+                "missing {hb_key} in {upcoming_keys:?}"
+            );
+        }
+
+        // Non-summary upcoming() must not emit future days' hour bundles.
+        upcoming_state.summary = false;
+        let raw_upcoming_keys: Vec<String> = upcoming(&upcoming_state, true, (day0, day5 + 86_400))
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert!(!raw_upcoming_keys.contains(&hb_keys[0]));
+
+        // skip_hours excludes matching future-day hours conservatively.
+        upcoming_state.summary = true;
+        upcoming_state.skip_hours.insert(day0, 1);
+        let skipped_upcoming_keys: Vec<String> =
+            upcoming(&upcoming_state, false, (day0, day5 + 86_400))
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+        assert!(!skipped_upcoming_keys.contains(&hb_keys[0]));
+        assert!(skipped_upcoming_keys.contains(&hb_keys[1]));
+
+        let head = Head {
+            version: VERSION,
+            generation: 1,
+            days,
+            hour_bundles,
+            recent: vec![super::super::Event {
+                cursor: "1".into(),
+                generation: 1,
+                committed_at: None,
+                manifest: None,
+            }],
+            ..Default::default()
+        };
+        let end = day0 + 5 * 86_400;
+        let rt = ConcurrentCovRt {
+            inner: MockRt {
+                now: end as u64,
+                kv: RefCell::new(BTreeMap::from([(
+                    WATERMARK_KEY.into(),
+                    json!({ "catalog": head }),
+                )])),
+                objects: RefCell::new(objects),
+            },
+            remaining: Cell::new(32),
+            batches: RefCell::new(Vec::new()),
+            cache: RefCell::new(BTreeMap::new()),
+            cache_puts: Cell::new(0),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        let cold =
+            pinned_page_precise(&store, day0, end, true, false, None, None, (day0, end)).unwrap();
+        assert!(cold.next.is_none());
+        let got: BTreeSet<String> = cold
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(got, expected_files);
+        assert_eq!(
+            cold.stats,
+            WalkStats {
+                fast_skipped: 0,
+                day_bundle_gets: 0,
+                bundle_gets: 15,
+                block_gets: 0,
+                stop: StopReason::Done,
+                forks: 0,
+                files: 15,
+            }
+        );
+        // 1 batch for the 5 day indexes + 1 single parallel batch for all 15 hour bundles.
+        let batches = rt.batches.borrow().clone();
+        assert_eq!(
+            batches.len(),
+            2,
+            "expected 2 parallel batches (5 days, then 15 hour bundles), got {}: {batches:?}",
+            batches.len()
+        );
+        let hb_batch: BTreeSet<&str> = batches[1].iter().map(String::as_str).collect();
+        let want_hb: BTreeSet<&str> = hb_keys.iter().map(String::as_str).collect();
+        assert_eq!(hb_batch, want_hb);
+        assert_eq!(rt.remaining.get(), 12);
+        assert_eq!(rt.cache_puts.get(), 20);
+
+        // Warm walk hits Core Cache for all 5 day indexes and all 15 hour-bundle coverages.
+        rt.remaining.set(32);
+        rt.batches.borrow_mut().clear();
+        let warm =
+            pinned_page_precise(&store, day0, end, true, false, None, None, (day0, end)).unwrap();
+        assert!(warm.next.is_none());
+        let warm_got: BTreeSet<String> = warm
+            .files
+            .iter()
+            .map(|f| f["key"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(warm_got, expected_files);
+        assert!(rt.batches.borrow().is_empty());
+        assert_eq!(warm.stats.bundle_gets, 0);
+        assert_eq!(rt.remaining.get(), 32);
     }
 }

@@ -2056,9 +2056,9 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
     const insRgSpanBytes =
       spans(bundle, groups.indexOf("ins_url")).end - spans(bundle, groups.indexOf("all_fields")).start;
 
-    for (const [label, targetSpec, fullRgBytes] of [
-      ["network", netLikeSpec, netRgSpanBytes],
-      ["insights", insightsLikeSpec, insRgSpanBytes],
+    for (const [label, targetSpec, fullRgBytes, maxRatio] of [
+      ["network", netLikeSpec, netRgSpanBytes, 0.6],
+      ["insights", insightsLikeSpec, insRgSpanBytes, 0.45],
     ] as const) {
       resetSummaryProjectionRangeCache();
       resetSharedFooterCache();
@@ -2076,7 +2076,7 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
         [tailStart, bundle.byteLength],
       ]);
       const dataBytes = read.downloadedBytes - (bundle.byteLength - tailStart);
-      expect(dataBytes, label).toBeLessThan(fullRgBytes * 0.45);
+      expect(dataBytes, label).toBeLessThan(fullRgBytes * maxRatio);
       // Also verify exact decoded rows match whole-file read (parts are grouped by column set).
       const rowsFor = async (parts: readonly ArrayBuffer[]) => {
         const { rows, columns } = await readSummaryColumns(parts, ["bundle", "requests"], true, targetSpec);
@@ -2089,7 +2089,7 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
     }
   });
 
-  it("reuses preloaded disjoint ranges without re-fetching a skipped hole that planSummary would bridge", async () => {
+  it("reuses preloaded disjoint ranges without re-fetching a skipped >128 KiB hole", async () => {
     const groups = ["dims", "tail_pad"];
     const bundle = parquetWriteBuffer({
       codec: "UNCOMPRESSED",
@@ -2104,9 +2104,8 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
         { name: "value", type: "STRING", data: ["", ""] },
         { name: "truncated", type: "BOOLEAN", data: [false, false] },
         { name: "requests", type: "INT64", data: [BigInt(42), BigInt(1)] },
-        // 60 KiB hole: > RANGE_REQUEST_COST_BYTES (32 KiB) so planSummaryIndexRead skips it,
-        // but <= SUMMARY_SOFT_MERGE_MAX_GAP (128 KiB) so planSummary coalesces across it.
-        { name: "skipped_hist", type: "STRING", data: ["h".repeat(60 * 1024), ""] },
+        // 160 KiB hole: > SUMMARY_SOFT_MERGE_MAX_GAP (128 KiB), so both planSummaryIndexRead and planSummary skip it.
+        { name: "skipped_hist", type: "STRING", data: ["h".repeat(160 * 1024), ""] },
         { name: "wanted_col", type: "STRING", data: ["w".repeat(40 * 1024), ""] },
         { name: "pad_tail", type: "STRING", data: ["", "z".repeat(2000 * 1024)] },
       ],
@@ -2337,5 +2336,299 @@ describe("R37 summary_index 1-RTT concurrent fetch", () => {
     expect(source.net.ranges.filter(([, end]) => end === bundle.byteLength)).toEqual([
       [tailStart, bundle.byteLength],
     ]);
+  });
+
+  it("(a) merges a tiny ~40-byte fragment between 64 KiB skipped columns instead of emitting a separate 206", async () => {
+    const groups = ["dims", "tail_pad"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{ key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["f", ""] },
+        { name: "value", type: "STRING", data: ["v", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false] },
+        { name: "col_a", type: "STRING", data: ["a".repeat(20 * 1024), ""] },
+        { name: "skip_a", type: "STRING", data: ["x".repeat(64 * 1024), ""] },
+        { name: "tiny_frag", type: "STRING", data: ["t".repeat(24), ""] },
+        { name: "skip_b", type: "STRING", data: ["y".repeat(64 * 1024), ""] },
+        { name: "col_b", type: "STRING", data: ["b".repeat(20 * 1024), ""] },
+        { name: "requests", type: "INT64", data: [BigInt(12), BigInt(1)] },
+        { name: "pad_tail", type: "STRING", data: ["", "z".repeat(900 * 1024)] },
+      ],
+    });
+    const tinyChunk = spans(bundle, 0).chunk("tiny_frag");
+    expect(tinyChunk.end - tinyChunk.start).toBeGreaterThan(20);
+    expect(tinyChunk.end - tinyChunk.start).toBeLessThan(128);
+    const idx = makeColumnIndex(bundle, 4096);
+    const tailStart = bundle.byteLength - idx.footer_len - 8;
+    const fragSpec = defineSummarySpec({
+      groups: ["dims"],
+      columns: ["requests", "col_a", "tiny_frag", "col_b"],
+    });
+    const source = fakeSource(bundle);
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r66-tiny-frag"',
+      summary_index: idx,
+    };
+    const read = await readSummaryProjection(source, file, fragSpec);
+    expect(read.whole).toBe(false);
+    expect(dataRanges(source.net, bundle)).toHaveLength(1);
+    expect(source.net.ranges.some(([s, e]) => e - s < 1024)).toBe(false);
+    expect(source.net.ranges.filter(([, e]) => e === bundle.byteLength)).toEqual([[tailStart, bundle.byteLength]]);
+    const wantCols = ["bundle", "requests", "col_a", "tiny_frag", "col_b"];
+    expect(await readSummaryColumns(read.parts, wantCols, true, fragSpec))
+      .toEqual(await readSummaryColumns([bundle], wantCols, true, fragSpec));
+  });
+
+  it("(b) collapses <= 4 MiB summary_index plans to 1-2 ranges or whole", async () => {
+    const buildRgBundle = (sections: { group: string; payloadBytes: number }[]) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{ key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: sections.map((s) => [s.group]) }) }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: sections.map((s) => s.group) },
+        { name: "bucket", type: "TIMESTAMP", data: sections.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: sections.map(() => "") },
+        { name: "value", type: "STRING", data: sections.map(() => "") },
+        { name: "truncated", type: "BOOLEAN", data: sections.map(() => false) },
+        { name: "requests", type: "INT64", data: sections.map((_, i) => BigInt(i + 1)) },
+        { name: "payload", type: "STRING", data: sections.map((s) => "p".repeat(s.payloadBytes)) },
+      ],
+    });
+    const checkRows = async (parts: readonly ArrayBuffer[], targetSpec: SummarySpec) =>
+      readSummaryColumns(parts, ["bundle", "requests"], true, targetSpec);
+
+    // 1 range (3 wanted row groups with 180 KiB gaps in ~2.4 MiB bundle)
+    const threeSpec = defineSummarySpec({ groups: ["g1", "g2", "g3"], columns: ["requests", "payload"] });
+    const oneRangeBundle = buildRgBundle([
+      { group: "g1", payloadBytes: 30 * 1024 },
+      { group: "skip1", payloadBytes: 180 * 1024 },
+      { group: "g2", payloadBytes: 30 * 1024 },
+      { group: "skip2", payloadBytes: 180 * 1024 },
+      { group: "g3", payloadBytes: 30 * 1024 },
+      { group: "tail", payloadBytes: 1900 * 1024 },
+    ]);
+    expect(oneRangeBundle.byteLength).toBeLessThanOrEqual(4 * 1024 * 1024);
+    const oneSrc = fakeSource(oneRangeBundle);
+    const oneRead = await readSummaryProjection(
+      oneSrc,
+      { ...manifestFile(oneRangeBundle), size: oneRangeBundle.byteLength, etag: '"r66-4m-1"', summary_index: makeIndex(oneRangeBundle) },
+      threeSpec,
+    );
+    expect(oneRead.whole).toBe(false);
+    expect(dataRanges(oneSrc.net, oneRangeBundle)).toHaveLength(1);
+    expect(await checkRows(oneRead.parts, threeSpec)).toEqual(await checkRows([oneRangeBundle], threeSpec));
+
+    // 2 ranges (2 pairs separated by 2.2 MiB gap, <= 0.45 * fileSize)
+    const fourSpec = defineSummarySpec({ groups: ["g1", "g2", "g3", "g4"], columns: ["requests", "payload"] });
+    const twoRangeBundle = buildRgBundle([
+      { group: "g1", payloadBytes: 40 * 1024 },
+      { group: "skip1", payloadBytes: 180 * 1024 },
+      { group: "g2", payloadBytes: 40 * 1024 },
+      { group: "mid", payloadBytes: 2200 * 1024 },
+      { group: "g3", payloadBytes: 40 * 1024 },
+      { group: "skip2", payloadBytes: 180 * 1024 },
+      { group: "g4", payloadBytes: 40 * 1024 },
+      { group: "tail", payloadBytes: 1100 * 1024 },
+    ]);
+    expect(twoRangeBundle.byteLength).toBeLessThanOrEqual(4 * 1024 * 1024);
+    const twoSrc = fakeSource(twoRangeBundle);
+    const twoRead = await readSummaryProjection(
+      twoSrc,
+      { ...manifestFile(twoRangeBundle), size: twoRangeBundle.byteLength, etag: '"r66-4m-2"', summary_index: makeIndex(twoRangeBundle) },
+      fourSpec,
+    );
+    expect(twoRead.whole).toBe(false);
+    expect(dataRanges(twoSrc.net, twoRangeBundle)).toHaveLength(2);
+    expect(await checkRows(twoRead.parts, fourSpec)).toEqual(await checkRows([twoRangeBundle], fourSpec));
+
+    // whole (4 wanted row groups separated by 200 KiB gaps spanning > 60% of ~1.2 MiB file)
+    const wholeBundle = buildRgBundle([
+      { group: "g1", payloadBytes: 30 * 1024 },
+      { group: "skip1", payloadBytes: 200 * 1024 },
+      { group: "g2", payloadBytes: 30 * 1024 },
+      { group: "skip2", payloadBytes: 200 * 1024 },
+      { group: "g3", payloadBytes: 30 * 1024 },
+      { group: "skip3", payloadBytes: 200 * 1024 },
+      { group: "g4", payloadBytes: 30 * 1024 },
+      { group: "tail", payloadBytes: 400 * 1024 },
+    ]);
+    expect(wholeBundle.byteLength).toBeLessThanOrEqual(4 * 1024 * 1024);
+    const wholeSrc = fakeSource(wholeBundle);
+    const wholeRead = await readSummaryProjection(
+      wholeSrc,
+      { ...manifestFile(wholeBundle), size: wholeBundle.byteLength, etag: '"r66-4m-w"', summary_index: makeIndex(wholeBundle) },
+      fourSpec,
+    );
+    expect(wholeRead.whole).toBe(true);
+    expect(wholeSrc.net.ranges).toEqual([[0, wholeBundle.byteLength]]);
+    expect(new Uint8Array(wholeRead.parts[0])).toEqual(new Uint8Array(wholeBundle));
+  });
+
+  it("(c) respects 512 KiB gap cap and 15% extra-byte budget on > 4 MiB summary_index plans", async () => {
+    const buildRgBundle = (sections: { group: string; payloadBytes: number }[]) => parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [{ key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: sections.map((s) => [s.group]) }) }],
+      columnData: [
+        { name: "bundle", type: "STRING", data: sections.map((s) => s.group) },
+        { name: "bucket", type: "TIMESTAMP", data: sections.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: sections.map(() => "") },
+        { name: "value", type: "STRING", data: sections.map(() => "") },
+        { name: "truncated", type: "BOOLEAN", data: sections.map(() => false) },
+        { name: "requests", type: "INT64", data: sections.map((_, i) => BigInt(i + 1)) },
+        { name: "payload", type: "STRING", data: sections.map((s) => "p".repeat(s.payloadBytes)) },
+      ],
+    });
+    const fourSpec = defineSummarySpec({ groups: ["g1", "g2", "g3", "g4"], columns: ["requests", "payload"] });
+
+    // Within 512 KiB gap and 15% extra budget (~6 MiB -> 900 KiB budget; 200+250+300 = 750 KiB <= 900 KiB)
+    const withinBudget = buildRgBundle([
+      { group: "g1", payloadBytes: 120 * 1024 },
+      { group: "skip1", payloadBytes: 200 * 1024 },
+      { group: "g2", payloadBytes: 120 * 1024 },
+      { group: "skip2", payloadBytes: 250 * 1024 },
+      { group: "g3", payloadBytes: 120 * 1024 },
+      { group: "skip3", payloadBytes: 300 * 1024 },
+      { group: "g4", payloadBytes: 120 * 1024 },
+      { group: "tail", payloadBytes: 4900 * 1024 },
+    ]);
+    expect(withinBudget.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const inSrc = fakeSource(withinBudget);
+    const inRead = await readSummaryProjection(
+      inSrc,
+      { ...manifestFile(withinBudget), size: withinBudget.byteLength, etag: '"r66-gt4m-in"', summary_index: makeIndex(withinBudget) },
+      fourSpec,
+    );
+    expect(inRead.whole).toBe(false);
+    expect(dataRanges(inSrc.net, withinBudget)).toHaveLength(1);
+    expect(await readSummaryColumns(inRead.parts, ["bundle", "requests"], true, fourSpec))
+      .toEqual(await readSummaryColumns([withinBudget], ["bundle", "requests"], true, fourSpec));
+
+    // Over 15% extra budget (~5 MiB -> ~750 KiB budget; three 350 KiB gaps = 1050 KiB > 750 KiB, so 2 gaps merge -> 2 ranges; tail 200 KiB would exceed 15% so stays separate)
+    const overBudget = buildRgBundle([
+      { group: "g1", payloadBytes: 100 * 1024 },
+      { group: "skip1", payloadBytes: 350 * 1024 },
+      { group: "g2", payloadBytes: 100 * 1024 },
+      { group: "skip2", payloadBytes: 350 * 1024 },
+      { group: "g3", payloadBytes: 100 * 1024 },
+      { group: "skip3", payloadBytes: 350 * 1024 },
+      { group: "g4", payloadBytes: 100 * 1024 },
+      { group: "tail", payloadBytes: 3650 * 1024 },
+    ]);
+    expect(overBudget.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const overSrc = fakeSource(overBudget);
+    const overRead = await readSummaryProjection(
+      overSrc,
+      { ...manifestFile(overBudget), size: overBudget.byteLength, etag: '"r66-gt4m-over"', summary_index: makeIndex(overBudget) },
+      fourSpec,
+    );
+    expect(overRead.whole).toBe(false);
+    expect(dataRanges(overSrc.net, overBudget)).toHaveLength(2);
+    expect(await readSummaryColumns(overRead.parts, ["bundle", "requests"], true, fourSpec))
+      .toEqual(await readSummaryColumns([overBudget], ["bundle", "requests"], true, fourSpec));
+
+    // Over 512 KiB gap cap (600 KiB gap in ~6 MiB bundle where 15% budget is ~900 KiB -> stays 2 ranges)
+    const twoSpec = defineSummarySpec({ groups: ["g1", "g2"], columns: ["requests", "payload"] });
+    const wideGap = buildRgBundle([
+      { group: "g1", payloadBytes: 120 * 1024 },
+      { group: "skip1", payloadBytes: 600 * 1024 },
+      { group: "g2", payloadBytes: 120 * 1024 },
+      { group: "tail", payloadBytes: 5300 * 1024 },
+    ]);
+    expect(wideGap.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const wideSrc = fakeSource(wideGap);
+    const wideRead = await readSummaryProjection(
+      wideSrc,
+      { ...manifestFile(wideGap), size: wideGap.byteLength, etag: '"r66-gt4m-wide"', summary_index: makeIndex(wideGap) },
+      twoSpec,
+    );
+    expect(wideRead.whole).toBe(false);
+    expect(dataRanges(wideSrc.net, wideGap)).toHaveLength(2);
+
+    // Shared 15% extra budget blocks coalescing a 200 KiB tail when data merges already spent 700 KiB of ~750 KiB budget
+    const sharedTailBudget = buildRgBundle([
+      { group: "g1", payloadBytes: 100 * 1024 },
+      { group: "skip1", payloadBytes: 350 * 1024 },
+      { group: "g2", payloadBytes: 100 * 1024 },
+      { group: "skip2", payloadBytes: 350 * 1024 },
+      { group: "g3", payloadBytes: 100 * 1024 },
+      { group: "mid", payloadBytes: 3800 * 1024 },
+      { group: "g4", payloadBytes: 100 * 1024 },
+      { group: "tail", payloadBytes: 200 * 1024 },
+    ]);
+    expect(sharedTailBudget.byteLength).toBeGreaterThan(4 * 1024 * 1024);
+    const sharedTailIdx = makeIndex(sharedTailBudget);
+    const sharedTailStart = sharedTailBudget.byteLength - sharedTailIdx.footer_len - 8;
+    const sharedTailSrc = fakeSource(sharedTailBudget);
+    const sharedTailRead = await readSummaryProjection(
+      sharedTailSrc,
+      { ...manifestFile(sharedTailBudget), size: sharedTailBudget.byteLength, etag: '"r66-gt4m-tail-budget"', summary_index: sharedTailIdx },
+      fourSpec,
+    );
+    expect(sharedTailRead.whole).toBe(false);
+    expect(sharedTailSrc.net.ranges.filter(([, e]) => e === sharedTailBudget.byteLength)).toEqual([
+      [sharedTailStart, sharedTailBudget.byteLength],
+    ]);
+    expect(await readSummaryColumns(sharedTailRead.parts, ["bundle", "requests"], true, fourSpec))
+      .toEqual(await readSummaryColumns([sharedTailBudget], ["bundle", "requests"], true, fourSpec));
+  });
+
+  it("(d) & (e) coalesces tail into the last data range on cold bundles, slices exact footerBuf, and preserves all columns", async () => {
+    const groups = ["skip_head", "dims", "tail_skip"];
+    const bundle = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      rowGroupSize: 1,
+      kvMetadata: [
+        { key: "flp_summary", value: "4" },
+        { key: "flp_summary_layout", value: JSON.stringify({ v: 1, rg: groups.map((g) => [g]) }) },
+      ],
+      columnData: [
+        { name: "bundle", type: "STRING", data: groups },
+        { name: "bucket", type: "TIMESTAMP", data: groups.map(() => new Date(0)) },
+        { name: "field", type: "STRING", data: ["", "country", ""] },
+        { name: "value", type: "STRING", data: ["", "US", ""] },
+        { name: "truncated", type: "BOOLEAN", data: [false, false, false] },
+        { name: "requests", type: "INT64", data: [BigInt(1), BigInt(77), BigInt(2)] },
+        { name: "col_a", type: "STRING", data: ["h".repeat(700 * 1024), "a".repeat(48 * 1024), ""] },
+        { name: "col_b", type: "STRING", data: ["", "b".repeat(48 * 1024), "t".repeat(64 * 1024)] },
+      ],
+    });
+    const idx = makeIndex(bundle);
+    const dimsSpan = spans(bundle, 1);
+    const tailStart = bundle.byteLength - idx.footer_len - 8;
+    expect(tailStart - dimsSpan.end).toBeGreaterThan(0);
+    expect(tailStart - dimsSpan.end).toBeLessThanOrEqual(128 * 1024);
+
+    const specTail = defineSummarySpec({
+      groups: ["dims"],
+      columns: ["requests", "col_a", "col_b"],
+    });
+    const source = fakeSource(bundle);
+    const file: ManifestFile = {
+      ...manifestFile(bundle),
+      size: bundle.byteLength,
+      etag: '"r66-tail-coalesce"',
+      summary_index: idx,
+    };
+    const read = await readSummaryProjection(source, file, specTail);
+    expect(read.whole).toBe(false);
+    expect(source.net.ranges).toEqual([[dimsSpan.start, bundle.byteLength]]);
+    expect(read.downloadedBytes).toBe(bundle.byteLength - dimsSpan.start);
+
+    const footerKey = `["parquet-footer-v1","test","${KEY}","\\"r66-tail-coalesce\\"",${bundle.byteLength},"","strong-etag-v1"]`;
+    const cachedFooter = await source.readDerivedFile(KEY, footerKey);
+    expect(cachedFooter).not.toBeNull();
+    expect(cachedFooter!.meta).toBe(String(tailStart));
+    expect(new Uint8Array(await cachedFooter!.bytes())).toEqual(new Uint8Array(bundle.slice(tailStart)));
+
+    const wantCols = ["bundle", "bucket", "field", "value", "truncated", "requests", "col_a", "col_b"];
+    expect(await readSummaryColumns(read.parts, wantCols, true, specTail))
+      .toEqual(await readSummaryColumns([bundle], wantCols, true, specTail));
   });
 });

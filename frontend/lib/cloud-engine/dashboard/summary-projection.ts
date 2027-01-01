@@ -292,11 +292,15 @@ const LAYOUT_KEY = "flp_summary_layout";
 export const INS_SOURCE_META_KEY = "flp_ins_source";
 
 const SUMMARY_INDEX_MERGE_GAP = RANGE_REQUEST_COST_BYTES;
-const SUMMARY_INDEX_MAX_RANGES = 8;
-const SUMMARY_INDEX_SOFT_MERGE_RATIO = 0.10;
 
 type SummaryIndexPlan =
-  | { kind: "ranges"; ranges: { start: number; end: number }[]; tailStart: number; footerLen: number }
+  | {
+      kind: "ranges";
+      ranges: { start: number; end: number }[];
+      tailStart: number;
+      footerLen: number;
+      tailCoalesced: boolean;
+    }
   | { kind: "whole"; tailStart: number; footerLen: number };
 
 type ValidSummaryIndex = {
@@ -463,52 +467,92 @@ function planSummaryIndexRead(
     }
   }
   const maxShare = summaryProjectionLimits.wholeAboveShare;
-  let totalBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
-  while (ranges.length > SUMMARY_INDEX_MAX_RANGES) {
-    let minIndex = 0;
-    let minGap = Infinity;
-    for (let i = 0; i < ranges.length - 1; i++) {
-      const gap = ranges[i + 1].start - ranges[i].end;
-      if (gap < minGap) {
-        minGap = gap;
-        minIndex = i;
-      }
-    }
-    if (
-      minGap > SUMMARY_SOFT_MERGE_MAX_GAP ||
-      (Number.isFinite(maxShare) && totalBytes + minGap + idx.footerLen + 12 > maxShare * fileSize)
-    ) {
-      break;
-    }
-    ranges[minIndex].end = ranges[minIndex + 1].end;
-    ranges.splice(minIndex + 1, 1);
-    totalBytes += minGap;
-  }
-  while (ranges.length > 1) {
-    let bestIndex = -1;
-    let bestGap = Infinity;
-    for (let i = 0; i < ranges.length - 1; i++) {
-      const gap = ranges[i + 1].start - ranges[i].end;
-      const pairBytes = (ranges[i].end - ranges[i].start) + (ranges[i + 1].end - ranges[i + 1].start);
-      if (
-        gap <= SUMMARY_SOFT_MERGE_MAX_GAP &&
-        gap <= Math.floor(pairBytes * SUMMARY_INDEX_SOFT_MERGE_RATIO) &&
-        (!Number.isFinite(maxShare) || totalBytes + gap + idx.footerLen + 12 <= maxShare * fileSize) &&
-        gap < bestGap
-      ) {
-        bestGap = gap;
-        bestIndex = i;
-      }
-    }
-    if (bestIndex < 0) break;
-    ranges[bestIndex].end = ranges[bestIndex + 1].end;
-    ranges.splice(bestIndex + 1, 1);
-    totalBytes += bestGap;
-  }
-  if (Number.isFinite(maxShare) && totalBytes + idx.footerLen + 12 > maxShare * fileSize) {
+  const softRatio = Number.isFinite(maxShare) ? Math.min(maxShare, 0.6) : SOFT_MERGE_MAX_FILE_RATIO;
+  const footerOverhead = idx.footerLen + 12;
+  const totalBytes = ranges.reduce((sum, r) => sum + (r.end - r.start), 0);
+  if (Number.isFinite(maxShare) && totalBytes + footerOverhead > maxShare * fileSize) {
     return { kind: "whole", tailStart: idx.dataEnd, footerLen: idx.footerLen };
   }
-  return { kind: "ranges", ranges, tailStart: idx.dataEnd, footerLen: idx.footerLen };
+  const mergeGreedy = (
+    source: readonly { start: number; end: number }[],
+    maxGap: number,
+    maxDataBytes: number,
+  ): { ranges: { start: number; end: number }[]; totalBytes: number } => {
+    const out = source.map((r) => ({ ...r }));
+    let bytes = out.reduce((sum, r) => sum + (r.end - r.start), 0);
+    while (out.length > 1) {
+      let minIndex = 0;
+      let minGap = Infinity;
+      for (let i = 0; i < out.length - 1; i++) {
+        const gap = out[i + 1].start - out[i].end;
+        if (gap < minGap) {
+          minGap = gap;
+          minIndex = i;
+        }
+      }
+      const nextBytes = bytes + minGap;
+      if (minGap > maxGap || nextBytes > maxDataBytes) break;
+      out[minIndex].end = out[minIndex + 1].end;
+      out.splice(minIndex + 1, 1);
+      bytes = nextBytes;
+    }
+    return { ranges: out, totalBytes: bytes };
+  };
+  const baseMaxDataBytes = Number.isFinite(maxShare)
+    ? Math.min(Math.floor(fileSize * softRatio), Math.floor(maxShare * fileSize) - footerOverhead)
+    : Math.floor(fileSize * softRatio);
+  let { ranges: unified, totalBytes: unifiedDataBytes } = mergeGreedy(
+    ranges,
+    SUMMARY_SOFT_MERGE_MAX_GAP,
+    baseMaxDataBytes,
+  );
+  const preLargeDataBytes = unifiedDataBytes;
+  if (
+    Number.isFinite(maxShare) &&
+    fileSize <= SUMMARY_FALLBACK_WHOLE_MAX_BYTES &&
+    unified.length >= SUMMARY_FALLBACK_MIN_RANGES
+  ) {
+    const fallback = mergeGreedy(unified, Infinity, baseMaxDataBytes);
+    const fallbackBytes = fallback.totalBytes + footerOverhead;
+    if (
+      fallbackBytes <= maxShare * fileSize &&
+      (fallback.ranges.length === 1 ||
+        (fallback.ranges.length === 2 && fallbackBytes <= SOFT_MERGE_MAX_FILE_RATIO * fileSize))
+    ) {
+      unified = fallback.ranges;
+      unifiedDataBytes = fallback.totalBytes;
+    } else {
+      return { kind: "whole", tailStart: idx.dataEnd, footerLen: idx.footerLen };
+    }
+  }
+  const tailMaxGap =
+    fileSize > SUMMARY_FALLBACK_WHOLE_MAX_BYTES
+      ? Math.min(SUMMARY_LARGE_SOFT_MERGE_MAX_GAP, Math.floor(fileSize * SUMMARY_LARGE_SOFT_MERGE_GAP_RATIO))
+      : SUMMARY_SOFT_MERGE_MAX_GAP;
+  const tailMaxDataBytes =
+    fileSize > SUMMARY_FALLBACK_WHOLE_MAX_BYTES
+      ? Math.min(baseMaxDataBytes, preLargeDataBytes + Math.floor(fileSize * SUMMARY_LARGE_MAX_EXTRA_FILE_RATIO))
+      : baseMaxDataBytes;
+  if (
+    Number.isFinite(maxShare) &&
+    fileSize > SUMMARY_FALLBACK_WHOLE_MAX_BYTES &&
+    unified.length >= SUMMARY_LARGE_MIN_RANGES &&
+    tailMaxGap > SUMMARY_SOFT_MERGE_MAX_GAP &&
+    tailMaxDataBytes > preLargeDataBytes
+  ) {
+    const large = mergeGreedy(unified, tailMaxGap, tailMaxDataBytes);
+    if (large.ranges.length < unified.length && large.totalBytes + footerOverhead <= maxShare * fileSize) {
+      unified = large.ranges;
+      unifiedDataBytes = large.totalBytes;
+    }
+  }
+  const last = unified[unified.length - 1];
+  const tailGap = idx.dataEnd - last.end;
+  const tailCoalesced = tailGap === 0 || (tailGap <= tailMaxGap && unifiedDataBytes + tailGap <= tailMaxDataBytes);
+  if (tailCoalesced) {
+    last.end = fileSize;
+  }
+  return { kind: "ranges", ranges: unified, tailStart: idx.dataEnd, footerLen: idx.footerLen, tailCoalesced };
 }
 
 /**
@@ -1174,15 +1218,27 @@ export async function readSummaryProjection(
       }
     }
   } else if (indexedPlan?.kind === "ranges" && !hasUsableCachedFooter) {
-    const [rangeBufs, footerBuf] = await Promise.all([
+    const tailCoalesced = indexedPlan.tailCoalesced;
+    const [rangeBufs, separateFooterBuf] = await Promise.all([
       Promise.all(indexedPlan.ranges.map((range) => read(range.start, range.end))),
-      fetchLanes.run("summary", async () => {
-        assertProjectionActive();
-        return fetchRange(file, indexedPlan.tailStart, file.size, signal, "high");
-      }),
+      tailCoalesced
+        ? Promise.resolve(null)
+        : fetchLanes.run("summary", async () => {
+            assertProjectionActive();
+            return fetchRange(file, indexedPlan.tailStart, file.size, signal, "high");
+          }),
     ]);
     assertProjectionActive();
-    downloadedBytes += footerBuf.byteLength;
+    const lastRange = indexedPlan.ranges[indexedPlan.ranges.length - 1];
+    const lastBuf = rangeBufs[rangeBufs.length - 1];
+    const footerBuf = tailCoalesced
+      ? lastBuf && lastBuf.byteLength === lastRange.end - lastRange.start
+        ? lastBuf.slice(indexedPlan.tailStart - lastRange.start)
+        : new ArrayBuffer(0)
+      : separateFooterBuf!;
+    if (!tailCoalesced) {
+      downloadedBytes += footerBuf.byteLength;
+    }
     if (footerBuf.byteLength === indexedPlan.footerLen + 8) {
       const view = new DataView(footerBuf);
       if (
@@ -1203,8 +1259,12 @@ export async function readSummaryProjection(
           if (indexedPlan.ranges.every((range, i) => rangeBufs[i].byteLength === range.end - range.start)) {
             preloadedRanges = indexedPlan.ranges.map((range, i) => ({
               start: range.start,
-              end: range.end,
-              bytes: rangeBufs[i],
+              end: tailCoalesced && i === indexedPlan.ranges.length - 1
+                ? indexedPlan.tailStart
+                : range.end,
+              bytes: tailCoalesced && i === indexedPlan.ranges.length - 1
+                ? rangeBufs[i].slice(0, indexedPlan.tailStart - range.start)
+                : rangeBufs[i],
             }));
           }
         } catch {
