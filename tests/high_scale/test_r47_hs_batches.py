@@ -369,23 +369,28 @@ def test_r47_error_spikes_prewhere_new_probe_urls_and_fp_spread_24h(monkeypatch:
         window_end=_NOW,
         table="request_facts_v2",
     )
+    _, batch_fence = sql_queries.split_visible_fact_clauses("request", table="request_facts_v2")
+    raw_pre, raw_where = raw_sql.split("base AS (", 1)[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+    assert "batch_id" not in raw_pre and "high_scale_batch_publications" not in raw_pre
+    assert batch_fence in raw_where
+
     small = sql_queries.apply_error_spikes_urls(raw_sql, "('/a', '/b')", 2)
     assert "err_w_urls" not in small
-    assert "event_timestamp < {window_end:DateTime64(3)} AND url IN ('/a', '/b'))" in small
+    assert f"event_timestamp < {{window_end:DateTime64(3)}} AND url IN ('/a', '/b') WHERE {batch_fence})" in small
     assert "WHERE url IN ('/a', '/b')" not in small
 
     with_rf = sql_queries.apply_error_spikes_urls(
         raw_sql.replace(
-            " WHERE url IN (SELECT url FROM err_w_urls)",
-            " WHERE (country = 'US') AND url IN (SELECT url FROM err_w_urls)",
+            " AND url IN (SELECT url FROM err_w_urls)",
+            " AND (country = 'US') AND url IN (SELECT url FROM err_w_urls)",
         ),
         "('/a', '/b')",
         2,
     )
-    assert "AND url IN ('/a', '/b') WHERE (country = 'US'))" in with_rf
+    assert f"AND url IN ('/a', '/b') WHERE {batch_fence} AND (country = 'US'))" in with_rf
 
     large = sql_queries.apply_error_spikes_urls(raw_sql, "JSONExtract({err_spike_url_0:String}, 'Array(String)')", 201)
-    assert " WHERE url IN JSONExtract(" in large
+    assert f" WHERE {batch_fence} AND url IN JSONExtract(" in large
 
     probe_det = sql_queries.DETECTIONS["new_probe_urls"]
     probe_sql = sql_queries._base_sql(
@@ -585,3 +590,117 @@ def test_r62_ip_abuse_per_detector_candidates_and_legacy_gate_chdb_parity(
             window_end=_NOW,
         )
         assert "_in_c_cd" not in sql_samp and "_in_c_ce" not in sql_samp
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_r67_split_batch_fence_error_spikes_and_low_and_slow_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, use_v2: bool, analyzer: int
+) -> None:
+    chdb_session = pytest.importorskip("chdb.session")
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    b_hidden = "22222222-2222-2222-2222-222222222222"
+    w_ts = (_W_START_1H + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.000")
+    b_ts = (_B_START + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.000")
+    params: dict[str, Any] = {
+        "service_id": _SVC,
+        "baseline_start": _B_START,
+        "window_start": _W_START_1H,
+        "window_end": _NOW,
+    }
+
+    def _row(ts: str, batch_id: str, pub: str, url: str, status: int, ip: str) -> str:
+        cf = f"map('status', '{status}')"
+        if use_v2:
+            return (
+                f"('{_SVC}', '{ts}', '{batch_id}', 'US', toIPv6('{ip}'), '{url}', 1, {cf}, 0, "
+                f"{status}, '', '', NULL, NULL, NULL, NULL, NULL, NULL, '', NULL, '', '', '', NULL, '', NULL)"
+            )
+        return f"('{_SVC}', '{ts}', '{batch_id}', '{pub}', 'US', '{ip}', '{url}', {cf}, 0)"
+
+    rows = [
+        *(_row(b_ts, _B_VIS, "visible", "/api/err", 200, "198.51.100.1") for _ in range(10)),
+        *(_row(w_ts, _B_VIS, "visible", "/api/err", 500, "198.51.100.1") for _ in range(4)),
+        *(_row(w_ts, b_hidden, "visible", "/api/hidden", 500, "198.51.100.2") for _ in range(10)),
+        *(_row(w_ts, _B_VIS, "visible", "/api/ok", 200, "198.51.100.3") for _ in range(5)),
+    ]
+    for i in range(6):
+        ls_ts = (_W_START_1H + timedelta(minutes=i * 5)).strftime("%Y-%m-%d %H:%M:%S.000")
+        rows.append(_row(ls_ts, _B_VIS, "visible", f"/admin/p{i}", 404, "198.51.100.10"))
+        rows.append(_row(ls_ts, b_hidden, "visible", f"/admin/h{i}", 404, "198.51.100.20"))
+
+    with chdb_session.Session(path=str(tmp_path / f"r67_es_ls_{int(use_v2)}_{analyzer}")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        _create_pair(db)
+        db.query(
+            f"INSERT INTO high_scale_batch_publications VALUES ('{_SVC}', 'request', 1, '{b_hidden}', 'pending', 1)"
+        )
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(rows))
+
+        es_raw = sql_queries._base_sql(
+            sql_queries.DETECTIONS["error_spikes"],
+            "error_spikes",
+            baseline_hours=2.0,
+            window_hours=1.0,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+            table=table,
+        )
+        es_base_pre, es_base_where = es_raw.split("base AS (", 1)[1].split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in es_base_pre and "high_scale_batch_publications" not in es_base_pre
+        assert "batch_id" in es_base_where
+
+        es_win_sql = sql_queries.error_spikes_window_sql(table=table)
+        es_win_rows = _run(db, es_win_sql, params, analyzer=analyzer)
+        assert [r["url"] for r in es_win_rows] == ["/api/err"]
+
+        es_small = sql_queries.apply_error_spikes_urls(es_raw, "('/api/err')", 1)
+        es_large = sql_queries.apply_error_spikes_urls(es_raw, "('/api/err')", 201)
+        es_ref_rows = _run(db, es_raw, params, analyzer=analyzer)
+        assert es_ref_rows == _run(db, es_small, params, analyzer=analyzer)
+        assert es_ref_rows == _run(db, es_large, params, analyzer=analyzer)
+        assert [r["url"] for r in es_ref_rows] == ["/api/err"]
+
+        ls_cand = sql_queries.low_and_slow_candidates_sql(table=table, has_url_is_probe=use_v2)
+        ls_p2 = sql_queries.low_and_slow_sql(
+            "client_ip IN (toIPv6('198.51.100.10'))" if use_v2 else "client_ip IN ('198.51.100.10')",
+            table=table,
+            has_url_is_probe=use_v2,
+        )
+        ls_fb = sql_queries._base_sql(
+            sql_queries.DETECTIONS["low_and_slow"],
+            "low_and_slow",
+            baseline_hours=2.0,
+            window_hours=1.0,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+            table=table,
+            has_url_is_probe=use_v2,
+        )
+        for q in (ls_cand, ls_p2, ls_fb):
+            pre, where = q.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+            assert "batch_id" not in pre and "high_scale_batch_publications" not in pre
+            assert "batch_id" in where
+        ls_cand_rows = _run(db, ls_cand, params, analyzer=analyzer)
+        assert "198.51.100.10" in {r["ip"] for r in ls_cand_rows}
+        assert "198.51.100.20" not in {r["ip"] for r in ls_cand_rows}
+        assert _run(db, ls_p2, params, analyzer=analyzer) == _run(db, ls_fb, params, analyzer=analyzer)
+        assert {r["ip"] for r in _run(db, ls_p2, params, analyzer=analyzer)} == {"198.51.100.10"}
+
+        rfd_sql = sql_queries._base_sql(
+            sql_queries.DETECTIONS["residential_fingerprint_dispersion"],
+            "residential_fingerprint_dispersion",
+            baseline_hours=2.0,
+            window_hours=1.0,
+            baseline_start=_B_START,
+            window_start=_W_START_1H,
+            window_end=_NOW,
+            table=table,
+        )
+        rfd_pre, rfd_where = rfd_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "batch_id" not in rfd_pre and "high_scale_batch_publications" not in rfd_pre
+        assert "batch_id" in rfd_where
+        assert _run(db, rfd_sql, params, analyzer=analyzer) == []

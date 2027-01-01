@@ -306,7 +306,7 @@ def test_boundary_totals_fuses_shared_live_buckets_with_exact_parity() -> None:
             {"ts": _slot(2) + timedelta(minutes=28), "client_ip": "198.51.100.4", "ja4": "l2s3"},
             {"ts": _slot(3) + timedelta(minutes=1), "client_ip": "198.51.100.4", "ja4": "l2s3"},
         ]
-        # 14 contiguous live slots 4..17 plus clipped trailing slot 18 (crossing _BOUNDARY_FUSED_MAX_LIVE_SLOTS=12).
+        # 14 contiguous live slots 4..17 plus clipped trailing slot 18 (within _BOUNDARY_FUSED_MAX_LIVE_SLOTS=64).
         for i in range(4, 18):
             rows.append({"ts": _slot(i) + timedelta(minutes=10), "client_ip": "2001:db8::99", "ja4": "chain"})
             rows.append({"ts": _slot(i) + timedelta(minutes=15), "client_ip": f"198.51.100.{50 + i}", "ja4": "uniq"})
@@ -376,7 +376,7 @@ def test_boundary_totals_fuses_shared_live_buckets_with_exact_parity() -> None:
                 joins,
                 1,
             ),
-            # 14 contiguous live slots + clipped trailing partial edge -> 2 chunked live scans (chunk cap 12).
+            # 14 contiguous live slots + clipped trailing partial edge -> 1 fused live scan (chunk cap 64).
             "long_live_chain_with_clip": (
                 (
                     sessions._SessionSlot(_slot(3), _slot(4), "settled", generation=m3.generation),
@@ -384,7 +384,7 @@ def test_boundary_totals_fuses_shared_live_buckets_with_exact_parity() -> None:
                     sessions._SessionSlot(_slot(18), trail_end, "raw"),
                 ),
                 joins,
-                2,
+                1,
             ),
         }
 
@@ -419,3 +419,123 @@ def test_boundary_totals_fuses_shared_live_buckets_with_exact_parity() -> None:
                     for sql, st in bt_calls:
                         if f"FROM {SESSION_GAP_BUCKETS_TABLE} " in sql:
                             assert st == {"optimize_aggregation_in_order": "1"}
+
+
+def test_boundary_totals_fuses_24h_live_run_with_chunked_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from uuid import uuid4
+
+    from backend.core.clickhouse.client import _PUB_FENCE_MAX_IDS, ClickHouseClient, PendingBatchSnapshot
+    from backend.high_scale.archive.manifests import ServingWatermark
+    from backend.high_scale.ingest_controller.service import HighScaleService
+
+    assert sessions._BOUNDARY_FUSED_MAX_LIVE_SLOTS == 64
+    base = datetime(2026, 12, 24, 0, 0, tzinfo=UTC)
+
+    def _slot(i: int) -> datetime:
+        return base + timedelta(minutes=30 * i)
+
+    with _isolated_chdb() as (db, _):
+        rows: list[dict[str, Any]] = []
+        for i in range(66):
+            rows.append({"ts": _slot(i) + timedelta(minutes=10), "client_ip": "2001:db8::99", "ja4": "chain"})
+            rows.append({"ts": _slot(i) + timedelta(minutes=15), "client_ip": f"198.51.100.{i}", "ja4": "uniq"})
+        # Exact 1800s continuation vs 1801s break across chunk boundary slot 11->12.
+        rows.append(
+            {
+                "ts": _slot(11) + timedelta(minutes=29, seconds=59, milliseconds=1),
+                "client_ip": "198.51.100.200",
+                "ja4": "tie1800",
+            }
+        )
+        rows.append(
+            {
+                "ts": _slot(12) + timedelta(minutes=29, seconds=59, milliseconds=999),
+                "client_ip": "198.51.100.200",
+                "ja4": "tie1800",
+            }
+        )
+        rows.append(
+            {
+                "ts": _slot(11) + timedelta(minutes=29, seconds=58, milliseconds=999),
+                "client_ip": "198.51.100.201",
+                "ja4": "tie1801",
+            }
+        )
+        rows.append(
+            {
+                "ts": _slot(12) + timedelta(minutes=29, seconds=59, milliseconds=0),
+                "client_ip": "198.51.100.201",
+                "ja4": "tie1801",
+            }
+        )
+        rows.append({"ts": _slot(0) + timedelta(minutes=2), "client_ip": "198.51.100.210", "ja4": "before_clip"})
+        rows.append({"ts": _slot(48) + timedelta(minutes=25), "client_ip": "198.51.100.211", "ja4": "after_clip"})
+        _seed_batch(db, _SERVICE_ID, "r67-24h", rows)
+
+        client = _StatsChdbClient(db)
+        svc = HighScaleService(
+            service_id=_SERVICE_ID,
+            client=client,  # type: ignore[arg-type]
+            cursor_secret=b"test-secret",
+            request_watermark=ServingWatermark(
+                service_id=_SERVICE_ID,
+                domain="request",
+                owner_epoch="1",
+                coverage_start=datetime(2026, 12, 1, tzinfo=UTC),
+                coverage_end=datetime(2026, 12, 31, tzinfo=UTC),
+                last_accepted_cursor="c1",
+                last_archived_event_id="e1",
+                last_visible_event_id="e1",
+                exact=True,
+            ),
+        )
+        fake_ch = object.__new__(ClickHouseClient)
+        fake_ch._replicated_profile = lambda: False  # type: ignore[method-assign]
+        fake_ch._publication_table_replicated = lambda: False  # type: ignore[method-assign]
+        pending_ids = tuple(str(uuid4()) for _ in range(_PUB_FENCE_MAX_IDS))
+        fake_ch._get_pending_batches = lambda _sid: PendingBatchSnapshot(  # type: ignore[method-assign]
+            taken_at=base,
+            by_domain={"session_gap_buckets": pending_ids},
+        )
+
+        cases = {
+            "aligned_24h_48_live": (tuple(sessions._SessionSlot(_slot(i), _slot(i + 1), "live") for i in range(48)), 1),
+            "unaligned_24h_49_live": (
+                (
+                    sessions._SessionSlot(_slot(0) + timedelta(minutes=10), _slot(1), "raw"),
+                    *(sessions._SessionSlot(_slot(i), _slot(i + 1), "live") for i in range(1, 48)),
+                    sessions._SessionSlot(_slot(48), _slot(48) + timedelta(minutes=10), "raw"),
+                ),
+                1,
+            ),
+            "over_cap_66_live": (tuple(sessions._SessionSlot(_slot(i), _slot(i + 1), "live") for i in range(66)), 2),
+        }
+
+        for analyzer in (0, 1):
+            for nulls in (0, 1):
+                db.query(f"SET enable_analyzer = {analyzer}")
+                db.query(f"SET join_use_nulls = {nulls}")
+                for name, (case_slots, expected_queries) in cases.items():
+                    monkeypatch.setattr(sessions, "_BOUNDARY_FUSED_MAX_LIVE_SLOTS", 12)
+                    _clear_caches()
+                    client.calls.clear()
+                    chunked_total = sessions._compute_boundary_total_sessions(
+                        svc, case_slots, {}, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+                    )
+                    chunked_bt = [sql for sql, _p, _st in client.calls if "/* sessions:boundary_totals */" in sql]
+                    assert len(chunked_bt) > 1
+
+                    monkeypatch.setattr(sessions, "_BOUNDARY_FUSED_MAX_LIVE_SLOTS", 64)
+                    _clear_caches()
+                    client.calls.clear()
+                    fused_total = sessions._compute_boundary_total_sessions(
+                        svc, case_slots, {}, table="request_facts_v2", req_ts_sql="event_timestamp", is_real_ch=True
+                    )
+                    bt_calls = [(sql, p, st) for sql, p, st in client.calls if "/* sessions:boundary_totals */" in sql]
+                    assert fused_total == chunked_total, (name, analyzer, nulls, fused_total, chunked_total)
+                    assert len(bt_calls) == expected_queries, (name, analyzer, nulls, len(bt_calls), expected_queries)
+                    for sql, params, st in bt_calls:
+                        assert st == {"optimize_aggregation_in_order": "1"}
+                        rewritten = fake_ch.rewrite_publication_fence(sql, params, rewrite_cf=False)
+                        assert len(sql.encode("utf-8")) < 16_384
+                        assert len(rewritten.encode("utf-8")) < 32_768
