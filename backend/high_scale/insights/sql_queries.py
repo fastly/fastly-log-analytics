@@ -223,14 +223,25 @@ def _prewhere_for_table(insight_id: str, prewhere: str, table: str) -> str:
     if insight_id == "repeated_patterns":
         return "isNotNull(client_ip)"
     if insight_id == "impossible_distance":
+        parts = [
+            p
+            for p in prewhere.split(" AND ")
+            if p not in ("custom_fields['tcp_rtt'] != ''", "custom_fields['lat'] != ''", "custom_fields['lon'] != ''")
+        ]
         return (
-            prewhere.replace("custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')", "`_cf_edge` = 1")
-            .replace("custom_fields['tcp_rtt'] != ''", "isNotNull(`_cf_tcp_rtt`)")
-            .replace("custom_fields['lat'] != ''", "isNotNull(`_cf_lat`)")
-            .replace("custom_fields['lon'] != ''", "isNotNull(`_cf_lon`)")
+            " AND ".join(parts)
+            .replace("custom_fields['edge'] IN ('1', 'true', 'True', 'TRUE')", "`_cf_edge` = 1")
             .replace(
                 "(toFloat64OrNull(custom_fields['tcp_rtt']) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100",
                 "`_cf_tcp_rtt` > 0 AND `_cf_tcp_rtt` <= 100100",
+            )
+            .replace(
+                "toFloat64OrNull(custom_fields['lat']) BETWEEN -90 AND 90",
+                "`_cf_lat` BETWEEN -90 AND 90",
+            )
+            .replace(
+                "toFloat64OrNull(custom_fields['lon']) BETWEEN -180 AND 180",
+                "`_cf_lon` BETWEEN -180 AND 180",
             )
         )
     return prewhere
@@ -1047,17 +1058,24 @@ def impossible_distance(
     if fingerprint_column not in ("ja4", "ja3"):
         raise ValueError("fingerprint column must be ja4 or ja3")
     codes: list[str] = []
+    valid_codes: list[str] = []
     lats: list[str] = []
     lons: list[str] = []
     for code, (lat, lon) in sorted(pop_coordinates.items()):
         if not POP_CODE.fullmatch(code):
             raise ValueError("invalid POP code")
-        codes.append(f"'{code}'")
-        lats.append(repr(float(lat)))
+        lat_f = float(lat)
+        quoted = f"'{code}'"
+        codes.append(quoted)
+        if lat_f <= 90.0:
+            valid_codes.append(quoted)
+        lats.append(repr(lat_f))
         lons.append(repr(float(lon)))
     keys_sql = ", ".join(codes)
+    valid_keys_sql = ", ".join(valid_codes)
     lats_sql = ", ".join(lats)
     lons_sql = ", ".join(lons)
+    pop_prewhere = f"custom_fields['pop'] IN ({valid_keys_sql})" if valid_codes else "0 = 1"
     edge = " AND edge IN ('1', 'true', 'True', 'TRUE')" if edge_only else ""
     prewhere_parts: list[str] = []
     if edge_only:
@@ -1065,11 +1083,13 @@ def impossible_distance(
     prewhere_parts.extend(
         [
             f"custom_fields['{fingerprint_column}'] != ''",
-            "custom_fields['pop'] != ''",
+            pop_prewhere,
             "custom_fields['tcp_rtt'] != ''",
             "custom_fields['lat'] != ''",
             "custom_fields['lon'] != ''",
             "(toFloat64OrNull(custom_fields['tcp_rtt']) AS _tcp_rtt) > 0 AND _tcp_rtt <= 100100",
+            "toFloat64OrNull(custom_fields['lat']) BETWEEN -90 AND 90",
+            "toFloat64OrNull(custom_fields['lon']) BETWEEN -180 AND 180",
         ]
     )
     columns: tuple[str, ...] = ("ip", "pop", "lat", "lon", "tcp_rtt", "country", "city", fingerprint_column)
@@ -2124,6 +2144,15 @@ def _base_sql(
                 f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample} "
                 f"AND multiSearchAnyCaseInsensitive({vary_col}, ['*', 'cookie', 'user-agent']) "
                 f"WHERE {fence_where}({prewhere_sql}){row_filter}"
+            )
+        elif insight_id == "impossible_distance":
+            pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+            where_clause = f" WHERE {batch_fence}" if batch_fence else ""
+            # Every predicate in row_filter is already enforced in PREWHERE.
+            from_clause = (
+                f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {lower} "
+                f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+                f" AND ({prewhere_sql}){where_clause}"
             )
         else:
             from_clause = (
