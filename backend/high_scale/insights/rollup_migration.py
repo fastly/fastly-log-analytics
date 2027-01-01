@@ -22,7 +22,7 @@ from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
 from backend.utils.telemetry import clear_queries, process_context_scope
 from backend.utils.telemetry.logging_config import redact_error_text
 
-from .rollup_backfill import MAX_DAYS, apply_hour, plan_hour, plan_hours, source_batch_checksums
+from .rollup_backfill import MAX_DAYS, apply_hour, plan_hours, source_batch_checksums
 
 MIGRATION_ID = INSIGHTS_MIGRATION_ID
 _logger = structlog.get_logger(__name__)
@@ -707,7 +707,7 @@ class RollupMigrationWorker:
                 source_checksums_reader=read_source_checksums,
             )
             fence()
-            verified = plan_hour(self.client, service_id, plan.hour)
+            verified = plan_hours(self.client, service_id, [plan.hour], chunk_hours=1)[0]
             if verified.to_delete or verified.to_insert:
                 raise RuntimeError(f"Insights v2 migration verification failed for {service_id} at {plan.hour:%FT%TZ}")
             changed += 1

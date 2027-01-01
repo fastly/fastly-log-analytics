@@ -205,6 +205,15 @@ class _BatchFakeClient:
                 if row.get("metro"):
                     out_nasn.append({"kind": "metro", "k": str(row["metro"])})
             return out_nasn
+        if base == "batch_window_url":
+            return [
+                {
+                    **row,
+                    "tl_cand": 1 if int(row.get("tl_total") or 0) > 0 else 0,
+                    "img_cand": 1 if int(row.get("img_bytes") or 0) > 0 else 0,
+                }
+                for row in base_rows
+            ]
         if base == "batch_origin_perf":
             return [{"ok": 1}] if base_rows else []
         return [{"k": row.get("ip") or row.get("url") or "cand"} for row in base_rows]
@@ -1984,18 +1993,16 @@ def test_all_insights_raw_fact_and_rollup_queries_never_reference_unprojected_co
             assert set(cards) == EVERY_CARD
 
             for name, (sql, _params) in client.queries().items():
-                if name == "batch_window_url":
+                if name in ("batch_window_url", "batch_window_url_candidates"):
                     assert re.search(r"\bstatus\s*=\s*200\b", sql) is None, (
-                        f"batch_window_url must not emit bare `status = 200` (use_cf={use_cf}): {sql}"
+                        f"{name} must not emit bare `status = 200` (use_cf={use_cf}): {sql}"
                     )
                     expected_status = (
                         "toInt32OrNull(`_cf_status`) = 200"
                         if use_cf
                         else "toInt32OrNull(custom_fields['status']) = 200"
                     )
-                    assert expected_status in sql, (
-                        f"batch_window_url missing `{expected_status}` (use_cf={use_cf}): {sql}"
-                    )
+                    assert expected_status in sql, f"{name} missing `{expected_status}` (use_cf={use_cf}): {sql}"
 
                 for match in subquery_re.finditer(sql):
                     table = match.group("table")
@@ -2355,9 +2362,11 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "toDateTime(" not in exact_q["impossible_distance"][0]
         assert "sum(_sample_weight) AS _grp_w" in exact_q["impossible_distance"][0]
         assert "sum(_grp_w) AS hits" in exact_q["impossible_distance"][0]
-        assert "toDateTime(" not in exact_q["batch_window_url"][0]
-        assert "UNION ALL" in exact_q["batch_window_url"][0]
-        assert "count() AS img_cnt" in exact_q["batch_window_url"][0]
+        assert "toDateTime(" not in exact_q["batch_window_url_candidates"][0]
+        assert "quantilesTDigest" not in exact_q["batch_window_url_candidates"][0]
+        assert "custom_fields['ua']" not in exact_q["batch_window_url_candidates"][0]
+        assert "countIf(_img_ok) AS img_cnt" in exact_q["batch_window_url_candidates"][0]
+        assert "batch_window_url" not in exact_q
         assert "GROUP BY GROUPING SETS ((ip), (ja4))" in exact_q["batch_beaconing"][0]
         assert "cityHash64(" not in exact_q["batch_beaconing"][0]
 
@@ -2381,16 +2390,18 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "sum(_sample_weight) AS _grp_w" in imp_sql
         assert "sum(_grp_w) * 20 AS hits" in imp_sql
 
-        win_sql = dense_q["batch_window_url"][0]
+        win_sql = dense_q["batch_window_url_candidates"][0]
         win_wins = _RANGE_RE_INS.findall(win_sql)
         assert win_wins and all(w == win_wins[0] for w in win_wins)
         assert int(win_wins[0][1]) - int(win_wins[0][0]) == 180
         assert "toFloat64(20)" in win_sql
-        assert "sum(n) AS tl_total" in win_sql
-        assert "sum(n) AS ttl_cnt" in win_sql
-        assert "sum(n) AS img_cnt" in win_sql
-        assert "sum(resp_bytes * n) AS img_bytes" in win_sql
-        assert "sum(n) AS ret_cnt" in win_sql
+        assert "sumIf(n, _tl_ok) AS tl_cnt" in win_sql
+        assert "sumIf(n, _ttl_ok) AS ttl_cnt" in win_sql
+        assert "sumIf(n, _img_ok) AS img_cnt" in win_sql
+        assert "sumIf(_img_rb * n, _img_ok) AS img_bytes" in win_sql
+        assert "sumIf(n, _ret_ok) AS ret_cnt" in win_sql
+        assert "quantilesTDigest" not in win_sql
+        assert "custom_fields['ua']" not in win_sql
 
         bcn_sql = dense_q["batch_beaconing"][0]
         assert "event_timestamp >= toDateTime(" in bcn_sql
@@ -2405,8 +2416,8 @@ def test_insights_row_count_sampling_exact_21m_and_cache_miss(monkeypatch: pytes
         assert "toDateTime(" not in miss_1h_q["impossible_distance"][0]
         assert "sum(_sample_weight) AS _grp_w" in miss_1h_q["impossible_distance"][0]
         assert "sum(_grp_w) AS hits" in miss_1h_q["impossible_distance"][0]
-        assert "toDateTime(" not in miss_1h_q["batch_window_url"][0]
-        assert "count() AS img_cnt" in miss_1h_q["batch_window_url"][0]
+        assert "toDateTime(" not in miss_1h_q["batch_window_url_candidates"][0]
+        assert "countIf(_img_ok) AS img_cnt" in miss_1h_q["batch_window_url_candidates"][0]
         assert "GROUP BY GROUPING SETS ((ip), (ja4))" in miss_1h_q["batch_beaconing"][0]
 
         miss_24h_q = _run_window(_RealBatchFakeClient(), "svc-ins-row-miss-24h", window_hours=24.0)
@@ -6884,16 +6895,37 @@ def test_r63_beaconing_grouping_sets_and_bot_tokens_chdb_parity(
     assert "ARRAY JOIN" not in b_sql
     assert "bot_ua_regex" not in b_sql
     assert "multiSearchAnyCaseInsensitive(ua," in b_sql
-    assert b_sql.count("cand_p AS (") == 1
-    expected_group = "GROUP BY GROUPING SETS ((m_ip), (m_fp))" if stride > 1 else "GROUP BY GROUPING SETS ((ip), (ja4))"
-    assert expected_group in b_sql
-    base_body = b_sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
-    base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert "cand_p" in base_pre
-    assert "batch_id" not in base_pre and "batch_id" in base_where
-    meta_body = b_sql.split("meta AS (", 1)[1]
-    assert "multiSearchAnyCaseInsensitive(ua," in meta_body
-    assert b_sql.index("IN (SELECT _g, _e FROM cand_p)") < b_sql.index("multiSearchAnyCaseInsensitive(ua,")
+    if use_v2:
+        assert b_sql.count("cand_ip AS (") == 1
+        assert b_sql.count("cand_fp AS (") == 1
+        assert "cand_p AS (" not in b_sql
+        assert (
+            "toInt64(toUnixTimestamp(max(event_timestamp))) - toInt64(toUnixTimestamp(min(event_timestamp)))) >= 12"
+            in b_sql
+        )
+        base_body = b_sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
+        base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "client_ip IN (SELECT _ip FROM cand_ip)" in base_pre
+        assert "IN (SELECT _fp FROM cand_fp)" in base_pre
+        assert "batch_id" not in base_pre and "batch_id" in base_where
+        meta_body = b_sql.split("meta AS (", 1)[1]
+        assert "multiSearchAnyCaseInsensitive(ua," in meta_body
+        assert "replaceRegexpOne(" not in b_sql.split("SELECT a.g_ip,", 1)[0]
+        assert "replaceRegexpOne(" in b_sql.split("SELECT a.g_ip,", 1)[1]
+        assert b_sql.index("client_ip IN (SELECT _ip FROM cand_ip)") < b_sql.index("multiSearchAnyCaseInsensitive(ua,")
+    else:
+        assert b_sql.count("cand_p AS (") == 1
+        expected_group = (
+            "GROUP BY GROUPING SETS ((m_ip), (m_fp))" if stride > 1 else "GROUP BY GROUPING SETS ((ip), (ja4))"
+        )
+        assert expected_group in b_sql
+        base_body = b_sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
+        base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "cand_p" in base_pre
+        assert "batch_id" not in base_pre and "batch_id" in base_where
+        meta_body = b_sql.split("meta AS (", 1)[1]
+        assert "multiSearchAnyCaseInsensitive(ua," in meta_body
+        assert b_sql.index("IN (SELECT _g, _e FROM cand_p)") < b_sql.index("multiSearchAnyCaseInsensitive(ua,")
 
     with Session() as db:
         db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
@@ -8151,14 +8183,29 @@ def test_r74_beaconing_cand_p_in_prewhere_explain(
         window_end=w_end,
     )
     assert src == "fact"
-    assert sql.index("cand_p AS (") < sql.index("base AS (") < sql.index("meta AS (")
-    base_body = sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
-    base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
-    assert "IN (SELECT _g, _e FROM cand_p)" in base_pre
-    assert "batch_id" not in base_pre and "batch_id IN (" in base_where
-    assert "multiSearchAnyCaseInsensitive" not in base_pre
-    meta_body = sql.split("meta AS (", 1)[1]
-    assert "cand_p" not in meta_body and "multiSearchAnyCaseInsensitive(ua," in meta_body
+    if use_v2:
+        assert sql.index("cand_ip AS (") < sql.index("cand_fp AS (") < sql.index("base AS (") < sql.index("meta AS (")
+        base_body = sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
+        base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "client_ip IN (SELECT _ip FROM cand_ip)" in base_pre
+        assert "IN (SELECT _fp FROM cand_fp)" in base_pre
+        assert "batch_id" not in base_pre and "batch_id IN (" in base_where
+        assert "multiSearchAnyCaseInsensitive" not in base_pre
+        meta_body = sql.split("meta AS (", 1)[1]
+        assert (
+            "cand_ip" not in meta_body
+            and "cand_fp" not in meta_body
+            and "multiSearchAnyCaseInsensitive(ua," in meta_body
+        )
+    else:
+        assert sql.index("cand_p AS (") < sql.index("base AS (") < sql.index("meta AS (")
+        base_body = sql.split("base AS (", 1)[1].split("), meta AS (", 1)[0]
+        base_pre, base_where = base_body.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
+        assert "IN (SELECT _g, _e FROM cand_p)" in base_pre
+        assert "batch_id" not in base_pre and "batch_id IN (" in base_where
+        assert "multiSearchAnyCaseInsensitive" not in base_pre
+        meta_body = sql.split("meta AS (", 1)[1]
+        assert "cand_p" not in meta_body and "multiSearchAnyCaseInsensitive(ua," in meta_body
 
     with Session(path=str(tmp_path / f"r74_bcn_{int(use_v2)}_{analyzer}_{stride}")) as db:
         db.query(f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}")
@@ -9326,3 +9373,357 @@ def test_r79_window_url_narrow_arms_hoisted_img_and_tl_nonempty_url(
     inner_img, having_img = img_arm.split("GROUP BY url HAVING ", 1)
     assert "multiSearchAnyCaseInsensitive(url," not in inner_img
     assert "multiSearchAnyCaseInsensitive(url," in having_img
+
+
+@pytest.mark.parametrize("use_v2", [False, True], ids=["v1", "v2"])
+@pytest.mark.parametrize("weighted", [False, True], ids=["unweighted", "weighted"])
+@pytest.mark.parametrize("analyzer", [0, 1], ids=["analyzer0", "analyzer1"])
+@pytest.mark.parametrize("join_nulls", [0, 1], ids=["nulls0", "nulls1"])
+def test_r80_window_url_two_phase_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    use_v2: bool,
+    weighted: bool,
+    analyzer: int,
+    join_nulls: int,
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale.insights.sql_queries import rewrite_materialized_cf
+
+    table = "request_facts_v2" if use_v2 else "request_facts"
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true" if use_v2 else "false")
+    w_start = datetime(2026, 12, 30, 10, 0, tzinfo=UTC)
+    w_end = w_start + timedelta(hours=1)
+    active = {"tail_latency", "cache_ttl_mismatch", "image_optimization_opportunities", "origin_retries"}
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_pend = "22222222-2222-2222-2222-222222222222"
+    stride = 20 if weighted else 1
+
+    cand_sql = batches._build_window_url_candidates(
+        active,
+        present=set(ALL_FIELDS),
+        rollup_span=None,
+        filter_clause="",
+        window_start=w_start,
+        window_end=w_end,
+        row_sample_stride=stride,
+    )
+    assert "quantilesTDigest" not in cand_sql
+    assert "`_cf_ua`" not in cand_sql and "custom_fields['ua']" not in cand_sql
+    inner_p1, having_p1 = cand_sql.split("FROM (SELECT ", 2)[2].split("GROUP BY url HAVING ", 1)
+    assert "multiSearchAnyCaseInsensitive(url," not in inner_p1
+    assert "if(ifNull(img_bytes, 0) > 1024 * 512," in having_p1
+    assert "multiSearchAnyCaseInsensitive(url," in having_p1
+
+    one_phase_sql, _ = batches._build_window_url(
+        active,
+        present=set(ALL_FIELDS),
+        rollup_span=None,
+        filter_clause="",
+        window_start=w_start,
+        window_end=w_end,
+        row_sample_stride=stride,
+    )
+
+    with Session(path=str(tmp_path / f"r80_wu_{int(use_v2)}_{int(weighted)}_{analyzer}_{join_nulls}")) as db:
+        db.query(
+            f"SET session_timezone='UTC'; SET max_threads=1; SET enable_analyzer={analyzer}; SET join_use_nulls={join_nulls}"
+        )
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(
+            "INSERT INTO high_scale_batch_publications VALUES "
+            f"('svc1', 'request', 1, '{b_vis}', 'visible', 1), "
+            f"('svc1', 'request', 1, '{b_pend}', 'pending', 1)"
+        )
+        if use_v2:
+            db.query(
+                "CREATE TABLE request_facts_v2 ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "url String, custom_fields Map(String, String), `_cf_elapsed` Nullable(UInt64), "
+                "`_cf_status` Nullable(UInt16), `_cf_ttl` Nullable(Float64), `_cf_hits` Nullable(UInt32), "
+                "`_cf_age` Nullable(Float64), `_cf_resp_bytes` Nullable(UInt64), `_cf_oretries` Nullable(UInt8), "
+                "`_cf_ua` String, `_cf_sample_prob` Nullable(Float64)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+        else:
+            db.query(
+                "CREATE TABLE request_facts ("
+                "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+                "publication_state Enum8('pending'=1, 'visible'=2), url String, custom_fields Map(String, String)"
+                ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+            )
+
+        hit_ts = (
+            batches._pk_range_windows(batches.to_utc_epoch_s(w_start), batches.to_utc_epoch_s(w_end), 20)[0][0] + 10
+            if weighted
+            else batches.to_utc_epoch_s(w_start) + 900
+        )
+        ts_str = datetime.fromtimestamp(hit_ts, tz=UTC).strftime("%Y-%m-%d %H:%M:%S.000")
+        vals: list[str] = []
+
+        def _row(
+            url: str,
+            bid: str = b_vis,
+            *,
+            elapsed: int | None = None,
+            status: int = 200,
+            ttl: float | None = None,
+            hits: int | None = None,
+            age: float | None = None,
+            rb: int | None = 0,
+            oret: int = 0,
+            ua: str = "Desktop",
+        ) -> None:
+            items = [f"'status', '{status}'", f"'oretries', '{oret}'", f"'ua', '{ua}'"]
+            if elapsed is not None:
+                items.append(f"'elapsed', '{elapsed}'")
+            if ttl is not None:
+                items.extend([f"'ttl', '{ttl}'", f"'hits', '{hits or 0}'", f"'age', '{age or 0}'"])
+            if rb is not None:
+                items.append(f"'resp_bytes', '{rb}'")
+            cf = f"map({', '.join(items)})"
+            if use_v2:
+                vals.append(
+                    f"('svc1', '{ts_str}', '{bid}', '{url}', {cf}, "
+                    f"{'NULL' if elapsed is None else elapsed}, {status}, "
+                    f"{'NULL' if ttl is None else ttl}, {'NULL' if hits is None else hits}, "
+                    f"{'NULL' if age is None else age}, {'NULL' if rb is None else rb}, {oret}, '{ua}', NULL)"
+                )
+            else:
+                state = "visible" if bid == b_vis else "pending"
+                vals.append(f"('svc1', '{ts_str}', '{bid}', '{state}', '{url}', {cf})")
+
+        # URL qualifying for TL only (ratio > 5)
+        for i in range(20):
+            _row("/tl_only", elapsed=1000 if i < 18 else 50000)
+        # URL pruned by min/max bound (max = 4 * min <= 5 * min)
+        for i in range(20):
+            _row("/tl_pruned", elapsed=1000 if i < 18 else 4000)
+        # URL with tl_min = 0 -> kept in Phase 1, evaluated safely in Phase 2 (no div-by-zero)
+        for i in range(20):
+            _row("/tl_zero_min", elapsed=0 if i == 0 else (1000 if i < 18 else 50000))
+        # URL passing min/max bound (max > 5 * min) with 1 outlier so p99/p50 <= 5 -> dropped in Phase 2
+        for i in range(20):
+            _row("/tl_p99_ok", elapsed=1000 if i < 19 else 6000)
+        # URL qualifying for TTL only
+        for _ in range(10):
+            _row("/ttl_only", status=404, ttl=3600.0, hits=0, age=10.0)
+        # URL qualifying for retries only
+        for _ in range(5):
+            _row("/ret_only", status=502, oret=2)
+        # URL qualifying for image only (mixed mobile/desktop)
+        for i in range(6):
+            _row("/img_only.jpg", rb=150_000, ua="iPhone" if i < 2 else "Desktop")
+        # Non-image URL > 512 KiB (must NOT qualify) + auto=webp (must NOT qualify)
+        for _ in range(6):
+            _row("/page_big", rb=150_000, ua="iPhone")
+            _row("/hero.jpg?auto=webp", rb=150_000, ua="iPhone")
+        # URL qualifying for NULL resp_bytes (must NOT qualify)
+        for _ in range(6):
+            _row("/null_bytes.png", rb=None, ua="iPhone")
+        # URL qualifying for BOTH tl + img + ttl + ret simultaneously
+        for i in range(20):
+            _row(
+                "/combo.png",
+                elapsed=1000 if i < 18 else 50000,
+                ttl=3600.0,
+                hits=0,
+                age=15.0,
+                rb=100_000,
+                oret=2,
+                ua="Android" if i % 4 == 0 else "Desktop",
+            )
+        # Pending batch noise
+        for i in range(20):
+            _row(
+                "/pend.jpg",
+                bid=b_pend,
+                elapsed=1000 if i < 18 else 50000,
+                ttl=3600.0,
+                hits=0,
+                age=10.0,
+                rb=200_000,
+                oret=3,
+            )
+
+        db.query(f"INSERT INTO {table} VALUES " + ", ".join(vals))
+        params = {"service_id": "svc1", "window_start": w_start, "window_end": w_end}
+
+        def _q(sql_str: str, q_params: dict[str, Any]) -> list[dict[str, Any]]:
+            bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in q_params.items()}
+            rewritten = rewrite_materialized_cf(sql_str, q_params, use_cf=use_v2, table=table)
+            return json.loads(str(db.query(rewritten, "JSON", params=bound)))["data"]
+
+        one_rows = _q(one_phase_sql, params)
+        expected = batches._extract_window_url(one_rows, active, window_hours=1.0, baseline_hours=1.0)
+
+        p1_rows = _q(cand_sql, params)
+        parsed = batches._parse_window_url_candidates(active, p1_rows)
+        assert parsed is not None
+        assert "/tl_pruned" not in (parsed["tl_urls"] or [])
+        assert "/tl_zero_min" in (parsed["tl_urls"] or [])
+        assert "/tl_p99_ok" in (parsed["tl_urls"] or [])
+        assert set(parsed["img_urls"] or []) == {"/img_only.jpg", "/combo.png"}
+
+        # Phase 2 chunked params path
+        p2_params: dict[str, Any] = {}
+        p2_sql, p2_src = batches._build_window_url(
+            active,
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            candidates=parsed,
+            candidate_params=p2_params,
+            window_start=w_start,
+            window_end=w_end,
+            row_sample_stride=stride,
+        )
+        assert p2_src == "fact"
+        p2_rows = _q(p2_sql, {**params, **p2_params})
+        actual = batches._extract_window_url(
+            batches._merge_window_url_phase2(p1_rows, p2_rows), active, window_hours=1.0, baseline_hours=1.0
+        )
+        assert actual == expected
+
+        # Phase 2 overflow subquery fallback must produce identical results.
+        ov_sql, _ = batches._build_window_url(
+            active,
+            present=set(ALL_FIELDS),
+            rollup_span=None,
+            filter_clause="",
+            candidates={"tl_urls": None, "img_urls": None},
+            candidate_params={},
+            window_start=w_start,
+            window_end=w_end,
+            row_sample_stride=stride,
+        )
+        assert "WITH tl_urls AS (" in ov_sql and "img_urls AS (" in ov_sql
+        ov_rows = _q(ov_sql, params)
+        ov_actual = batches._extract_window_url(
+            batches._merge_window_url_phase2(p1_rows, ov_rows), active, window_hours=1.0, baseline_hours=1.0
+        )
+        assert ov_actual == expected
+
+        # Evaluator issues 0 Phase 2 queries when only ttl/ret survive (tl_urls and img_urls empty).
+        ttl_ret_only_client = _BatchFakeClient(
+            rows={
+                "batch_window_url": [
+                    {
+                        "url": "/ttl-ret-only",
+                        "tl_cand": 0,
+                        "img_cand": 0,
+                        "ttl_avg_raw": 600.0,
+                        "ttl_hits_raw": 0.5,
+                        "ttl_avg": 600.0,
+                        "ttl_hits": 0.5,
+                        "ttl_age": 12.0,
+                        "ttl_cnt": 25,
+                        "ret_cnt": 8,
+                        "ret_avg": 1.5,
+                        "ret_max": 3,
+                    }
+                ]
+            }
+        )
+        ttl_ret_cards = _cards(_run(ttl_ret_only_client))
+        assert ttl_ret_cards["cache_ttl_mismatch"]["items"]
+        assert ttl_ret_cards["origin_retries"]["items"]
+        assert "batch_window_url" not in ttl_ret_only_client.queries()
+
+
+@pytest.mark.no_postgres
+def test_r80_ip_outlier_and_beaconing_defer_v2_ip_format_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from chdb.session import Session
+
+    from backend.high_scale._common import REQUEST_FACTS_V2_CLIENT_IP_SQL
+    from backend.high_scale.insights.sql_queries import rewrite_materialized_cf
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    now = datetime(2026, 12, 30, 12, 0, tzinfo=UTC)
+    w_start = now - timedelta(hours=1)
+    b_start = w_start - timedelta(hours=2)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+
+    cand_params: dict[str, Any] = {}
+    io_sql, _ = batches._build_ip_outlier(
+        {"request_size_anomaly", "connection_abuse"},
+        present=set(ALL_FIELDS),
+        rollup_span=None,
+        filter_clause="",
+        baseline_hours=2.0,
+        window_hours=1.0,
+        candidates={"ip": ["198.51.100.7", "2001:db8::42"]},
+        candidate_params=cand_params,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=now,
+    )
+    assert "assumeNotNull(client_ip) AS _ip_raw" in io_sql
+    assert "GROUP BY _ip_raw HAVING" in io_sql
+    assert "replaceRegexpOne(" not in io_sql.split("base AS (", 1)[1].split(") SELECT ", 1)[0]
+    assert "replaceRegexpOne(" in io_sql.split(") SELECT ", 1)[1].split("FROM (", 1)[0]
+
+    with Session(path=str(tmp_path / "r80_ip_bcn")) as db:
+        db.query("SET session_timezone='UTC'; SET max_threads=1")
+        # Binary IPv4-mapped extraction matches REQUEST_FACTS_V2_CLIENT_IP_SQL and cityHash64(ip_str) identically.
+        for ip_lit in ("::ffff:198.51.100.7", "::ffff:10.0.0.1", "2001:db8::42", "::1"):
+            hash_sql = batches._v2_nonnull_ip_hash_str_sql("toIPv6('" + ip_lit + "')")
+            canon_sql = REQUEST_FACTS_V2_CLIENT_IP_SQL.replace("client_ip", "toIPv6('" + ip_lit + "')")
+            row = json.loads(
+                str(
+                    db.query(
+                        f"SELECT ({hash_sql}) AS h_str, ({canon_sql}) AS c_str, "
+                        f"cityHash64({hash_sql}) AS h_fast, cityHash64({canon_sql}) AS h_canon",
+                        "JSON",
+                    )
+                )
+            )["data"][0]
+            assert row["h_str"] == row["c_str"]
+            assert row["h_fast"] == row["h_canon"]
+
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{b_vis}', 'visible', 1)")
+        db.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "client_ip Nullable(IPv6), custom_fields Map(String, String), "
+            "`_cf_req_header_bytes` Nullable(UInt32), `_cf_conn_requests` Nullable(UInt32)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+        )
+        ts_b = (b_start + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.000")
+        ts_w = (w_start + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S.000")
+        db.query(
+            "INSERT INTO request_facts_v2 VALUES "
+            f"('svc1', '{ts_b}', '{b_vis}', toIPv6('::ffff:198.51.100.7'), map(), 100, 5), "
+            f"('svc1', '{ts_w}', '{b_vis}', toIPv6('::ffff:198.51.100.7'), map(), 900, 5), "
+            f"('svc1', '{ts_w}', '{b_vis}', toIPv6('::ffff:198.51.100.7'), map(), 900, 5), "
+            f"('svc1', '{ts_w}', '{b_vis}', toIPv6('::ffff:198.51.100.7'), map(), 900, 5), "
+            f"('svc1', '{ts_b}', '{b_vis}', toIPv6('2001:db8::42'), map(), 100, 5), "
+            f"('svc1', '{ts_w}', '{b_vis}', toIPv6('2001:db8::42'), map(), 1200, 5), "
+            f"('svc1', '{ts_w}', '{b_vis}', toIPv6('2001:db8::42'), map(), 1200, 5), "
+            f"('svc1', '{ts_w}', '{b_vis}', toIPv6('2001:db8::42'), map(), 1200, 5)"
+        )
+        params = {
+            "service_id": "svc1",
+            "baseline_start": b_start,
+            "window_start": w_start,
+            "window_end": now,
+            **cand_params,
+        }
+        bound = {k: f"{v.timestamp():.3f}" if isinstance(v, datetime) else str(v) for k, v in params.items()}
+        rewritten = rewrite_materialized_cf(io_sql, params, use_cf=True, table="request_facts_v2")
+        rows = json.loads(str(db.query(rewritten, "JSON", params=bound)))["data"]
+        assert {r["ip"] for r in rows} == {"198.51.100.7", "2001:db8::42"}
