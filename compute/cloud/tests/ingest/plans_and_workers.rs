@@ -3283,8 +3283,12 @@ mod summary_bundles {
         fake.get_vcpu.borrow_mut().push(("/summary=", spent));
         let (details, workers) = bundle_tick(&fake);
         assert_eq!(
-            (details["passes"].as_u64(), workers.len()),
-            (Some(17), 16),
+            (
+                details["passes"].as_u64(),
+                workers.len(),
+                details["partials"].as_u64(),
+            ),
+            (Some(16), 15, Some(16)),
             "{details}"
         );
     }
