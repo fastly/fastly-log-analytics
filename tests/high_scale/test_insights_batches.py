@@ -7149,3 +7149,44 @@ def test_r67_nasn_prewhere_and_latency_dim_set_subquery(monkeypatch: pytest.Monk
         lat_bound = {**base_p, **{k: str(v) for k, v in lat_params.items()}}
         explain = str(db.query(f"EXPLAIN actions=1 {lat_sql} SETTINGS enable_analyzer=1", "TSV", params=lat_bound))
         assert "CreatingSets" in explain
+
+
+def test_base_cte_prewhere_extra():
+    from datetime import datetime
+
+    from backend.high_scale.insights.batches import _base_cte
+
+    # Test has_unsettled_rollup = False
+    cte_settled, _ = _base_cte(
+        name="test1",
+        projections=[("col", "col")],
+        prewhere_clause="some_cond",
+        rollup_shape="url_cache",
+        window_rollup_spans=[(datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC))],
+        window_settled_hours=[(0, 24)],
+        window_unsettled_spans=[],
+        window_start=datetime(2025, 1, 1, tzinfo=UTC),
+        window_end=datetime(2025, 1, 2, tzinfo=UTC),
+        baseline_start=datetime(2025, 1, 1, tzinfo=UTC),
+    )
+    # The raw query branch is the first one, or the one with 'is_b' and 'is_w' where target is read.
+    # We should see 'AND (some_cond)' in the raw branch.
+    assert "AND (some_cond)" in cte_settled
+    assert cte_settled.count("AND (some_cond)") == 1
+
+    # Test has_unsettled_rollup = True
+    cte_unsettled, _ = _base_cte(
+        name="test2",
+        projections=[("col", "col")],
+        prewhere_clause="some_cond",
+        rollup_shape="url_cache",
+        window_rollup_spans=[(datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC))],
+        window_settled_hours=[],
+        window_unsettled_spans=[(0, 24)],
+        window_start=datetime(2025, 1, 1, tzinfo=UTC),
+        window_end=datetime(2025, 1, 2, tzinfo=UTC),
+        baseline_start=datetime(2025, 1, 1, tzinfo=UTC),
+        split_batch_fence=True,
+    )
+    assert "AND (some_cond)" in cte_unsettled
+    assert cte_unsettled.count("AND (some_cond)") == 1
