@@ -45,7 +45,12 @@ from backend.high_scale.insights.rollup import (
 from backend.high_scale.insights.sql_queries import DETECTIONS, Detection, _base_sql, split_visible_fact_clauses
 from tests.gates import container_label_args, gate
 from tests.high_scale._clickhouse_image import CLICKHOUSE_TEST_IMAGE
-from tests.high_scale.conftest import clickhouse_single_node_ddl, free_loopback_port, wait_for_clickhouse_ready
+from tests.high_scale.conftest import (
+    clickhouse_single_node_ddl,
+    free_loopback_port,
+    stop_clickhouse_container,
+    wait_for_clickhouse_ready,
+)
 
 SCHEMA = Path("backend/high_scale/sql/request_schema.sql")
 
@@ -1633,7 +1638,7 @@ def server() -> Iterator[_Server]:
     name = f"fla-insights-rollup-it-{uuid.uuid4().hex[:8]}"
     subprocess.run(
         [
-            "docker", "run", "-d", "--rm", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
+            "docker", "run", "-d", *container_label_args(), "--name", name, "-p", f"127.0.0.1:{port}:8123",
             "-e", "CLICKHOUSE_USER=admin", "-e", "CLICKHOUSE_PASSWORD=adminpw",
             "-e", "CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT=1", IMAGE,
         ],
@@ -1659,7 +1664,7 @@ def server() -> Iterator[_Server]:
         srv.publish(PENDING, "pending", 1)
         yield srv
     finally:
-        subprocess.run(["docker", "rm", "-f", name], check=False, capture_output=True)
+        stop_clickhouse_container(name)
 
 
 def _params(**extra: Any) -> dict[str, Any]:

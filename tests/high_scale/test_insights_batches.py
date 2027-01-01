@@ -6865,8 +6865,8 @@ def test_r67_url_cache_single_pass_and_window_rollup_prune_parity(tmp_path: Path
     )
     assert uc_src == "mixed"
     assert "win_urls AS (" in uc_sql
-    # 1 fenced union (raw + b_unsettled + w_unsettled) + b_settled + w_settled = 3 wrapped branches.
-    assert uc_sql.count("replaceRegexpOne(") == 3
+    # raw + b_unsettled + w_unsettled + b_settled + w_settled = 5 wrapped branches.
+    assert uc_sql.count("replaceRegexpOne(") == 5
 
     geo_sql, geo_src = batches._build_geo(
         {"new_country_traffic", "new_city_traffic", "city_surges", "city_error_spikes"},

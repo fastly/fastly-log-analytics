@@ -169,19 +169,24 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
     _clear_caches()
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
-    start_dt = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
-    end_dt = start_dt + timedelta(days=30)
+    end_dt = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    start_dt = end_dt - timedelta(days=29)
     start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
+    sealed_hour = start_dt + timedelta(days=1, hours=10)
+    live_v2_hour = start_dt + timedelta(days=19, hours=12)
+    legacy_start = start_dt + timedelta(days=9, hours=4)
+    legacy_end = legacy_start + timedelta(hours=2)
+    gap_start = start_dt + timedelta(days=14, hours=8)
+    gap_end = gap_start + timedelta(hours=2)
+    legacy_str = legacy_start.strftime("%Y-%m-%d %H:%M:%S")
+    gap_str = gap_start.strftime("%Y-%m-%d %H:%M:%S")
 
-    # Sealed v2 hour (Dec 2 10:00), live v2 minute hour (Dec 20 12:00),
-    # 2h legacy v1 slice (Dec 10 04:00..06:00), and 2h missing gap (Dec 15 08:00..10:00).
+    # Sealed v2 hour, live v2 minute hour, 2h legacy v1 slice, and 2h missing gap.
     sealed_events = [
-        _event(
-            "s1", datetime(2026, 12, 2, 10, 5, tzinfo=UTC), region="CA", pop="SJC", tcp_rtt=15_000.0, resp_bytes=500
-        ),
+        _event("s1", sealed_hour + timedelta(minutes=5), region="CA", pop="SJC", tcp_rtt=15_000.0, resp_bytes=500),
         _event(
             "s2",
-            datetime(2026, 12, 2, 10, 40, tzinfo=UTC),
+            sealed_hour + timedelta(minutes=40),
             region="CA",
             pop="SJC",
             cache="MISS",
@@ -191,17 +196,10 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
         ),
     ]
     live_v2_events = [
-        _event(
-            "l1",
-            datetime(2026, 12, 20, 12, 10, tzinfo=UTC),
-            region="TX",
-            pop="DFW",
-            tcp_rtt=30_000.0,
-            resp_bytes=900,
-        ),
+        _event("l1", live_v2_hour + timedelta(minutes=10), region="TX", pop="DFW", tcp_rtt=30_000.0, resp_bytes=900),
         _event(
             "l2",
-            datetime(2026, 12, 20, 12, 50, tzinfo=UTC),
+            live_v2_hour + timedelta(minutes=50),
             region="TX",
             pop="DFW",
             cache="PASS",
@@ -212,7 +210,7 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
     legacy_events = [
         _event(
             f"v1-{i}",
-            datetime(2026, 12, 10, 4 + (i // 60), i % 60, tzinfo=UTC),
+            legacy_start + timedelta(hours=i // 60, minutes=i % 60),
             region="NY",
             pop="IAD",
             tcp_rtt=40_000.0,
@@ -223,7 +221,7 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
     gap_events = [
         _event(
             f"gap-{i}",
-            datetime(2026, 12, 15, 8 + (i // 60), i % 60, tzinfo=UTC),
+            gap_start + timedelta(hours=i // 60, minutes=i % 60),
             region="WA",
             pop="SEA",
             tcp_rtt=50_000.0,
@@ -252,8 +250,8 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
         res = nhr.build_network_hour(
             client,
             _SVC,
-            datetime(2026, 12, 2, 10, 0, tzinfo=UTC),
-            now=datetime(2026, 12, 31, 1, 0, tzinfo=UTC),
+            sealed_hour,
+            now=end_dt + timedelta(hours=1),
         )
         assert res.status == "rebuilt"
 
@@ -264,8 +262,8 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
         assert cov == "incomplete"
         assert plan.can_stitch_v2 is True
         assert plan.stitch_gap_spans == (
-            (datetime(2026, 12, 10, 4, 0, tzinfo=UTC), datetime(2026, 12, 10, 6, 0, tzinfo=UTC)),
-            (datetime(2026, 12, 15, 8, 0, tzinfo=UTC), datetime(2026, 12, 15, 10, 0, tzinfo=UTC)),
+            (legacy_start, legacy_end),
+            (gap_start, gap_end),
         )
 
         client.calls.clear()
@@ -274,7 +272,7 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
         assert len(q_sqls) == 1
         assert nhr.NETWORK_HOURLY_V1_TABLE in q_sqls[0]
         assert "network_minute_dimensions" in q_sqls[0]
-        assert "2026-12-10 04:00:00" in q_sqls[0] and "2026-12-15 08:00:00" in q_sqls[0]
+        assert legacy_str in q_sqls[0] and gap_str in q_sqls[0]
         assert not client.matching("region_bars_fallback")
         assert sorted(q.by_region, key=lambda r: (r.reqs, r.value)) == sorted(
             raw_q.by_region, key=lambda r: (r.reqs, r.value)
@@ -294,7 +292,7 @@ def test_mixed_30d_v2_hourly_legacy_and_gap_exact_chdb_parity(
         assert len(pop_sqls) == 1
         assert nhr.NETWORK_HOURLY_V1_TABLE in pop_sqls[0]
         assert "network_minute_dimensions" in pop_sqls[0]
-        assert "2026-12-10 04:00:00" in pop_sqls[0] and "2026-12-15 08:00:00" in pop_sqls[0]
+        assert legacy_str in pop_sqls[0] and gap_str in pop_sqls[0]
         assert not any("line_ordinal %" in s for s, _ in client.calls)
         got_pops = {p.pop: (p.requests, p.errors, p.cache_hits, p.cache_cacheable, p.bandwidth_bytes) for p in pop.data}
         exp_pops = {
@@ -328,16 +326,17 @@ def test_mixed_30d_v2_with_only_legacy_slice_keeps_legacy_status_and_stitches(
     _clear_caches()
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
 
-    start_dt = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
-    end_dt = start_dt + timedelta(days=30)
+    end_dt = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
+    start_dt = end_dt - timedelta(days=29)
     start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
+    v1_ts = start_dt + timedelta(days=11, hours=6, minutes=15)
 
     v2_events = [
-        _event("v2-1", datetime(2026, 12, 5, 10, 0, tzinfo=UTC), region="CA", pop="SJC", tcp_rtt=20_000.0),
-        _event("v2-2", datetime(2026, 12, 20, 10, 0, tzinfo=UTC), region="TX", pop="DFW", tcp_rtt=30_000.0),
+        _event("v2-1", start_dt + timedelta(days=4, hours=10), region="CA", pop="SJC", tcp_rtt=20_000.0),
+        _event("v2-2", start_dt + timedelta(days=19, hours=10), region="TX", pop="DFW", tcp_rtt=30_000.0),
     ]
     v1_events = [
-        _event("v1-1", datetime(2026, 12, 12, 6, 15, tzinfo=UTC), region="NY", pop="IAD", tcp_rtt=40_000.0),
+        _event("v1-1", v1_ts, region="NY", pop="IAD", tcp_rtt=40_000.0),
     ]
     all_events = v2_events + v1_events
     dim_rows = _build_v2_dim_rows(v2_events, batch_id=_BID_1, sem_ver=2) + _build_v2_dim_rows(
@@ -351,9 +350,7 @@ def test_mixed_30d_v2_with_only_legacy_slice_keeps_legacy_status_and_stitches(
         plan = _network_v2_coverage_plan(client, _SVC, start_dt, end_dt)
         assert cov == "legacy"
         assert plan.can_stitch_v2 is True
-        assert plan.stitch_gap_spans == (
-            (datetime(2026, 12, 12, 6, 15, tzinfo=UTC), datetime(2026, 12, 12, 6, 16, tzinfo=UTC)),
-        )
+        assert plan.stitch_gap_spans == ((v1_ts, v1_ts + timedelta(minutes=1)),)
         q = network_quality(_svc(client), NetworkQualityRequest(region_country="US"), start_iso, end_iso)
         pop = get_pop_health(_svc(client), start_dt, end_dt)
         assert client.matching("/* hs_network:quality_v2 */")
