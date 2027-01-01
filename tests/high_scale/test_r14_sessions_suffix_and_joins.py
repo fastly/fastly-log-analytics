@@ -379,7 +379,15 @@ def test_r14_suffix_scan_and_joins_full_parity(monkeypatch: pytest.MonkeyPatch) 
                     actual = sessions.sessions_endpoint(svc, req, win_start.isoformat(), win_end.isoformat())
                     assert actual == expected, (analyzer, nulls, sort_by, page, limit)
                     page_q = next(q for q in client.calls if "/* sessions:page */" in q)
-                    assert "count() OVER ()" not in page_q
+                    eff_sort_by = sessions.normalize_sessions_sort(sort_by, "desc")[0]
+                    if eff_sort_by in ("session_start", "session_end"):
+                        assert "count() OVER ()" not in page_q
+                    else:
+                        assert "count() OVER ()" in page_q
+                        assert not any("/* sessions:boundary_totals */" in q for q in client.calls)
+                    if eff_sort_by != "req_count":
+                        assert "b_reqs" not in page_q
+                        assert "w_b_reqs" not in page_q
                     assert "bucket_breaks" not in page_q
                     assert "bucket_sids" not in page_q
                     if sort_by in ("session_start", "session_end") and page == 1:
