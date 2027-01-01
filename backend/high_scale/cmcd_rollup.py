@@ -1936,70 +1936,690 @@ def try_cmcd_rollup_aggregates(
         and not sess_gap_raw
         and (want_overview or req_ts["sessions_ts"] or want_duration_dist or need_ladder_sess)
     )
-    if need_sess_ts or need_sess_life:
-        ladder_tiers = sorted(bitrate_ladder_tiers) if need_ladder_sess else []
-        ladder_agg_sql = ", groupBitOr(ladder_mask) AS ladder_mask" if ladder_tiers else ""
-        ladder_col_sql = ", ladder_mask" if ladder_tiers else ""
-        ladder_zero_cols = "".join(f", toUInt64(0) AS _l{tier}" for tier in ladder_tiers)
-        ladder_cnt_cols = "".join(
-            f", toUInt64(countIf(bitAnd(sess_ladder, {(1 << (tier - 1)) if has_video_filter else (1 << (tier + 4))}) != 0)) AS _l{tier}"
-            for tier in ladder_tiers
-        )
-        if need_sess_ts:
-            int_src = _core_session_src(
-                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
-                f"sid_h{', first_ts_ms, last_ts_ms' if need_sess_life else ''}, bs_true_cnt{ladder_col_sql}",
-                "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts, "
-                f"sid_h{', toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms' if need_sess_life else ''}, "
-                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}{ladder_col_sql}",
-            )
-            if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
-                edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
-                edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
-                edge_ladder = f", {_edge_ladder_mask_sql()} AS ladder_mask" if ladder_tiers else ""
-                edge_ts_sel = (
-                    "toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
-                    "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
-                    if need_sess_life
-                    else ""
+    need_content_sess = req_content and has["cid"] and not defer_top_content and not (sess_gap_raw and sessions_known)
+    need_country_sess = req_country and has_country and has_bs_effective and sessions_known and not sess_gap_raw
+    need_asn_sess = req_asn and has_asn and has_bs_effective and sessions_known and not sess_gap_raw
+    ladder_tiers = sorted(bitrate_ladder_tiers) if need_ladder_sess else []
+    ladder_agg_sql = ", groupBitOr(ladder_mask) AS ladder_mask" if ladder_tiers else ""
+    ladder_col_sql = ", ladder_mask" if ladder_tiers else ""
+    ladder_cnt_cols = "".join(
+        f", toUInt64(countIf(is_sess = 1 AND bitAnd(sess_ladder, {(1 << (tier - 1)) if has_video_filter else (1 << (tier + 4))}) != 0)) AS _l{tier}"
+        for tier in ladder_tiers
+    )
+    ladder_cnt_cols_direct = "".join(
+        f", toUInt64(countIf(bitAnd(sess_ladder, {(1 << (tier - 1)) if has_video_filter else (1 << (tier + 4))}) != 0)) AS _l{tier}"
+        for tier in ladder_tiers
+    )
+    dur_bkt_ms_expr = (
+        "toUInt8(multiIf("
+        "(last_ts_ms - first_ts_ms) < 30000, 1, "
+        "(last_ts_ms - first_ts_ms) < 120000, 2, "
+        "(last_ts_ms - first_ts_ms) < 300000, 3, "
+        "(last_ts_ms - first_ts_ms) < 600000, 4, "
+        "(last_ts_ms - first_ts_ms) < 1800000, 5, "
+        "(last_ts_ms - first_ts_ms) < 3600000, 6, 7))"
+    )
+    new_bkt_expr = (
+        "toUInt32(toUnixTimestamp(toStartOfInterval("
+        "fromUnixTimestamp64Milli(first_ts_ms), INTERVAL {bucket_seconds:UInt32} SECOND)))"
+    )
+    null_f64 = "CAST(NULL, 'Nullable(Float64)')"
+    edge_br_cond = "ot = 'v' AND br IS NOT NULL" if has_video_filter else "br IS NOT NULL"
+    edge_bl_cond = "ot = 'v' AND bl IS NOT NULL" if has_video_filter else "bl IS NOT NULL"
+    edge_mtp_cond = (
+        "ot = 'v' AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+        if has_video_filter
+        else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
+    )
+    use_edge_bd = bool(edge_sess_stitch and raw_gap_sessions_sql_fn is not None)
+
+    def _unpack_session_rows(rows: list[dict[str, Any]], *, include_life: bool) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        ts_rows: list[dict[str, Any]] = []
+        new_sessions: dict[str, int] = {}
+        dur_rows: list[dict[str, Any]] = []
+        ladder_rows: list[dict[str, Any]] = []
+        c_rows: list[dict[str, Any]] = []
+        a_rows: list[dict[str, Any]] = []
+        co_rows: list[dict[str, Any]] = []
+        sd_rows: list[dict[str, Any]] = []
+        for row in rows:
+            kind = row.get("kind")
+            if kind == "ts":
+                b_ts = int(row["k"])
+                cnt = int(row.get("session_count") or 0)
+                reb = int(row.get("rebuffer_sessions") or 0)
+                ts_rows.append(
+                    {
+                        "bucket_ts": b_ts,
+                        "bucket": format_bucket_ts(b_ts),
+                        "concurrent_sessions": cnt,
+                        "rebuffer_session_pct": (reb * 100.0 / cnt) if cnt > 0 else None,
+                    }
                 )
-                edge_ts_outer = "first_ts_ms, last_ts_ms, " if need_sess_life else ""
-                edge_src = (
-                    f"SELECT toUInt32(bucket_ts) AS bucket_ts, {_blake2b_64_be_sql('sid')} AS sid_h, "
-                    f"{edge_ts_outer}bs_true_cnt{ladder_col_sql} FROM ("
-                    "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
-                    f"sid, {edge_ts_sel}"
-                    f"toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt{edge_ladder} "
-                    f"FROM ({edge_ev}) GROUP BY bucket_ts, sid)"
-                )
-                life_src = f"{int_src} UNION ALL {edge_src}"
-            else:
-                life_src = int_src
-            bkt_ts_agg = "min(first_ts_ms) AS first_ts_ms, max(last_ts_ms) AS last_ts_ms, " if need_sess_life else ""
-            bkt_sid_sql = (
-                f"SELECT bucket_ts, sid_h, {bkt_ts_agg}toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
-                f"FROM ({life_src}) GROUP BY bucket_ts, sid_h"
-            )
-            ts_leg_sql = (
-                "SELECT 'ts' AS kind, toString(bucket_ts) AS k, "
-                "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
-                "toFloat64(0) AS pos_dur_sum, toUInt64(0) AS pos_dur_cnt"
-                f"{ladder_zero_cols} "
-                "FROM bkt_sid GROUP BY bucket_ts"
+            elif kind == "overall":
+                if want_overview:
+                    out["_sess_overall"] = row
+                for tier in ladder_tiers:
+                    l_cnt = int(row.get(f"_l{tier}") or 0)
+                    if l_cnt > 0:
+                        l_key = str(tier) if has_video_filter else f"all:{tier}"
+                        ladder_rows.append({"kind": "ladder", "k": l_key, "session_count": l_cnt})
+            elif kind == "new_sessions":
+                new_sessions[format_bucket_ts(row["k"])] = int(row.get("session_count") or 0)
+            elif kind == "duration":
+                dur_rows.append(row)
+            elif kind == "content":
+                c_rows.append(row)
+            elif kind == "asn":
+                a_rows.append(row)
+            elif kind == "country":
+                co_rows.append(row)
+            elif kind in ("sf", "st"):
+                sd_rows.append(row)
+        if include_life and need_sess_ts:
+            ts_rows.sort(key=lambda r: int(r["bucket_ts"]))
+            out["_peak_viewers"] = max((int(r.get("concurrent_sessions") or 0) for r in ts_rows), default=0)
+            if req_ts["sessions_ts"]:
+                out["_sess_ts"] = ts_rows
+                out["_new_sessions"] = new_sessions
+        if include_life and want_duration_dist:
+            dur_rows.sort(key=lambda r: int(r["k"]))
+            out["session_duration_dist"] = [
+                {"duration_bucket": duration_buckets[int(r["k"])], "session_count": int(r["session_count"] or 0)}
+                for r in dur_rows
+            ]
+            out["_dur_rows"] = dur_rows
+        if ladder_rows:
+            out["_ladder_sess_rows"] = ladder_rows
+        if c_rows:
+            out["_content_rows"] = c_rows
+        if a_rows:
+            out["_asn_rows"] = a_rows
+        if co_rows:
+            out["_country_rows"] = co_rows
+        if sd_rows:
+            out["_sdim_rows"] = sd_rows
+        return out
+
+    def _build_country_body() -> str:
+        if session_hourly_plan is not None and session_hourly_plan.clean_pairs:
+            country_src = _split_hourly_session_src(
+                CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
+                f"country, sid_h, bs_true_cnt, {mtp_col} AS _mh",
+                f"country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}, "
+                f"{_cmcd_gated_hist(mtp_col, alias='_mh', weighted_only=weighted_only)}",
+                "country != ''",
             )
         else:
-            bkt_sid_sql = ""
-            ts_leg_sql = ""
+            country_src = (
+                f"SELECT country, sid_h, "
+                f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}, "
+                f"{_cmcd_gated_hist(mtp_col, alias='_mh', weighted_only=weighted_only)} "
+                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != ''"
+            )
+        if use_edge_bd and raw_gap_sessions_sql_fn is not None:
+            edge_country_cols = ["sid", "country", "bs", "mtp", "mtp_slot", *(["ot"] if has_video_filter else [])]
+            edge_country_ev = raw_gap_sessions_sql_fn(edge_spans, edge_country_cols)
+            edge_country = (
+                f"SELECT country, {_blake2b_64_be_sql('sid')} AS sid_h, bs_true_cnt, _mh FROM ("
+                "SELECT country, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
+                f"CAST(sumMapIf([mtp_slot], [sample_w], {edge_mtp_cond}), 'Map(UInt16, Float64)') AS _mh "
+                f"FROM ({edge_country_ev}) WHERE country != '' GROUP BY country, sid)"
+            )
+            country_src = f"{country_src} UNION ALL {edge_country}"
+        return (
+            "SELECT 'country' AS kind, country AS k, "
+            "toUInt64(count()) AS session_count, "
+            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+            f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, "
+            f"toNullable(sumIf({mtp_alias} * {req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})) "
+            f"/ nullIf(sumIf({req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})), 0)) AS {mtp_alias} "
+            "FROM ("
+            "SELECT country, sid_h, had_reb, "
+            f"{_exact_hist_median_sql('_mh')} AS {mtp_alias}, "
+            f"arraySum(mapValues(_mh)) AS {req_alias} "
+            "FROM ("
+            "SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb, sumMap(_mh) AS _mh "
+            f"FROM ({country_src}) GROUP BY country, sid_h"
+            ")"
+            ") GROUP BY country ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+        )
 
-        sess_leg_sql = ""
-        if need_sess_life:
+    def _build_life_outer_clause(*, has_row_branch: bool) -> tuple[str, str, str, str, str]:
+        want_overall_row = want_overview or bool(ladder_tiers)
+        outer_gsets: list[str] = []
+        kind_arms: list[str] = []
+        k_arms: list[str] = []
+        g_selects: list[str] = []
+        having_arms: list[str] = []
+        active_g_vars: list[str] = []
+        if has_row_branch:
+            outer_gsets.append("(kind, k, k_ord)")
+            g_selects.append("grouping(kind) AS g_kind")
+            active_g_vars.append("g_kind")
+            kind_arms.append("g_kind = 0, kind")
+            k_arms.append("g_kind = 0, k")
+            having_arms.append("(g_kind = 0 AND kind != 'sess')")
+        if req_ts["sessions_ts"]:
+            outer_gsets.append("(is_sess, new_bkt)")
+            g_selects.append("grouping(new_bkt) AS g_nb")
+            active_g_vars.append("g_nb")
+            kind_arms.append("g_nb = 0, 'new_sessions'")
+            k_arms.append("g_nb = 0, toString(new_bkt)")
+            having_arms.append("(g_nb = 0 AND is_sess = 1)")
+        if want_duration_dist:
+            outer_gsets.append("(is_sess, dur_bkt)")
+            g_selects.append("grouping(dur_bkt) AS g_db")
+            active_g_vars.append("g_db")
+            kind_arms.append("g_db = 0, 'duration'")
+            k_arms.append("g_db = 0, toString(dur_bkt)")
+            having_arms.append("(g_db = 0 AND is_sess = 1)")
+        if want_overall_row:
+            outer_gsets.append("(is_sess)")
+            overall_cond = " AND ".join(f"{gv} = 1" for gv in active_g_vars)
+            having_arms.append(f"({overall_cond} AND is_sess = 1)" if overall_cond else "(is_sess = 1)")
+        if len(outer_gsets) == 1:
+            only = outer_gsets[0]
+            if only == "(is_sess)":
+                return "", "'overall'", "''", "", "WHERE is_sess = 1"
+            if only == "(is_sess, new_bkt)":
+                return "", "'new_sessions'", "toString(new_bkt)", "GROUP BY new_bkt", "WHERE is_sess = 1"
+            return "", "'duration'", "toString(dur_bkt)", "GROUP BY dur_bkt", "WHERE is_sess = 1"
+        if want_overall_row:
+            kind_sql = f"multiIf({', '.join(kind_arms)}, 'overall')"
+            k_sql = f"multiIf({', '.join(k_arms)}, '')"
+        else:
+            kind_sql = f"multiIf({', '.join(kind_arms[:-1])}, {kind_arms[-1].split(', ', 1)[1]})"
+            k_sql = f"multiIf({', '.join(k_arms[:-1])}, {k_arms[-1].split(', ', 1)[1]})"
+        return (
+            ", ".join(g_selects),
+            kind_sql,
+            k_sql,
+            f"GROUP BY GROUPING SETS ({', '.join(outer_gsets)}) HAVING {' OR '.join(having_arms)}",
+            "",
+        )
+
+    if req_content and has["cid"] and defer_top_content and not (sess_gap_raw and sessions_known):
+        if raw_top_content_fn is not None:
+            tasks.append(("top_content_raw", lambda: {"_top_content_raw": raw_top_content_fn(has_video_filter)}))
+
+    if session_hourly_plan is None:
+        # Unsealed path: at most 2 scans of cmcd_session_minute.
+        # Scan 1: rebuffer_by_country alone so mtp_hist is never replicated across scalar grouping sets.
+        # Scan 2: fuse top_content + rebuffer_by_asn + sf + st + sessions_life_ts with fixed-width scalars only.
+        scalar_bd_tags: list[str] = []
+        if need_content_sess:
+            scalar_bd_tags.append("top_content")
+        if need_asn_sess:
+            scalar_bd_tags.append("rebuffer_by_asn")
+        if need_sf_sess or need_st_sess:
+            scalar_bd_tags.append("session_dims")
+        has_scalar_bd = bool(scalar_bd_tags)
+        has_sess_life_or_ts = need_sess_ts or need_sess_life
+
+        if need_country_sess:
+            country_tag = "session_breakdowns:rebuffer_by_country" if has_scalar_bd else "rebuffer_by_country"
+            country_sql = f"/* cmcd_rollup:{country_tag} */ {_build_country_body()}"
+
+            def _run_country_unsealed(sql_text: str = country_sql) -> dict[str, Any]:
+                return _unpack_session_rows(execute(sql_text, params), include_life=False)
+
+            tasks.append(("rebuffer_by_country", _run_country_unsealed))
+
+        if has_scalar_bd or has_sess_life_or_ts:
+            need_bs_agg = need_content_sess or need_asn_sess or need_sess_ts or need_sess_life
+            need_br_bl_agg = need_content_sess or need_asn_sess
+
+            int_cols: list[str] = []
+            dim_nonempty_conds: list[str] = []
             if need_sess_ts:
-                sess_src_sql = (
-                    "SELECT min(first_ts_ms) AS sess_first_ts_ms, "
-                    "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
-                    f"max(had_reb) AS had_reb"
-                    f"{', groupBitOr(ladder_mask) AS sess_ladder' if ladder_tiers else ''} "
-                    "FROM bkt_sid GROUP BY sid_h"
+                int_cols.append(
+                    "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts"
+                )
+            int_cols.append("sid_h")
+            if need_content_sess:
+                int_cols.append("cid")
+                dim_nonempty_conds.append("cid != ''")
+            if need_asn_sess:
+                int_cols.append("asn")
+                dim_nonempty_conds.append("asn > 0")
+            if need_sf_sess:
+                int_cols.append("sf")
+                dim_nonempty_conds.append("sf != ''")
+            if need_st_sess:
+                int_cols.append("st")
+                dim_nonempty_conds.append("st != ''")
+            if need_sess_life:
+                int_cols.append("toInt64(first_ts_ms) AS first_ts_ms")
+                int_cols.append("toInt64(last_ts_ms) AS last_ts_ms")
+            if need_bs_agg:
+                int_cols.append(_cmcd_gated_col("bs_true_cnt", alias="bs_true_cnt", weighted_only=weighted_only))
+            if ladder_tiers:
+                int_cols.append("ladder_mask")
+            if need_br_bl_agg:
+                int_cols.append(
+                    _cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True, weighted_only=weighted_only)
+                )
+                int_cols.append(_cmcd_gated_col(br_cnt_col, alias=br_cnt_col, weighted_only=weighted_only))
+                int_cols.append(
+                    _cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True, weighted_only=weighted_only)
+                )
+                int_cols.append(_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col, weighted_only=weighted_only))
+
+            fused_where = sess_where if has_sess_life_or_ts else f"{sess_where} AND ({' OR '.join(dim_nonempty_conds)})"
+            fused_src = f"SELECT {', '.join(int_cols)} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {fused_where}"
+
+            if use_edge_bd and raw_gap_sessions_sql_fn is not None:
+                edge_cols_set: dict[str, None] = {"sid": None}
+                edge_group_cols: list[str] = []
+                edge_outer_cols: list[str] = []
+                edge_inner_cols: list[str] = []
+                if need_sess_ts:
+                    edge_cols_set["ts"] = None
+                    edge_inner_cols.append(
+                        "toUInt32(toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts"
+                    )
+                    edge_group_cols.append("bucket_ts")
+                    edge_outer_cols.append("bucket_ts")
+                edge_group_cols.append("sid")
+                edge_outer_cols.append(f"{_blake2b_64_be_sql('sid')} AS sid_h")
+                for active_flag, col_name in (
+                    (need_content_sess, "cid"),
+                    (need_asn_sess, "asn"),
+                    (need_sf_sess, "sf"),
+                    (need_st_sess, "st"),
+                ):
+                    if active_flag:
+                        edge_cols_set[col_name] = None
+                        edge_inner_cols.append(col_name)
+                        edge_group_cols.append(col_name)
+                        edge_outer_cols.append(col_name)
+                if need_sess_life:
+                    edge_cols_set["ts"] = None
+                    edge_inner_cols.append("toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms")
+                    edge_inner_cols.append("toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms")
+                    edge_outer_cols.extend(("first_ts_ms", "last_ts_ms"))
+                if need_bs_agg:
+                    edge_cols_set["bs"] = None
+                    edge_inner_cols.append("toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt")
+                    edge_outer_cols.append("bs_true_cnt")
+                if ladder_tiers:
+                    edge_cols_set["ot"] = None
+                    edge_cols_set["br"] = None
+                    edge_inner_cols.append(f"{_edge_ladder_mask_sql()} AS ladder_mask")
+                    edge_outer_cols.append("ladder_mask")
+                if need_br_bl_agg:
+                    edge_cols_set["br"] = None
+                    edge_cols_set["bl"] = None
+                    if has_video_filter:
+                        edge_cols_set["ot"] = None
+                    edge_inner_cols.append(f"toFloat64(sumIf(br * sample_w, {edge_br_cond})) AS {br_sum_col}")
+                    edge_inner_cols.append(f"toFloat64(sumIf(sample_w, {edge_br_cond})) AS {br_cnt_col}")
+                    edge_inner_cols.append(f"toFloat64(sumIf(bl * sample_w, {edge_bl_cond})) AS {bl_sum_col}")
+                    edge_inner_cols.append(f"toFloat64(sumIf(sample_w, {edge_bl_cond})) AS {bl_cnt_col}")
+                    edge_outer_cols.extend((br_sum_col, br_cnt_col, bl_sum_col, bl_cnt_col))
+                edge_inner_cols.append("sid")
+                edge_ev = raw_gap_sessions_sql_fn(edge_spans, list(edge_cols_set))
+                edge_where = "" if has_sess_life_or_ts else f"WHERE ({' OR '.join(dim_nonempty_conds)})"
+                edge_src = (
+                    f"SELECT {', '.join(edge_outer_cols)} FROM ("
+                    f"SELECT {', '.join(edge_inner_cols)} FROM ({edge_ev}) {edge_where} "
+                    f"GROUP BY {', '.join(edge_group_cols)})"
+                )
+                fused_src = f"{fused_src} UNION ALL {edge_src}"
+
+            inner_gsets: list[str] = []
+            inner_g_cols: list[tuple[str, str]] = []
+            inner_kind_arms: list[str] = []
+            inner_k_arms: list[str] = []
+            inner_having_arms: list[str] = []
+            if need_content_sess:
+                inner_gsets.append("(cid, sid_h)")
+                inner_g_cols.append(("g_cid", "cid"))
+                inner_kind_arms.append("g_cid = 0, 'content'")
+                inner_k_arms.append("g_cid = 0, cid")
+                inner_having_arms.append("(g_cid = 0 AND cid != '')")
+            if need_asn_sess:
+                inner_gsets.append("(asn, sid_h)")
+                inner_g_cols.append(("g_asn", "asn"))
+                inner_kind_arms.append("g_asn = 0, 'asn'")
+                inner_k_arms.append("g_asn = 0, toString(asn)")
+                inner_having_arms.append("(g_asn = 0 AND asn > 0)")
+            if need_sf_sess:
+                inner_gsets.append("(sf, sid_h)")
+                inner_g_cols.append(("g_sf", "sf"))
+                inner_kind_arms.append("g_sf = 0, 'sf'")
+                inner_k_arms.append("g_sf = 0, toString(sf)")
+                inner_having_arms.append("(g_sf = 0 AND sf != '')")
+            if need_st_sess:
+                inner_gsets.append("(st, sid_h)")
+                inner_g_cols.append(("g_st", "st"))
+                inner_kind_arms.append("g_st = 0, 'st'")
+                inner_k_arms.append("g_st = 0, toString(st)")
+                inner_having_arms.append("(g_st = 0 AND st != '')")
+            if need_sess_ts:
+                inner_gsets.append("(bucket_ts, sid_h)")
+                inner_g_cols.append(("g_bkt", "bucket_ts"))
+                inner_kind_arms.append("g_bkt = 0, 'ts'")
+                inner_k_arms.append("g_bkt = 0, toString(bucket_ts)")
+                inner_having_arms.append("(g_bkt = 0)")
+            if need_sess_life:
+                inner_gsets.append("(sid_h)")
+                if inner_g_cols:
+                    sess_cond = " AND ".join(f"{alias} = 1" for alias, _ in inner_g_cols)
+                    inner_having_arms.append(f"({sess_cond})")
+
+            use_inner_gsets = len(inner_gsets) > 1
+            inner_selects: list[str] = []
+            if use_inner_gsets:
+                for g_alias, g_col in inner_g_cols:
+                    inner_selects.append(f"grouping({g_col}) AS {g_alias}")
+                if need_sess_life:
+                    inner_selects.append(f"multiIf({', '.join(inner_kind_arms)}, 'sess') AS kind")
+                    inner_selects.append(f"multiIf({', '.join(inner_k_arms)}, '') AS k")
+                    sess_cond = " AND ".join(f"{alias} = 1" for alias, _ in inner_g_cols)
+                    inner_selects.append(f"toUInt8({sess_cond}) AS is_sess")
+                else:
+                    inner_selects.append(
+                        f"multiIf({', '.join(inner_kind_arms[:-1])}, {inner_kind_arms[-1].split(', ', 1)[1]}) AS kind"
+                    )
+                    inner_selects.append(
+                        f"multiIf({', '.join(inner_k_arms[:-1])}, {inner_k_arms[-1].split(', ', 1)[1]}) AS k"
+                    )
+                    inner_selects.append("toUInt8(0) AS is_sess")
+                if need_asn_sess:
+                    inner_selects.append("if(g_asn = 0, asn, toUInt32(0)) AS k_ord")
+                else:
+                    inner_selects.append("toUInt32(0) AS k_ord")
+                inner_group_sql = f"GROUP BY GROUPING SETS ({', '.join(inner_gsets)})"
+                inner_having_sql = f"HAVING {' OR '.join(inner_having_arms)}" if inner_having_arms else ""
+            else:
+                only_inner = inner_gsets[0]
+                if only_inner == "(cid, sid_h)":
+                    inner_selects.extend(
+                        ("'content' AS kind", "cid AS k", "toUInt32(0) AS k_ord", "toUInt8(0) AS is_sess")
+                    )
+                    inner_group_sql = "GROUP BY cid, sid_h"
+                elif only_inner == "(asn, sid_h)":
+                    inner_selects.extend(
+                        ("'asn' AS kind", "toString(asn) AS k", "asn AS k_ord", "toUInt8(0) AS is_sess")
+                    )
+                    inner_group_sql = "GROUP BY asn, sid_h"
+                elif only_inner == "(sf, sid_h)":
+                    inner_selects.extend(
+                        ("'sf' AS kind", "toString(sf) AS k", "toUInt32(0) AS k_ord", "toUInt8(0) AS is_sess")
+                    )
+                    inner_group_sql = "GROUP BY sf, sid_h"
+                elif only_inner == "(st, sid_h)":
+                    inner_selects.extend(
+                        ("'st' AS kind", "toString(st) AS k", "toUInt32(0) AS k_ord", "toUInt8(0) AS is_sess")
+                    )
+                    inner_group_sql = "GROUP BY st, sid_h"
+                elif only_inner == "(bucket_ts, sid_h)":
+                    inner_selects.extend(
+                        ("'ts' AS kind", "toString(bucket_ts) AS k", "toUInt32(0) AS k_ord", "toUInt8(0) AS is_sess")
+                    )
+                    inner_group_sql = "GROUP BY bucket_ts, sid_h"
+                else:
+                    inner_selects.extend(("'sess' AS kind", "'' AS k", "toUInt32(0) AS k_ord", "toUInt8(1) AS is_sess"))
+                    inner_group_sql = "GROUP BY sid_h"
+                inner_having_sql = ""
+
+            if need_bs_agg:
+                inner_selects.append("toUInt8(max(bs_true_cnt) > 0) AS had_reb")
+            if need_br_bl_agg:
+                inner_selects.append(f"sum({br_sum_col}) AS {br_sum_col}")
+                inner_selects.append(f"sum({br_cnt_col}) AS {br_cnt_col}")
+                inner_selects.append(f"sum({bl_sum_col}) AS {bl_sum_col}")
+                inner_selects.append(f"sum({bl_cnt_col}) AS {bl_cnt_col}")
+            if need_sess_life:
+                inner_selects.append("min(first_ts_ms) AS first_ts_ms")
+                inner_selects.append("max(last_ts_ms) AS last_ts_ms")
+            if ladder_tiers:
+                inner_selects.append("groupBitOr(ladder_mask) AS sess_ladder")
+
+            inner_sql = (
+                f"SELECT {', '.join(inner_selects)} FROM ({fused_src}) {inner_group_sql} {inner_having_sql}".strip()
+            )
+
+            has_row_branch = has_scalar_bd or need_sess_ts
+            mid_cols = ["kind", "k", "k_ord", "is_sess"]
+            if need_bs_agg:
+                mid_cols.append("had_reb")
+            if need_br_bl_agg:
+                mid_cols.extend((br_sum_col, br_cnt_col, bl_sum_col, bl_cnt_col))
+            if ladder_tiers:
+                mid_cols.append("sess_ladder")
+            if need_sess_life:
+                mid_cols.append("if(is_sess = 1, (last_ts_ms - first_ts_ms) / 1000.0, 0.0) AS duration")
+                if req_ts["sessions_ts"]:
+                    mid_cols.append(f"if(is_sess = 1, {new_bkt_expr}, toUInt32(0)) AS new_bkt")
+                if want_duration_dist:
+                    mid_cols.append(f"if(is_sess = 1, {dur_bkt_ms_expr}, toUInt8(0)) AS dur_bkt")
+                mid_sql = f"SELECT {', '.join(mid_cols)} FROM ({inner_sql})"
+            else:
+                mid_sql = inner_sql
+
+            if need_sess_life:
+                g_sel, out_kind_expr, out_k_expr, outer_group_sql, outer_where_sql = _build_life_outer_clause(
+                    has_row_branch=has_row_branch
+                )
+                out_k_ord_expr = "if(g_kind = 0, k_ord, toUInt32(0))" if has_row_branch and g_sel else "toUInt32(0)"
+                use_g_kind_guard = has_row_branch and bool(g_sel)
+                pos_dur_cols = (
+                    "toFloat64(sumIf(duration, is_sess = 1 AND duration > 0)) AS pos_dur_sum, "
+                    "toUInt64(countIf(is_sess = 1 AND duration > 0)) AS pos_dur_cnt"
+                )
+            else:
+                g_sel = ""
+                out_kind_expr = "kind"
+                out_k_expr = "k"
+                out_k_ord_expr = "k_ord"
+                outer_group_sql = "GROUP BY kind, k, k_ord"
+                outer_where_sql = ""
+                use_g_kind_guard = False
+                pos_dur_cols = "toFloat64(0) AS pos_dur_sum, toUInt64(0) AS pos_dur_cnt"
+
+            outer_selects: list[str] = []
+            if g_sel:
+                outer_selects.append(g_sel)
+            outer_selects.append(f"{out_kind_expr} AS out_kind")
+            outer_selects.append(f"{out_k_expr} AS out_k")
+            if need_content_sess or need_asn_sess:
+                outer_selects.append(f"{out_k_ord_expr} AS out_k_ord")
+            outer_selects.append("toUInt64(count()) AS session_count")
+            outer_selects.append(
+                "toUInt64(sum(had_reb)) AS rebuffer_sessions" if need_bs_agg else "toUInt64(0) AS rebuffer_sessions"
+            )
+            kind_is_bd_metric = (
+                "g_kind = 0 AND kind IN ('content', 'asn')"
+                if use_g_kind_guard
+                else ("kind IN ('content', 'asn')" if has_row_branch else "")
+            )
+            outer_selects.append(
+                f"if({kind_is_bd_metric}, toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)), {null_f64}) AS rebuffer_rate"
+                if need_bs_agg and kind_is_bd_metric
+                else f"{null_f64} AS rebuffer_rate"
+            )
+            if need_br_bl_agg and kind_is_bd_metric:
+                br_ratio = f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0))"
+                bl_ratio = f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0))"
+                outer_selects.append(f"if({kind_is_bd_metric}, {br_ratio}, {null_f64}) AS {br_alias}")
+                outer_selects.append(f"if({kind_is_bd_metric}, {bl_ratio}, {null_f64}) AS {bl_alias}")
+            else:
+                outer_selects.append(f"{null_f64} AS {br_alias}")
+                outer_selects.append(f"{null_f64} AS {bl_alias}")
+            outer_selects.append(f"{null_f64} AS {mtp_alias}")
+            outer_selects.append(pos_dur_cols)
+            if ladder_tiers:
+                outer_selects.append(ladder_cnt_cols.lstrip(", "))
+
+            outer_body = (
+                f"SELECT {', '.join(outer_selects)} FROM ({mid_sql}) {outer_where_sql} {outer_group_sql}".strip()
+            )
+            final_cols = [
+                "out_kind AS kind",
+                "out_k AS k",
+                "session_count",
+                "rebuffer_sessions",
+                "rebuffer_rate",
+                br_alias,
+                bl_alias,
+                mtp_alias,
+                "pos_dur_sum",
+                "pos_dur_cnt",
+                *(f"_l{tier}" for tier in ladder_tiers),
+            ]
+            if need_content_sess or need_asn_sess:
+                ranked_cols = [
+                    "out_kind",
+                    "out_k",
+                    "session_count",
+                    "rebuffer_sessions",
+                    "rebuffer_rate",
+                    br_alias,
+                    bl_alias,
+                    mtp_alias,
+                    "pos_dur_sum",
+                    "pos_dur_cnt",
+                    *(f"_l{tier}" for tier in ladder_tiers),
+                    "row_number() OVER (PARTITION BY out_kind ORDER BY session_count DESC, out_k_ord ASC, out_k ASC) AS rn",
+                ]
+                fused_body = (
+                    f"SELECT {', '.join(final_cols)} FROM ("
+                    f"SELECT {', '.join(ranked_cols)} FROM ({outer_body})"
+                    ") WHERE kind NOT IN ('content', 'asn') OR rn <= {top_n:UInt32}"
+                )
+            else:
+                fused_body = f"SELECT {', '.join(final_cols)} FROM ({outer_body})"
+
+            if has_sess_life_or_ts and has_scalar_bd:
+                fused_tag_prefix = "/* cmcd_rollup:sessions_life_ts */ /* cmcd_rollup:session_breakdowns:scalar */"
+                fused_task_name = "sessions_and_breakdowns"
+            elif has_sess_life_or_ts:
+                fused_tag_prefix = "/* cmcd_rollup:sessions_life_ts */"
+                fused_task_name = "sessions_life_ts"
+            elif not need_country_sess and len(scalar_bd_tags) == 1:
+                fused_tag_prefix = f"/* cmcd_rollup:{scalar_bd_tags[0]} */"
+                fused_task_name = scalar_bd_tags[0]
+            else:
+                fused_tag_prefix = "/* cmcd_rollup:session_breakdowns:scalar */"
+                fused_task_name = "session_breakdowns_scalar"
+            fused_sql = f"{fused_tag_prefix} {fused_body}"
+
+            def _run_fused_scalar(sql_text: str = fused_sql, inc_life: bool = has_sess_life_or_ts) -> dict[str, Any]:
+                return _unpack_session_rows(execute(sql_text, params), include_life=inc_life)
+
+            tasks.append((fused_task_name, _run_fused_scalar))
+    else:
+        # Split-table path (session_hourly_plan is not None): keep separate tagged queries
+        # so sealed core/country/asn tables serve their respective sections cleanly.
+        if need_sess_ts or need_sess_life:
+            ts_bucket_expr = "toUInt32(toUnixTimestamp(toStartOfInterval(bucket_start, INTERVAL {bucket_seconds:UInt32} SECOND))) AS bucket_ts"
+            if need_sess_ts and need_sess_life:
+                int_src = _core_session_src(
+                    f"{ts_bucket_expr}, sid_h, first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql}",
+                    f"{ts_bucket_expr}, sid_h, toInt64(first_ts_ms) AS first_ts_ms, toInt64(last_ts_ms) AS last_ts_ms, "
+                    f"{_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}{ladder_col_sql}",
+                )
+                if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
+                    edge_cols = ["ts", "sid", "bs", *(["ot", "br"] if ladder_tiers else [])]
+                    edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+                    edge_ladder = f", {_edge_ladder_mask_sql()} AS ladder_mask" if ladder_tiers else ""
+                    edge_src = (
+                        f"SELECT toUInt32(bucket_ts) AS bucket_ts, {_blake2b_64_be_sql('sid')} AS sid_h, "
+                        f"first_ts_ms, last_ts_ms, bs_true_cnt{ladder_col_sql} FROM ("
+                        "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
+                        "sid, toInt64(min(toUnixTimestamp64Milli(ts))) AS first_ts_ms, "
+                        "toInt64(max(toUnixTimestamp64Milli(ts))) AS last_ts_ms, "
+                        f"toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt{edge_ladder} "
+                        f"FROM ({edge_ev}) GROUP BY bucket_ts, sid)"
+                    )
+                    life_src = f"{int_src} UNION ALL {edge_src}"
+                else:
+                    life_src = int_src
+
+                inner_gs = (
+                    "SELECT grouping(bucket_ts) AS is_sess, bucket_ts, "
+                    "min(first_ts_ms) AS first_ts_ms, max(last_ts_ms) AS last_ts_ms, "
+                    f"toUInt8(max(bs_true_cnt) > 0) AS had_reb{ladder_agg_sql} "
+                    f"FROM ({life_src}) GROUP BY GROUPING SETS ((bucket_ts, sid_h), (sid_h))"
+                )
+                mid_life_cols = [
+                    "is_sess",
+                    "bucket_ts",
+                    "had_reb",
+                    "if(is_sess = 1, (last_ts_ms - first_ts_ms) / 1000.0, 0.0) AS duration",
+                ]
+                if ladder_tiers:
+                    mid_life_cols.append("ladder_mask AS sess_ladder")
+                if req_ts["sessions_ts"]:
+                    mid_life_cols.append(f"if(is_sess = 1, {new_bkt_expr}, toUInt32(0)) AS new_bkt")
+                if want_duration_dist:
+                    mid_life_cols.append(f"if(is_sess = 1, {dur_bkt_ms_expr}, toUInt8(0)) AS dur_bkt")
+                want_overall_row = want_overview or bool(ladder_tiers)
+                outer_gsets = ["(is_sess, bucket_ts)"]
+                g_selects = ["grouping(bucket_ts) AS g_ts"]
+                kind_arms = ["g_ts = 0, 'ts'"]
+                k_arms = ["g_ts = 0, toString(bucket_ts)"]
+                having_arms = ["(g_ts = 0 AND is_sess = 0)"]
+                active_g_vars = ["g_ts"]
+                if req_ts["sessions_ts"]:
+                    outer_gsets.append("(is_sess, new_bkt)")
+                    g_selects.append("grouping(new_bkt) AS g_nb")
+                    active_g_vars.append("g_nb")
+                    kind_arms.append("g_nb = 0, 'new_sessions'")
+                    k_arms.append("g_nb = 0, toString(new_bkt)")
+                    having_arms.append("(g_nb = 0 AND is_sess = 1)")
+                if want_duration_dist:
+                    outer_gsets.append("(is_sess, dur_bkt)")
+                    g_selects.append("grouping(dur_bkt) AS g_db")
+                    active_g_vars.append("g_db")
+                    kind_arms.append("g_db = 0, 'duration'")
+                    k_arms.append("g_db = 0, toString(dur_bkt)")
+                    having_arms.append("(g_db = 0 AND is_sess = 1)")
+                if want_overall_row:
+                    outer_gsets.append("(is_sess)")
+                    overall_cond = " AND ".join(f"{gv} = 1" for gv in active_g_vars)
+                    having_arms.append(f"({overall_cond} AND is_sess = 1)")
+                    kind_sql = f"multiIf({', '.join(kind_arms)}, 'overall')"
+                    k_sql = f"multiIf({', '.join(k_arms)}, '')"
+                else:
+                    kind_sql = f"multiIf({', '.join(kind_arms[:-1])}, {kind_arms[-1].split(', ', 1)[1]})"
+                    k_sql = f"multiIf({', '.join(k_arms[:-1])}, {k_arms[-1].split(', ', 1)[1]})"
+                sessions_life_ts_sql = (
+                    f"/* cmcd_rollup:sessions_life_ts */ SELECT {', '.join(g_selects)}, "
+                    f"{kind_sql} AS kind, {k_sql} AS k, "
+                    "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
+                    "toFloat64(sumIf(duration, is_sess = 1 AND duration > 0)) AS pos_dur_sum, "
+                    f"toUInt64(countIf(is_sess = 1 AND duration > 0)) AS pos_dur_cnt{ladder_cnt_cols} "
+                    f"FROM (SELECT {', '.join(mid_life_cols)} FROM ({inner_gs})) "
+                    f"GROUP BY GROUPING SETS ({', '.join(outer_gsets)}) "
+                    f"HAVING {' OR '.join(having_arms)}"
+                )
+            elif need_sess_ts:
+                int_src = _core_session_src(
+                    f"{ts_bucket_expr}, sid_h, bs_true_cnt",
+                    f"{ts_bucket_expr}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}",
+                )
+                if edge_sess_stitch and raw_gap_sessions_sql_fn is not None:
+                    edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["ts", "sid", "bs"])
+                    edge_src = (
+                        f"SELECT toUInt32(bucket_ts) AS bucket_ts, {_blake2b_64_be_sql('sid')} AS sid_h, bs_true_cnt FROM ("
+                        "SELECT toUnixTimestamp(toStartOfInterval(ts, INTERVAL {bucket_seconds:UInt32} SECOND)) AS bucket_ts, "
+                        "sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt "
+                        f"FROM ({edge_ev}) GROUP BY bucket_ts, sid)"
+                    )
+                    life_src = f"{int_src} UNION ALL {edge_src}"
+                else:
+                    life_src = int_src
+                sessions_life_ts_sql = (
+                    "/* cmcd_rollup:sessions_life_ts */ SELECT 'ts' AS kind, toString(bucket_ts) AS k, "
+                    "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
+                    "toFloat64(0) AS pos_dur_sum, toUInt64(0) AS pos_dur_cnt "
+                    "FROM (SELECT bucket_ts, sid_h, toUInt8(max(bs_true_cnt) > 0) AS had_reb "
+                    f"FROM ({life_src}) GROUP BY bucket_ts, sid_h) GROUP BY bucket_ts"
                 )
             else:
                 int_src = _core_session_src(
@@ -2023,46 +2643,42 @@ def try_cmcd_rollup_aggregates(
                 else:
                     life_src = int_src
                 sess_src_sql = (
-                    "SELECT min(first_ts_ms) AS sess_first_ts_ms, "
+                    "SELECT min(first_ts_ms) AS first_ts_ms, "
                     "(max(last_ts_ms) - min(first_ts_ms)) / 1000.0 AS duration, "
                     f"toUInt8(max(bs_true_cnt) > 0) AS had_reb"
                     f"{', groupBitOr(ladder_mask) AS sess_ladder' if ladder_tiers else ''} "
                     f"FROM ({life_src}) GROUP BY sid_h"
                 )
-            want_overall_row = want_overview or bool(ladder_tiers)
-            sess_gsets: list[str] = []
-            sess_key_cols: list[str] = []
-            kind_arms: list[str] = []
-            k_arms: list[str] = []
-            if req_ts["sessions_ts"]:
-                sess_gsets.append("(new_bkt)")
-                sess_key_cols.append(
-                    "toUnixTimestamp(toStartOfInterval("
-                    "fromUnixTimestamp64Milli(sess_first_ts_ms), INTERVAL {bucket_seconds:UInt32} SECOND)) AS new_bkt"
-                )
-                kind_arms.append("grouping(new_bkt) = 0, 'new_sessions'")
-                k_arms.append("grouping(new_bkt) = 0, toString(new_bkt)")
-            if want_duration_dist:
-                sess_gsets.append("(dur_bkt)")
-                sess_key_cols.append(
-                    "toUInt8(multiIf(duration < 30, 1, duration < 120, 2, "
-                    "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)) AS dur_bkt"
-                )
-                kind_arms.append("grouping(dur_bkt) = 0, 'duration'")
-                k_arms.append("grouping(dur_bkt) = 0, toString(dur_bkt)")
-            if want_overall_row:
-                sess_gsets.append("()")
-            if sess_gsets:
+                want_overall_row = want_overview or bool(ladder_tiers)
+                sess_gsets: list[str] = []
+                sess_key_cols: list[str] = []
+                kind_arms = []
+                k_arms = []
+                if req_ts["sessions_ts"]:
+                    sess_gsets.append("(new_bkt)")
+                    sess_key_cols.append(f"{new_bkt_expr} AS new_bkt")
+                    kind_arms.append("grouping(new_bkt) = 0, 'new_sessions'")
+                    k_arms.append("grouping(new_bkt) = 0, toString(new_bkt)")
+                if want_duration_dist:
+                    sess_gsets.append("(dur_bkt)")
+                    sess_key_cols.append(
+                        "toUInt8(multiIf(duration < 30, 1, duration < 120, 2, "
+                        "duration < 300, 3, duration < 600, 4, duration < 1800, 5, duration < 3600, 6, 7)) AS dur_bkt"
+                    )
+                    kind_arms.append("grouping(dur_bkt) = 0, 'duration'")
+                    k_arms.append("grouping(dur_bkt) = 0, toString(dur_bkt)")
+                if want_overall_row:
+                    sess_gsets.append("()")
                 if len(sess_gsets) == 1 and sess_gsets[0] == "()":
-                    kind_sql = "'overall'"
-                    k_sql = "''"
-                    sess_group_clause = ""
+                    kind_sql, k_sql, sess_group_clause = "'overall'", "''", ""
                 elif len(sess_gsets) == 1:
                     only_kind = "new_sessions" if req_ts["sessions_ts"] else "duration"
                     only_key = "new_bkt" if req_ts["sessions_ts"] else "dur_bkt"
-                    kind_sql = f"'{only_kind}'"
-                    k_sql = f"toString({only_key})"
-                    sess_group_clause = f"GROUP BY {only_key}"
+                    kind_sql, k_sql, sess_group_clause = (
+                        f"'{only_kind}'",
+                        f"toString({only_key})",
+                        f"GROUP BY {only_key}",
+                    )
                 else:
                     if want_overall_row:
                         kind_sql = f"multiIf({', '.join(kind_arms)}, 'overall')"
@@ -2073,312 +2689,141 @@ def try_cmcd_rollup_aggregates(
                     sess_group_clause = f"GROUP BY GROUPING SETS ({', '.join(sess_gsets)})"
                 sess_key_select = f", {', '.join(sess_key_cols)}" if sess_key_cols else ""
                 sess_ladder_select = ", sess_ladder" if ladder_tiers else ""
-                sess_leg_sql = (
-                    f"SELECT {kind_sql} AS kind, {k_sql} AS k, "
+                sessions_life_ts_sql = (
+                    f"/* cmcd_rollup:sessions_life_ts */ SELECT {kind_sql} AS kind, {k_sql} AS k, "
                     "toUInt64(count()) AS session_count, toUInt64(sum(had_reb)) AS rebuffer_sessions, "
                     "toFloat64(sumIf(duration, duration > 0)) AS pos_dur_sum, "
-                    f"toUInt64(countIf(duration > 0)) AS pos_dur_cnt{ladder_cnt_cols} "
+                    f"toUInt64(countIf(duration > 0)) AS pos_dur_cnt{ladder_cnt_cols_direct} "
                     f"FROM (SELECT duration, had_reb{sess_ladder_select}{sess_key_select} "
                     f"FROM ({sess_src_sql})) {sess_group_clause}"
                 )
 
-        if bkt_sid_sql and sess_leg_sql:
-            sessions_life_ts_sql = (
-                f"/* cmcd_rollup:sessions_life_ts */ WITH bkt_sid AS ({bkt_sid_sql}) "
-                f"{ts_leg_sql} UNION ALL {sess_leg_sql}"
-            )
-        elif bkt_sid_sql:
-            sessions_life_ts_sql = f"/* cmcd_rollup:sessions_life_ts */ WITH bkt_sid AS ({bkt_sid_sql}) {ts_leg_sql}"
-        elif sess_leg_sql:
-            sessions_life_ts_sql = f"/* cmcd_rollup:sessions_life_ts */ {sess_leg_sql}"
-        else:
-            sessions_life_ts_sql = ""
+            def _run_sessions_life_ts(sql_text: str = sessions_life_ts_sql) -> dict[str, Any]:
+                return _unpack_session_rows(execute(sql_text, params), include_life=True)
 
-        def _run_sessions_life_ts() -> dict[str, Any]:
-            rows = execute(sessions_life_ts_sql, params)
-            out: dict[str, Any] = {}
-            ts_rows: list[dict[str, Any]] = []
-            new_sessions: dict[str, int] = {}
-            dur_rows: list[dict[str, Any]] = []
-            ladder_rows: list[dict[str, Any]] = []
-            for row in rows:
-                kind = row.get("kind")
-                if kind == "ts":
-                    b_ts = int(row["k"])
-                    cnt = int(row.get("session_count") or 0)
-                    reb = int(row.get("rebuffer_sessions") or 0)
-                    ts_rows.append(
-                        {
-                            "bucket_ts": b_ts,
-                            "bucket": format_bucket_ts(b_ts),
-                            "concurrent_sessions": cnt,
-                            "rebuffer_session_pct": (reb * 100.0 / cnt) if cnt > 0 else None,
-                        }
-                    )
-                elif kind == "overall":
-                    if want_overview:
-                        out["_sess_overall"] = row
-                    for tier in ladder_tiers:
-                        l_cnt = int(row.get(f"_l{tier}") or 0)
-                        if l_cnt > 0:
-                            l_key = str(tier) if has_video_filter else f"all:{tier}"
-                            ladder_rows.append({"kind": "ladder", "k": l_key, "session_count": l_cnt})
-                elif kind == "new_sessions":
-                    new_sessions[format_bucket_ts(row["k"])] = int(row.get("session_count") or 0)
-                elif kind == "duration":
-                    dur_rows.append(row)
-            if need_sess_ts:
-                ts_rows.sort(key=lambda r: int(r["bucket_ts"]))
-                out["_peak_viewers"] = max((int(r.get("concurrent_sessions") or 0) for r in ts_rows), default=0)
-                if req_ts["sessions_ts"]:
-                    out["_sess_ts"] = ts_rows
-                    out["_new_sessions"] = new_sessions
-            if want_duration_dist:
-                dur_rows.sort(key=lambda r: int(r["k"]))
-                out["session_duration_dist"] = [
-                    {"duration_bucket": duration_buckets[int(r["k"])], "session_count": int(r["session_count"] or 0)}
-                    for r in dur_rows
-                ]
-                out["_dur_rows"] = dur_rows
-            if ladder_rows:
-                out["_ladder_sess_rows"] = ladder_rows
-            return out
-
-        if sessions_life_ts_sql:
             tasks.append(("sessions_life_ts", _run_sessions_life_ts))
 
-    if req_content and has["cid"] and defer_top_content and not (sess_gap_raw and sessions_known):
-        if raw_top_content_fn is not None:
-            tasks.append(("top_content_raw", lambda: {"_top_content_raw": raw_top_content_fn(has_video_filter)}))
+        bd_branches: list[tuple[str, str]] = []
 
-    need_content_sess = req_content and has["cid"] and not defer_top_content and not (sess_gap_raw and sessions_known)
-    need_country_sess = req_country and has_country and has_bs_effective and sessions_known and not sess_gap_raw
-    need_asn_sess = req_asn and has_asn and has_bs_effective and sessions_known and not sess_gap_raw
-    bd_branches: list[tuple[str, str]] = []
-    null_f64 = "CAST(NULL, 'Nullable(Float64)')"
-    edge_br_cond = "ot = 'v' AND br IS NOT NULL" if has_video_filter else "br IS NOT NULL"
-    edge_bl_cond = "ot = 'v' AND bl IS NOT NULL" if has_video_filter else "bl IS NOT NULL"
-    edge_mtp_cond = (
-        "ot = 'v' AND mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
-        if has_video_filter
-        else "mtp IS NOT NULL AND isFinite(ifNull(mtp, 0.0))"
-    )
-    use_edge_bd = bool(edge_sess_stitch and raw_gap_sessions_sql_fn is not None)
-
-    def _bd_br_bl_src(dims: tuple[str, ...], where_cond: str) -> str:
-        dim_sql = ", ".join(dims)
-        sealed_cols = f"{dim_sql}, sid_h, bs_true_cnt, {br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}"
-        minute_cols = (
-            f"{dim_sql}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}, "
-            f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True, weighted_only=weighted_only)}, "
-            f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col, weighted_only=weighted_only)}, "
-            f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True, weighted_only=weighted_only)}, "
-            f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col, weighted_only=weighted_only)}"
-        )
-        if session_hourly_plan is not None and dims == ("asn",):
-            int_sql = _split_hourly_session_src(CMCD_SESSION_HOURLY_ASN_V1_TABLE, sealed_cols, minute_cols, where_cond)
-        elif session_hourly_plan is not None and dims == ("cid",):
-            int_sql = _core_session_src(sealed_cols, minute_cols, where_cond)
-        else:
-            int_sql = f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_cond})"
-        if not use_edge_bd or raw_gap_sessions_sql_fn is None:
-            return int_sql
-        edge_cols = ["sid", *dims, "bs", "br", "bl", *(["ot"] if has_video_filter else [])]
-        edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
-        edge_sql = (
-            f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h, "
-            "bs_true_cnt, "
-            f"{br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col} FROM ("
-            f"SELECT {dim_sql}, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
-            f"toFloat64(sumIf(br * sample_w, {edge_br_cond})) AS {br_sum_col}, "
-            f"toFloat64(sumIf(sample_w, {edge_br_cond})) AS {br_cnt_col}, "
-            f"toFloat64(sumIf(bl * sample_w, {edge_bl_cond})) AS {bl_sum_col}, "
-            f"toFloat64(sumIf(sample_w, {edge_bl_cond})) AS {bl_cnt_col} "
-            f"FROM ({edge_ev}) WHERE ({where_cond}) GROUP BY {dim_sql}, sid)"
-        )
-        return f"{int_sql} UNION ALL {edge_sql}"
-
-    if need_content_sess:
-        cid_src = _bd_br_bl_src(("cid",), "cid != ''")
-        content_body = (
-            "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
-            f"{null_f64} AS {mtp_alias} "
-            "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM ({cid_src}) "
-            "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
-        )
-        bd_branches.append(("top_content", content_body))
-    if need_asn_sess:
-        asn_body = (
-            "SELECT 'asn' AS kind, toString(asn) AS k, session_count, rebuffer_rate, "
-            f"{br_alias}, {bl_alias}, {null_f64} AS {mtp_alias} "
-            "FROM (SELECT asn, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
-            f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
-            f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
-            "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
-            f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
-            f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
-            f"FROM ({_bd_br_bl_src(('asn',), 'asn > 0')}) "
-            "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, asn ASC LIMIT {top_n:UInt32})"
-        )
-        bd_branches.append(("rebuffer_by_asn", asn_body))
-
-    if need_country_sess:
-        if session_hourly_plan is not None and session_hourly_plan.clean_pairs:
-            country_no_mh_src = _split_hourly_session_src(
-                CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
-                "country, sid_h, bs_true_cnt",
-                f"country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}",
-                "country != ''",
+        def _bd_br_bl_src(dims: tuple[str, ...], where_cond: str) -> str:
+            dim_sql = ", ".join(dims)
+            sealed_cols = f"{dim_sql}, sid_h, bs_true_cnt, {br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col}"
+            minute_cols = (
+                f"{dim_sql}, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)}, "
+                f"{_cmcd_gated_col(br_sum_col, alias=br_sum_col, is_float=True, weighted_only=weighted_only)}, "
+                f"{_cmcd_gated_col(br_cnt_col, alias=br_cnt_col, weighted_only=weighted_only)}, "
+                f"{_cmcd_gated_col(bl_sum_col, alias=bl_sum_col, is_float=True, weighted_only=weighted_only)}, "
+                f"{_cmcd_gated_col(bl_cnt_col, alias=bl_cnt_col, weighted_only=weighted_only)}"
             )
-            country_mh_src = _split_hourly_session_src(
-                CMCD_SESSION_HOURLY_COUNTRY_V1_TABLE,
-                f"country, sid_h, {mtp_col} AS _mh",
-                f"country, sid_h, {_cmcd_gated_hist(mtp_col, alias='_mh', weighted_only=weighted_only)}",
-                "country != '' AND country IN (SELECT country FROM top_c)",
-                sealed_extra_where="country IN (SELECT country FROM top_c)",
-            )
-        else:
-            country_no_mh_src = (
-                f"SELECT country, sid_h, {_cmcd_gated_col('bs_true_cnt', alias='bs_true_cnt', weighted_only=weighted_only)} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != ''"
-            )
-            country_mh_src = (
-                f"SELECT country, sid_h, {_cmcd_gated_hist(mtp_col, alias='_mh', weighted_only=weighted_only)} "
-                f"FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND country != '' "
-                "AND country IN (SELECT country FROM top_c)"
-            )
-        if use_edge_bd and raw_gap_sessions_sql_fn is not None:
-            edge_no_mh_ev = raw_gap_sessions_sql_fn(edge_spans, ["sid", "country", "bs"])
-            edge_country_no_mh = (
-                f"SELECT country, {_blake2b_64_be_sql('sid')} AS sid_h, bs_true_cnt FROM ("
-                "SELECT country, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt "
-                f"FROM ({edge_no_mh_ev}) WHERE country != '' GROUP BY country, sid)"
-            )
-            country_no_mh_src = f"{country_no_mh_src} UNION ALL {edge_country_no_mh}"
-            edge_mh_cols = ["sid", "country", "mtp", "mtp_slot", *(["ot"] if has_video_filter else [])]
-            edge_mh_ev = raw_gap_sessions_sql_fn(edge_spans, edge_mh_cols)
-            edge_country_mh = (
-                f"SELECT country, {_blake2b_64_be_sql('sid')} AS sid_h, _mh FROM ("
-                "SELECT country, sid, "
-                f"CAST(sumMapIf([mtp_slot], [sample_w], {edge_mtp_cond}), 'Map(UInt16, Float64)') AS _mh "
-                f"FROM ({edge_mh_ev}) WHERE country != '' AND country IN (SELECT country FROM top_c) "
-                "GROUP BY country, sid)"
-            )
-            country_mh_src = f"{country_mh_src} UNION ALL {edge_country_mh}"
-        country_body = (
-            "WITH top_c AS ("
-            "SELECT country, toUInt64(count()) AS session_count, "
-            "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate "
-            "FROM (SELECT country, sid_h, max(bs_true_cnt) > 0 AS had_reb "
-            f"FROM ({country_no_mh_src}) GROUP BY country, sid_h) "
-            "GROUP BY country ORDER BY session_count DESC, country ASC LIMIT {top_n:UInt32}"
-            ") "
-            "SELECT 'country' AS kind, c.country AS k, c.session_count AS session_count, "
-            "c.rebuffer_rate AS rebuffer_rate, "
-            f"{null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, m.{mtp_alias} AS {mtp_alias} "
-            "FROM top_c AS c "
-            "LEFT JOIN ("
-            "SELECT country, "
-            f"toNullable(sumIf({mtp_alias} * {req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})) "
-            f"/ nullIf(sumIf({req_alias}, {req_alias} > 0 AND isFinite({mtp_alias})), 0)) AS {mtp_alias} "
-            "FROM (SELECT country, sid_h, "
-            f"{_exact_hist_median_sql('_mh')} AS {mtp_alias}, "
-            f"arraySum(mapValues(_mh)) AS {req_alias} "
-            "FROM (SELECT country, sid_h, sumMap(_mh) AS _mh "
-            f"FROM ({country_mh_src}) GROUP BY country, sid_h)) "
-            "GROUP BY country"
-            ") AS m ON c.country = m.country "
-            "ORDER BY session_count DESC, k ASC"
-        )
-        bd_branches.append(("rebuffer_by_country", country_body))
-
-    def _bd_sdim_src(dims: tuple[str, ...], where_cond: str) -> str:
-        dim_sql = ", ".join(dims)
-        int_sql = _core_session_src(f"{dim_sql}, sid_h", f"{dim_sql}, sid_h", where_cond)
-        if not use_edge_bd or raw_gap_sessions_sql_fn is None:
-            return int_sql
-        edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["sid", *dims])
-        edge_sql = (
-            f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h "
-            f"FROM (SELECT {dim_sql}, sid FROM ({edge_ev}) WHERE ({where_cond}) GROUP BY {dim_sql}, sid)"
-        )
-        return f"{int_sql} UNION ALL {edge_sql}"
-
-    if need_sf_sess and need_st_sess:
-        sf_st_src = _bd_sdim_src(("sf", "st"), "sf != '' OR st != ''")
-        sf_st_body = (
-            "SELECT multiIf(g_sf = 0, 'sf', 'st') AS kind, multiIf(g_sf = 0, sf, st) AS k, "
-            "session_count, "
-            f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
-            "FROM ("
-            "SELECT grouping(sf) AS g_sf, grouping(st) AS g_st, sf, st, toUInt64(uniqExact(sid_h)) AS session_count "
-            f"FROM ({sf_st_src}) "
-            "GROUP BY GROUPING SETS ((sf), (st)) "
-            "HAVING (g_sf = 0 AND sf != '') OR (g_st = 0 AND st != ''))"
-        )
-        bd_branches.append(("session_dims", sf_st_body))
-    elif need_sf_sess:
-        sf_src = _bd_sdim_src(("sf",), "sf != ''")
-        bd_branches.append(
-            (
-                "session_dims",
-                "SELECT 'sf' AS kind, sf AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
-                f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
-                f"FROM ({sf_src}) GROUP BY sf",
-            )
-        )
-    elif need_st_sess:
-        st_src = _bd_sdim_src(("st",), "st != ''")
-        bd_branches.append(
-            (
-                "session_dims",
-                "SELECT 'st' AS kind, st AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
-                f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
-                f"FROM ({st_src}) GROUP BY st",
-            )
-        )
-
-    if bd_branches:
-        for bd_tag, bd_sql_body in bd_branches:
-            if session_hourly_plan is not None or len(bd_branches) == 1:
-                sql_tag = bd_tag
+            if dims == ("asn",):
+                int_sql = _split_hourly_session_src(
+                    CMCD_SESSION_HOURLY_ASN_V1_TABLE, sealed_cols, minute_cols, where_cond
+                )
+            elif dims == ("cid",):
+                int_sql = _core_session_src(sealed_cols, minute_cols, where_cond)
             else:
-                sql_tag = f"session_breakdowns:{bd_tag}"
-            bd_sql = f"/* cmcd_rollup:{sql_tag} */ {bd_sql_body}"
+                int_sql = f"SELECT {minute_cols} FROM {CMCD_SESSION_MINUTE_TABLE} WHERE {sess_where} AND ({where_cond})"
+            if not use_edge_bd or raw_gap_sessions_sql_fn is None:
+                return int_sql
+            edge_cols = ["sid", *dims, "bs", "br", "bl", *(["ot"] if has_video_filter else [])]
+            edge_ev = raw_gap_sessions_sql_fn(edge_spans, edge_cols)
+            edge_sql = (
+                f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h, "
+                "bs_true_cnt, "
+                f"{br_sum_col}, {br_cnt_col}, {bl_sum_col}, {bl_cnt_col} FROM ("
+                f"SELECT {dim_sql}, sid, toFloat64(sumIf(sample_w, bs = 1)) AS bs_true_cnt, "
+                f"toFloat64(sumIf(br * sample_w, {edge_br_cond})) AS {br_sum_col}, "
+                f"toFloat64(sumIf(sample_w, {edge_br_cond})) AS {br_cnt_col}, "
+                f"toFloat64(sumIf(bl * sample_w, {edge_bl_cond})) AS {bl_sum_col}, "
+                f"toFloat64(sumIf(sample_w, {edge_bl_cond})) AS {bl_cnt_col} "
+                f"FROM ({edge_ev}) WHERE ({where_cond}) GROUP BY {dim_sql}, sid)"
+            )
+            return f"{int_sql} UNION ALL {edge_sql}"
+
+        if need_content_sess:
+            cid_src = _bd_br_bl_src(("cid",), "cid != ''")
+            content_body = (
+                "SELECT 'content' AS kind, cid AS k, toUInt64(count()) AS session_count, "
+                "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+                f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+                f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias}, "
+                f"{null_f64} AS {mtp_alias} "
+                "FROM (SELECT cid, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+                f"FROM ({cid_src}) "
+                "GROUP BY cid, sid_h) GROUP BY cid ORDER BY session_count DESC, k ASC LIMIT {top_n:UInt32}"
+            )
+            bd_branches.append(("top_content", content_body))
+        if need_asn_sess:
+            asn_body = (
+                "SELECT 'asn' AS kind, toString(asn) AS k, session_count, rebuffer_rate, "
+                f"{br_alias}, {bl_alias}, {null_f64} AS {mtp_alias} "
+                "FROM (SELECT asn, toUInt64(count()) AS session_count, "
+                "toNullable(sum(had_reb) * 100.0 / nullIf(count(), 0)) AS rebuffer_rate, "
+                f"toNullable(sum({br_sum_col}) / nullIf(sum({br_cnt_col}), 0)) AS {br_alias}, "
+                f"toNullable(sum({bl_sum_col}) / nullIf(sum({bl_cnt_col}), 0)) AS {bl_alias} "
+                "FROM (SELECT asn, sid_h, max(bs_true_cnt) > 0 AS had_reb, "
+                f"sum({br_sum_col}) AS {br_sum_col}, sum({br_cnt_col}) AS {br_cnt_col}, "
+                f"sum({bl_sum_col}) AS {bl_sum_col}, sum({bl_cnt_col}) AS {bl_cnt_col} "
+                f"FROM ({_bd_br_bl_src(('asn',), 'asn > 0')}) "
+                "GROUP BY asn, sid_h) GROUP BY asn ORDER BY session_count DESC, asn ASC LIMIT {top_n:UInt32})"
+            )
+            bd_branches.append(("rebuffer_by_asn", asn_body))
+        if need_country_sess:
+            bd_branches.append(("rebuffer_by_country", _build_country_body()))
+
+        def _bd_sdim_src(dims: tuple[str, ...], where_cond: str) -> str:
+            dim_sql = ", ".join(dims)
+            int_sql = _core_session_src(f"{dim_sql}, sid_h", f"{dim_sql}, sid_h", where_cond)
+            if not use_edge_bd or raw_gap_sessions_sql_fn is None:
+                return int_sql
+            edge_ev = raw_gap_sessions_sql_fn(edge_spans, ["sid", *dims])
+            edge_sql = (
+                f"SELECT {dim_sql}, {_blake2b_64_be_sql('sid')} AS sid_h "
+                f"FROM (SELECT {dim_sql}, sid FROM ({edge_ev}) WHERE ({where_cond}) GROUP BY {dim_sql}, sid)"
+            )
+            return f"{int_sql} UNION ALL {edge_sql}"
+
+        if need_sf_sess and need_st_sess:
+            sf_st_src = _bd_sdim_src(("sf", "st"), "sf != '' OR st != ''")
+            sf_st_body = (
+                "SELECT multiIf(g_sf = 0, 'sf', 'st') AS kind, multiIf(g_sf = 0, sf, st) AS k, "
+                "session_count, "
+                f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
+                "FROM ("
+                "SELECT grouping(sf) AS g_sf, grouping(st) AS g_st, sf, st, toUInt64(uniqExact(sid_h)) AS session_count "
+                f"FROM ({sf_st_src}) "
+                "GROUP BY GROUPING SETS ((sf), (st)) "
+                "HAVING (g_sf = 0 AND sf != '') OR (g_st = 0 AND st != ''))"
+            )
+            bd_branches.append(("session_dims", sf_st_body))
+        elif need_sf_sess:
+            sf_src = _bd_sdim_src(("sf",), "sf != ''")
+            bd_branches.append(
+                (
+                    "session_dims",
+                    "SELECT 'sf' AS kind, sf AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
+                    f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
+                    f"FROM ({sf_src}) GROUP BY sf",
+                )
+            )
+        elif need_st_sess:
+            st_src = _bd_sdim_src(("st",), "st != ''")
+            bd_branches.append(
+                (
+                    "session_dims",
+                    "SELECT 'st' AS kind, st AS k, toUInt64(uniqExact(sid_h)) AS session_count, "
+                    f"{null_f64} AS rebuffer_rate, {null_f64} AS {br_alias}, {null_f64} AS {bl_alias}, {null_f64} AS {mtp_alias} "
+                    f"FROM ({st_src}) GROUP BY st",
+                )
+            )
+
+        for bd_tag, bd_sql_body in bd_branches:
+            bd_sql = f"/* cmcd_rollup:{bd_tag} */ {bd_sql_body}"
 
             def _run_one_breakdown(sql_text: str = bd_sql) -> dict[str, Any]:
-                rows = execute(sql_text, params)
-                c_rows: list[dict[str, Any]] = []
-                a_rows: list[dict[str, Any]] = []
-                co_rows: list[dict[str, Any]] = []
-                sd_rows: list[dict[str, Any]] = []
-                for row in rows:
-                    rk = row.get("kind")
-                    if rk == "content":
-                        c_rows.append(row)
-                    elif rk == "asn":
-                        a_rows.append(row)
-                    elif rk == "country":
-                        co_rows.append(row)
-                    elif rk in ("sf", "st"):
-                        sd_rows.append(row)
-                out: dict[str, Any] = {}
-                if c_rows:
-                    out["_content_rows"] = c_rows
-                if a_rows:
-                    out["_asn_rows"] = a_rows
-                if co_rows:
-                    out["_country_rows"] = co_rows
-                if sd_rows:
-                    out["_sdim_rows"] = sd_rows
-                return out
+                return _unpack_session_rows(execute(sql_text, params), include_life=False)
 
             tasks.append((bd_tag, _run_one_breakdown))
 
