@@ -29,6 +29,7 @@ from typing import Any, Protocol
 from backend.core.clickhouse.constants import request_facts_read_table
 from backend.core.clickhouse.workload import BACKGROUND_WORKLOAD, workload_scope
 from backend.high_scale._common import visible_publication_fence_sql
+from backend.high_scale.hourly_rollup import _load_retired_batch_uuids
 from backend.utils.date_utils import ceil_utc_hour, floor_utc_hour
 
 from .rollup import (
@@ -69,6 +70,8 @@ DEFAULT_SWEEP_MAX_HOURS = 4
 DEFAULT_SWEEP_COOLDOWN_SECONDS = 3600
 # Keep superseded generations briefly so a slower reader with a pinned marker cannot lose its slice.
 _STALE_GEN_GRACE_MS = 600_000
+_UNPUBLISHED_BATCH_SCAN_LIMIT = 200
+_UNPUBLISHED_FULL_SCAN_LIMIT = 50_000
 _UINT64_MASK = (1 << 64) - 1
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SWEEP_LOCK = threading.Lock()
@@ -372,12 +375,67 @@ def compute_insight_hour_digest(
     )
 
 
+def _has_active_unpublished_batch_for_hour(
+    client: _SettledRollupClient,
+    *,
+    table: str,
+    where_sql: str,
+    params: dict[str, Any],
+    retired_batch_uuids: frozenset[str],
+) -> bool:
+    """Return True if any non-visible batch in the hour is not terminally retired in Postgres.
+
+    Uses bounded ``SELECT DISTINCT`` + Python set lookup (never ``Array(UUID)`` params, which
+    ``ClickHouseClient.execute`` rejects) so large retired sets stay under query/form size limits.
+    """
+    if not retired_batch_uuids:
+        rows = (
+            client.execute(
+                f"SELECT 1 AS found FROM {table} WHERE {where_sql} LIMIT 1",
+                params,
+            )
+            or []
+        )
+        return bool(rows)
+    rows = (
+        client.execute(
+            f"SELECT DISTINCT toString(batch_id) AS batch_id FROM {table} WHERE {where_sql} "
+            f"LIMIT {_UNPUBLISHED_BATCH_SCAN_LIMIT}",
+            params,
+        )
+        or []
+    )
+    if not rows:
+        return False
+    for row in rows:
+        bid = str(row.get("batch_id") or "")
+        if not bid or bid not in retired_batch_uuids:
+            return True
+    if len(rows) < _UNPUBLISHED_BATCH_SCAN_LIMIT:
+        return False
+    # Over the first page and every batch was retired: re-scan once with a wider cap to rule out active batches.
+    second_limit = min(len(retired_batch_uuids) + 1, _UNPUBLISHED_FULL_SCAN_LIMIT)
+    all_rows = (
+        client.execute(
+            f"SELECT DISTINCT toString(batch_id) AS batch_id FROM {table} WHERE {where_sql} LIMIT {second_limit}",
+            params,
+        )
+        or []
+    )
+    for row in all_rows:
+        bid = str(row.get("batch_id") or "")
+        if not bid or bid not in retired_batch_uuids:
+            return True
+    return len(all_rows) >= second_limit
+
+
 def has_unpublished_batch_in_hour(
     client: _SettledRollupClient,
     service_id: str,
     hour_start: datetime,
     *,
     table: str | None = None,
+    retired_batch_uuids: frozenset[str] | None = None,
 ) -> bool:
     target = request_facts_read_table() if table is None else table
     h_start = _hour_utc(hour_start)
@@ -391,18 +449,23 @@ def has_unpublished_batch_in_hour(
         if unpublished is not None
         else f"NOT ({visible_publication_fence_sql(_ROLLUP_DOMAIN, table=target)})"
     )
-    rows = (
-        client.execute(
-            f"SELECT 1 AS found FROM {target} "
-            "WHERE service_id={service_id:String} "
+    retired = (
+        retired_batch_uuids
+        if retired_batch_uuids is not None
+        else _load_retired_batch_uuids(service_id, _ROLLUP_DOMAIN, since=h_start)
+    )
+    return _has_active_unpublished_batch_for_hour(
+        client,
+        table=target,
+        where_sql=(
+            "service_id={service_id:String} "
             "AND event_timestamp >= {h_start:DateTime64(3)} "
             "AND event_timestamp < {h_end:DateTime64(3)} "
-            f"AND ({predicate}) LIMIT 1",
-            {"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
-        )
-        or []
+            f"AND ({predicate})"
+        ),
+        params={"service_id": service_id, "h_start": h_start, "h_end": h_end, "rollup_domain": _ROLLUP_DOMAIN},
+        retired_batch_uuids=retired,
     )
-    return bool(rows)
 
 
 def _cleanup_stale_generations(
@@ -438,6 +501,7 @@ def compact_settled_hour(
     skip_recent_hours: int = DEFAULT_SKIP_RECENT_HOURS,
     settle_grace_seconds: int = DEFAULT_SETTLE_GRACE_SECONDS,
     force: bool = False,
+    retired_batch_uuids: frozenset[str] | None = None,
 ) -> CompactHourResult:
     """Compact one closed settled hour (all 8 shapes in one pass) into ``request_insight_hourly_settled_v1``."""
     _validate_service_id(service_id)
@@ -449,7 +513,7 @@ def compact_settled_hour(
         return CompactHourResult(h_start, "skipped_ttl")
     if not _hour_settled(h_start, current, settle_grace_seconds, skip_recent_hours=skip_recent_hours):
         return CompactHourResult(h_start, "open")
-    if has_unpublished_batch_in_hour(client, service_id, h_start):
+    if has_unpublished_batch_in_hour(client, service_id, h_start, retired_batch_uuids=retired_batch_uuids):
         return CompactHourResult(h_start, "unpublished")
 
     marker = get_settled_hour_marker(client, service_id, h_start)
@@ -737,6 +801,7 @@ def sweep_dirty_settled_hours(
     max_hours: int = DEFAULT_SWEEP_MAX_HOURS,
     cooldown_seconds: int = DEFAULT_SWEEP_COOLDOWN_SECONDS,
     now: datetime | None = None,
+    retired_batch_uuids: frozenset[str] | None = None,
 ) -> SettledSweepReport:
     """Compact up to ``max_hours`` oldest dirty/missing settled hours across the full rebuild window."""
     _validate_service_id(service_id)
@@ -782,6 +847,19 @@ def sweep_dirty_settled_hours(
             else:
                 eligible.append(hour)
 
+    eligible_batch = eligible[:max_hours]
+    if not eligible_batch:
+        return SettledSweepReport(
+            service_id=service_id,
+            backlog=len(candidates),
+            cooldown_skipped=cooldown_skipped,
+        )
+    retired = (
+        retired_batch_uuids
+        if retired_batch_uuids is not None
+        else _load_retired_batch_uuids(service_id, _ROLLUP_DOMAIN, since=min(eligible_batch))
+    )
+
     attempted = 0
     compacted = 0
     clean = 0
@@ -789,9 +867,7 @@ def sweep_dirty_settled_hours(
     aborted = 0
     failed = 0
     cooldown_updates: list[tuple[tuple[str, int], float]] = []
-    for hour in eligible:
-        if attempted >= max_hours:
-            break
+    for hour in eligible_batch:
         attempted += 1
         key = (service_id, int(hour.timestamp()))
         try:
@@ -802,6 +878,7 @@ def sweep_dirty_settled_hours(
                 now=current,
                 skip_recent_hours=skip_recent_hours,
                 settle_grace_seconds=settle_grace_seconds,
+                retired_batch_uuids=retired,
             )
         except Exception as exc:
             failed += 1
@@ -866,6 +943,7 @@ def backfill_settled_service(
     max_hours: int | None = None,
     apply: bool = False,
     now: datetime | None = None,
+    retired_batch_uuids: frozenset[str] | None = None,
 ) -> SettledBackfillReport:
     """Audit (and with ``apply=True`` compact) ``request_insight_hourly_settled_v1`` for one service."""
     _validate_service_id(service_id)
@@ -875,13 +953,23 @@ def backfill_settled_service(
         raise ValueError("skip_recent_hours must leave the current and previous hours untouched")
     current = _now_utc(now)
     report = SettledBackfillReport(service_id=service_id, applied=apply)
-    for hour in list_candidate_hours(
+    candidate_hours = list_candidate_hours(
         client,
         service_id,
         days=days,
         skip_recent_hours=skip_recent_hours,
         now=current,
-    ):
+    )
+    retired = (
+        retired_batch_uuids
+        if retired_batch_uuids is not None
+        else (
+            _load_retired_batch_uuids(service_id, _ROLLUP_DOMAIN, since=min(candidate_hours))
+            if candidate_hours
+            else frozenset()
+        )
+    )
+    for hour in candidate_hours:
         if max_hours is not None and len(report.compacted) >= max_hours:
             break
         if not _within_source_ttl(hour, current):
@@ -896,7 +984,7 @@ def backfill_settled_service(
             current,
             settle_grace_seconds,
             skip_recent_hours=skip_recent_hours,
-        ) or has_unpublished_batch_in_hour(client, service_id, hour):
+        ) or has_unpublished_batch_in_hour(client, service_id, hour, retired_batch_uuids=retired):
             report.open_or_unpublished.append(hour)
             continue
         if apply:
@@ -907,6 +995,7 @@ def backfill_settled_service(
                 now=current,
                 skip_recent_hours=skip_recent_hours,
                 settle_grace_seconds=settle_grace_seconds,
+                retired_batch_uuids=retired,
             )
             if res.status == "clean":
                 report.settled.append(hour)

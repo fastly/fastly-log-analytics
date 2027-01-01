@@ -1448,3 +1448,268 @@ def test_sweep_missing_tables_failure_cooldown_and_seal_logs_non_clean_statuses(
     msgs = [rec.getMessage() for rec in caplog.records]
     for status in ("unpublished", "aborted_mismatch", "aborted_race"):
         assert any(status in msg for msg in msgs), (status, msgs)
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_compact_excludes_pg_superseded_batches_from_gate_but_not_settled_rows(
+    monkeypatch: pytest.MonkeyPatch, analyzer: int
+) -> None:
+    from backend.core.clickhouse.params import _parameter
+
+    monkeypatch.setattr(settled_rollup, "_SWEEP_RETRY_AFTER", {})
+    now = datetime(2026, 12, 31, 10, 30, tzinfo=UTC)
+    h_superseded = datetime(2026, 12, 28, 6, 0, tzinfo=UTC)
+    h_active_pending = datetime(2026, 12, 29, 6, 0, tzinfo=UTC)
+    h_superseded_only = datetime(2026, 12, 30, 0, 0, tzinfo=UTC)
+    b_superseded = "00000000-0000-0000-0000-000000000201"
+    b_active_pending = "00000000-0000-0000-0000-000000000202"
+    b_superseded_only = "00000000-0000-0000-0000-000000000203"
+
+    class _FallbackChdbClient(_ChdbClient):
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            settings: dict[str, str] | None = None,
+        ) -> list[dict[str, Any]]:
+            # Assert every query stays safely under ClickHouse max_query_size and uses scalar params accepted by ClickHouseClient.
+            assert len(sql.encode("utf-8")) < 8192
+            for value in (params or {}).values():
+                _parameter(value)
+            return super().execute(sql, params, settings=settings)
+
+        def unpublished_batch_clause(self, _service_id: str, _domain: str, _domain_param: str) -> str | None:
+            # Simulate >250 pending IDs forcing the NOT (visible_publication_fence_sql(...)) fallback.
+            return None
+
+    with _isolated_chdb() as (db, _):
+        db.query(f"SET enable_analyzer = {analyzer}")
+        client = _FallbackChdbClient(db)
+        _insert_publication(db, _B_CLEAN, "svc1", "visible", 1)
+        _insert_publication(db, b_superseded, "svc1", "pending", 1)
+        _insert_publication(db, b_active_pending, "svc1", "pending", 1)
+        _insert_publication(db, b_superseded_only, "svc1", "pending", 1)
+
+        # Hour 1: visible batch + PG-superseded batch present in both request_facts and v2_repair.
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=_B_CLEAN,
+            ts=h_superseded + timedelta(minutes=5),
+            url="/visible-ok",
+            cf={"status": "200", "sample_prob": "1"},
+            line_ordinal=1,
+        )
+        _populate_rollup_from_facts(db, "svc1", h_superseded, _B_CLEAN)
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=b_superseded,
+            ts=h_superseded + timedelta(minutes=10),
+            url="/superseded-must-not-appear",
+            cf={"status": "500", "sample_prob": "1"},
+            pub_state="pending",
+            line_ordinal=2,
+        )
+        h_sup_str = h_superseded.strftime("%Y-%m-%d %H:%M:%S")
+        for shape in ROLLUP_SHAPES:
+            db.query(
+                f"INSERT INTO {ROLLUP_REPAIR_TABLE} "
+                "(service_id, bucket_start, shape, batch_id, publication_state, url, country, cf_status, request_count, row_count, repair_generation, source_checksum) VALUES "
+                f"('svc1', '{h_sup_str}', '{shape}', '{b_superseded}', 'visible', '/superseded-repair', 'ZZ', '500', 42.0, 42, 1, 'cs-sup')"
+            )
+        db.query(
+            f"INSERT INTO {ROLLUP_REPAIR_MARKER_TABLE} "
+            "(service_id, bucket_start, batch_id, repair_generation, source_checksum, built_at) VALUES "
+            f"('svc1', '{h_sup_str}', '{b_superseded}', 1, 'cs-sup', 10)"
+        )
+
+        # Hour 2: genuinely PG-pending batch (not retired) must stay blocked.
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=b_active_pending,
+            ts=h_active_pending + timedelta(minutes=5),
+            url="/active-pending",
+            cf={"status": "200", "sample_prob": "1"},
+            pub_state="pending",
+            line_ordinal=1,
+        )
+
+        # Hour 3: only PG-superseded batch -> compacts with source_rows=0 and folds zero rows.
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=b_superseded_only,
+            ts=h_superseded_only + timedelta(minutes=5),
+            url="/superseded-only",
+            cf={"status": "502", "sample_prob": "1"},
+            pub_state="pending",
+            line_ordinal=1,
+        )
+        settled_rollup.mark_insight_hours_dirty(
+            client, "svc1", [h_superseded, h_active_pending, h_superseded_only], now=now
+        )
+
+        # Fail-closed when retired_batch_uuids is unavailable (None with PG down or empty DSN).
+        monkeypatch.delenv("METADATA_DSN", raising=False)
+        assert settled_rollup.compact_settled_hour(client, "svc1", h_superseded, now=now).status == "unpublished"
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_superseded) is None
+
+        # PG lookup failure also fails closed to empty set (unpublished).
+        load_calls: list[datetime] = []
+
+        def _failing_load(_sid: str, _domain: str, *, since: datetime) -> frozenset[str]:
+            load_calls.append(since)
+            return frozenset()
+
+        monkeypatch.setattr(settled_rollup, "_load_retired_batch_uuids", _failing_load)
+        assert settled_rollup.compact_settled_hour(client, "svc1", h_superseded, now=now).status == "unpublished"
+        assert load_calls == [h_superseded]
+
+        # Sweep loads retired_batch_uuids once with min(eligible_batch) and compacts only superseded hours.
+        retired = frozenset({b_superseded, b_superseded_only})
+        sweep_loads: list[datetime] = []
+
+        def _ok_load(_sid: str, _domain: str, *, since: datetime) -> frozenset[str]:
+            sweep_loads.append(since)
+            return retired
+
+        monkeypatch.setattr(settled_rollup, "_load_retired_batch_uuids", _ok_load)
+        report = settled_rollup.sweep_dirty_settled_hours(client, "svc1", max_hours=4, now=now)
+        assert sweep_loads == [h_superseded]
+        assert report == settled_rollup.SettledSweepReport(
+            service_id="svc1",
+            backlog=3,
+            attempted=3,
+            compacted=2,
+            clean=0,
+            unpublished=1,
+            aborted=0,
+            failed=0,
+            cooldown_skipped=0,
+        )
+
+        # Superseded rows from neither request_facts nor v2_repair entered settled_v1.
+        marker1 = settled_rollup.get_settled_hour_marker(client, "svc1", h_superseded)
+        assert marker1 is not None and marker1.source_rows == 1
+        settled_rows = client.execute(
+            f"SELECT shape, url, request_count, row_count FROM {SETTLED_ROLLUP_TABLE} "
+            "WHERE service_id={service_id:String} AND bucket_start=toDateTime({h:DateTime64(3, 'UTC')}) "
+            "AND generation={gen:UInt64}",
+            {"service_id": "svc1", "h": h_superseded, "gen": marker1.generation},
+        )
+        assert len(settled_rows) == len(ROLLUP_SHAPES)
+        for row in settled_rows:
+            assert row["row_count"] == 1
+            assert row["request_count"] == pytest.approx(1.0)
+            assert "superseded" not in str(row["url"])
+
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_active_pending) is None
+
+        marker3 = settled_rollup.get_settled_hour_marker(client, "svc1", h_superseded_only)
+        assert marker3 is not None and marker3.source_rows == 0
+        settled_only_rows = client.execute(
+            f"SELECT count() AS cnt FROM {SETTLED_ROLLUP_TABLE} "
+            "WHERE service_id={service_id:String} AND bucket_start=toDateTime({h:DateTime64(3, 'UTC')})",
+            {"service_id": "svc1", "h": h_superseded_only},
+        )
+        assert int(settled_only_rows[0]["cnt"]) == 0
+
+        # Next sweep while h_active_pending is on cooldown skips Postgres lookup completely.
+        sweep_loads.clear()
+        cooldown_report = settled_rollup.sweep_dirty_settled_hours(
+            client, "svc1", max_hours=4, now=now + timedelta(seconds=30)
+        )
+        assert sweep_loads == []
+        assert cooldown_report.cooldown_skipped == 1 and cooldown_report.attempted == 0
+
+
+@pytest.mark.parametrize("analyzer", [0, 1])
+def test_large_retired_batch_set_handles_overflow_without_array_uuid_params(analyzer: int) -> None:
+    from backend.core.clickhouse.params import _parameter
+
+    now = datetime(2026, 12, 31, 10, 30, tzinfo=UTC)
+    h_all_retired = datetime(2026, 12, 30, 0, 0, tzinfo=UTC)
+    h_has_active = datetime(2026, 12, 30, 1, 0, tzinfo=UTC)
+    retired_uuids = [f"00000000-0000-5000-8000-{i:012x}" for i in range(3200)]
+    retired_set = frozenset(retired_uuids)
+    active_uuid = "00000000-0000-5000-9000-000000000001"
+    hour_batches = retired_uuids[:250]
+
+    class _StrictScalarChdbClient(_ChdbClient):
+        def execute(
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            *,
+            settings: dict[str, str] | None = None,
+        ) -> list[dict[str, Any]]:
+            assert "Array(UUID)" not in sql
+            assert len(sql.encode("utf-8")) < 4096
+            for value in (params or {}).values():
+                _parameter(value)
+            return super().execute(sql, params, settings=settings)
+
+        def unpublished_batch_clause(self, _service_id: str, _domain: str, _domain_param: str) -> str | None:
+            return None
+
+    def _bulk_insert_pending(db: Any, hour: datetime, batch_ids: list[str]) -> None:
+        ts_str = (hour + timedelta(minutes=1)).strftime("%Y-%m-%d %H:%M:%S.000")
+        pub_vals = ", ".join(f"('{bid}', 'svc1', 'request', 1, 'd', 1, 1, 1, 'pending', 1)" for bid in batch_ids)
+        db.query(
+            "INSERT INTO high_scale_batch_publications "
+            "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, quorum_acked, publication_state, manifest_version) "
+            f"VALUES {pub_vals}"
+        )
+        fact_vals = ", ".join(
+            f"('svc1', '{uuid4()}', '{ts_str}', '{ts_str}', 'k', 'v1', {idx}, '1', '{bid}', 'pending', 65535, 'US', '1.2.3.4', '/sup', {{'status': '200'}})"
+            for idx, bid in enumerate(batch_ids, start=1)
+        )
+        db.query(
+            "INSERT INTO request_facts "
+            "(service_id, event_id, event_timestamp, ingest_timestamp, source_object_key, source_object_version, "
+            "line_ordinal, transform_version, batch_id, publication_state, capture_v1, country, client_ip, url, custom_fields) "
+            f"VALUES {fact_vals}"
+        )
+
+    with _isolated_chdb() as (db, _):
+        db.query(f"SET enable_analyzer = {analyzer}")
+        client = _StrictScalarChdbClient(db)
+        _insert_publication(db, _B_CLEAN, "svc1", "visible", 1)
+        _insert_fact(
+            db,
+            service_id="svc1",
+            batch_id=_B_CLEAN,
+            ts=h_all_retired + timedelta(minutes=5),
+            url="/visible",
+            cf={"status": "200", "sample_prob": "1"},
+            line_ordinal=500,
+        )
+        _populate_rollup_from_facts(db, "svc1", h_all_retired, _B_CLEAN)
+        _bulk_insert_pending(db, h_all_retired, hour_batches)
+
+        res_ok = settled_rollup.compact_settled_hour(
+            client, "svc1", h_all_retired, now=now, retired_batch_uuids=retired_set
+        )
+        assert res_ok.status == "compacted"
+        assert res_ok.source_rows == 1
+        assert any("LIMIT 3201" in q for q in client.queries)
+
+        # Adding one active non-retired batch beyond the 200-row first page still blocks compaction.
+        _bulk_insert_pending(db, h_has_active, [*hour_batches, active_uuid])
+        res_blocked = settled_rollup.compact_settled_hour(
+            client, "svc1", h_has_active, now=now, retired_batch_uuids=retired_set
+        )
+        assert res_blocked.status == "unpublished"
+        assert settled_rollup.get_settled_hour_marker(client, "svc1", h_has_active) is None
+
+        # Failing closed when the scan reaches _UNPUBLISHED_FULL_SCAN_LIMIT.
+        with patch.object(settled_rollup, "_UNPUBLISHED_FULL_SCAN_LIMIT", 200):
+            assert (
+                settled_rollup.has_unpublished_batch_in_hour(
+                    client, "svc1", h_all_retired, retired_batch_uuids=retired_set
+                )
+                is True
+            )
