@@ -101,7 +101,7 @@ CONFIG_STORE_MAX_ITEM_BYTES = 8000
 STATIC_FOS_UPLOAD_ATTEMPTS = 3
 STATIC_FOS_UPLOAD_WORKERS = 8
 STATIC_FOS_LARGE_PUT_BYTES = 512 * 1024
-STATIC_FOS_LARGE_PUT_WORKERS = 2
+STATIC_FOS_LARGE_PUT_WORKERS = 1
 STATIC_FOS_UPLOAD_TIMEOUT = httpx.Timeout(connect=30.0, read=120.0, write=300.0, pool=120.0)
 STATIC_FOS_BUCKET_ATTEMPTS = 5
 STATIC_COMPRESSIBLE_EXTS = frozenset({".wasm", ".js", ".mjs", ".css", ".json", ".geojson", ".topojson", ".tsv", ".svg"})
@@ -1271,14 +1271,18 @@ def _s3_request(
         else:
             with _http_client(timeout=timeout, transport=transport) as ephemeral:
                 resp = ephemeral.request(method.upper(), url, content=body if body else None, headers=headers)
-        if resp.status_code == 429 or 500 <= resp.status_code < 600:
+        if resp.status_code in {408, 429} or 500 <= resp.status_code < 600:
             raise APIError(f"FOS {method.upper()} returned {resp.status_code}", status=resp.status_code)
         return resp
 
     def _retryable(exc: BaseException) -> bool:
         if isinstance(exc, (httpx.TransportError, TimeoutError)):
             return True
-        return isinstance(exc, APIError) and exc.status is not None and (exc.status == 429 or 500 <= exc.status < 600)
+        return (
+            isinstance(exc, APIError)
+            and exc.status is not None
+            and (exc.status in {408, 429} or 500 <= exc.status < 600)
+        )
 
     return retry_call(
         _send,

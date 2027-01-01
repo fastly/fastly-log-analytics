@@ -4098,6 +4098,50 @@ def test_upload_static_assets_caps_concurrent_large_puts_and_uses_extended_write
     assert seen_timeouts[0].write == 300.0
 
 
+def test_s3_request_retries_408_but_not_403() -> None:
+    attempts_408 = 0
+
+    def handler_408(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_408
+        attempts_408 += 1
+        return httpx.Response(408 if attempts_408 == 1 else 200)
+
+    resp = provision._s3_request(
+        "PUT",
+        "us-east-1",
+        "team-a-static-abc",
+        "static/immutable/a.js",
+        access_key="ak",
+        secret_key="sk",
+        body=b"ok",
+        transport=httpx.MockTransport(handler_408),
+        attempts=3,
+    )
+    assert resp.status_code == 200
+    assert attempts_408 == 2
+
+    attempts_403 = 0
+
+    def handler_403(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts_403
+        attempts_403 += 1
+        return httpx.Response(403)
+
+    resp_403 = provision._s3_request(
+        "PUT",
+        "us-east-1",
+        "team-a-static-abc",
+        "static/immutable/a.js",
+        access_key="ak",
+        secret_key="sk",
+        body=b"no",
+        transport=httpx.MockTransport(handler_403),
+        attempts=3,
+    )
+    assert resp_403.status_code == 403
+    assert attempts_403 == 1
+
+
 def test_upload_static_assets_runs_concurrent_keepalive_requests_and_cleans_up_on_failure(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
