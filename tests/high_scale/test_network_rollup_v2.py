@@ -998,6 +998,7 @@ def test_network_v2_legacy_and_mixed_windows_stay_on_v1_rollups(monkeypatch: pyt
     if mode == "all_v1":
         assert not any("/* hs_network:pop_v2 */" in s for s, _ in pop_calls)
         assert not any("/* hs_network:quality_v2 */" in s for s, _ in nq_calls)
+        assert not any("/* hs_network:heatmap_v2 */" in s for s, _ in nh_calls)
         for sql, _ in nq_calls:
             if "FROM request_facts" in sql:
                 assert "cache_state" in sql or "'region' AS dimension" in sql, (
@@ -1006,7 +1007,7 @@ def test_network_v2_legacy_and_mixed_windows_stay_on_v1_rollups(monkeypatch: pyt
     else:
         assert any("/* hs_network:pop_v2 */" in s and "UNION ALL" in s for s, _ in pop_calls)
         assert any("/* hs_network:quality_v2 */" in s and "UNION ALL" in s for s, _ in nq_calls)
-    assert not any("/* hs_network:heatmap_v2 */" in s for s, _ in nh_calls)
+        assert any("/* hs_network:heatmap_v2 */" in s and "UNION ALL" in s for s, _ in nh_calls)
 
 
 @pytest.mark.no_postgres

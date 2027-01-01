@@ -732,3 +732,474 @@ def test_request_aggregate_rollup_pinned_plan_inline_and_cte_chdb_parity(
             {"proto_clean": "HTTP/3", "reqs": clean_hours * 4 + 3},
             {"proto_clean": "HTTP/1.1", "reqs": 7},
         ]
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_network_health_mixed_30d_v2_hourly_legacy_gap_and_edge_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+
+    end_dt = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) + timedelta(seconds=30)
+    start_dt = end_dt.replace(second=0) - timedelta(days=29)
+    start_iso, end_iso = start_dt.isoformat(), end_dt.isoformat()
+    sealed_hour = start_dt + timedelta(days=1, hours=10)
+    live_v2_hour = start_dt + timedelta(days=19, hours=12)
+    legacy_start = start_dt + timedelta(days=9, hours=4)
+    gap_start = start_dt + timedelta(days=14, hours=8)
+    edge_ts = end_dt - timedelta(seconds=15)
+    legacy_str = legacy_start.strftime("%Y-%m-%d %H:%M:%S")
+    gap_str = gap_start.strftime("%Y-%m-%d %H:%M:%S")
+    edge_str = edge_ts.strftime("%Y-%m-%d %H:%M:%S")
+
+    def _mk(
+        eid: str,
+        ts: datetime,
+        *,
+        city: str,
+        region: str,
+        metro: str,
+        pop: str,
+        asn: str,
+        c_speed: str,
+        status: int = 200,
+        cache: str = "HIT",
+        tcp_rtt: float = 20_000.0,
+        ploss: float = 0.0,
+        lat: str = "37.77",
+        lon: str = "-122.42",
+    ) -> dict[str, Any]:
+        ev = _event(
+            eid,
+            ts,
+            city=city,
+            region=region,
+            pop=pop,
+            asn=asn,
+            status=status,
+            cache=cache,
+            tcp_rtt=tcp_rtt,
+            resp_bytes=1200,
+        )
+        ev["metro"] = metro
+        ev["c_speed"] = c_speed
+        ev["ploss"] = ploss
+        ev["lat"] = lat
+        ev["lon"] = lon
+        return ev
+
+    sealed_events = [
+        _mk(
+            "nh-s1",
+            sealed_hour + timedelta(minutes=5),
+            city="san francisco",
+            region="CA",
+            metro="807",
+            pop="SJC",
+            asn="13335",
+            c_speed="broadband",
+            tcp_rtt=15_000.0,
+            ploss=0.01,
+        ),
+        _mk(
+            "nh-s2",
+            sealed_hour + timedelta(minutes=25),
+            city="san francisco",
+            region="CA",
+            metro="807",
+            pop="SJC",
+            asn="13335",
+            c_speed="broadband",
+            status=502,
+            cache="MISS",
+            tcp_rtt=25_000.0,
+            ploss=0.03,
+        ),
+        _mk(
+            "nh-s3",
+            sealed_hour + timedelta(minutes=45),
+            city="dallas",
+            region="TX",
+            metro="623",
+            pop="DFW",
+            asn="15169",
+            c_speed="mobile",
+            tcp_rtt=30_000.0,
+            ploss=0.02,
+            lat="32.78",
+            lon="-96.80",
+        ),
+        # tcp_rtt=0 row must stay out of geo/rtt counts while counting toward ASN error_pct.
+        _mk(
+            "nh-s4",
+            sealed_hour + timedelta(minutes=50),
+            city="san francisco",
+            region="CA",
+            metro="807",
+            pop="SJC",
+            asn="13335",
+            c_speed="broadband",
+            status=500,
+            tcp_rtt=0.0,
+            ploss=0.0,
+        ),
+    ]
+    live_v2_events = [
+        _mk(
+            "nh-l1",
+            live_v2_hour + timedelta(minutes=10),
+            city="dallas",
+            region="TX",
+            metro="623",
+            pop="DFW",
+            asn="15169",
+            c_speed="broadband",
+            tcp_rtt=18_000.0,
+            ploss=0.04,
+            lat="32.78",
+            lon="-96.80",
+        ),
+    ]
+    legacy_events = [
+        _mk(
+            f"nh-v1-{i}",
+            legacy_start + timedelta(minutes=i),
+            city="new york",
+            region="NY",
+            metro="501",
+            pop="IAD",
+            asn="13335",
+            c_speed="mobile",
+            tcp_rtt=40_000.0,
+            ploss=0.05,
+            lat="40.71",
+            lon="-74.01",
+        )
+        for i in range(60)
+    ]
+    gap_events = [
+        _mk(
+            f"nh-gap-{i}",
+            gap_start + timedelta(minutes=i),
+            city="seattle",
+            region="WA",
+            metro="819",
+            pop="SEA",
+            asn="15169",
+            c_speed="mobile",
+            status=503 if i % 10 == 0 else 200,
+            tcp_rtt=50_000.0,
+            ploss=0.06,
+            lat="47.61",
+            lon="-122.33",
+        )
+        for i in range(60)
+    ]
+    edge_events = [
+        _mk(
+            "nh-edge-1",
+            edge_ts,
+            city="austin",
+            region="TX",
+            metro="635",
+            pop="DFW",
+            asn="13335",
+            c_speed="broadband",
+            tcp_rtt=22_000.0,
+            ploss=0.02,
+            lat="30.27",
+            lon="-97.74",
+        ),
+    ]
+    all_events = sealed_events + live_v2_events + legacy_events + gap_events + edge_events
+    v2_dim_rows = _build_v2_dim_rows(sealed_events + live_v2_events, batch_id=_BID_1, sem_ver=2)
+    v1_dim_rows = _build_v2_dim_rows(legacy_events, batch_id=_BID_2, sem_ver=1)
+
+    with Session() as db:
+        _seed_db(db, all_events, dim_rows=v2_dim_rows + v1_dim_rows, batch_ids=(_BID_1, _BID_2))
+        _create_empty_hourly_tables(db)
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        client = _HourlyChdbClient(db)
+        res = nhr.build_network_hour(client, _SVC, sealed_hour, now=end_dt + timedelta(hours=1))
+        assert res.status == "rebuilt"
+
+        monkeypatch.setattr(hs_network, "_hs_effective_network_stride", lambda *_a, **_kw: 1)
+
+        def _req(bs: int, **kw: Any) -> NetworkHealthRequest:
+            return NetworkHealthRequest(start_time=start_iso, end_time=end_iso, bucket_seconds=bs, **kw)
+
+        # bs=1800 (not 60, which clamp_bucket_seconds rounds to 290s on a 29d+30s span) exercises split_whole_hourly.
+        for bs in (3600, 1800):
+            _clear_caches()
+            raw = network_health(
+                _svc(client),
+                _req(bs),
+                start_iso,
+                end_iso,
+                v2_plan=hs_network._NetworkV2Plan("unavailable"),
+            )
+            _clear_caches()
+            client.calls.clear()
+            stitched = network_health(_svc(client), _req(bs), start_iso, end_iso)
+
+            hm_sqls = client.matching("/* hs_network:heatmap_v2 */")
+            assert len(hm_sqls) == 1
+            assert "UNION ALL" in hm_sqls[0]
+            assert "network_minute_dimensions" in hm_sqls[0]
+            if bs == 3600:
+                assert nhr.NETWORK_HOURLY_V1_TABLE in hm_sqls[0]
+                mm_sqls = client.matching("/* hs_network:map_metro_v2 */")
+                assert len(mm_sqls) == 1 and "UNION ALL" in mm_sqls[0]
+                assert nhr.NETWORK_HOURLY_V1_TABLE in mm_sqls[0]
+            else:
+                map_sqls = client.matching("/* hs_network:map_v2 */")
+                metro_sqls = client.matching("/* hs_network:metro_whole_v2 */")
+                assert len(map_sqls) == 1 and "UNION ALL" in map_sqls[0]
+                assert len(metro_sqls) == 1 and "UNION ALL" in metro_sqls[0]
+                assert nhr.NETWORK_HOURLY_V1_TABLE in metro_sqls[0]
+            # Confirm raw spans cover only legacy gap, missing gap, and sub-minute edge (not sealed/live v2 hours).
+            hm_call = next((s, p) for s, p in client.calls if "/* hs_network:heatmap_v2 */" in s)
+            raw_bound_strs = sorted(
+                v.strftime("%Y-%m-%d %H:%M:%S")
+                for k, v in hm_call[1].items()
+                if k.startswith("net_raw_") and k.endswith("_s")
+            )
+            assert raw_bound_strs == sorted(
+                [legacy_str, gap_str, edge_ts.replace(second=0).strftime("%Y-%m-%d %H:%M:%S")]
+            )
+            assert sealed_hour.strftime("%Y-%m-%d %H:%M:%S") not in raw_bound_strs
+            assert live_v2_hour.strftime("%Y-%m-%d %H:%M:%S") not in raw_bound_strs
+
+            expected_rtt_reqs = sum(1 for e in all_events if float(e.get("tcp_rtt") or 0) > 0)
+            assert stitched.summary is not None and raw.summary is not None
+            assert stitched.summary.total_reqs == raw.summary.total_reqs == expected_rtt_reqs
+            assert {h.asn: h.total_reqs for h in stitched.heatmap} == {h.asn: h.total_reqs for h in raw.heatmap}
+            assert {m.city: m.total_reqs for m in stitched.metro_leaderboard} == {
+                m.city: m.total_reqs for m in raw.metro_leaderboard
+            }
+            got_map_reqs = sum(c.reqs for b in stitched.map_buckets for c in b.cities)
+            exp_map_reqs = sum(c.reqs for b in raw.map_buckets for c in b.cities)
+            assert got_map_reqs == exp_map_reqs == expected_rtt_reqs
+            got_lb = {r.asn: r for r in stitched.leaderboard}
+            exp_lb = {r.asn: r for r in raw.leaderboard}
+            assert set(got_lb) == set(exp_lb)
+            for asn in exp_lb:
+                assert got_lb[asn].total_reqs == exp_lb[asn].total_reqs
+                assert got_lb[asn].c_speed_mix == exp_lb[asn].c_speed_mix
+            got_cells = {(h.asn, c.bucket): c for h in stitched.heatmap for c in h.buckets}
+            exp_cells = {(h.asn, c.bucket): c for h in raw.heatmap for c in h.buckets}
+            assert set(got_cells) == set(exp_cells)
+            for key in exp_cells:
+                assert got_cells[key].reqs == exp_cells[key].reqs
+                # ASN denominator includes tcp_rtt=0 rows in v2 dimensions (nh-s4), unlike raw WHERE _rtt > 0.
+                if bs == 3600 and key[0] == 13335 and key[1].startswith(sealed_hour.strftime("%Y-%m-%dT%H:")):
+                    assert got_cells[key].avg_ploss == pytest.approx(0.04 / 3.0, abs=1e-4)
+                    assert got_cells[key].error_pct == pytest.approx(200.0 / 3.0, abs=0.01)
+                else:
+                    assert got_cells[key].avg_ploss == pytest.approx(exp_cells[key].avg_ploss, abs=1e-4)
+                    assert got_cells[key].error_pct == pytest.approx(exp_cells[key].error_pct, abs=0.01)
+            got_map_cells = {(b.bucket, c.country, c.metro_code): c for b in stitched.map_buckets for c in b.cities}
+            exp_map_cells = {(b.bucket, c.country, c.metro_code): c for b in raw.map_buckets for c in b.cities}
+            assert set(got_map_cells) == set(exp_map_cells)
+            for mkey in exp_map_cells:
+                assert got_map_cells[mkey].reqs == exp_map_cells[mkey].reqs
+                assert got_map_cells[mkey].avg_ploss == pytest.approx(exp_map_cells[mkey].avg_ploss, abs=1e-4)
+                assert got_map_cells[mkey].error_pct == pytest.approx(exp_map_cells[mkey].error_pct, abs=0.01)
+            assert edge_str >= edge_ts.replace(second=0).strftime("%Y-%m-%d %H:%M:%S")
+
+        # map_only stitches via map_v2 without running heatmap_v2.
+        _clear_caches()
+        client.calls.clear()
+        raw_map = network_health(
+            _svc(client),
+            _req(3600, sections=["map_buckets"]),
+            start_iso,
+            end_iso,
+            v2_plan=hs_network._NetworkV2Plan("unavailable"),
+        )
+        _clear_caches()
+        client.calls.clear()
+        stitched_map = network_health(_svc(client), _req(3600, sections=["map_buckets"]), start_iso, end_iso)
+        assert not client.matching("/* hs_network:heatmap_v2 */")
+        assert any("UNION ALL" in s for s in client.matching("/* hs_network:map_v2 */"))
+        assert sum(c.reqs for b in stitched_map.map_buckets for c in b.cities) == sum(
+            c.reqs for b in raw_map.map_buckets for c in b.cities
+        )
+
+        # Filters and sub-minute bucket_seconds stay strictly on raw fallback.
+        for bad_req in (
+            _req(3600, filters={"country": {"mode": "include", "values": ["US"]}}),
+            _req(30),
+        ):
+            _clear_caches()
+            client.calls.clear()
+            network_health(_svc(client), bad_req, start_iso, end_iso)
+            assert not client.matching("/* hs_network:heatmap_v2 */")
+            assert not client.matching("/* hs_network:map_v2 */")
+            assert not client.matching("/* hs_network:map_metro_v2 */")
+
+
+@pytest.mark.parametrize("table_name", ["request_facts", "request_facts_v2"])
+def test_network_health_raw_fallback_drops_redundant_rtt_where_on_v2_only(
+    monkeypatch: pytest.MonkeyPatch, table_name: str
+) -> None:
+    _clear_caches()
+    monkeypatch.setattr(hs_network, "request_facts_read_table", lambda: table_name)
+    start_s, end_s = "2026-12-25T10:00:00Z", "2026-12-25T11:00:00Z"
+
+    def _handler(sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "/* network:v2_coverage */" in sql:
+            return [{"dim_legacy": 10, "summary_rows": 0, "uncovered_minutes": 0, "legacy_uncovered_minutes": 0}]
+        if "FROM request_aggregates" in sql:
+            return []
+        return []
+
+    client = FakeRealCHClient(_handler)
+    is_v2 = table_name == "request_facts_v2"
+    # map_asn="all" exercises combine_metro_in_map map_sql + speed_sql + h_sql.
+    network_health(
+        _svc(client),
+        NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=60),
+        start_s,
+        end_s,
+    )
+    map_comb = next(s for s, *_ in client.calls if "AS lat" in s and "GROUP BY GROUPING SETS" in s)
+    speed_sql = next(s for s, *_ in client.calls if "GROUP BY asn, c_speed" in s)
+    h_sql = next(s for s, *_ in client.calls if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in s)
+    if is_v2:
+        assert "`_cf_tcp_rtt` > 0" in map_comb and "WHERE _rtt > 0" not in map_comb
+        assert "`_cf_tcp_rtt` > 0" in speed_sql and "AND toFloat64(`_cf_tcp_rtt`) > 0" not in speed_sql
+        assert "`_cf_tcp_rtt` > 0" in h_sql and "WHERE _rtt > 0" not in h_sql
+    else:
+        assert "WHERE _rtt > 0" in map_comb
+        assert "AND toFloat64OrNull(custom_fields['tcp_rtt']) > 0" in speed_sql
+        assert "WHERE _rtt > 0" in h_sql
+
+    # map_asn!="all" exercises separate map_sql + metro_sql.
+    _clear_caches()
+    client.calls.clear()
+    network_health(
+        _svc(client),
+        NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=60, map_asn="13335"),
+        start_s,
+        end_s,
+    )
+    map_sep = next(s for s, *_ in client.calls if "AS lat" in s and "LIMIT 100 BY bucket_ts" in s)
+    metro_sql = next(s for s, *_ in client.calls if "AS total_reqs" in s)
+    if is_v2:
+        assert "`_cf_tcp_rtt` > 0" in map_sep and "WHERE _rtt > 0" not in map_sep
+        assert "`_cf_tcp_rtt` > 0" in metro_sql and "_rtt > 0 AND" not in metro_sql
+    else:
+        assert "WHERE _rtt > 0" in map_sep
+        assert "WHERE _rtt > 0 AND" in metro_sql
+
+
+@pytest.mark.parametrize("enable_analyzer", [0, 1])
+def test_network_health_h_sql_skips_unused_merges_on_whole_rollup_chdb_parity(
+    monkeypatch: pytest.MonkeyPatch, enable_analyzer: int
+) -> None:
+    from concurrent.futures import Future
+
+    from chdb.session import Session
+
+    _clear_caches()
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    start_dt = datetime(2026, 9, 14, 0, 0, tzinfo=UTC)
+    end_dt = datetime(2026, 9, 14, 2, 0, tzinfo=UTC)
+    start_s, end_s = start_dt.isoformat(), end_dt.isoformat()
+    events = [
+        {
+            **_event(
+                "hs-1",
+                start_dt + timedelta(minutes=10),
+                asn="7922",
+                status=200,
+                cache="HIT",
+                tcp_rtt=20_000.0,
+                resp_bytes=2000,
+            ),
+            "c_speed": "fast",
+            "ploss": 0.01,
+        },
+        {
+            **_event(
+                "hs-2",
+                start_dt + timedelta(minutes=20),
+                asn="7922",
+                status=503,
+                cache="MISS",
+                tcp_rtt=80_000.0,
+                resp_bytes=1000,
+            ),
+            "c_speed": "slow",
+            "ploss": 0.05,
+        },
+        {
+            **_event(
+                "hs-3",
+                start_dt + timedelta(hours=1, minutes=10),
+                asn="7922",
+                status=200,
+                cache="HIT",
+                tcp_rtt=50_000.0,
+                resp_bytes=2500,
+            ),
+            "c_speed": "medium",
+            "ploss": 0.03,
+        },
+    ]
+
+    with Session() as db:
+        _seed_db(db, events, dim_rows=[], batch_ids=(_BID_1,))
+        db.query(f"SET enable_analyzer = {enable_analyzer}")
+        client = _ChdbClient(db)
+        top_fut: Future[list[int] | None] = Future()
+        top_fut.set_result([7922])
+        network_health(
+            _svc(client),
+            NetworkHealthRequest(start_time=start_s, end_time=end_s, bucket_seconds=3600, top_n=10),
+            start_s,
+            end_s,
+            top_asn_fut=top_fut,
+            v2_plan=hs_network._NetworkV2Plan("unavailable"),
+            window_rows_fn=lambda: 3.0,
+        )
+        new_sql, new_params = next((s, p) for s, p in client.calls if "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw" in s)
+        new_rows = client.execute(new_sql, new_params)
+        gs_sql = (
+            new_sql.replace(
+                "SELECT _iw AS is_whole, asn, _bkt AS bucket_ts,",
+                "SELECT grouping(bucket_ts) AS is_whole, asn, bucket_ts,",
+            )
+            .replace("quantileTDigestMergeIf(0.5)(tp_st, _iw = 0)", "quantileTDigestMerge(0.5)(tp_st)")
+            .replace("quantileTDigestMergeIf(0.5)(rcong_st, _iw = 0)", "quantileTDigestMerge(0.5)(rcong_st)")
+            .replace("quantileTDigestMergeIf(0.5)(rvar_st, _iw = 0)", "quantileTDigestMerge(0.5)(rvar_st)")
+            .replace("sumMapIf(speed_map_st.1, speed_map_st.2, _iw = 0)", "sumMap(speed_map_st.1, speed_map_st.2)")
+            .replace(
+                "ARRAY JOIN [toUInt8(0), toUInt8(1)] AS _iw "
+                "GROUP BY _iw, asn, if(_iw = 1, toInt64(0), toInt64(bucket_ts)) AS _bkt ",
+                "GROUP BY GROUPING SETS ((asn, bucket_ts), (asn)) ",
+            )
+        )
+        gs_rows = client.execute(gs_sql, new_params)
+
+    assert len(new_rows) == len(gs_rows) == 3
+    whole_new = next(r for r in new_rows if int(r["is_whole"]) == 1)
+    whole_gs = next(r for r in gs_rows if int(r["is_whole"]) == 1)
+    assert whole_new["throughput_bps"] is None
+    assert whole_new["rtt_congestion_us"] is None
+    assert whole_new["rtt_jitter_us"] is None
+    assert whole_new["speed_map"] == [[], []]
+    assert whole_new["reqs"] == whole_gs["reqs"] == 3
+    assert whole_new["rtt_quants"] == pytest.approx(whole_gs["rtt_quants"])
+    assert whole_new["avg_ploss"] == pytest.approx(whole_gs["avg_ploss"])
+    assert whole_new["error_pct"] == pytest.approx(whole_gs["error_pct"])
+    for nr, gr in zip(
+        sorted((r for r in new_rows if int(r["is_whole"]) == 0), key=lambda r: int(r["bucket_ts"])),
+        sorted((r for r in gs_rows if int(r["is_whole"]) == 0), key=lambda r: int(r["bucket_ts"])),
+        strict=True,
+    ):
+        assert nr == gr
