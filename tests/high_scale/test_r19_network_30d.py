@@ -931,7 +931,7 @@ def test_network_health_mixed_30d_v2_hourly_legacy_gap_and_edge_chdb_parity(
         def _req(bs: int, **kw: Any) -> NetworkHealthRequest:
             return NetworkHealthRequest(start_time=start_iso, end_time=end_iso, bucket_seconds=bs, **kw)
 
-        # bs=1800 (not 60, which clamp_bucket_seconds rounds to 290s on a 29d+30s span) exercises split_whole_hourly.
+        # bs=1800 (not 60, which clamp_bucket_seconds rounds to 300s on a 29d+30s span) exercises split_whole_hourly.
         for bs in (3600, 1800):
             _clear_caches()
             raw = network_health(
@@ -1029,17 +1029,25 @@ def test_network_health_mixed_30d_v2_hourly_legacy_gap_and_edge_chdb_parity(
             c.reqs for b in raw_map.map_buckets for c in b.cities
         )
 
-        # Filters and sub-minute bucket_seconds stay strictly on raw fallback.
-        for bad_req in (
-            _req(3600, filters={"country": {"mode": "include", "values": ["US"]}}),
-            _req(30),
+        # Filters and genuinely sub-minute effective bucket_seconds stay strictly on raw fallback.
+        short_start_iso = (end_dt - timedelta(hours=1)).isoformat()
+        for bad_req, s_iso in (
+            (_req(3600, filters={"country": {"mode": "include", "values": ["US"]}}), start_iso),
+            (_req(30), short_start_iso),
         ):
             _clear_caches()
             client.calls.clear()
-            network_health(_svc(client), bad_req, start_iso, end_iso)
+            network_health(_svc(client), bad_req, s_iso, end_iso)
             assert not client.matching("/* hs_network:heatmap_v2 */")
             assert not client.matching("/* hs_network:map_v2 */")
             assert not client.matching("/* hs_network:map_metro_v2 */")
+
+        # On 29d+30s, bs=30 clamps to 300s (a multiple of 60) and stays eligible for rollup.
+        _clear_caches()
+        client.calls.clear()
+        clamped_res = network_health(_svc(client), _req(30), start_iso, end_iso)
+        assert clamped_res.summary is not None
+        assert client.matching("/* hs_network:heatmap_v2 */")
 
 
 @pytest.mark.parametrize("table_name", ["request_facts", "request_facts_v2"])
