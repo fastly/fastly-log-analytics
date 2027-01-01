@@ -6821,3 +6821,330 @@ def test_r63_impossible_distance_preagg_and_gate_chdb_parity(
         assert {r["fp"] for r in got_rows} >= {"fp_far", "fp_multi", "fp_antipode_flag"}
         assert "fp_same" not in {r["fp"] for r in got_rows}
         assert "fp_antipode_ok" not in {r["fp"] for r in got_rows}
+
+
+def test_r67_url_cache_single_pass_and_window_rollup_prune_parity(tmp_path: Path) -> None:
+    import json
+
+    chdb_session = pytest.importorskip("chdb.session")
+    from backend.core import cache_state
+    from tests.high_scale.conftest import clickhouse_single_node_ddl
+
+    svc = "svc-r67-uc"
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    b_hid = "22222222-2222-2222-2222-222222222222"
+    b_start = datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    w_end = datetime(2026, 12, 20, 16, 0, tzinfo=UTC)
+    b_span = (b_start, datetime(2026, 12, 20, 11, 0, tzinfo=UTC))
+    w_span = (w_start, datetime(2026, 12, 20, 15, 0, tzinfo=UTC))
+    b_settled = ((int(b_start.timestamp()), 100),)
+    b_unsettled = ((int(datetime(2026, 12, 20, 9, 0, tzinfo=UTC).timestamp()), int(b_span[1].timestamp())),)
+    w_settled = ((int(w_start.timestamp()), 100),)
+    w_unsettled = ((int(datetime(2026, 12, 20, 13, 0, tzinfo=UTC).timestamp()), int(w_span[1].timestamp())),)
+
+    uc_sql, uc_src = batches._build_url_cache(
+        {"cache_collapse", "cacheability_regression"},
+        present={"url", "cache"},
+        rollup_span=b_span,
+        window_rollup_span=w_span,
+        settled_hours=b_settled,
+        unsettled_spans=b_unsettled,
+        window_settled_hours=w_settled,
+        window_unsettled_spans=w_unsettled,
+        filter_clause="",
+        baseline_hours=4.0,
+        window_hours=4.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    assert uc_src == "mixed"
+    assert "win_urls AS (" in uc_sql
+    # 1 fenced union (raw + b_unsettled + w_unsettled) + b_settled + w_settled = 3 wrapped branches.
+    assert uc_sql.count("replaceRegexpOne(") == 3
+
+    geo_sql, geo_src = batches._build_geo(
+        {"new_country_traffic", "new_city_traffic", "city_surges", "city_error_spikes"},
+        present={"country", "city", "region", "status"},
+        rollup_span=b_span,
+        window_rollup_span=w_span,
+        settled_hours=b_settled,
+        unsettled_spans=b_unsettled,
+        window_settled_hours=w_settled,
+        window_unsettled_spans=w_unsettled,
+        filter_clause="",
+        baseline_hours=4.0,
+        window_hours=4.0,
+        baseline_start=b_start,
+        window_start=w_start,
+        window_end=w_end,
+    )
+    assert geo_src == "mixed"
+    assert "win_geo AS (" in geo_sql
+
+    with chdb_session.Session(path=str(tmp_path / "chdb_r67_uc")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        for stmt in clickhouse_single_node_ddl():
+            db.query(stmt)
+        db.query(
+            "INSERT INTO high_scale_batch_publications "
+            "(batch_id, service_id, domain, generation, batch_digest, expected_rows, visible_rows, "
+            "quorum_acked, publication_state, manifest_version) VALUES "
+            f"('{b_vis}','{svc}','request',1,'d',1,1,1,'visible',1), "
+            f"('{b_hid}','{svc}','request',2,'d',1,1,1,'pending',1)"
+        )
+        # Verify single-pass classifier parity against ch_ratio_predicates/ch_outcome_in across edge strings & types.
+        spec = json.loads(cache_state.SPEC_PATH.read_text("utf-8"))
+        cache_vals = [c["state"] for c in spec["cases"]] + [
+            None,
+            "",
+            "   ",
+            "\t\r\n hit-stale-refresh-wait-cluster \v\f",
+            "ERROR-HIT",
+            "BG-ERROR-MISS",
+            "FOO-HIT",
+            "UPGRADE-CLUSTER",
+            "hitpass-wait",
+            "  \u00a0MISS  ",
+            "mıss",
+        ]
+        hit_old, cach_old = cache_state.ch_ratio_predicates("hit_ratio", "cache")
+        pass_old = cache_state.ch_outcome_in("cache", "pass")
+        cls_sql = batches._URL_CACHE_CLASS_SQL
+        for col_type in ("String", "LowCardinality(String)", "Nullable(String)"):
+            tname = "cs_" + col_type.replace("(", "_").replace(")", "")
+            db.query(
+                f"CREATE TABLE {tname} (url String, cache {col_type}, n Float64) ENGINE = MergeTree() ORDER BY url"
+            )
+            vals = []
+            for idx, raw in enumerate(cache_vals):
+                if raw is None and "Nullable" in col_type:
+                    lit = "NULL"
+                else:
+                    s = (
+                        ("" if raw is None else raw)
+                        .replace("\\", "\\\\")
+                        .replace("'", "\\'")
+                        .replace("\t", "\\t")
+                        .replace("\n", "\\n")
+                        .replace("\r", "\\r")
+                        .replace("\v", "\\v")
+                        .replace("\f", "\\f")
+                    )
+                    lit = f"'{s}'"
+                vals.append(f"('u{idx}', {lit}, 1.0)")
+            db.query(f"INSERT INTO {tname} VALUES " + ", ".join(vals))
+            for analyzer in (0, 1):
+                old_r = json.loads(
+                    str(
+                        db.query(
+                            f"SELECT url, sumIf(n, {hit_old}) h, sumIf(n, {cach_old}) c, sumIf(n, {pass_old}) p "
+                            f"FROM {tname} GROUP BY url ORDER BY url SETTINGS enable_analyzer={analyzer}",
+                            "JSON",
+                        )
+                    )
+                )["data"]
+                new_r = json.loads(
+                    str(
+                        db.query(
+                            "SELECT url, sumIf(n, _cs = 1) h, sumIf(n, _cs IN (1, 2)) c, sumIf(n, _cs = 3) p "
+                            f"FROM (SELECT url, n, {cls_sql} AS _cs FROM {tname}) "
+                            f"GROUP BY url ORDER BY url SETTINGS enable_analyzer={analyzer}",
+                            "JSON",
+                        )
+                    )
+                )["data"]
+                assert old_r == new_r, (col_type, analyzer)
+
+        # Verify win_urls and win_geo keep rows straddling rollup + uncovered raw tail and return [] on empty window.
+        db.query(
+            "INSERT INTO request_insight_hourly_settled_v1 "
+            "(service_id, bucket_start, shape, url, cf_cache, generation, request_count, row_count) VALUES "
+            f"('{svc}','2026-12-20 08:00:00','url_cache','/collapse',' HIT-CLUSTER ',100,25.0,25),"
+            f"('{svc}','2026-12-20 12:00:00','url_cache','/collapse','MISS',100,3.0,3),"
+            f"('{svc}','2026-12-20 08:00:00','url_cache','/dead','HIT',100,200.0,200)"
+        )
+        db.query(
+            "INSERT INTO request_insight_hourly_settled_v1 "
+            "(service_id, bucket_start, shape, country, cf_city, cf_region, cf_status, generation, request_count, row_count) VALUES "
+            f"('{svc}','2026-12-20 08:00:00','geo','US','Austin','TX','200',100,10.0,10),"
+            f"('{svc}','2026-12-20 12:00:00','geo','ZZ','NewCity','','200',100,3.0,3)"
+        )
+        db.query(
+            "INSERT INTO request_facts (service_id, event_timestamp, batch_id, publication_state, country, url, custom_fields) VALUES "
+            f"('{svc}','2026-12-20 15:10:00.000','{b_vis}','visible','ZZ','/collapse',map('cache','MISS-WAIT','city','NewCity','region','','status','200')),"
+            f"('{svc}','2026-12-20 15:11:00.000','{b_vis}','visible','ZZ','/collapse',map('cache','miss','city','NewCity','region','','status','200'))"
+        )
+        params = {
+            "service_id": svc,
+            "baseline_start": f"{b_start.timestamp():.3f}",
+            "window_start": f"{w_start.timestamp():.3f}",
+            "window_end": f"{w_end.timestamp():.3f}",
+            "rollup_start": f"{b_span[0].timestamp():.3f}",
+            "rollup_end": f"{b_span[1].timestamp():.3f}",
+            "w_rollup_start": f"{w_span[0].timestamp():.3f}",
+            "w_rollup_end": f"{w_span[1].timestamp():.3f}",
+            "baseline_hours": "4.0",
+            "window_hours": "4.0",
+        }
+        empty_params = {
+            **params,
+            "window_start": f"{datetime(2026, 12, 22, 12, 0, tzinfo=UTC).timestamp():.3f}",
+            "window_end": f"{datetime(2026, 12, 22, 16, 0, tzinfo=UTC).timestamp():.3f}",
+            "w_rollup_start": f"{datetime(2026, 12, 22, 12, 0, tzinfo=UTC).timestamp():.3f}",
+            "w_rollup_end": f"{datetime(2026, 12, 22, 15, 0, tzinfo=UTC).timestamp():.3f}",
+        }
+        for analyzer in (0, 1):
+            uc_rows = json.loads(str(db.query(f"{uc_sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=params)))[
+                "data"
+            ]
+            assert [r["url"] for r in uc_rows] == ["/collapse"]
+            geo_rows = json.loads(
+                str(db.query(f"{geo_sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=params))
+            )["data"]
+            assert {(int(r["g_city"]), r["country"], r["city"]) for r in geo_rows} == {
+                (1, "ZZ", ""),
+                (0, "ZZ", "NewCity"),
+            }
+            assert (
+                json.loads(str(db.query(f"{uc_sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=empty_params)))[
+                    "data"
+                ]
+                == []
+            )
+            assert (
+                json.loads(
+                    str(db.query(f"{geo_sql} SETTINGS enable_analyzer={analyzer}", "JSON", params=empty_params))
+                )["data"]
+                == []
+            )
+
+
+def test_r67_nasn_prewhere_and_latency_dim_set_subquery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import json
+
+    chdb_session = pytest.importorskip("chdb.session")
+    b_start = datetime(2026, 12, 20, 8, 0, tzinfo=UTC)
+    w_start = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    b_vis = "11111111-1111-1111-1111-111111111111"
+    all_det = {"network_asn_health", "asn_metro_performance", "metro_delivery_degradation"}
+    win_rows = [
+        {"kind": "nah_asn", "k": "15169", "w_total": 60, "w_ploss": 0.05, "w_jitter": 25000.0, "w_retrans": 2.0},
+        {"kind": "nah_asn", "k": "7922", "w_total": 60, "w_ploss": 0.05, "w_jitter": 25000.0, "w_retrans": 2.0},
+        {"kind": "amp", "k": "15169", "k2": "502", "w_total": 30, "amp_w_med": 60.0},
+        {"kind": "amp", "k": "7922", "k2": "501", "w_total": 30, "amp_w_med": 20.5},
+        {"kind": "mdd_metro", "k": "502", "w_total": 30, "mdd_w_med": 15000.0},
+        {"kind": "mdd_metro", "k": "501", "w_total": 30, "mdd_w_med": 15000.0},
+    ]
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "true")
+    v2_specs, _ = batches._build_network_asn_phase2_specs(
+        all_det, win_rows, filter_clause="", baseline_hours=4.0, baseline_start=b_start, window_start=w_start
+    )
+    v2_sql, v2_params = v2_specs["combined"]
+    v2_pre = v2_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert "AS is_nah" in v2_pre and "AS is_amp" in v2_pre and "AS is_mdd" in v2_pre
+    assert "WHERE is_nah OR is_amp OR is_mdd" not in v2_sql
+
+    monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")
+    v1_specs, _ = batches._build_network_asn_phase2_specs(
+        all_det, win_rows, filter_clause="", baseline_hours=4.0, baseline_start=b_start, window_start=w_start
+    )
+    v1_sql, v1_params = v1_specs["combined"]
+    v1_pre = v1_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
+    assert "nah_k" in v1_pre and "_amp_t" in v1_pre and "_mdd_raw_id" in v1_pre
+    assert "tcp_rtt" not in v1_pre and "delivery_rate" not in v1_pre
+
+    many_cities = [
+        {
+            "g_pop": 1,
+            "g_reg": 1,
+            "g_city": 0,
+            "city": "O'Fallon" if i == 0 else f"City{i}",
+            "region": "" if i == 1 else f"R{i % 5}",
+            "country": "US",
+            "w_total": 20,
+            "w_p95": 500.0,
+        }
+        for i in range(40)
+    ]
+    lat_spec, _ = batches._build_latency_dim_baseline(
+        {"city_latency_regressions"},
+        many_cities,
+        filter_clause="",
+        baseline_hours=4.0,
+        baseline_start=b_start,
+        window_start=w_start,
+    )
+    assert lat_spec is not None
+    lat_sql, lat_params = lat_spec
+    assert "IN (SELECT arrayJoin(" in lat_sql
+
+    with chdb_session.Session(path=str(tmp_path / "chdb_r67_nasn")) as db:
+        db.query("SET session_timezone = 'UTC'")
+        db.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "service_id String, domain String, generation UInt64, batch_id UUID, "
+            "publication_state String, manifest_version UInt64"
+            ") ENGINE = MergeTree() ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        db.query(f"INSERT INTO high_scale_batch_publications VALUES ('svc1', 'request', 1, '{b_vis}', 'visible', 1)")
+        db.query(
+            "CREATE TABLE request_facts ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+            "custom_fields Map(String, String)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+        )
+        db.query(
+            "CREATE TABLE request_facts_v2 ("
+            "service_id LowCardinality(String), event_timestamp DateTime64(3, 'UTC'), batch_id UUID, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2), country LowCardinality(String), "
+            "custom_fields Map(String, String), "
+            "`_cf_asn` Nullable(UInt32), `_cf_metro` Nullable(UInt32), `_cf_ploss` Nullable(Float64), "
+            "`_cf_rtt_var` Nullable(UInt32), `_cf_retrans` Nullable(UInt64), "
+            "`_cf_tcp_rtt` Nullable(UInt32), `_cf_delivery_rate` Nullable(UInt64)"
+            ") ENGINE = MergeTree() ORDER BY (service_id, event_timestamp)"
+        )
+        v1_vals, v2_vals = [], []
+        # Every row matches is_nah=1 while overlapping amp (15169, 502) and mdd (502) to catch short-circuit bugs.
+        for i in range(100):
+            rtt = 30000 if i < 20 else 50000
+            dr = 40000 if i < 30 else 10000
+            cf = (
+                f"map('asn','15169','metro','502','ploss','0.02','rtt_var','1000','retrans','1',"
+                f"'tcp_rtt','{rtt}','delivery_rate','{dr}')"
+            )
+            v1_vals.append(f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',{cf})")
+            v2_vals.append(
+                f"('svc1','2026-12-20 10:00:00.000','{b_vis}','visible','US',{cf},15169,502,0.02,1000,1,{rtt},{dr})"
+            )
+        db.query("INSERT INTO request_facts VALUES " + ", ".join(v1_vals))
+        db.query("INSERT INTO request_facts_v2 VALUES " + ", ".join(v2_vals))
+        base_p = {
+            "service_id": "svc1",
+            "baseline_start": f"{b_start.timestamp():.3f}",
+            "window_start": f"{w_start.timestamp():.3f}",
+        }
+        for sql, extra_p in ((v1_sql, v1_params), (v2_sql, v2_params)):
+            bound = {**base_p, **{k: str(v) for k, v in extra_p.items()}}
+            for analyzer in (0, 1):
+                rows = json.loads(
+                    str(
+                        db.query(
+                            f"{sql} SETTINGS enable_analyzer={analyzer}, short_circuit_function_evaluation='force_enable'",
+                            "JSON",
+                            params=bound,
+                        )
+                    )
+                )["data"]
+                by_d = {int(r["d"]): r for r in rows}
+                assert set(by_d) == {0, 1, 2}
+                assert int(by_d[0]["b_total"]) == 100
+                assert int(by_d[1]["amp_b_le"]) == 20 and int(by_d[1]["b_total"]) == 100
+                assert int(by_d[2]["mdd_b_ge"]) == 30 and int(by_d[2]["b_total"]) == 100
+
+        lat_bound = {**base_p, **{k: str(v) for k, v in lat_params.items()}}
+        explain = str(db.query(f"EXPLAIN actions=1 {lat_sql} SETTINGS enable_analyzer=1", "TSV", params=lat_bound))
+        assert "CreatingSets" in explain
