@@ -2021,32 +2021,37 @@ def _base_sql(
         )
 
     if insight_id == "new_probe_urls":
+        pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
         projection = (
             f"url AS url, if(event_timestamp >= {{window_start:DateTime64(3)}}, {_column_expr('status', target)}, "
             "CAST(NULL, 'Nullable(Int32)')) AS status"
         )
         row_filter = f" AND ({row_filter_sql})" if row_filter_sql else ""
         use_url_probe_col = is_v2 and has_url_is_probe
-        lead_prewhere = _URL_IS_PROBE_PREWHERE if use_url_probe_col else prewhere_sql
+        base_lead_pre = _URL_IS_PROBE_PREWHERE if use_url_probe_col else prewhere_sql
+        lead_prewhere = f"{base_lead_pre} AND {pk_scope}" if base_lead_pre else pk_scope
         lead_probe_where = f" AND ({prewhere_sql})" if use_url_probe_col else ""
+        lead_where = f"WHERE {batch_fence} AND " if batch_fence else "WHERE "
         lead_cte = (
             f"probe_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {lead_prewhere} "
-            f"WHERE {scope} AND event_timestamp >= {lower} "
+            f"{lead_where}event_timestamp >= {lower} "
             "AND event_timestamp >= ({window_start:DateTime64(3)} - INTERVAL 2 HOUR) "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{lead_probe_where} AND url != ''{row_filter} "
             "GROUP BY url HAVING sumIf(toUInt64(1), event_timestamp >= {window_start:DateTime64(3)}) > 0 "
             "AND sumIf(toUInt64(1), event_timestamp < {window_start:DateTime64(3)}) = 0), "
         )
         probe_outer_pre = f"{_URL_IS_PROBE_PREWHERE} AND " if use_url_probe_col else ""
+        from_where = f"WHERE {batch_fence} AND " if batch_fence else "WHERE "
         from_clause = (
-            f"FROM {target} PREWHERE {probe_outer_pre}url IN (SELECT url FROM probe_w_urls) WHERE {scope} "
-            f"AND event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
+            f"FROM {target} PREWHERE {probe_outer_pre}{pk_scope} AND url IN (SELECT url FROM probe_w_urls) "
+            f"{from_where}event_timestamp >= {lower} AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}"
         )
     elif insight_id == "error_spikes":
         pk_scope, batch_fence = split_visible_fact_clauses("request", table=target)
+        lead_where = f"WHERE {batch_fence} AND " if batch_fence else "WHERE "
         lead_cte = (
-            f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 "
-            f"WHERE {scope} AND event_timestamp >= {{window_start:DateTime64(3)}} "
+            f"err_w_urls AS (SELECT DISTINCT url FROM {target} PREWHERE {_column_expr('status', target)} >= 500 AND {pk_scope} "
+            f"{lead_where}event_timestamp >= {{window_start:DateTime64(3)}} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{w_only_sample}), "
         )
         where_parts = [p for p in (batch_fence, f"({row_filter_sql})" if row_filter_sql else "") if p]
@@ -3232,7 +3237,7 @@ def fused_sbv_and_shield_edge_only_sql(
             "event_timestamp < {window_start:DateTime64(3)} AS is_b, "
             f"{is_sp_expr} AS _is_sp, "
             f"{ottfb_ms_expr} AS _ottfb_ms "
-            f"FROM {target} PREWHERE {pk_scope} AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
+            f"FROM {target} PREWHERE {pk_scope} AND (position({_column_expr('ua', target)}, 'Chrome/') > 0 OR {is_sp_expr}) AND event_timestamp >= {{baseline_start:DateTime64(3)}} "
             f"AND event_timestamp < {{window_end:DateTime64(3)}}{time_sample}{filter_pred}"
             f"{fence_where}"
             ") "
