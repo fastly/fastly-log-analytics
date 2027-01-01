@@ -24,6 +24,7 @@ an operator does this; the worker never abandons.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -80,7 +81,14 @@ _VISIBLE_RECEIPT_CACHE_TTL_S = 1800.0
 _VISIBLE_RECEIPT_CACHE_MAXSIZE = 32768
 _MAX_RETIRED_RECEIPTS_PER_SWEEP = 500
 _MIN_RETIRE_PENDING_AGE_S = 60.0
+_RETIRE_START_BUCKET_SECONDS = 60.0
 _NIL_EVENT_ID = "00000000-0000-0000-0000-000000000000"
+
+
+def _retire_start_batch_id(service_id: str, bucket: int) -> str:
+    digest = hashlib.sha256(f"{service_id}:{bucket}".encode()).hexdigest()
+    return f"{digest[:8]}-0000-0000-0000-000000000000"
+
 
 _TERMINAL_SOURCE_STATUSES = frozenset({"acknowledged", "source_deleted"})
 _DURABLE_DIRECT_SOURCE_STATUSES = frozenset({"appended", "acknowledged", "source_deleted"})
@@ -864,21 +872,41 @@ class BatchReceiptRetirer:
         after: tuple[str, str, str] | None = None,
         per_domain_limit: int | None = None,
         domain_after: Mapping[str, tuple[str, str]] | None = None,
+        domain_wrap_start: Mapping[str, str] | None = None,
+        default_wrap_start: str | None = None,
     ) -> tuple[list[dict[str, Any]], tuple[str, str, str] | None]:
         if not service_id:
             return [], None
         min_age_s = max(int(_MIN_RETIRE_PENDING_AGE_S), int(min_age_seconds))
         page_limit = max(1, int(limit))
         params: dict[str, Any] = {"service_id": service_id}
+        use_wrap = (after is None or bool(domain_after)) and (bool(domain_wrap_start) or default_wrap_start is not None)
+        fallback_ws = default_wrap_start if default_wrap_start is not None else "00000000-0000-0000-0000-000000000000"
+
+        def _ws_for_domain(dom: str) -> str:
+            if domain_wrap_start and dom in domain_wrap_start:
+                return domain_wrap_start[dom]
+            return fallback_ws
+
         after_clause = ""
         if domain_after:
             exclusions: list[str] = []
             for idx, (dom, (gen, bid)) in enumerate(sorted(domain_after.items())):
                 dk, gk, bk = f"da_d_{idx}", f"da_g_{idx}", f"da_b_{idx}"
-                exclusions.append(
-                    f"(domain = {{{dk}:String}} AND (generation, batch_id) <= ({{{gk}:String}}, {{{bk}:String}}))"
-                )
-                params.update({dk: dom, gk: gen, bk: bid})
+                if use_wrap:
+                    ws = _ws_for_domain(dom)
+                    wk, rk = f"da_w_{idx}", f"da_r_{idx}"
+                    exclusions.append(
+                        f"(domain = {{{dk}:String}} AND "
+                        f"(if(batch_id >= {{{wk}:String}}, 0, 1), batch_id, generation) <= "
+                        f"({{{rk}:UInt8}}, {{{bk}:String}}, {{{gk}:String}}))"
+                    )
+                    params.update({dk: dom, gk: gen, bk: bid, wk: ws, rk: 0 if bid >= ws else 1})
+                else:
+                    exclusions.append(
+                        f"(domain = {{{dk}:String}} AND (generation, batch_id) <= ({{{gk}:String}}, {{{bk}:String}}))"
+                    )
+                    params.update({dk: dom, gk: gen, bk: bid})
             after_clause = "WHERE NOT (" + " OR ".join(exclusions) + ") "
         elif after is not None:
             after_clause = (
@@ -892,6 +920,21 @@ class BatchReceiptRetirer:
                     "after_batch_id": after[2],
                 }
             )
+        if use_wrap:
+            if domain_wrap_start:
+                branches: list[str] = []
+                for idx, (dom, ws) in enumerate(sorted(domain_wrap_start.items())):
+                    wdk, wbk = f"ws_d_{idx}", f"ws_b_{idx}"
+                    branches.append(f"domain = {{{wdk}:String}}, {{{wbk}:String}}")
+                    params.update({wdk: dom, wbk: ws})
+                params["ws_default"] = fallback_ws
+                ws_expr = f"multiIf({', '.join(branches)}, {{ws_default:String}})"
+            else:
+                params["ws_default"] = fallback_ws
+                ws_expr = "{ws_default:String}"
+            order_clause = f"ORDER BY domain, if(batch_id >= {ws_expr}, 0, 1), batch_id, generation "
+        else:
+            order_clause = "ORDER BY domain, generation, batch_id "
         use_per_domain = per_domain_limit is not None or domain_after is not None or after is None
         if use_per_domain:
             default_per_domain = _NO_ROWS_MAX_CHUNKS_PER_SWEEP * _NO_ROWS_BLOOM_PROBE_THRESHOLD
@@ -914,7 +957,7 @@ class BatchReceiptRetirer:
             "AND argMax(visible_rows, manifest_version) = 0 "
             "AND argMax(quorum_acked, manifest_version) = 0 "
             f"AND max(updated_at) < now() - INTERVAL {min_age_s} SECOND "
-            "ORDER BY domain, generation, batch_id "
+            f"{order_clause}"
             f"{limit_clause}",
             params,
         )
@@ -1039,6 +1082,7 @@ class PublicationReaper:
         interval_seconds: float = 600.0,
         limit: int = 200,
         clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
     ) -> None:
         self._control = control
         self._visible_receipts = visible_receipts
@@ -1052,12 +1096,14 @@ class PublicationReaper:
         self._interval_seconds = interval_seconds
         self._limit = limit
         self._clock = clock
+        self._wall_clock = wall_clock
         self._last_run: dict[str, float] = {}
         self._next_interval: dict[str, float] = {}
         self._zero_progress_sweeps: dict[str, int] = {}
         self._cursor: dict[str, tuple[datetime, str] | None] = {}
         self._pending_cursor: dict[str, tuple[datetime, str] | None] = {}
         self._retire_domain_cursors: dict[str, dict[str, tuple[str, str]]] = {}
+        self._retire_domain_wraps: dict[str, dict[str, str]] = {}
         self._retire_domain_turn: dict[str, int] = {}
         self._dup_orphan_backoff: LRUCache[tuple[str, str, str, str], tuple[datetime | str | None, int, float]] = (
             LRUCache(maxsize=_DUPLICATE_ORPHAN_BACKOFF_MAXSIZE)
@@ -1371,22 +1417,17 @@ class PublicationReaper:
         visible = [
             row for row in related if row["status"] == "visible" and row["visible_rows"] == row["expected_rows"] > 0
         ]
-        pg_complete_request_attempts = {
-            attempt(row) for row in visible if row["domain"] == "request" and matches_ledger(row)
-        }
-        if not pg_complete_request_attempts:
-            return frozenset()
         orphan_domains = {info["domain"] for info in orphans.values()}
         orphan_keys_by_domain: dict[str, set[str]] = {}
         for info in orphans.values():
             orphan_keys_by_domain.setdefault(info["domain"], set()).update(info["source_keys"])
-        orphan_matching_attempts = {
+        all_orphan_keys = {key for keys in orphan_keys_by_domain.values() for key in keys}
+        # Keep ledger-verified request attempts overlapping any orphan key even when no derived sibling row exists.
+        viable_attempts = {
             attempt(row)
             for row in visible
-            if row["domain"] in orphan_domains
-            and not orphan_keys_by_domain[row["domain"]].isdisjoint(row["source_keys"])
+            if row["domain"] == "request" and matches_ledger(row) and not all_orphan_keys.isdisjoint(row["source_keys"])
         }
-        viable_attempts = pg_complete_request_attempts & orphan_matching_attempts
         if not viable_attempts:
             return frozenset()
         visible = [
@@ -1420,11 +1461,56 @@ class PublicationReaper:
             elif _receipt_visible_in_full(receipts.get(r, {}), row["visible_rows"]):
                 self._confirmed_visible_receipts[(service_id, *r)] = row["visible_rows"]
                 confirmed.append(row)
-        complete_attempts = {attempt(row) for row in confirmed if row["domain"] == "request" and matches_ledger(row)}
+        complete_request_rows = [row for row in confirmed if row["domain"] == "request" and matches_ledger(row)]
+        complete_attempts = {attempt(row) for row in complete_request_rows}
         covered: dict[str, set[str]] = {}
         for row in confirmed:
             if attempt(row) in complete_attempts:
                 covered.setdefault(row["domain"], set()).update(row["source_keys"])
+
+        # Mirror the archive path: a confirmed complete request attempt covers a derived domain only when PG has
+        # no publication row at all for that domain in that attempt (never pending, abandoned, or unconfirmed).
+        uncovered_keys_by_domain: dict[str, set[str]] = {}
+        for batch_id, info in orphans.items():
+            receipt = receipts.get(ref(batch_id, info), {})
+            if _receipt_never_visible(receipt) and receipt.get("latest_expected_rows") == info["expected_rows"]:
+                missing_keys = set(info["source_keys"]) - covered.get(info["domain"], set())
+                if missing_keys:
+                    uncovered_keys_by_domain.setdefault(info["domain"], set()).update(missing_keys)
+        if uncovered_keys_by_domain and complete_request_rows:
+            candidate_reqs = [
+                row
+                for row in complete_request_rows
+                if any(not keys.isdisjoint(row["source_keys"]) for keys in uncovered_keys_by_domain.values())
+            ]
+            presence_fn = getattr(self._control, "derived_publication_presence", None)
+            if candidate_reqs and callable(presence_fn):
+                related_attempts_by_domain: dict[str, set[tuple[str, frozenset[str]]]] = {}
+                for row in related:
+                    if row["domain"] in uncovered_keys_by_domain:
+                        related_attempts_by_domain.setdefault(row["domain"], set()).add(attempt(row))
+                wanted_domains = sorted(uncovered_keys_by_domain)
+                wanted_gens = sorted({row["generation"] for row in candidate_reqs})
+                wanted_keys = sorted({key for row in candidate_reqs for key in row["source_keys"]})
+                wanted_req_bids = sorted({row["batch_id"] for row in candidate_reqs})
+                presence = presence_fn(service_id, wanted_domains, wanted_gens, wanted_keys, wanted_req_bids)
+                if (
+                    isinstance(presence, tuple)
+                    and len(presence) == 2
+                    and isinstance(presence[0], Mapping)
+                    and isinstance(presence[1], AbstractSet)
+                ):
+                    present_by_domain, blocked_req_batches = presence
+                    for dom, missing_keys in uncovered_keys_by_domain.items():
+                        blocked_attempts = related_attempts_by_domain.get(dom, set()) | set(
+                            present_by_domain.get(dom, ())
+                        )
+                        for row in candidate_reqs:
+                            if missing_keys.isdisjoint(row["source_keys"]):
+                                continue
+                            if attempt(row) in blocked_attempts or (dom, row["batch_id"]) in blocked_req_batches:
+                                continue
+                            covered.setdefault(dom, set()).update(row["source_keys"])
 
         republished = set()
         for batch_id, info in orphans.items():
@@ -1589,6 +1675,9 @@ class PublicationReaper:
             pending_known: dict[PublicationRef, Mapping[str, Any]] = {}
             cursors = self._retire_domain_cursors.setdefault(service_id, {})
             prev_cursors = dict(cursors)
+            wraps = self._retire_domain_wraps.setdefault(service_id, {})
+            prev_wraps = dict(wraps)
+            default_ws = _retire_start_batch_id(service_id, int(self._wall_clock() // _RETIRE_START_BUCKET_SECONDS))
             per_domain_limit = 0
             if budget > 0 and callable(retired_lookup):
                 per_domain_limit = min(budget, _NO_ROWS_MAX_CHUNKS_PER_SWEEP * _NO_ROWS_BLOOM_PROBE_THRESHOLD)
@@ -1598,6 +1687,8 @@ class PublicationReaper:
                     limit=budget,
                     per_domain_limit=per_domain_limit,
                     domain_after=prev_cursors or None,
+                    domain_wrap_start=prev_wraps or None,
+                    default_wrap_start=default_ws,
                 )
                 for row in pending_rows:
                     ref = (row["domain"], row["generation"], row["batch_id"])
@@ -1620,13 +1711,16 @@ class PublicationReaper:
                 for dom in list(prev_cursors):
                     if dom not in all_by_domain:
                         cursors.pop(dom, None)
+                        wraps.pop(dom, None)
                 for dom, dom_all_rows in all_by_domain.items():
                     if dom in by_domain_rows:
                         continue
                     if len(dom_all_rows) < per_domain_limit:
                         cursors.pop(dom, None)
+                        wraps.pop(dom, None)
                     else:
                         cursors[dom] = (dom_all_rows[-1]["generation"], dom_all_rows[-1]["batch_id"])
+                        wraps[dom] = prev_wraps.get(dom, default_ws)
 
                 ordered_domains = sorted(by_domain_rows)
                 if ordered_domains:
@@ -1701,8 +1795,10 @@ class PublicationReaper:
                             budget -= len(confirmed_dom)
                         if completed_dom and len(all_by_domain[dom]) < per_domain_limit:
                             cursors.pop(dom, None)
+                            wraps.pop(dom, None)
                         elif new_cursor is not None:
                             cursors[dom] = new_cursor
+                            wraps[dom] = prev_wraps.get(dom, default_ws)
                         if budget_exhausted:
                             next_turn = (turn + idx) % len(ordered_domains)
                             break

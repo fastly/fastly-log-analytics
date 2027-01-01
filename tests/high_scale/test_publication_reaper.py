@@ -2619,6 +2619,32 @@ class _RepublishedOrphan:
             self.set_publication(attempt, "request", "expected_rows=5, visible_rows=5")
             self.set_receipt(attempt, "request", latest_expected_rows=5, latest_visible_rows=5)
 
+    def seed_archive_manifest(self, attempt: str) -> None:
+        manifest_id = f"{self.seed.sid}-{attempt}"
+        first_key = self.ATTEMPTS[attempt][0]
+        self.sql(
+            "INSERT INTO high_scale_archive_manifests ("
+            "manifest_id, service_id, domain, source_key, source_checksum, source_size, "
+            "artifact_uri, artifact_checksum, artifact_size, row_count, byte_count, canonical_digest, "
+            "schema_version, transform_version, coverage_start, coverage_end, retention_deadline, "
+            "deletion_authorization_deadline, archive_epoch, owner_epoch, state"
+            ") VALUES ("
+            "%s, %s, 'request', %s, 'c', 1, "
+            "'s3://archive/m.parquet', 'ac', 1, 1, 1, 'cd', "
+            "'1', '1', clock_timestamp() - interval '3 hours', clock_timestamp() - interval '2 hours', "
+            "clock_timestamp() + interval '1 day', clock_timestamp() + interval '2 days', 1, 1, 'manifest_committed'"
+            ") ON CONFLICT (manifest_id) DO NOTHING",
+            (manifest_id, self.seed.sid, first_key),
+        )
+        for key in self.ATTEMPTS[attempt]:
+            self.sql(
+                "INSERT INTO high_scale_archive_manifest_sources ("
+                "manifest_id, source_key, source_checksum, source_size, row_start, row_count, deletion_deadline"
+                ") VALUES (%s, %s, 'c', 1, 0, 1, clock_timestamp() + interval '2 days') "
+                "ON CONFLICT (manifest_id, source_key) DO NOTHING",
+                (manifest_id, key),
+            )
+
     def drop_receipt(self, attempt: str, domain: str) -> None:
         del self.receipts[self.ref(attempt, domain)]
 
@@ -2677,7 +2703,10 @@ def _raise(*_args: object) -> object:
 @pytest.mark.parametrize(
     "break_evidence",
     [
-        pytest.param(lambda o: o.drop_publication("retry-1", "value_summary"), id="source-not-covered-in-domain"),
+        pytest.param(
+            lambda o: o.set_publication("retry-1", "value_summary", "status='superseded'"),
+            id="replacement-superseded",
+        ),
         pytest.param(
             lambda o: o.set_publication("retry-1", "value_summary", "status='pending'"), id="replacement-pending"
         ),
@@ -2695,7 +2724,10 @@ def _raise(*_args: object) -> object:
             id="replacement-empty",
         ),
         pytest.param(
-            lambda o: o.set_publication("retry-1", "value_summary", "source_keys_json=NULL"),
+            lambda o: (
+                o.seed_archive_manifest("retry-1"),
+                o.set_publication("retry-1", "value_summary", "source_keys_json=NULL"),
+            ),
             id="replacement-without-sources",
         ),
         pytest.param(
@@ -2734,6 +2766,7 @@ def _raise(*_args: object) -> object:
         ),
         pytest.param(
             lambda o: (
+                o.seed_archive_manifest("retry-1"),
                 o.set_publication(
                     "retry-1", "request", 'source_keys_json=\'["raw/a", "raw/c"]\', expected_rows=8, visible_rows=8'
                 ),
@@ -2813,7 +2846,10 @@ def test_reaper_keeps_derived_sibling_pending_without_full_republish_evidence(se
 @pytest.mark.parametrize(
     "break_evidence",
     [
-        pytest.param(lambda o: o.drop_publication("retry-2", "value_summary"), id="not-covered"),
+        pytest.param(
+            lambda o: o.set_publication("retry-2", "value_summary", "status='abandoned'"),
+            id="replacement-abandoned",
+        ),
         pytest.param(
             lambda o: o.set_publication("orphan", "value_summary", "source_keys_json=NULL"), id="own-sources-unknown"
         ),
@@ -4823,6 +4859,11 @@ def test_retire_receipts_fair_per_domain_cursor_and_known_fresh_refs() -> None:
                 "publication_batch_uuid",
                 lambda s, d, g, b: fresh_uid if b == fresh_bid else orig_uuid(s, d, g, b),
             )
+            mp.setattr(
+                publication_reaper,
+                "_retire_start_batch_id",
+                lambda _s, _b: "00000000-0000-0000-0000-000000000000",
+            )
             counts_1 = reaper._retire_ch_receipts(
                 sid,
                 newly_retired_zero_row=[(fresh_bid, "request", "1")],
@@ -5336,7 +5377,11 @@ def test_prove_republished_siblings_prefilters_before_fetching_receipts() -> Non
     assert reaper._prove_republished_siblings("svc-pf", siblings, _read_receipts) == frozenset()
     assert seen_refs == []
 
-    # Case 2: complete request attempts exist, but none have overlapping derived domain rows -> skip CH.
+    # Case 2: complete request attempts overlapping an orphan key are kept (even with 0 derived rows),
+    # while unrelated request rows and mismatched-domain/cmcd rows are skipped before ClickHouse.
+    req_b_uid = publication_batch_uuid("svc-pf", "request", "5", "b-req-b")
+    orphan_vs_uid = publication_batch_uuid("svc-pf", "value_summary", "1", "b-orphan-vs")
+    orphan_assets_uid = publication_batch_uuid("svc-pf", "assets_dims", "1", "b-orphan-assets")
     control.publications_sharing_sources.return_value = [
         *base_related,
         {
@@ -5386,7 +5431,16 @@ def test_prove_republished_siblings_prefilters_before_fetching_receipts() -> Non
         },
     ]
     assert reaper._prove_republished_siblings("svc-pf", siblings, _read_receipts) == frozenset()
-    assert seen_refs == []
+    assert seen_refs == [
+        frozenset(
+            {
+                ("request", "5", req_b_uid),
+                ("value_summary", "1", orphan_vs_uid),
+                ("assets_dims", "1", orphan_assets_uid),
+            }
+        )
+    ]
+    seen_refs.clear()
 
     # Case 3: mix of valid and noise rows -> only valid viable refs and orphan refs are fetched.
     control.publications_sharing_sources.return_value = [
@@ -5439,8 +5493,6 @@ def test_prove_republished_siblings_prefilters_before_fetching_receipts() -> Non
     ]
     req_2_uid = publication_batch_uuid("svc-pf", "request", "2", "b-req-2")
     vs_2_uid = publication_batch_uuid("svc-pf", "value_summary", "2", "b-vs-2")
-    orphan_vs_uid = publication_batch_uuid("svc-pf", "value_summary", "1", "b-orphan-vs")
-    orphan_assets_uid = publication_batch_uuid("svc-pf", "assets_dims", "1", "b-orphan-assets")
     receipt_map = {
         ("request", "2", req_2_uid): _vis_receipt(3),
         ("value_summary", "2", vs_2_uid): _vis_receipt(2),
@@ -5451,6 +5503,7 @@ def test_prove_republished_siblings_prefilters_before_fetching_receipts() -> Non
     assert seen_refs == [
         frozenset(
             {
+                ("request", "5", req_b_uid),
                 ("request", "2", req_2_uid),
                 ("value_summary", "2", vs_2_uid),
                 ("value_summary", "1", orphan_vs_uid),
@@ -5775,3 +5828,328 @@ def test_reap_does_not_let_retire_receipts_double_spend_zero_row_chunks() -> Non
     assert zero_calls == ["request:60"]
     retirer.retire_receipts.assert_not_called()
     assert sid not in reaper._retire_domain_cursors or "request" not in reaper._retire_domain_cursors[sid]
+
+
+@pytest.mark.no_postgres
+def test_prove_republished_siblings_allows_absent_derived_row_and_fails_closed() -> None:
+    def _vis_receipt(rows: int) -> dict[str, int | str]:
+        return {
+            "receipt_rows": 2,
+            "visible_receipt_rows": 1,
+            "latest_publication_state": "visible",
+            "latest_expected_rows": rows,
+            "latest_visible_rows": rows,
+            "latest_quorum_acked": 1,
+        }
+
+    def _pending_receipt(rows: int) -> dict[str, int | str]:
+        return {
+            "receipt_rows": 1,
+            "visible_receipt_rows": 0,
+            "latest_publication_state": "pending",
+            "latest_expected_rows": rows,
+            "latest_visible_rows": 0,
+            "latest_quorum_acked": 0,
+        }
+
+    sid = "svc-absent-derived"
+    siblings = {
+        "b-orphan-ah": {
+            "domain": "assets_hotspots",
+            "generation": "1",
+            "expected_rows": 3,
+            "source_keys": ("raw/a", "raw/b"),
+        },
+        "b-orphan-ps": {
+            "domain": "performance_scatter",
+            "generation": "1",
+            "expected_rows": 5,
+            "source_keys": ("raw/c",),
+        },
+    }
+    related = [
+        {
+            "batch_id": "b-req-sup-1",
+            "domain": "request",
+            "generation": "1",
+            "status": "superseded",
+            "expected_rows": 10,
+            "visible_rows": 0,
+            "source_keys": ("raw/a", "raw/b"),
+        },
+        {
+            "batch_id": "b-req-sup-2",
+            "domain": "request",
+            "generation": "1",
+            "status": "superseded",
+            "expected_rows": 7,
+            "visible_rows": 0,
+            "source_keys": ("raw/c",),
+        },
+        {
+            "batch_id": "b-req-rep-a",
+            "domain": "request",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 4,
+            "visible_rows": 4,
+            "source_keys": ("raw/a",),
+        },
+        {
+            "batch_id": "b-ah-rep-a",
+            "domain": "assets_hotspots",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 2,
+            "visible_rows": 2,
+            "source_keys": ("raw/a",),
+        },
+        # Replacement covering raw/b has NO assets_hotspots row in PG.
+        {
+            "batch_id": "b-req-rep-b",
+            "domain": "request",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 6,
+            "visible_rows": 6,
+            "source_keys": ("raw/b",),
+        },
+        # Replacement covering raw/c has NO performance_scatter row anywhere (0 sibling rows for the domain).
+        {
+            "batch_id": "b-req-rep-c",
+            "domain": "request",
+            "generation": "2",
+            "status": "visible",
+            "expected_rows": 7,
+            "visible_rows": 7,
+            "source_keys": ("raw/c",),
+        },
+    ]
+    base_receipts = {
+        ("request", "2", publication_batch_uuid(sid, "request", "2", "b-req-rep-a")): _vis_receipt(4),
+        ("assets_hotspots", "2", publication_batch_uuid(sid, "assets_hotspots", "2", "b-ah-rep-a")): _vis_receipt(2),
+        ("request", "2", publication_batch_uuid(sid, "request", "2", "b-req-rep-b")): _vis_receipt(6),
+        ("request", "2", publication_batch_uuid(sid, "request", "2", "b-req-rep-c")): _vis_receipt(7),
+        ("assets_hotspots", "1", publication_batch_uuid(sid, "assets_hotspots", "1", "b-orphan-ah")): _pending_receipt(
+            3
+        ),
+        (
+            "performance_scatter",
+            "1",
+            publication_batch_uuid(sid, "performance_scatter", "1", "b-orphan-ps"),
+        ): _pending_receipt(5),
+    }
+
+    def _run(
+        *,
+        presence=(dict(), set()),
+        receipt_overrides=None,
+        accepted_rows=None,
+        extra_related=(),
+        drop_presence_attr: bool = False,
+    ) -> frozenset[str]:
+        control = MagicMock()
+        control.publications_sharing_sources.return_value = [*related, *extra_related]
+        control.source_accepted_rows.return_value = accepted_rows or {"raw/a": 4, "raw/b": 6, "raw/c": 7}
+        if drop_presence_attr:
+            del control.derived_publication_presence
+        else:
+            control.derived_publication_presence.return_value = presence
+        rmap = dict(base_receipts)
+        if receipt_overrides:
+            rmap.update(receipt_overrides)
+        reaper = PublicationReaper(
+            control=control,
+            visible_receipts=_no_receipts,
+            publication_receipts=lambda _s, refs: {r: rmap[r] for r in refs if r in rmap},
+        )
+        return reaper._prove_republished_siblings(sid, siblings, reaper._publication_receipts)  # type: ignore[arg-type]
+
+    # (a) Partial (b-orphan-ah) and zero-sibling (b-orphan-ps) orphans are both proven when PG has no row for them.
+    assert _run() == frozenset({"b-orphan-ah", "b-orphan-ps"})
+
+    # (b) Existing row in PG (pending/abandoned/unconfirmed/manifest-linked) fails closed.
+    assert _run(presence=({"assets_hotspots": {("2", frozenset({"raw/b"}))}}, set())) == frozenset({"b-orphan-ps"})
+    assert _run(presence=({}, {("performance_scatter", "b-req-rep-c")})) == frozenset({"b-orphan-ah"})
+    assert _run(
+        extra_related=(
+            {
+                "batch_id": "b-ps-rep-c-short",
+                "domain": "performance_scatter",
+                "generation": "2",
+                "status": "visible",
+                "expected_rows": 4,
+                "visible_rows": 3,
+                "source_keys": ("raw/c",),
+            },
+        )
+    ) == frozenset({"b-orphan-ah"})
+    assert _run(
+        receipt_overrides={
+            (
+                "assets_hotspots",
+                "2",
+                publication_batch_uuid(sid, "assets_hotspots", "2", "b-ah-rep-a"),
+            ): _pending_receipt(2)
+        }
+    ) == frozenset({"b-orphan-ps"})
+
+    # (c) Replacement request not CH-confirmed or failing matches_ledger fails closed.
+    assert _run(
+        receipt_overrides={
+            ("request", "2", publication_batch_uuid(sid, "request", "2", "b-req-rep-b")): _pending_receipt(6)
+        }
+    ) == frozenset({"b-orphan-ps"})
+    assert _run(accepted_rows={"raw/a": 4, "raw/b": 99, "raw/c": 7}) == frozenset({"b-orphan-ps"})
+
+    # (d) Orphan receipt must still be never-visible with matching latest_expected_rows.
+    assert _run(
+        receipt_overrides={
+            (
+                "performance_scatter",
+                "1",
+                publication_batch_uuid(sid, "performance_scatter", "1", "b-orphan-ps"),
+            ): _vis_receipt(5)
+        }
+    ) == frozenset({"b-orphan-ah"})
+    assert _run(
+        receipt_overrides={
+            (
+                "performance_scatter",
+                "1",
+                publication_batch_uuid(sid, "performance_scatter", "1", "b-orphan-ps"),
+            ): _pending_receipt(9)
+        }
+    ) == frozenset({"b-orphan-ah"})
+
+    # (e) Missing or malformed derived_publication_presence fails closed for absent-row fallback.
+    assert _run(drop_presence_attr=True) == frozenset()
+    assert _run(presence="malformed") == frozenset()
+
+
+@pytest.mark.no_postgres
+def test_derived_publication_presence_queries_all_statuses_and_manifest_ids() -> None:
+    from contextlib import contextmanager
+
+    from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
+    from backend.high_scale.postgres_control import control_plane as cp_mod
+
+    mid = "manifest-req-1"
+    req_bid = build_batch_id_from_manifest_id(mid)
+    ah_bid = build_batch_id_from_manifest_id(f"{mid}:assets_hotspots")
+    executed: list[tuple[str, tuple[object, ...]]] = []
+
+    class _FakeCur:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
+
+    class _FakeConn:
+        def execute(self, sql: str, params=()):
+            executed.append((sql, tuple(params)))
+            if "SELECT domain, generation, source_keys_json" in sql:
+                return _FakeCur([("assets_hotspots", "2", '["raw/b"]')])
+            if "SELECT DISTINCT am.manifest_id" in sql:
+                return _FakeCur([(mid,), ("manifest-unrelated",)])
+            if "SELECT batch_id FROM high_scale_publication_manifests" in sql:
+                return _FakeCur([(ah_bid,)])
+            return _FakeCur([])
+
+    class _FakeControl:
+        @contextmanager
+        def transaction(self, *, read_only: bool = False):
+            assert read_only is True
+            yield _FakeConn()
+
+        derived_publication_presence = cp_mod.PostgresControlPlane.derived_publication_presence
+
+    present, blocked = _FakeControl().derived_publication_presence(
+        "svc-1", ("assets_hotspots",), ("2",), ("raw/b",), (req_bid,)
+    )
+    assert present == {"assets_hotspots": {("2", frozenset({"raw/b"}))}}
+    assert blocked == {("assets_hotspots", req_bid)}
+    q1_sql = next(sql for sql, _ in executed if "SELECT domain, generation, source_keys_json" in sql)
+    assert "status=" not in q1_sql and "status IN" not in q1_sql
+    assert "source_keys_json IS NOT NULL AND source_keys_json::jsonb ?| %s" in q1_sql
+
+
+@pytest.mark.no_postgres
+def test_retire_receipts_advances_past_non_empty_head_across_restarts() -> None:
+    chdb = pytest.importorskip("chdb.session")
+    sid = "svc-retire-head-stuck"
+    old_ts = "2026-12-01 00:00:00.000"
+    session = chdb.Session()
+    try:
+        session.query(
+            "CREATE TABLE high_scale_batch_publications ("
+            "batch_id String, service_id LowCardinality(String), domain LowCardinality(String), generation String, "
+            "batch_digest String, expected_rows UInt64, visible_rows UInt64, quorum_acked UInt8, "
+            "publication_state Enum8('pending' = 1, 'visible' = 2, 'retired' = 3), "
+            "manifest_version UInt64, updated_at DateTime64(3, 'UTC')"
+            ") ENGINE = ReplacingMergeTree(manifest_version) ORDER BY (service_id, domain, generation, batch_id)"
+        )
+        # First 50 lowest UUIDs are non-empty head batches across two generations; 60 higher UUIDs are zero-row.
+        all_uids = sorted(publication_batch_uuid(sid, "request", "1", f"b-{i:04d}") for i in range(110))
+        non_empty_uids = set(all_uids[:50])
+        zero_row_uids = set(all_uids[50:])
+        values = [
+            f"('{u}', '{sid}', 'request', '{'1' if idx % 2 == 0 else '2'}', 'd', 1, 0, 0, 'pending', 1, '{old_ts}')"
+            for idx, u in enumerate(all_uids)
+        ]
+        session.query("INSERT INTO high_scale_batch_publications VALUES " + ", ".join(values))
+
+        client = _ChdbPromoterClient(session)
+        retirer = publication_reaper.clickhouse_batch_receipt_retirer(client)
+        control = MagicMock()
+        control.retired_publication_batch_uuids.return_value = frozenset(all_uids)
+
+        retired_seen: set[str] = set()
+        orig_retire = retirer.retire_receipts
+
+        def _track_retire(service_id: str, refs, *, known_receipts=None):
+            for _dom, _gen, uid in refs:
+                assert uid not in non_empty_uids, f"non-empty batch {uid} must never be retired"
+                retired_seen.add(uid)
+            return orig_retire(service_id, refs, known_receipts=known_receipts)
+
+        retirer.retire_receipts = _track_retire  # type: ignore[method-assign]
+
+        def _zero_single(_s: str, _d: str, uid: str) -> bool:
+            return uid in zero_row_uids
+
+        # Simulate a fresh pod / lock rotation on every sweep advancing wall_clock by 60s.
+        wall = [1_700_000_000.0]
+        for _ in range(40):
+            if retired_seen == zero_row_uids:
+                break
+            reaper = PublicationReaper(
+                control=control,
+                visible_receipts=_no_receipts,
+                zero_rows_checker=_zero_single,
+                receipt_retirer=retirer,
+                wall_clock=lambda w=wall: w[0],
+            )
+            reaper._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0)
+            wall[0] += 60.0
+
+        assert retired_seen == zero_row_uids
+
+        # Confirm single-pod multi-generation wrap-around visits every remaining non-empty row and clears state.
+        reaper_wrap = PublicationReaper(
+            control=control,
+            visible_receipts=_no_receipts,
+            zero_rows_checker=_zero_single,
+            receipt_retirer=retirer,
+            wall_clock=lambda: 1_700_005_000.0,
+        )
+        # 50 non-empty rows remain (== per_domain_limit): sweep 1 reads all 50, sweep 2 hits end and clears cursors.
+        assert reaper_wrap._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+        assert "request" in reaper_wrap._retire_domain_cursors[sid]
+        assert "request" in reaper_wrap._retire_domain_wraps[sid]
+        assert reaper_wrap._retire_ch_receipts(sid, newly_retired_zero_row=(), grace_seconds=300.0) == {}
+        assert "request" not in reaper_wrap._retire_domain_cursors[sid]
+        assert "request" not in reaper_wrap._retire_domain_wraps[sid]
+    finally:
+        session.close()

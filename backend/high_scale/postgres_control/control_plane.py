@@ -2049,6 +2049,68 @@ class PostgresControlPlane:
             for r in rows
         ]
 
+    def derived_publication_presence(
+        self,
+        service_id: str,
+        domains: Sequence[str],
+        generations: Sequence[str],
+        object_keys: Sequence[str],
+        request_batch_ids: Sequence[str] = (),
+    ) -> tuple[dict[str, set[tuple[str, frozenset[str]]]], set[tuple[str, str]]]:
+        """Return derived attempts present in any status/window plus domain rows linked by archive manifest."""
+        _require_text(service_id, "service_id")
+        wanted_domains = sorted({str(d) for d in domains if d})
+        wanted_generations = sorted({str(g) for g in generations if g})
+        keys = sorted({str(k) for k in object_keys if k})
+        wanted_req_bids = {str(b) for b in request_batch_ids if b}
+        if not wanted_domains or not keys:
+            return {}, set()
+        present_by_domain: dict[str, set[tuple[str, frozenset[str]]]] = {}
+        blocked_request_batches: set[tuple[str, str]] = set()
+        with self.transaction(read_only=True) as connection:
+            connection.execute("SET LOCAL jit = off")
+            if wanted_generations:
+                rows = connection.execute(
+                    "SELECT domain, generation, source_keys_json "
+                    "FROM high_scale_publication_manifests "
+                    "WHERE service_id=%s AND domain = ANY(%s) AND generation = ANY(%s) "
+                    "AND source_keys_json IS NOT NULL AND source_keys_json::jsonb ?| %s",
+                    (service_id, wanted_domains, wanted_generations, keys),
+                ).fetchall()
+                for row in rows:
+                    dom = str(row[0])
+                    gen = str(row[1])
+                    raw_keys = json.loads(row[2])
+                    present_by_domain.setdefault(dom, set()).add((gen, frozenset(str(k) for k in raw_keys)))
+            if wanted_req_bids:
+                from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
+
+                manifest_rows = connection.execute(
+                    "SELECT DISTINCT am.manifest_id "
+                    "FROM high_scale_archive_manifest_sources ms "
+                    "JOIN high_scale_archive_manifests am ON am.manifest_id = ms.manifest_id "
+                    "WHERE am.service_id=%s AND am.domain='request' AND ms.source_key = ANY(%s)",
+                    (service_id, keys),
+                ).fetchall()
+                derived_bid_to_key: dict[str, tuple[str, str]] = {}
+                for row in manifest_rows:
+                    manifest_id = str(row[0])
+                    req_bid = build_batch_id_from_manifest_id(manifest_id)
+                    if req_bid not in wanted_req_bids:
+                        continue
+                    for dom in wanted_domains:
+                        derived_bid = build_batch_id_from_manifest_id(f"{manifest_id}:{dom}")
+                        derived_bid_to_key[derived_bid] = (dom, req_bid)
+                if derived_bid_to_key:
+                    found_rows = connection.execute(
+                        "SELECT batch_id FROM high_scale_publication_manifests "
+                        "WHERE service_id=%s AND batch_id = ANY(%s)",
+                        (service_id, sorted(derived_bid_to_key)),
+                    ).fetchall()
+                    for row in found_rows:
+                        blocked_request_batches.add(derived_bid_to_key[str(row[0])])
+        return present_by_domain, blocked_request_batches
+
     def all_sources_durable(
         self, service_id: str, source_domains: str | Sequence[str], object_keys: Sequence[str]
     ) -> bool:
