@@ -111,8 +111,9 @@ def test_latency_dim_baseline_floors_and_empty_skip() -> None:
     )
     assert spec2 is not None and not ov2
     sql, _ = spec2
-    assert "ARRAY JOIN" not in sql
-    assert "GROUP BY GROUPING SETS ((pop_k), (reg_k), (city_k, region_k, country_k))" in sql
+    assert "arrayFilter(_d -> " in sql
+    assert "ARRAY JOIN _dims AS d" in sql
+    assert "GROUP BY GROUPING SETS" not in sql
     pre, where = sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)
     assert "AS in_pop" in pre and "AS in_reg" in pre and "AS in_city" in pre
     assert "elapsed" not in pre and "elapsed" in where
@@ -217,6 +218,8 @@ def test_latency_dim_baseline_grouping_sets_chdb_parity(
         )
         assert spec is not None and not ov
         b_sql, b_params = spec
+        if use_v2:
+            assert "elapsed IS NOT NULL" not in b_sql
         assert "FAST" not in b_params.get("lat_b_pop_0", "")
         assert "FastCity" not in json.dumps(b_params)
         assert "FastCity" not in b_sql

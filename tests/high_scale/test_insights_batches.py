@@ -4700,11 +4700,11 @@ def test_r56_hs_insight_top5_optimizations(monkeypatch: pytest.MonkeyPatch) -> N
         assert not ov and set(specs) == {"combined"}
         comb_sql, _ = specs["combined"]
         assert "/* insight:batch_network_asn_baseline */" in comb_sql
-        assert "GROUP BY GROUPING SETS (" in comb_sql
+        assert "GROUP BY GROUPING SETS" not in comb_sql
         assert "UNION ALL" not in comb_sql
         assert comb_sql.count("high_scale_batch_publications") == 1
         assert "WITH vis AS (" not in comb_sql and ", vis AS (" not in comb_sql
-        assert "ARRAY JOIN" not in comb_sql
+        assert "ARRAY JOIN _dims AS d" in comb_sql
         assert "ploss" in comb_sql
         if flag == "true":
             assert "`_cf_rtt_var`" not in comb_sql and "`_cf_retrans`" not in comb_sql
@@ -5836,11 +5836,14 @@ def test_r28_network_asn_baseline_packed_keys_int_thresholds_and_chdb_parity(
     assert "toFloat64(`_cf_delivery_rate`)" not in v2_sql
     assert "toFloat64(`_cf_rtt_var`)" not in v2_sql
     assert "toFloat64(`_cf_retrans`)" not in v2_sql
-    assert "countIf(is_amp = 1 AND amp_hit)" in v2_sql and "countIf(is_mdd = 1 AND mdd_hit)" in v2_sql
+    assert "countIf(amp_hit)" in v2_sql and "countIf(mdd_hit)" in v2_sql
     v2_pre = v2_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert "(isNotNull(`_cf_asn`) OR isNotNull(`_cf_metro`))" in v2_pre
-    assert "isNotNull(`_cf_tcp_rtt`) AND `_cf_tcp_rtt` > 0" in v2_pre
-    assert "isNotNull(`_cf_delivery_rate`) AND `_cf_delivery_rate` > 0" in v2_pre
+    assert "country" not in v2_pre
+    assert "_cf_tcp_rtt" not in v2_pre
+    assert "_cf_delivery_rate" not in v2_pre
+    assert "transform(" not in v2_pre
+    assert "nasn_pre_nah" in v2_pre and "nasn_pre_mdd" in v2_pre
+    assert "AS is_nah" not in v2_pre and "AS is_amp" not in v2_pre and "AS is_mdd" not in v2_pre
     outer_sql = v2_sql.split("FROM (SELECT ", 1)[0]
     assert "transform(" not in outer_sql
     for pname in v2_params:
@@ -7045,7 +7048,9 @@ def test_r67_nasn_prewhere_and_latency_dim_set_subquery(monkeypatch: pytest.Monk
     )
     v2_sql, v2_params = v2_specs["combined"]
     v2_pre = v2_sql.split(" PREWHERE ", 1)[1].split(" WHERE ", 1)[0]
-    assert "AS is_nah" in v2_pre and "AS is_amp" in v2_pre and "AS is_mdd" in v2_pre
+    assert "country" not in v2_pre and "_cf_tcp_rtt" not in v2_pre and "_cf_delivery_rate" not in v2_pre
+    assert "transform(" not in v2_pre
+    assert "AS is_nah" not in v2_pre and "AS is_amp" not in v2_pre and "AS is_mdd" not in v2_pre
     assert "WHERE is_nah OR is_amp OR is_mdd" not in v2_sql
 
     monkeypatch.setenv("HIGH_SCALE_REQUEST_FACTS_V2_READ", "false")

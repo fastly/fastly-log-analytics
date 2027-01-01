@@ -698,9 +698,9 @@ def test_network_asn_baseline_grouping_sets_and_alias_dedupe() -> None:
     )
     assert not ov and set(specs) == {"combined"}
     sql, params = specs["combined"]
-    assert "ARRAY JOIN" not in sql
+    assert "ARRAY JOIN _dims AS d" in sql
     assert "UNION ALL" not in sql
-    assert "GROUP BY GROUPING SETS (" in sql
+    assert "GROUP BY GROUPING SETS" not in sql
     assert sql.count("high_scale_batch_publications") == 1
     assert "WITH vis AS (" not in sql and ", vis AS (" not in sql
     from backend.core.clickhouse.client import _PUB_FENCE_RE
