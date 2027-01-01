@@ -6153,3 +6153,29 @@ def test_retire_receipts_advances_past_non_empty_head_across_restarts() -> None:
         assert "request" not in reaper_wrap._retire_domain_wraps[sid]
     finally:
         session.close()
+
+
+@pytest.mark.no_postgres
+def test_list_pending_receipts_restricts_to_pending_keys_and_forwards_in_order() -> None:
+    calls: list[tuple[str, dict[str, object] | None, dict[str, str] | None]] = []
+
+    class _Client:
+        def execute(
+            self, sql: str, params: dict[str, object] | None = None, *, settings: dict[str, str] | None = None
+        ) -> list[dict[str, object]]:
+            calls.append((sql, params, settings))
+            return []
+
+    retirer = publication_reaper.clickhouse_batch_receipt_retirer(_Client())
+    assert retirer.list_pending_receipts(
+        "svc-1",
+        min_age_seconds=300.0,
+        limit=50,
+        domain_after={"request": ("1", "00000000-0000-0000-0000-000000000001")},
+    ) == ([], None)
+    assert len(calls) == 1
+    sql, _params, settings = calls[0]
+    assert "WHERE (domain, generation, batch_id) IN (" in sql
+    assert "AND publication_state = 'pending'" in sql
+    assert ") AND NOT (" in sql
+    assert settings == {"optimize_aggregation_in_order": "1"}

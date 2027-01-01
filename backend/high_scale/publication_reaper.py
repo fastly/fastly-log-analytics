@@ -60,6 +60,7 @@ from backend.high_scale.archive.clickhouse_batch import (
     publication_batch_uuid,
 )
 from backend.high_scale.archive.manifests import build_batch_id_from_manifest_id
+from backend.high_scale.hourly_rollup import _execute_with_optional_settings
 from backend.utils.date_utils import ensure_utc, parse_iso_utc
 from backend.utils.runtime_modes import agg_v1_write_enabled, perf_dims_v1_write_enabled
 
@@ -888,7 +889,7 @@ class BatchReceiptRetirer:
                 return domain_wrap_start[dom]
             return fallback_ws
 
-        after_clause = ""
+        after_cond = ""
         if domain_after:
             exclusions: list[str] = []
             for idx, (dom, (gen, bid)) in enumerate(sorted(domain_after.items())):
@@ -907,10 +908,10 @@ class BatchReceiptRetirer:
                         f"(domain = {{{dk}:String}} AND (generation, batch_id) <= ({{{gk}:String}}, {{{bk}:String}}))"
                     )
                     params.update({dk: dom, gk: gen, bk: bid})
-            after_clause = "WHERE NOT (" + " OR ".join(exclusions) + ") "
+            after_cond = "NOT (" + " OR ".join(exclusions) + ") "
         elif after is not None:
-            after_clause = (
-                "WHERE (domain, generation, batch_id) > "
+            after_cond = (
+                "(domain, generation, batch_id) > "
                 "({after_domain:String}, {after_generation:String}, {after_batch_id:String}) "
             )
             params.update(
@@ -920,6 +921,15 @@ class BatchReceiptRetirer:
                     "after_batch_id": after[2],
                 }
             )
+        # Restrict argMax aggregation to keys that have at least one pending row.
+        where_clause = (
+            "WHERE (domain, generation, batch_id) IN ("
+            f"SELECT domain, generation, batch_id FROM {_PUBLICATION_TABLE} "
+            "PREWHERE service_id={service_id:String} AND publication_state = 'pending'"
+            ") "
+        )
+        if after_cond:
+            where_clause += f"AND {after_cond}"
         if use_wrap:
             if domain_wrap_start:
                 branches: list[str] = []
@@ -945,12 +955,13 @@ class BatchReceiptRetirer:
             limit_clause = f"LIMIT {eff_per_domain} BY domain"
         else:
             limit_clause = f"LIMIT {page_limit}"
-        rows = self._client.execute(
+        rows = _execute_with_optional_settings(
+            self._client,
             f"SELECT domain, generation, batch_id, {_RETIRE_RECEIPT_COLUMNS}, "
             "min(updated_at) AS earliest_updated_at "
             f"FROM {_PUBLICATION_TABLE} "
             "PREWHERE service_id={service_id:String} "
-            f"{after_clause}"
+            f"{where_clause}"
             "GROUP BY domain, generation, batch_id "
             "HAVING argMax(publication_state, manifest_version) = 'pending' "
             "AND countIf(publication_state = 'visible') = 0 "
@@ -960,6 +971,7 @@ class BatchReceiptRetirer:
             f"{order_clause}"
             f"{limit_clause}",
             params,
+            {"optimize_aggregation_in_order": "1"},
         )
         if not isinstance(rows, list) or not rows:
             return [], None
@@ -1472,6 +1484,8 @@ class PublicationReaper:
         # no publication row at all for that domain in that attempt (never pending, abandoned, or unconfirmed).
         uncovered_keys_by_domain: dict[str, set[str]] = {}
         for batch_id, info in orphans.items():
+            if info["domain"] == "request":
+                continue
             receipt = receipts.get(ref(batch_id, info), {})
             if _receipt_never_visible(receipt) and receipt.get("latest_expected_rows") == info["expected_rows"]:
                 missing_keys = set(info["source_keys"]) - covered.get(info["domain"], set())
