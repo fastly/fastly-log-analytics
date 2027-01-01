@@ -82,8 +82,8 @@ def test_raw_standalone_detections_are_not_fused_into_group_raw_standalone(monke
     assert not any("/* insight:group_raw_standalone */" in s for s in sqls)
     joined = "\n".join(sqls)
     assert "crawler_disparity_candidates" in joined
-    assert "stale_browser_version" in joined
-    assert "shield_path_degradation" in joined
+    assert "'_sbv_w'" in joined
+    assert "'_sp_w'" in joined
 
 
 def test_batch_network_asn_candidates_latency_dim_and_origin_perf_prewhere() -> None:

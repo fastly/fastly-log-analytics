@@ -3964,9 +3964,11 @@ class _InsightsClient:
             ]
         if name == "crawler_disparity_candidates":
             return self._rows.get(name, [])
-        if name == "error_spikes_window":
+        if name in ("error_spikes_window", "error_spikes_window_qual"):
             rows = [{"url": row["url"]} for row in self._rows.get("error_spikes", []) if row.get("url") is not None]
             return rows or [{"url": "/x"}]
+        if name == "crawler_disparity_referral_matches":
+            return [{"_k": "ref", "val": "https://alpha.example/"}]
         if name == "new_probe_urls_window":
             rows = [{"url": row["url"]} for row in self._rows.get("new_probe_urls", []) if row.get("url")]
             return rows or [{"url": "/.env"}]
@@ -4174,7 +4176,10 @@ def test_probe_detections_filter_in_a_time_free_prewhere(insight_id: str) -> Non
     if insight_id == "new_probe_urls":
         prewhere = re.search(r"FROM request_facts PREWHERE (.*?) WHERE ", sql)
         assert prewhere, sql
-        assert prewhere.group(1) == _PROBE_PREWHERE
+        pre_sql = prewhere.group(1)
+        assert "batch_id" not in pre_sql and "high_scale_batch_publications" not in pre_sql
+        assert pre_sql.index("service_id={service_id:String}") < pre_sql.index("event_timestamp >=")
+        assert pre_sql.index("event_timestamp < {window_end:DateTime64(3)}") < pre_sql.index(_PROBE_PREWHERE)
         assert sql.count("{probe_regex:String}") == 1
     else:
         assert "low_and_slow_candidates" not in client.queries()

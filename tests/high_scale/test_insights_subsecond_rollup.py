@@ -212,7 +212,7 @@ def test_query_settings_allows_optimize_aggregation_in_order_and_coverage_succee
                 for shape in ROLLUP_SHAPES
                 for h in hours
             ]
-        if "/* insight:error_spikes_window */" in sql:
+        if "/* insight:error_spikes_window */" in sql or "/* insight:error_spikes_window_qual */" in sql:
             return [{"url": "/err"}]
         return []
 
@@ -268,7 +268,7 @@ def test_base_sql_prefilters_new_probe_urls_and_error_spikes_and_preserves_filte
             return [{"earliest": now - timedelta(days=10), "window_total": 1000, "hours": []}]
         if "/* insight:fields */" in sql:
             return [{"fields": ["timestamp", "url", "status"]}]
-        if "/* insight:error_spikes_window */" in sql:
+        if "/* insight:error_spikes_window */" in sql or "/* insight:error_spikes_window_qual */" in sql:
             return [{"url": "/err"}]
         return []
 

@@ -374,7 +374,7 @@ def test_new_probe_urls_and_error_spikes_mixed_two_phase_chdb_parity(
                 return []
             if "/* insight:new_probe_urls_window */" in sql:
                 return [{"url": "/.env"}]
-            if "/* insight:error_spikes_window */" in sql:
+            if "/* insight:error_spikes_window */" in sql or "/* insight:error_spikes_window_qual */" in sql:
                 return [{"url": "/api/ok"}]
             return []
 

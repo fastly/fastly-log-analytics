@@ -265,6 +265,8 @@ def test_crawler_disparity_uses_literal_arrays_and_splits_batch_fence(monkeypatc
                         "b_bytes": 2000,
                     }
                 ]
+            if "/* insight:crawler_disparity_referral_matches */" in sql:
+                return [{"_k": "ref", "val": "https://www.google.com/"}]
             if "/* insight:crawler_disparity_referrals */" in sql:
                 seen_queries["refs"] = sql
                 return [{"bot_stem": "google", "w_referrals": 1, "b_referrals": 1}]

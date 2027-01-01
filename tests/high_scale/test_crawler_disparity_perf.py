@@ -510,6 +510,8 @@ def test_crawler_disparity_evaluator_passes_precomputed_bot_params(
                     }
                     for s in bot_stems
                 ]
+            if "/* insight:crawler_disparity_referral_matches */" in sql:
+                return [{"_k": "ref", "val": "https://www.google.com/"}]
             if "/* insight:crawler_disparity_referrals */" in sql:
                 seen["refs"] = (sql, p)
                 return [{"bot_stem": s, "w_referrals": 1, "b_referrals": 1} for s in bot_stems]

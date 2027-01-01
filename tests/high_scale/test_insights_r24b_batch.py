@@ -321,6 +321,8 @@ def test_crawler_disparity_evaluator_filters_top10_and_skips_empty_baseline(monk
                     return [{"bot_stem": r["bot_stem"]} for r in bot_rows]
                 if tag == "crawler_disparity_bots":
                     return bot_rows
+                if tag == "crawler_disparity_referral_matches":
+                    return [{"_k": "ref", "val": "https://bot11.example/"}]
                 if tag == "crawler_disparity_referrals":
                     return w_ref_rows
                 if tag == "crawler_disparity_referrals_baseline":

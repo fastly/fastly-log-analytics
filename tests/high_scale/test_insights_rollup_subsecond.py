@@ -101,7 +101,7 @@ def test_evaluator_passes_rollup_span_and_uses_fast_coverage_settings(
                 for shape in ROLLUP_SHAPES
                 for h in hours
             ]
-        if "/* insight:error_spikes_window */" in sql:
+        if "/* insight:error_spikes_window */" in sql or "/* insight:error_spikes_window_qual */" in sql:
             return [{"url": "/err"}]
         return []
 
@@ -164,7 +164,7 @@ def test_coverage_query_respects_background_workload_thread_budget() -> None:
                 for shape in ROLLUP_SHAPES
                 for h in hours
             ]
-        if "/* insight:error_spikes_window */" in sql:
+        if "/* insight:error_spikes_window */" in sql or "/* insight:error_spikes_window_qual */" in sql:
             return [{"url": "/err"}]
         return []
 

@@ -390,7 +390,7 @@ def test_r47_error_spikes_prewhere_new_probe_urls_and_fp_spread_24h(monkeypatch:
     assert f"AND url IN ('/a', '/b') WHERE {batch_fence} AND (country = 'US'))" in with_rf
 
     large = sql_queries.apply_error_spikes_urls(raw_sql, "JSONExtract({err_spike_url_0:String}, 'Array(String)')", 201)
-    assert f" WHERE {batch_fence} AND url IN JSONExtract(" in large
+    assert f"AND url IN JSONExtract({{err_spike_url_0:String}}, 'Array(String)') WHERE {batch_fence})" in large
 
     probe_det = sql_queries.DETECTIONS["new_probe_urls"]
     probe_sql = sql_queries._base_sql(
@@ -405,8 +405,10 @@ def test_r47_error_spikes_prewhere_new_probe_urls_and_fp_spread_24h(monkeypatch:
         has_url_is_probe=True,
     )
     assert (
-        "PREWHERE url_is_probe = 1 AND service_id={service_id:String} AND url IN (SELECT url FROM probe_w_urls)"
-        in probe_sql
+        "PREWHERE service_id={service_id:String} "
+        "AND event_timestamp >= {baseline_start:DateTime64(3)} "
+        "AND event_timestamp < {window_end:DateTime64(3)} "
+        "AND url_is_probe = 1 AND url IN (SELECT url FROM probe_w_urls)" in probe_sql
     )
 
     probe_mixed = rollup.rollup_base_sql(
