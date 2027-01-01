@@ -428,16 +428,20 @@ pub fn fetch_batched_reserving<R: Runtime>(
         .saturating_sub(held);
     let mut batch = vec![(key.to_owned(), limit)];
     for (item, item_limit) in upcoming() {
-        if batch.len() >= room || item_limit > host_room || item_limit > linear_room {
+        if batch.len() >= room {
             break;
         }
-        if !prefetched.contains_key(&item)
-            && !unread.contains_key(&item)
-            && batch.iter().all(|(k, _)| *k != item)
+        if prefetched.contains_key(&item)
+            || unread.contains_key(&item)
+            || batch.iter().any(|(k, _)| *k == item)
         {
-            host_room -= item_limit;
-            batch.push((item, item_limit));
+            continue;
         }
+        if item_limit > host_room || item_limit > linear_room {
+            break;
+        }
+        host_room -= item_limit;
+        batch.push((item, item_limit));
     }
     let can_retry_needed = store.within_wall()
         && store.runtime.admin_remaining_calls() > reserve + batch.len() as u32
@@ -3023,6 +3027,127 @@ mod tests {
         assert_eq!(first.as_deref(), Some(b"{\"day\":1}".as_slice()));
         assert_eq!(rt.inner.gets.get(), 2);
         assert!(prefetched.contains_key(&k2));
+    }
+
+    #[test]
+    fn fetch_batched_reserving_skips_already_sent_items_before_memory_limit() {
+        struct TightMemUnreadRt {
+            inner: MockRt,
+            heap_mib: u32,
+            unread: BTreeMap<String, usize>,
+        }
+        impl SetupStores for TightMemUnreadRt {
+            fn config_present(&self, n: &str) -> Result<bool, String> {
+                self.inner.config_present(n)
+            }
+            fn secret_present(&self, n: &str) -> Result<bool, String> {
+                self.inner.secret_present(n)
+            }
+            fn state_linked(&self) -> Result<bool, String> {
+                self.inner.state_linked()
+            }
+        }
+        impl Runtime for TightMemUnreadRt {
+            fn config(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.config(k)
+            }
+            fn secret(&self, k: &str) -> Result<Option<String>, String> {
+                self.inner.secret(k)
+            }
+            fn random(&self) -> Result<[u8; 32], String> {
+                self.inner.random()
+            }
+            fn now(&self) -> u64 {
+                self.inner.now()
+            }
+            fn checks(&self, l: bool) -> Result<Value, String> {
+                self.inner.checks(l)
+            }
+            fn versions(&self) -> Result<Value, String> {
+                self.inner.versions()
+            }
+            fn compute_service_id(&self) -> Option<String> {
+                self.inner.compute_service_id()
+            }
+            fn compute_service_version(&self) -> Option<String> {
+                self.inner.compute_service_version()
+            }
+            fn admin_get(&self, key: &str) -> Result<Option<Record>, String> {
+                self.inner.admin_get(key)
+            }
+            fn admin_cas(&self, k: &str, g: Option<&str>, v: &Value) -> Result<bool, String> {
+                self.inner.admin_cas(k, g, v)
+            }
+            fn admin_remaining_calls(&self) -> u32 {
+                self.inner.admin_remaining_calls()
+            }
+            fn admin_fos_concurrent(&self) -> bool {
+                true
+            }
+            fn admin_unread(&self, _service_id: &str) -> BTreeMap<String, usize> {
+                self.unread.clone()
+            }
+            fn heap_mib(&self) -> Option<u32> {
+                Some(self.heap_mib)
+            }
+            fn linear_memory_high_water_bytes(&self) -> Option<u64> {
+                Some(64 * 1024 * 1024)
+            }
+            fn admin_fos(&self, request: FosRequest<'_>) -> Result<FosResponse, String> {
+                self.inner.admin_fos(request)
+            }
+        }
+
+        let svc = test_service();
+        let k1 = "processed/_catalog/hb-1.json".to_owned();
+        let k_unread = "processed/_catalog/hb-unread.json".to_owned();
+        let k_small = "processed/_catalog/day-2.json".to_owned();
+        let k_big = "processed/_catalog/hb-big.json".to_owned();
+        let rt = TightMemUnreadRt {
+            inner: MockRt {
+                kv: RefCell::new(BTreeMap::new()),
+                objects: RefCell::new(BTreeMap::from([
+                    (k1.clone(), b"{\"hb\":1}".to_vec()),
+                    (k_small.clone(), b"{\"day\":2}".to_vec()),
+                    (k_big.clone(), b"{\"hb\":3}".to_vec()),
+                ])),
+                remaining: Cell::new(32),
+                gets: Cell::new(0),
+            },
+            // heap_room = 1 MiB (< 2 MiB COVERAGE_LIMIT, >= 512 KiB MANIFEST_LIMIT)
+            heap_mib: 95,
+            unread: BTreeMap::from([(k_unread.clone(), 0)]),
+        };
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut prefetched = Prefetched::new();
+        let first = fetch_batched_reserving(
+            &store,
+            &mut prefetched,
+            &k1,
+            bundles::COVERAGE_LIMIT,
+            8,
+            3,
+            || {
+                vec![
+                    (k1.clone(), bundles::COVERAGE_LIMIT),
+                    (k_unread.clone(), bundles::COVERAGE_LIMIT),
+                    (k_small.clone(), MANIFEST_LIMIT),
+                    (k_big.clone(), bundles::COVERAGE_LIMIT),
+                ]
+            },
+        )
+        .unwrap();
+        assert_eq!(first.as_deref(), Some(b"{\"hb\":1}".as_slice()));
+        assert_eq!(rt.inner.gets.get(), 2);
+        assert!(prefetched.contains_key(&k_small));
+        assert!(!prefetched.contains_key(&k_big));
     }
 
     #[test]
