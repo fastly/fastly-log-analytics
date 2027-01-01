@@ -277,8 +277,9 @@ def test_insights_batches_prune_window_partitions_and_precompute_image_predicate
     win_url_sql, _ = _build_window_url(
         {"tail_latency", "image_optimization_opportunities"}, present=present, rollup_span=None, filter_clause=""
     )
-    assert "AS _is_img" in win_url_sql
-    assert "countIf(_is_img)" in win_url_sql
+    assert "AS _is_img" not in win_url_sql
+    assert "GROUP BY url HAVING (if(multiSearchAnyCaseInsensitive(url," in win_url_sql
+    assert "count() AS img_cnt" in win_url_sql
     assert "multiSearchAnyCaseInsensitive(url," in win_url_sql
     assert "ILIKE" not in win_url_sql
 
