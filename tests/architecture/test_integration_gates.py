@@ -123,6 +123,32 @@ def test_detached_test_containers_carry_the_session_label() -> None:
     assert not unlabelled, f"label detached containers with tests.gates.container_label_args(): {unlabelled}"
 
 
+def test_unconfigure_reaps_only_containers_owned_by_this_controller(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nested ``pytest --collect-only`` subprocesses must not reap the parent session's containers."""
+    from types import SimpleNamespace
+
+    import tests.conftest as root_conftest
+    import tests.gates as gates
+
+    removed: list[str] = []
+    monkeypatch.setattr(gates, "remove_session_containers", lambda sid: removed.append(sid) or 0)
+    monkeypatch.setenv("FLA_PYTEST_SESSION", "parent-session-id")
+    monkeypatch.setattr(root_conftest, "_chdb_cleanup_fn", None)
+
+    monkeypatch.setattr(root_conftest, "_owned_pytest_session_id", None)
+    root_conftest.pytest_unconfigure(SimpleNamespace(option=SimpleNamespace(collectonly=True)))
+    root_conftest.pytest_unconfigure(SimpleNamespace(option=SimpleNamespace(collectonly=False)))
+    assert removed == []
+
+    monkeypatch.setattr(root_conftest, "_owned_pytest_session_id", "owned-session-id")
+    root_conftest.pytest_unconfigure(SimpleNamespace(option=SimpleNamespace(collectonly=True)))
+    assert removed == []
+
+    root_conftest.pytest_unconfigure(SimpleNamespace(option=SimpleNamespace(collectonly=False)))
+    assert removed == ["owned-session-id"]
+    assert root_conftest._owned_pytest_session_id is None
+
+
 def test_unexpected_skips_fail_only_under_fail_on_skip(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("FLA_FAIL_ON_SKIP", raising=False)
     monkeypatch.setenv("FLA_REQUIRE_GATES", "RUN_REQUIRED_GATE")

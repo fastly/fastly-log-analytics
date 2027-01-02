@@ -234,6 +234,7 @@ def _install_chdb_isolation() -> None:
 
 
 _chdb_cleanup_fn = None
+_owned_pytest_session_id: str | None = None
 
 
 @_pytest_for_hooks.hookimpl(tryfirst=True)
@@ -249,7 +250,9 @@ def pytest_configure(config):
     from tests.gates import missing_services, required_gates
 
     # Set before xdist spawns workers, which inherit it; see tests.gates.container_label_args.
-    _os.environ["FLA_PYTEST_SESSION"] = uuid.uuid4().hex
+    global _owned_pytest_session_id
+    _owned_pytest_session_id = uuid.uuid4().hex
+    _os.environ["FLA_PYTEST_SESSION"] = _owned_pytest_session_id
     # colima's host socket path does not exist inside its VM, so testcontainers' Ryuk reaper
     # cannot mount it; point it at the VM's own socket.
     if "/.colima/" in _os.environ.get("DOCKER_HOST", ""):
@@ -267,9 +270,13 @@ def pytest_unconfigure(config):
     """Clean up the worker chDB dir and containers a killed xdist worker left behind."""
     if _chdb_cleanup_fn is not None:
         _chdb_cleanup_fn()
-    session_id = _os.environ.get("FLA_PYTEST_SESSION")
+    if getattr(config.option, "collectonly", False):
+        return
+    global _owned_pytest_session_id
+    session_id = _owned_pytest_session_id
     if hasattr(config, "workerinput") or not session_id:
         return
+    _owned_pytest_session_id = None
     from tests.gates import remove_session_containers
 
     leaked = remove_session_containers(session_id)
