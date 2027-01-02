@@ -1448,7 +1448,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
             .enumerate()
             .map(|(i, k)| (i, 1, name_rows(k), k.clone()))
             .collect();
-        let entered_with_prior_work = self.has_prior_work();
+        let entered_with_prior_work = self.has_non_inventory_work();
         let mut wrote_any = false;
         loop {
             let mut covered_nodes: Vec<(usize, usize, u64, String)> = Vec::new();
@@ -20293,5 +20293,104 @@ mod tests {
             .borrow()
             .keys()
             .any(|k| k.contains("partial=sub-L0-")));
+    }
+
+    #[test]
+    fn build_tree_tree_finish_livelock() {
+        let hour_folder = format!("{BUNDLES}{}", hour_dir(DAY));
+        let sources: Vec<String> = (0..8i64)
+            .map(|i| format!("{hour_folder}minute_bundle={i:02}-c1-n1-h{i:016x}.parquet"))
+            .collect();
+        let names: Vec<&str> = sources.iter().map(|k| file_name(k)).collect();
+        let layout = LivelockTreeFold::layout();
+        let fp0 = partial_fp(&layout, names.iter().copied());
+        // A single L7 partial covering all 8 sources.
+        let n0 = sub_bundle_key(&hour_folder, 0, 0, 8, 8, fp0);
+        let final_key = hour_bundle_key(BUNDLES, DAY, &sources);
+        let body0 = LivelockTreeFold { count: 8, gen: 0 }
+            .encode_packed_owned(PARTIAL_PART_LIMIT)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let svc = test_service();
+
+        // 1. Standalone worker run (reserve < STAGE_CALL_RESERVE) with inventory_blocks > 0
+        let rt = TimedDecodeRt::new((DAY + DAY_S) as u64, 32);
+        rt.inner
+            .objects
+            .borrow_mut()
+            .insert(n0.clone(), body0.clone());
+        // Set decode time so high that we bypass TREE_FINISH_VCPU_STOP_MS (250) but under the hard stop
+        rt.decode_ms.set(500);
+
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: Instant::now(),
+            vcpu_start: 0,
+        };
+
+        let mut ctx = livelock_ctx(&store, 1, DAY + DAY_S, 0); // reserve 1 < 11
+        ctx.report.inventory_blocks = 1; // Prior work!
+
+        let step = ctx
+            .build_tree::<LivelockTreeFold>(
+                Unit::Hour,
+                &final_key,
+                &hour_folder,
+                DAY,
+                vec![n0.clone()],
+                &BTreeMap::from([(n0.clone(), body0.len() as u64)]),
+                &BTreeMap::new(),
+                None,
+                &sources,
+                &names,
+                &layout,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+
+        // Should NOT be pending (livelock). Should proceed and write, returning Done.
+        assert!(
+            !matches!(step, Step::Pending),
+            "Livelock reproduced: tree_finish deferred on fresh worker with inventory blocks"
+        );
+
+        // 2. Inline run (reserve >= STAGE_CALL_RESERVE) with NO inventory blocks
+        let mut ctx_inline = livelock_ctx(&store, STAGE_CALL_RESERVE, DAY + DAY_S, 0);
+        let step_inline = ctx_inline
+            .build_tree::<LivelockTreeFold>(
+                Unit::Hour,
+                &final_key,
+                &hour_folder,
+                DAY,
+                vec![n0.clone()],
+                &BTreeMap::from([(n0.clone(), body0.len() as u64)]),
+                &BTreeMap::new(),
+                None,
+                &sources,
+                &names,
+                &layout,
+                None,
+                false,
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            )
+            .unwrap();
+        // Inline passes SHOULD defer because they are chained and shouldn't bust vCPU.
+        assert!(matches!(step_inline, Step::Pending));
     }
 }
