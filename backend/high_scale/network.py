@@ -4055,16 +4055,14 @@ def network_health(
                                 {str(r["value"]) for r in map_rows} | {str(r["value"]) for r in metro_rows}
                             )
                             safe_vals = all("\x00" not in v and "\n" not in v and "\r" not in v for v in uniq_vals)
-                            vals_in_sql = (
-                                ", ".join(clickhouse_string_literal(v) for v in uniq_vals) if safe_vals else ""
-                            )
-                            if safe_vals and len(vals_in_sql) <= 32768:
-                                sk_rows = service.client.execute(map_metro_sketches_sql_fn(vals_in_sql), v2_params)
+                            if safe_vals:
                                 quant_map: dict[tuple[int, str, int], Any] = {}
-                                for sr in sk_rows:
-                                    is_m = int(sr["is_metro"])
-                                    bkt_k = 0 if is_m == 1 else int(sr["bucket_ts"])
-                                    quant_map[(is_m, str(sr["value"]), bkt_k)] = sr["rtt_quants"]
+                                for batch_sql in _batch_sql_literals(uniq_vals, max_bytes=32768):
+                                    sk_rows = service.client.execute(map_metro_sketches_sql_fn(batch_sql), v2_params)
+                                    for sr in sk_rows:
+                                        is_m = int(sr["is_metro"])
+                                        bkt_k = 0 if is_m == 1 else int(sr["bucket_ts"])
+                                        quant_map[(is_m, str(sr["value"]), bkt_k)] = sr["rtt_quants"]
                                 for r in metro_rows:
                                     r["rtt_quants"] = quant_map.get((1, str(r.pop("value")), 0), [])
                                 for r in map_rows:
@@ -6510,6 +6508,25 @@ def _build_pop_transport_v2_sql(
         "GROUP BY dimension, value))"
     )
     return sql, pt_params, "projection"
+
+
+def _batch_sql_literals(values: Sequence[str], *, max_bytes: int = 32768) -> list[str]:
+    batches: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for val in values:
+        lit = clickhouse_string_literal(val)
+        added = len(lit) + (2 if current else 0)
+        if current and current_len + added > max_bytes:
+            batches.append(", ".join(current))
+            current = [lit]
+            current_len = len(lit)
+        else:
+            current.append(lit)
+            current_len += added
+    if current:
+        batches.append(", ".join(current))
+    return batches
 
 
 def _shape_transport_v2_rows(

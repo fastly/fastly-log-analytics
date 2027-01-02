@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -863,46 +863,71 @@ def _legacy_dim_windows_cached(
     eff_start, eff_end = _effective_proj_bounds(start_time, end_time, edges)
     if _valid_utc_range(eff_start, eff_end) is None or not dimensions:
         return {d: [] for d in dimensions}
+    if minute_spans == ():
+        return {d: [] for d in dimensions}
+    raw_start = range_value(eff_start)
+    raw_end = range_value(eff_end)
+    if raw_start is None or raw_end is None:
+        return {d: [] for d in dimensions}
+    range_start = ensure_utc(raw_start)
+    range_end = ensure_utc(raw_end)
+    hour_set: set[datetime] = set()
+    if minute_spans is not None:
+        clip_spans = [
+            (datetime.fromtimestamp(lo_s, tz=UTC), datetime.fromtimestamp(hi_s, tz=UTC))
+            for lo_s, hi_s in minute_spans
+            if lo_s < hi_s
+        ]
+        for lo_dt, hi_dt in clip_spans:
+            cur = lo_dt.replace(minute=0, second=0, microsecond=0)
+            while cur < hi_dt:
+                hour_set.add(cur)
+                cur += timedelta(hours=1)
+    else:
+        clip_spans = [(range_start, range_end)]
+        cur = range_start.replace(minute=0, second=0, microsecond=0)
+        while cur < range_end:
+            hour_set.add(cur)
+            cur += timedelta(hours=1)
+    hour_starts = sorted(hour_set)
+    if not hour_starts:
+        return {d: [] for d in dimensions}
     perf_table = performance_dimensions_read_table()
     wm_ep = _watermark_epoch(service)
     cid = client_cache_token(service.client)
-    norm_s = normalize_cache_bound(eff_start)
-    norm_e = normalize_cache_bound(eff_end)
-    results: dict[str, list[tuple[datetime, datetime]]] = {}
-    missing: list[tuple[str, str]] = []
+    raw_by_dim: dict[str, list[tuple[datetime, datetime]]] = {d: [] for d in dimensions}
+    missing_pairs: list[tuple[str, datetime, str]] = []
     for dim in dimensions:
-        key_payload: dict[str, Any] = {
-            "ep": "hs_perf_legacy_dim_windows",
-            "tbl": perf_table,
-            "dim": dim,
-            "cid": cid,
-            "wm_ep": wm_ep,
-            "s": norm_s,
-            "e": norm_e,
-        }
-        if minute_spans is not None:
-            key_payload["ms"] = list(minute_spans)
-        key = service_digest_key(service.service_id, key_payload)
-        cached = _perf_legacy_precheck_cache.get(key)
-        if cached is not None:
-            results[dim] = list(cached)
-        else:
-            missing.append((dim, key))
-    if missing:
-        missing_dims = [dim for dim, _ in missing]
-        if len(missing_dims) == 1:
-            where, params = _where(
-                service.service_id, "performance_dimensions", start_time, end_time, dimension=missing_dims[0]
+        for hr in hour_starts:
+            key = service_digest_key(
+                service.service_id,
+                {
+                    "ep": "hs_perf_legacy_dim_hr",
+                    "tbl": perf_table,
+                    "dim": dim,
+                    "cid": cid,
+                    "wm_ep": wm_ep,
+                    "hr": hr.isoformat(),
+                },
             )
+            cached = _perf_legacy_precheck_cache.get(key)
+            if cached is not None:
+                raw_by_dim[dim].extend(cached)
+            else:
+                missing_pairs.append((dim, hr, key))
+    if missing_pairs:
+        missing_dims = sorted({dim for dim, _, _ in missing_pairs})
+        missing_hours = sorted({hr for _, hr, _ in missing_pairs})
+        where, params = _where(service.service_id, "performance_dimensions", None, None)
+        hr_windows = [(int(hr.timestamp()), int((hr + timedelta(hours=1)).timestamp())) for hr in missing_hours]
+        where = f"{where} AND {pk_range_or_expr(hr_windows, column='bucket_start')}"
+        if len(missing_dims) == 1:
+            where = f"{where} AND dimension = {{dim_0:String}}"
+            params["dim_0"] = missing_dims[0]
         else:
-            where, params = _where(service.service_id, "performance_dimensions", start_time, end_time)
             placeholders = ", ".join(f"{{dim_{i}:String}}" for i in range(len(missing_dims)))
             where = f"{where} AND dimension IN ({placeholders})"
             params.update({f"dim_{i}": d for i, d in enumerate(missing_dims)})
-        if minute_spans:
-            where = f"{where} AND {pk_range_or_expr(minute_spans, column='bucket_start')}"
-        if edges is not None:
-            params.update(edges.params)
         params["dimensions_semantic_version"] = _DIMENSIONS_MIN_SUPPORTED_VERSION
         sql = (
             "/* perf:legacy_precheck */ "
@@ -920,17 +945,29 @@ def _legacy_dim_windows_cached(
             if trace is not None
             else service.client.execute(sql, params)
         )
-        range_start = ensure_utc(params["start"]) if "start" in params else None
-        range_end = ensure_utc(params["end"]) if "end" in params else None
-        spans_by_dim: dict[str, list[tuple[datetime, datetime]]] = {d: [] for d in missing_dims}
+        found: dict[tuple[str, datetime], list[tuple[datetime, datetime]]] = {}
         for row in rows:
             dim = str(row.get("dimension") or "")
-            if dim in spans_by_dim:
-                _append_clipped_span(spans_by_dim[dim], row.get("lo"), row.get("hi"), range_start, range_end)
-        for dim, key in missing:
-            collapsed = tuple(_collapse_legacy_windows(spans_by_dim[dim]))
+            hr_raw = _utc_minute_bound(row.get("hr"))
+            if hr_raw is None:
+                continue
+            hr_key = hr_raw.replace(minute=0, second=0, microsecond=0)
+            spans = found.setdefault((dim, hr_key), [])
+            _append_clipped_span(spans, row.get("lo"), row.get("hi"), hr_key, hr_key + timedelta(hours=1))
+        for dim, hr, key in missing_pairs:
+            collapsed = tuple(_collapse_legacy_windows(found.get((dim, hr), [])))
             _perf_legacy_precheck_cache.set(key, collapsed)
-            results[dim] = list(collapsed)
+            raw_by_dim[dim].extend(collapsed)
+    results: dict[str, list[tuple[datetime, datetime]]] = {}
+    for dim in dimensions:
+        clipped: list[tuple[datetime, datetime]] = []
+        for lo, hi in _collapse_legacy_windows(raw_by_dim[dim]):
+            for win_lo, win_hi in clip_spans:
+                eff_lo = max(lo, win_lo, range_start)
+                eff_hi = min(hi, win_hi, range_end)
+                if eff_lo < eff_hi:
+                    clipped.append((eff_lo, eff_hi))
+        results[dim] = _collapse_legacy_windows(clipped)
     return results
 
 
