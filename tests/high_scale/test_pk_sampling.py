@@ -1606,7 +1606,7 @@ def test_scatter_widens_on_sparse_and_bursty_windows_and_respects_filters() -> N
         start_24h.isoformat(),
         end.isoformat(),
     )
-    assert attempts == [16 * 18, 16 * 337]
+    assert attempts == [16 * 18, 16 * (337 - 18)]
     assert len(res_sparse.scatter) == 2000
 
     # 3. Burst missing both shrunk and baseline slices falls back to unsliced query.
@@ -1629,7 +1629,7 @@ def test_scatter_widens_on_sparse_and_bursty_windows_and_respects_filters() -> N
     )
     assert len(burst_calls) == 3
     assert sum(hi - lo for lo, hi in _parse_windows(burst_calls[0].split("PREWHERE", 1)[1])) == 16 * 18
-    assert sum(hi - lo for lo, hi in _parse_windows(burst_calls[1].split("PREWHERE", 1)[1])) == 16 * 337
+    assert sum(hi - lo for lo, hi in _parse_windows(burst_calls[1].split("PREWHERE", 1)[1])) == 16 * (337 - 18)
     assert "BY _sl" not in burst_calls[2]
     assert len(res_burst.scatter) == 150
 

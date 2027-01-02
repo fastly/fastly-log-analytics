@@ -2873,17 +2873,22 @@ def test_scatter_bursty_idle_24h_with_est_rows_runs_single_sliced_query() -> Non
     assert len(calls_250) == 1
     assert sum(hi - lo for lo, hi in _parse_windows(calls_250[0].split("PREWHERE", 1)[1])) == 16 * 18
 
-    # Genuinely sparse narrow slice (80 rows) still widens to baseline slices.
+    # Genuinely sparse narrow slice (80 rows) widens via disjoint complement slices without re-scanning.
     rows_80, calls_80 = _run_case(80, wide_count=2000)
     assert len(rows_80) == 2000
     assert len(calls_80) == 2
-    assert sum(hi - lo for lo, hi in _parse_windows(calls_80[1].split("PREWHERE", 1)[1])) == 16 * 337
+    assert sum(hi - lo for lo, hi in _parse_windows(calls_80[1].split("PREWHERE", 1)[1])) == 16 * (337 - 18)
 
-    # Below 50 acceptance bar still falls back to unsliced query (does not accept < 50).
+    # Disjoint complement yields 40 + 40 = 80 distinct rows (>= 50 acceptance bar) without a 3rd unsliced scan.
     rows_40, calls_40 = _run_case(40, wide_count=40, unsliced_count=120)
-    assert len(rows_40) == 120
-    assert len(calls_40) == 3
-    assert "BY _sl" not in calls_40[2]
+    assert len(rows_40) == 80
+    assert len(calls_40) == 2
+
+    # Strictly below 50 combined rows still falls back to unsliced query.
+    rows_20, calls_20 = _run_case(20, wide_count=20, unsliced_count=120)
+    assert len(rows_20) == 120
+    assert len(calls_20) == 3
+    assert "BY _sl" not in calls_20[2]
 
 
 @pytest.mark.no_postgres

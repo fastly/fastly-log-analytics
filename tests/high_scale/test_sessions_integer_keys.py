@@ -247,6 +247,7 @@ def test_ja4_missing_from_the_inline_list_uses_general_query(
     services: tuple[_ChdbClient, dict[str, HighScaleService]], monkeypatch: pytest.MonkeyPatch, window: str, pool: str
 ) -> None:
     client, by_pool = services
+    sessions._ja4_dict_cache.clear()
     _setup_reads(monkeypatch, "v1", window)
     expected = _general(by_pool[pool], _request(), _WINDOWS[window])
     monkeypatch.setattr(sessions, "_MAX_INLINE_JA4", 3)
