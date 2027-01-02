@@ -1326,6 +1326,8 @@ pub(super) fn maintenance_stage(
                 .or_else(|| catalog_gc_stage(&store, settings)),
             1 => compact_stage(
                 &store,
+                &buffer,
+                tick.run_id,
                 settings,
                 &mut outcome.worker_executions_metrics,
                 &mut outcome.usage_rows,
@@ -1579,6 +1581,57 @@ fn write_parquet_deleted_logs(
     }
 }
 
+fn write_parquet_deleted_entries(
+    runtime: &impl Runtime,
+    buffer: &LogBuffer,
+    run_id: &str,
+    dataset: &str,
+    files: &[compact::DeletedOpsFile],
+) {
+    const MAX_JSON_BYTES: usize = 2400;
+    let mut batch: Vec<Value> = Vec::new();
+    let mut batch_bytes = 2; // "[]"
+    for file in files {
+        let entry = json!({
+            "key": file.key,
+            "bytes": file.bytes,
+            "created_at": file.created_at.saturating_mul(1000),
+        });
+        let encoded_len = serde_json::to_string(&entry).map_or(file.key.len() + 48, |s| s.len());
+        let sep = usize::from(!batch.is_empty());
+        if !batch.is_empty() && batch_bytes + sep + encoded_len > MAX_JSON_BYTES {
+            write_log(
+                runtime,
+                buffer,
+                WritableLogKind::IngestFiles,
+                json!({
+                    "run_id": run_id,
+                    "dataset": dataset,
+                    "status": "parquet_deleted",
+                    "output_keys_json": json!(batch).to_string(),
+                }),
+            );
+            batch.clear();
+            batch_bytes = 2;
+        }
+        batch_bytes += usize::from(!batch.is_empty()) + encoded_len;
+        batch.push(entry);
+    }
+    if !batch.is_empty() {
+        write_log(
+            runtime,
+            buffer,
+            WritableLogKind::IngestFiles,
+            json!({
+                "run_id": run_id,
+                "dataset": dataset,
+                "status": "parquet_deleted",
+                "output_keys_json": json!(batch).to_string(),
+            }),
+        );
+    }
+}
+
 /// The retention sweep, every `SWEEP_INTERVAL_S` or until a started sweep completes.
 fn sweep_stage<R: Runtime>(
     store: &Store<'_, R>,
@@ -1692,6 +1745,8 @@ fn catalog_gc_stage<R: Runtime>(
 
 fn compact_stage<R: Runtime>(
     store: &Store<'_, R>,
+    buffer: &LogBuffer,
+    run_id: &str,
     settings: &OperationalLogSettings,
     worker_metrics: &mut Vec<telemetry::execution::WorkerExecutionMetrics>,
     usage_rows: &mut Vec<Value>,
@@ -1715,6 +1770,15 @@ fn compact_stage<R: Runtime>(
     let (compacted_through, fos_compacted_through) =
         match compact::log_compact(store, &cdn_key, settings, TAIL + 2) {
             Ok(report) => {
+                if !report.deleted_files.is_empty() {
+                    write_parquet_deleted_entries(
+                        runtime,
+                        buffer,
+                        run_id,
+                        "ops",
+                        &report.deleted_files,
+                    );
+                }
                 row.listed = report.sources;
                 row.files = u64::from(report.chunks);
                 row.rows = report.rows;
@@ -4127,6 +4191,50 @@ mod tests {
         }
         recorded.sort();
         assert_eq!(recorded, keys);
+    }
+
+    #[test]
+    fn write_parquet_deleted_entries_splits_batches_and_preserves_size_metadata() {
+        let rt = TestRt::default();
+        let buffer = LogBuffer::new("svc1", "run-ops");
+        let files: Vec<compact::DeletedOpsFile> = (0..30)
+            .map(|i| compact::DeletedOpsFile {
+                key: format!(
+                    "processed/ops/api_telemetry/year=2026/month=11/day=23/window={i:04}-{i:04}-abcdef.parquet"
+                ),
+                bytes: 1000 + i,
+                created_at: 1_795_000_000 + i,
+            })
+            .collect();
+        write_parquet_deleted_entries(&rt, &buffer, "run-ops", "ops", &files);
+        let outbox = telemetry::flush_request_buffer(&rt, &buffer);
+        assert!(outbox.outbox_error.is_none());
+        let rows = telemetry::read_live(
+            &rt,
+            "svc1",
+            telemetry::LogKind::IngestFiles,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .rows;
+        assert!(rows.len() > 1);
+        let mut recorded: Vec<Value> = Vec::new();
+        for row in rows {
+            assert_eq!(row["status"], "parquet_deleted");
+            assert_eq!(row["dataset"], "ops");
+            let parsed: Vec<Value> =
+                serde_json::from_str(row["output_keys_json"].as_str().unwrap()).unwrap();
+            recorded.extend(parsed);
+        }
+        recorded.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+        assert_eq!(recorded.len(), files.len());
+        for (got, want) in recorded.iter().zip(files.iter()) {
+            assert_eq!(got["key"], want.key);
+            assert_eq!(got["bytes"], want.bytes);
+            assert_eq!(got["created_at"], want.created_at * 1000);
+        }
     }
 
     #[test]
@@ -6660,7 +6768,16 @@ mod tests {
 
         let mut metrics = Vec::new();
         let mut usage_rows = Vec::new();
-        assert!(compact_stage(&store, &settings, &mut metrics, &mut usage_rows).is_none());
+        let buffer = LogBuffer::new(&service.service_id, "r-compact");
+        assert!(compact_stage(
+            &store,
+            &buffer,
+            "r-compact",
+            &settings,
+            &mut metrics,
+            &mut usage_rows
+        )
+        .is_none());
         assert_eq!(count("logs:compact_state"), 1);
         assert_eq!(count("logs:billing_state"), 1);
         assert_eq!(count("logs:fos_billing_state"), 1);
@@ -6676,7 +6793,15 @@ mod tests {
             .insert("logs:billing_state".into(), json!({"days": days}));
         rt.forbid_worker.set(true);
         rt.kv_reads.borrow_mut().clear();
-        assert!(compact_stage(&store, &settings, &mut metrics, &mut usage_rows).is_none());
+        assert!(compact_stage(
+            &store,
+            &buffer,
+            "r-compact",
+            &settings,
+            &mut metrics,
+            &mut usage_rows
+        )
+        .is_none());
         assert_eq!(rt.worker_calls.get(), 1);
         assert_eq!(count("logs:compact_state"), 1);
         assert_eq!(count("logs:billing_state"), 1);
@@ -8381,8 +8506,16 @@ mod tests {
         };
         let mut metrics = Vec::new();
         let mut usage_rows = Vec::new();
-        let row = compact_stage(&store_on, &settings, &mut metrics, &mut usage_rows)
-            .expect("fos_billing_rollup should run when delete_after is false");
+        let buffer_on = LogBuffer::new(&service.service_id, "r-on");
+        let row = compact_stage(
+            &store_on,
+            &buffer_on,
+            "r-on",
+            &settings,
+            &mut metrics,
+            &mut usage_rows,
+        )
+        .expect("fos_billing_rollup should run when delete_after is false");
         assert_eq!(*rt_on.dispatched.borrow(), vec!["fos_billing_rollup"]);
         assert_eq!(row.outcome, "done");
         assert_eq!(
@@ -8400,7 +8533,16 @@ mod tests {
             started: Instant::now(),
             vcpu_start: 0,
         };
-        assert!(compact_stage(&store_off, &settings, &mut metrics, &mut usage_rows).is_none());
+        let buffer_off = LogBuffer::new(&service.service_id, "r-off");
+        assert!(compact_stage(
+            &store_off,
+            &buffer_off,
+            "r-off",
+            &settings,
+            &mut metrics,
+            &mut usage_rows
+        )
+        .is_none());
         assert!(rt_off.dispatched.borrow().is_empty());
     }
 

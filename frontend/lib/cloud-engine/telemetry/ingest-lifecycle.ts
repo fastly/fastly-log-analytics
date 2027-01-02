@@ -146,6 +146,9 @@ function parseNumericValue(raw: unknown): number {
   return Number(raw);
 }
 
+// Reserved share key holding delete-record fallback bytes until a creation row arrives.
+const DELETED_FALLBACK_SHARE_KEY = "\0del";
+
 // Converted rows carry one input's proportional share, not the entire output size.
 function addOutputShare(
   fold: IngestLifecycleFold,
@@ -160,6 +163,11 @@ function addOutputShare(
     return;
   }
   output.createdAt = Math.min(output.createdAt, createdAt);
+  if (rawKey === DELETED_FALLBACK_SHARE_KEY) {
+    if (output.shares.size === 0) output.shares.set(rawKey, bytes);
+    return;
+  }
+  output.shares.delete(DELETED_FALLBACK_SHARE_KEY);
   if (!output.shares.has(rawKey)) output.shares.set(rawKey, bytes);
 }
 
@@ -251,6 +259,20 @@ function foldSingleRecord(
           if (key) {
             fold.deletedParquetKeys.add(key);
             recordDeletedParquetAt(fold, key, ts);
+            if (entry && typeof entry === "object") {
+              const bytes = Number((entry as { bytes?: unknown }).bytes);
+              const entryCreatedAt = parseTimestampMsValue(
+                (entry as { created_at?: unknown }).created_at,
+              );
+              if (
+                Number.isFinite(bytes) &&
+                bytes >= 0 &&
+                entryCreatedAt !== null &&
+                !fold.outputs.has(key)
+              ) {
+                addOutputShare(fold, key, DELETED_FALLBACK_SHARE_KEY, bytes, entryCreatedAt);
+              }
+            }
           }
         }
       }
