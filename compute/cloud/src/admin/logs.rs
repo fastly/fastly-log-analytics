@@ -2492,7 +2492,23 @@ impl PassChain {
                 }),
             );
         }
-        if !report.deleted_keys.is_empty() {
+        if !report.deleted_files.is_empty() {
+            write_parquet_deleted_entries(runtime, buffer, turn, dataset, &report.deleted_files);
+            let sized: BTreeSet<&str> = report
+                .deleted_files
+                .iter()
+                .map(|f| f.key.as_str())
+                .collect();
+            let unsized_keys: Vec<String> = report
+                .deleted_keys
+                .iter()
+                .filter(|k| !sized.contains(k.as_str()))
+                .cloned()
+                .collect();
+            if !unsized_keys.is_empty() {
+                write_parquet_deleted_logs(runtime, buffer, turn, dataset, &unsized_keys);
+            }
+        } else if !report.deleted_keys.is_empty() {
             write_parquet_deleted_logs(runtime, buffer, turn, dataset, &report.deleted_keys);
         }
         let row = &mut self.row;
@@ -4235,6 +4251,70 @@ mod tests {
             assert_eq!(got["bytes"], want.bytes);
             assert_eq!(got["created_at"], want.created_at * 1000);
         }
+    }
+
+    #[test]
+    fn record_report_emits_sized_deleted_files_and_falls_back_for_unsized_keys() {
+        let rt = TestRt::default();
+        let buffer = LogBuffer::new("svc1", "run-compact");
+        let sized_key =
+            "processed/request/year=2026/month=12/day=01/hour=07/window=1796108400-1796108460-a.parquet";
+        let unsized_key =
+            "processed/request/year=2026/month=12/day=01/hour=07/window=1796108500-1796108560-b.parquet";
+        let mut chain = PassChain::new(&rt, "compact");
+        chain.record_report(
+            &rt,
+            &buffer,
+            "request",
+            "run-compact",
+            compaction::Report {
+                deleted: 2,
+                deleted_keys: vec![sized_key.into(), unsized_key.into()],
+                deleted_files: vec![compact::DeletedOpsFile {
+                    key: sized_key.into(),
+                    bytes: 4096,
+                    created_at: 1_796_108_400,
+                }],
+                ..compaction::Report::default()
+            },
+        );
+        let outbox = telemetry::flush_request_buffer(&rt, &buffer);
+        assert!(outbox.outbox_error.is_none());
+        let rows = telemetry::read_live(
+            &rt,
+            "svc1",
+            telemetry::LogKind::IngestFiles,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .rows;
+        assert_eq!(rows.len(), 2);
+        let mut sized_seen = Vec::new();
+        let mut bare_seen = Vec::new();
+        for row in rows {
+            assert_eq!(row["status"], "parquet_deleted");
+            assert_eq!(row["dataset"], "request");
+            let parsed: Vec<Value> =
+                serde_json::from_str(row["output_keys_json"].as_str().unwrap()).unwrap();
+            for entry in parsed {
+                if entry.is_object() {
+                    sized_seen.push(entry);
+                } else if let Some(s) = entry.as_str() {
+                    bare_seen.push(s.to_owned());
+                }
+            }
+        }
+        assert_eq!(
+            sized_seen,
+            vec![json!({
+                "key": sized_key,
+                "bytes": 4096,
+                "created_at": 1_796_108_400_000u64,
+            })]
+        );
+        assert_eq!(bare_seen, vec![unsized_key.to_owned()]);
     }
 
     #[test]

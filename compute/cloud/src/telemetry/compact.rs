@@ -60,7 +60,7 @@ pub const VCPU_STOP_MS: u64 = 700;
 pub const HEAP_STOP_MIB: u32 = 72;
 pub const LINEAR_MEMORY_STOP_BYTES: u64 = 88 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeletedOpsFile {
     pub key: String,
     pub bytes: u64,

@@ -954,6 +954,7 @@ function createFilteredValueResidual(filter: FilteredRollupFilter): RollupResidu
     id: `value-filtered-residual-v1:${filter.field}=${filter.value}`,
     columns,
     maxBytes: FILTERED_RESIDUAL_MAX_BYTES,
+    preferRanges: true,
     keys,
     accumulate(fromMs, toMs) {
       const frValues = new Map<string, RollupAgg>();

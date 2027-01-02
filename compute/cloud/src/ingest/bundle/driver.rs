@@ -1611,7 +1611,7 @@ impl<R: Runtime> Ctx<'_, '_, R> {
                         }
                     }
                 } else {
-                    let has_existing_work = folded_nodes > 0 || self.has_prior_work();
+                    let has_existing_work = folded_nodes > 0 || self.has_non_inventory_work();
                     let Some(objects) = self.partial_objects(key, has_existing_work)? else {
                         let vcpu = self.vcpu();
                         let is_heap = self.report.stopped == Some("heap");
