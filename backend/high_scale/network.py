@@ -2050,8 +2050,28 @@ def _run_network_quality_scatter(
             f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 LIMIT {limit}"
         )
 
-    def _sliced_query(slices: list[tuple[int, int]]) -> str:
-        per_slice = max(1, (_SCATTER_SAMPLE + len(slices) - 1) // len(slices))
+    def _subtract_intervals(base: list[tuple[int, int]], covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        out: list[tuple[int, int]] = []
+        for lo, hi in base:
+            segs = [(lo, hi)]
+            for c_lo, c_hi in covered:
+                nxt: list[tuple[int, int]] = []
+                for s_lo, s_hi in segs:
+                    if c_hi <= s_lo or c_lo >= s_hi:
+                        nxt.append((s_lo, s_hi))
+                    else:
+                        if s_lo < c_lo:
+                            nxt.append((s_lo, c_lo))
+                        if c_hi < s_hi:
+                            nxt.append((c_hi, s_hi))
+                segs = nxt
+                if not segs:
+                    break
+            out.extend(segs)
+        return out
+
+    def _sliced_query(slices: list[tuple[int, int]], *, sample_limit: int = _SCATTER_SAMPLE) -> str:
+        per_slice = max(1, (sample_limit + len(slices) - 1) // len(slices))
         slice_expr = (
             "multiIf("
             + ", ".join(
@@ -2070,7 +2090,7 @@ def _run_network_quality_scatter(
             f"AND {ttfb_prewhere_cond} "
             f"WHERE {rtt_expr} > 0 AND {ttfb_expr} > 0 "
             f"LIMIT {per_slice} BY _sl) "
-            f"LIMIT {_SCATTER_SAMPLE}"
+            f"LIMIT {sample_limit}"
         )
 
     est_rows = _scatter_est_rows(service.client, service.service_id, start, end, has_filters=bool(filter_sql))
@@ -2079,19 +2099,18 @@ def _run_network_quality_scatter(
 
     slices = _scatter_time_slices(start, end, est_rows=est_rows)
     if slices:
-        fast_rows = service.client.execute(_sliced_query(slices), params)
+        fast_rows = list(service.client.execute(_sliced_query(slices), params))
         if len(fast_rows) >= _SCATTER_SUFFICIENT_ROWS:
             return fast_rows
         if est_rows is not None:
             baseline_slices = _scatter_time_slices(start, end, cap_cold=False)
-            cur_width = sum(hi - lo for lo, hi in slices)
-            base_width = sum(hi - lo for lo, hi in baseline_slices)
-            if base_width > cur_width:
-                wide_rows = service.client.execute(_sliced_query(baseline_slices), params)
-                if len(wide_rows) >= 50:
-                    return wide_rows if len(wide_rows) >= len(fast_rows) else fast_rows
-                if len(fast_rows) >= 50:
-                    return fast_rows
+            extra_slices = _subtract_intervals(baseline_slices, slices)
+            if extra_slices:
+                need = max(1, _SCATTER_SAMPLE - len(fast_rows))
+                extra_rows = list(service.client.execute(_sliced_query(extra_slices, sample_limit=need), params))
+                combined = (fast_rows + extra_rows)[:_SCATTER_SAMPLE]
+                if len(combined) >= 50:
+                    return combined
             elif len(fast_rows) >= 50:
                 return fast_rows
         elif len(fast_rows) >= 50:
