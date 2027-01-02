@@ -60,6 +60,13 @@ pub const VCPU_STOP_MS: u64 = 700;
 pub const HEAP_STOP_MIB: u32 = 72;
 pub const LINEAR_MEMORY_STOP_BYTES: u64 = 88 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedOpsFile {
+    pub key: String,
+    pub bytes: u64,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CompactReport {
     pub chunks: u32,
@@ -78,6 +85,8 @@ pub struct CompactReport {
     pub compacted_through: Option<i64>,
     /// Committed `fos_usage` `done` day when `logs:compact_state` was read without a CAS conflict.
     pub fos_compacted_through: Option<i64>,
+    /// Ops objects deleted during this run so the caller can emit `parquet_deleted` logs.
+    pub deleted_files: Vec<DeletedOpsFile>,
 }
 
 /// Which window files a reader skips (`covered`) or must read (`read`) given a listing.
@@ -793,9 +802,17 @@ fn delete_or_enqueue<R: Runtime>(
             Ok(outcome) => {
                 report.deleted += outcome.deleted.len() as u64;
                 report.failed += outcome.failed.len() as u64;
+                let deleted: BTreeSet<&str> = outcome.deleted.iter().map(String::as_str).collect();
+                for w in sources {
+                    if deleted.contains(w.key.as_str()) {
+                        report.deleted_files.push(DeletedOpsFile {
+                            key: w.key.clone(),
+                            bytes: w.size,
+                            created_at: w.start,
+                        });
+                    }
+                }
                 if let Some(objects) = cached_objects.as_mut() {
-                    let deleted: BTreeSet<&str> =
-                        outcome.deleted.iter().map(String::as_str).collect();
                     objects.retain(|obj| !deleted.contains(obj.key.as_str()));
                 }
                 if outcome.failed.is_empty() {
@@ -1295,6 +1312,20 @@ fn drain<R: Runtime>(
             let outcome = delete_keys(store, &queue.keys, &settings, &mut Vec::new())?;
             report.deleted += outcome.deleted.len() as u64;
             report.failed += outcome.failed.len() as u64;
+            let deleted: BTreeSet<&str> = outcome.deleted.iter().map(String::as_str).collect();
+            for (k, size) in queue.keys.iter().zip(queue.sizes.iter().copied()) {
+                if deleted.contains(k.as_str()) {
+                    if let Some(created_at) =
+                        parse_compact(k).map(|f| f.a).or_else(|| parse_window(k))
+                    {
+                        report.deleted_files.push(DeletedOpsFile {
+                            key: k.clone(),
+                            bytes: size,
+                            created_at,
+                        });
+                    }
+                }
+            }
             if outcome.failed.is_empty() {
                 runtime.kv_delete(&key)?;
                 state.pending.remove(&id);

@@ -915,4 +915,53 @@ describe("readIngestLifecycle", () => {
     expect(omitted.deletedBytesByDataset).toEqual(full.deletedBytesByDataset);
     expect(omitted.intervalCount).toBe(full.intervals.length);
   });
+
+  it("seeds deleted ops Parquet size from parquet_deleted metadata without double-counting creation rows", () => {
+    const createdAt = BASE_DAY + 2_000;
+    const deletedAt = BASE_DAY + 3_600_000;
+    const opsKey = "processed/ops/api_telemetry/year=2026/month=11/day=10/window=100-200-n5.parquet";
+    const bothKey = "processed/request/year=2026/month=11/day=10/part-2.parquet";
+
+    const delOnly = createIngestLifecycleFold();
+    foldIngestRows(delOnly, [
+      {
+        timestamp: deletedAt,
+        dataset: "ops",
+        status: "parquet_deleted",
+        output_keys_json: JSON.stringify([
+          { key: opsKey, bytes: 3072, created_at: createdAt },
+          { key: bothKey, bytes: 4096, created_at: createdAt },
+        ]),
+      },
+    ]);
+    const created = createIngestLifecycleFold();
+    foldIngestRows(created, [
+      {
+        timestamp: createdAt,
+        dataset: "request",
+        raw_key: "raw/a.gz",
+        status: "converted",
+        output_keys_json: JSON.stringify([{ key: bothKey, bytes: 4096 }]),
+      },
+    ]);
+
+    const delFirst = createIngestLifecycleFold();
+    mergeIngestLifecycleFold(delFirst, delOnly);
+    mergeIngestLifecycleFold(delFirst, created);
+
+    const createdFirst = createIngestLifecycleFold();
+    mergeIngestLifecycleFold(createdFirst, created);
+    mergeIngestLifecycleFold(createdFirst, delOnly);
+
+    for (const merged of [delFirst, createdFirst]) {
+      const res = finalizeIngestLifecycle(merged, {
+        minimumBilledDays: 30,
+        referenceMs: BASE_DAY + DAY_MS,
+      });
+      expect(res.deletedBytesByDataset).toEqual({
+        pq_ops: 3072,
+        pq_request: 4096,
+      });
+    }
+  });
 });
