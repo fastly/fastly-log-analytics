@@ -1985,6 +1985,8 @@ def test_map_metro_v2_hourly_and_hybrid_two_step_chdb_parity(
             d = resp.model_dump(mode="json")
             d.pop("section_timings", None)
             d.pop("debug_queries", None)
+            d.pop("debug_postgres", None)
+            d.pop("debug_sqlite", None)
             return d
 
         # Pure hourly: compare two-step vs minute-only baseline (disable hourly plan).
@@ -2486,6 +2488,8 @@ def test_map_metro_v2_two_step_with_raw_spans_chdb_parity(
         d = resp.model_dump(mode="json")
         d.pop("section_timings", None)
         d.pop("debug_queries", None)
+        d.pop("debug_postgres", None)
+        d.pop("debug_sqlite", None)
         return d
 
     with Session() as db:

@@ -1,6 +1,6 @@
 # High-Scale Capacity and Recovery
 
-One install handles up to **55,000 requests per second** on the [hardware below](#rated-capacity). When more than that arrives, High-Scale falls behind and catches up later. It never silently samples or discards events.
+One install handles up to **80,000 requests per second** on the [hardware below](#rated-capacity). When more than that arrives, High-Scale falls behind and catches up later. It never silently samples or discards events.
 
 If an install has to be replaced, it should accept new logs within two minutes and have the latest 24 hours usable within 15 minutes. Anything the archive has acknowledged is never lost.
 
@@ -129,7 +129,7 @@ vitals.
 
 ## Rated capacity
 
-One High-Scale install handles up to **55,000 requests per second**, on:
+One High-Scale install handles up to **80,000 requests per second**, on:
 
 | Component | Replicas | CPU / memory each |
 |---|---:|---|
