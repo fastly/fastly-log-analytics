@@ -2371,7 +2371,7 @@ def _query_client_ip_aggregate(
     watermark: Any,
     limit: int,
 ) -> AggregateResponse:
-    """Read exact top ``client_ip`` values and total via separate total + 2-pass pigeonhole on ``request_aggregates_v2``."""
+    """Read exact top ``client_ip`` values and total via a fused heavy-hitter scan + exact pass 2 on ``request_aggregates_v2``."""
     table = request_aggregates_read_table()
     row_limit = max(1, int(limit))
     prewhere_clauses = ["service_id={service_id:String}", "dimension='client_ip'"]
@@ -2382,29 +2382,21 @@ def _query_client_ip_aggregate(
     prewhere_sql = " AND ".join(prewhere_clauses)
     fence = visible_publication_fence_sql("request_aggregate")
     seed = float(_CLIENT_IP_PIGEONHOLE_SEED)
-    tot_sql = (
-        f"SELECT sum({_REQUEST_AGG_WEIGHT}) AS total_count, "
+    # Collapse sub-seed tail IPs into (0, '') so GROUPING SETS avoids materializing every rare IP.
+    fused_sql = (
+        "SELECT grouping(is_heavy) AS is_total, "
+        f"toUInt8({_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}}) AS is_heavy, "
+        f"if({_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}}, value, '') AS val_key, "
+        f"sum({_REQUEST_AGG_WEIGHT}) AS observed_w, "
+        "count() AS seen_slices, "
         "uniqExact((bucket_start, batch_id)) AS n_slices "
-        f"FROM {table} PREWHERE {prewhere_sql} WHERE {fence}"
+        f"FROM {table} PREWHERE {prewhere_sql} WHERE {fence} "
+        "GROUP BY GROUPING SETS ((is_heavy, val_key), ()) "
+        "HAVING is_total = 1 OR is_heavy = 1"
     )
-    pass1_sql = (
-        f"SELECT value, sum({_REQUEST_AGG_WEIGHT}) AS observed_w, count() AS seen_slices "
-        f"FROM {table} PREWHERE {prewhere_sql} AND {_REQUEST_AGG_WEIGHT} >= {{ph_seed:Float64}} "
-        f"WHERE {fence} "
-        "GROUP BY value"
-    )
-    pass1_params = {**params, "ph_seed": seed}
-
-    def _run_pass1() -> list[dict[str, Any]] | None:
-        try:
-            return list(client.execute(pass1_sql, pass1_params))
-        except ClickHouseError as exc:
-            if _is_clickhouse_timeout(exc):
-                raise
-            return None
-
-    totals = list(client.execute(tot_sql, params))
-    if not totals or totals[0].get("total_count") is None:
+    fused_rows = list(client.execute(fused_sql, {**params, "ph_seed": seed}))
+    total_row = next((r for r in fused_rows if int(r.get("is_total") or 0) == 1), None)
+    if total_row is None or total_row.get("observed_w") is None:
         return _aggregate_response(
             service_id=service_id,
             domain="request",
@@ -2412,8 +2404,8 @@ def _query_client_ip_aggregate(
             top_values=(),
             watermark=watermark,
         )
-    total_count_f = float(totals[0].get("total_count") or 0.0)
-    n_slices = int(totals[0].get("n_slices") or 0)
+    total_count_f = float(total_row.get("observed_w") or 0.0)
+    n_slices = int(total_row.get("n_slices") or 0)
     if n_slices == 0 and total_count_f == 0.0:
         return _aggregate_response(
             service_id=service_id,
@@ -2430,7 +2422,19 @@ def _query_client_ip_aggregate(
         and n_slices > 0
         and seed * n_slices < max_possible_threshold * (1.0 + 1e-9) + 1e-6
     )
-    pass1_rows = _run_pass1() if can_pigeonhole else None
+    pass1_rows = (
+        [
+            {
+                "value": r.get("val_key", ""),
+                "observed_w": r.get("observed_w"),
+                "seen_slices": r.get("seen_slices"),
+            }
+            for r in fused_rows
+            if int(r.get("is_total") or 0) == 0 and int(r.get("is_heavy") or 0) == 1
+        ]
+        if can_pigeonhole
+        else None
+    )
     top_values = (
         _client_ip_pigeonhole_top_values(
             client,

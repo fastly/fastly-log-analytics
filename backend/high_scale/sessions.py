@@ -2304,14 +2304,13 @@ def _build_keyed_sessions_page_sql(
 def _fetch_rollup_ja4_literals(
     service: HighScaleService, start_dt: datetime, end_dt: datetime
 ) -> tuple[list[str] | None, bool]:
-    start_utc = start_dt.astimezone(UTC)
+    start_s = int(start_dt.astimezone(UTC).timestamp())
     end_utc = end_dt.astimezone(UTC)
-    rollup_start = start_utc.replace(second=0, microsecond=0)
-    rollup_end = (
-        end_utc
-        if end_utc.second == 0 and end_utc.microsecond == 0
-        else end_utc.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    )
+    end_s = int(end_utc.timestamp()) + (1 if end_utc.microsecond else 0)
+    # Match sessions:page's 30-minute gap-bucket alignment so boundary buckets never miss a JA4.
+    rollup_start = datetime.fromtimestamp(start_s - (start_s % _GAP_BUCKET_SECONDS), tz=UTC)
+    end_rem = end_s % _GAP_BUCKET_SECONDS
+    rollup_end = datetime.fromtimestamp(end_s if end_rem == 0 else end_s + (_GAP_BUCKET_SECONDS - end_rem), tz=UTC)
     ja4_cache_key = service_digest_key(
         service.service_id,
         {

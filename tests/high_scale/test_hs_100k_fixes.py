@@ -4,6 +4,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 from backend.high_scale import performance as perf
 from backend.high_scale.network import _batch_sql_literals
 
@@ -111,3 +113,77 @@ def test_batch_sql_literals_respects_max_bytes_and_preserves_every_value() -> No
     assert len(batches) > 1
     assert all(len(b) <= 32768 for b in batches)
     assert sum(len(b.split(", ")) for b in batches) == len(values)
+
+
+@pytest.mark.no_postgres
+def test_network_quality_scatter_uses_disjoint_complement_slices_without_duplicating_shape() -> None:
+    import re
+
+    from backend.high_scale import network as net
+
+    start = datetime(2027, 1, 2, 7, 0, tzinfo=UTC)
+    end = datetime(2027, 1, 2, 8, 0, tzinfo=UTC)
+    first_slices = net._scatter_time_slices(start, end, est_rows=36_000_000.0)
+    assert len(first_slices) >= 2
+    client = _FakeClient(
+        [
+            [{"rtt_ms": 10.0, "ttfb_ms": 20.0, "cache_state": "HIT"}] * 20,
+            [{"rtt_ms": 11.0, "ttfb_ms": 21.0, "cache_state": "MISS"}] * 50,
+        ]
+    )
+    svc = _FakeService(client)
+    with (
+        patch.object(net, "is_real_clickhouse_client", return_value=True),
+        patch.object(net, "_filter_clause", return_value=("", {})),
+        patch.object(net, "_scatter_est_rows", return_value=36_000_000.0),
+    ):
+        rows = net._run_network_quality_scatter(svc, start, end, None, table="request_facts_v2")  # type: ignore[arg-type]
+
+    assert len(rows) == 70
+    assert len(client.calls) == 2
+
+    def _ranges(sql: str) -> list[tuple[int, int]]:
+        return [
+            (int(lo), int(hi))
+            for lo, hi in re.findall(
+                r"event_timestamp >= toDateTime\((\d+), 'UTC'\) AND event_timestamp < toDateTime\((\d+), 'UTC'\)",
+                sql,
+            )
+        ]
+
+    r1 = _ranges(client.calls[0][0])
+    r2 = _ranges(client.calls[1][0])
+    assert r1 and r2
+    assert len(r1) != len(r2)
+    for lo1, hi1 in r1:
+        for lo2, hi2 in r2:
+            assert hi1 <= lo2 or hi2 <= lo1
+
+
+@pytest.mark.no_postgres
+def test_fetch_rollup_ja4_literals_aligns_to_30m_gap_buckets() -> None:
+    from backend.high_scale import sessions as hs_sessions
+
+    captured: list[tuple[datetime, datetime]] = []
+
+    def _fake_build(_client: Any, _sid: str, s: datetime, e: datetime) -> tuple[str, dict[str, Any]]:
+        captured.append((s, e))
+        return "SELECT 'j1' AS ja4, 0 AS has_ipv6, 0 AS ipv6_observed", {}
+
+    client = _FakeClient([[{"ja4": "j1", "has_ipv6": 0, "ipv6_observed": 0}]])
+    svc = _FakeService(client)
+    cache = hs_sessions._ja4_dict_cache.__class__(maxsize=32, ttl_seconds=60)
+    with (
+        patch.object(hs_sessions, "_ja4_dict_cache", cache),
+        patch.object(hs_sessions, "_watermark_cache_key", return_value="wm-1"),
+        patch.object(hs_sessions, "client_cache_token", return_value="cid-1"),
+        patch.object(hs_sessions, "_build_ja4_dict_rollup_sql", side_effect=_fake_build),
+    ):
+        vals, has_v6 = hs_sessions._fetch_rollup_ja4_literals(
+            svc,  # type: ignore[arg-type]
+            datetime(2027, 1, 2, 7, 17, tzinfo=UTC),
+            datetime(2027, 1, 2, 8, 17, tzinfo=UTC),
+        )
+    assert vals == ["", "j1"]
+    assert has_v6 is False
+    assert captured == [(datetime(2027, 1, 2, 7, 0, tzinfo=UTC), datetime(2027, 1, 2, 8, 30, tzinfo=UTC))]

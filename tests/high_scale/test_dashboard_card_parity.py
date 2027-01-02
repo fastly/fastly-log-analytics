@@ -2333,7 +2333,7 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
             cursor_secret=b"secret",
             request_watermark=wm_ip,
         )
-        # 1. Sub-hour window hits _query_client_ip_aggregate with PREWHERE, no GROUPING SETS, and exact fallback.
+        # 1. Sub-hour window hits _query_client_ip_aggregate with PREWHERE, bounded GROUPING SETS, and exact fallback.
         out = hs_dashboard._aggregates_batch(
             svc,
             start_time="2026-12-28T05:05:00+00:00",
@@ -2343,10 +2343,10 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
             limits={"ip": 2},
         )
         assert other_dims_seen == [["url"]]
-        assert all("GROUPING SETS" not in q for q in seen_sql)
+        assert all("GROUPING SETS ((value)" not in q for q in seen_sql)
+        assert any("GROUPING SETS ((is_heavy, val_key), ())" in q for q in seen_sql)
         assert all("PREWHERE service_id=" in q and "dimension='client_ip'" in q for q in seen_sql)
         assert any("uniqExact((bucket_start, batch_id)) AS n_slices" in q for q in seen_sql)
-        assert not any("ph_seed" in q for q in seen_sql)
         assert len(seen_sql) == 2
         # Exact total includes 3.3.3.3 (4) even with limit=2, and excludes pending batch (99).
         assert out["ip"].request_count == 25
@@ -2393,14 +2393,14 @@ def test_aggregates_batch_splits_client_ip_with_grouping_sets_on_chdb(monkeypatc
         )
         assert ph_resp.request_count == 1070
         assert ph_resp.top_values == (("10.0.0.1", 550), ("10.0.0.2", 490))
-        assert all("GROUPING SETS" not in q for q in seen_sql)
+        assert all("GROUPING SETS ((value)" not in q for q in seen_sql)
         pass1_sqls = [q for q in seen_sql if "ph_seed" in q]
         assert len(pass1_sqls) == 1
-        assert "PREWHERE " in pass1_sqls[0] and ">= {ph_seed:Float64} WHERE " in pass1_sqls[0]
+        assert "GROUPING SETS ((is_heavy, val_key), ())" in pass1_sqls[0]
         pass2_sqls = [q for q in seen_sql if "value IN (" in q]
         assert len(pass2_sqls) == 1
         assert "10.0.0.3" not in pass2_sqls[0] and "10.0.0.4" not in pass2_sqls[0]
-        assert len(seen_sql) == 3
+        assert len(seen_sql) == 2
 
         # 3b. If seen_slices > n_slices (duplicate row in one slice), pigeonhole falls back to exact GROUP BY value.
         b_dup = str(UUID(int=204))
@@ -2689,9 +2689,26 @@ def test_query_client_ip_aggregate_skips_pass1_when_seed_times_slices_exceeds_bo
             seen_sql.append(sql)
             if "uniqExact((bucket_start, batch_id)) AS n_slices" in sql:
                 # seed=100, n_slices=10 -> seed * n_slices = 1000 >= total/limit = 5000/10 = 500
-                return [{"total_count": 5000.0, "n_slices": 10}]
-            if "ph_seed" in sql:
-                raise AssertionError("pass1_sql must be skipped when seed * n_slices exceeds total/limit")
+                return [
+                    {
+                        "is_total": 1,
+                        "is_heavy": 0,
+                        "val_key": "",
+                        "observed_w": 5000.0,
+                        "seen_slices": 10,
+                        "n_slices": 10,
+                    },
+                    {
+                        "is_total": 0,
+                        "is_heavy": 1,
+                        "val_key": "198.51.100.1",
+                        "observed_w": 400.0,
+                        "seen_slices": 4,
+                        "n_slices": 4,
+                    },
+                ]
+            if "value IN (" in sql:
+                raise AssertionError("pass2_sql must be skipped when seed * n_slices exceeds total/limit")
             return [{"value": "198.51.100.1", "aggregate_count": 400.0}]
 
     wm_ip = ServingWatermark(
@@ -2716,7 +2733,7 @@ def test_query_client_ip_aggregate_skips_pass1_when_seed_times_slices_exceeds_bo
     assert resp.request_count == 5000
     assert resp.top_values == (("198.51.100.1", 400),)
     assert len(seen_sql) == 2
-    assert not any("ph_seed" in q for q in seen_sql)
+    assert not any("value IN (" in q for q in seen_sql)
 
 
 @pytest.mark.no_postgres
