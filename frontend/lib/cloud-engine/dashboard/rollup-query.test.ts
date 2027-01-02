@@ -2741,6 +2741,7 @@ describe("summary-first manifest prefetch, residual budget unification, and raw 
     expect(POP_HEALTH_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
     expect(SHIELDING_PREFLIGHT_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
     expect(createNetworkFilteredResidual("200").maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
+    expect(createNetworkFilteredResidual("200").preferRanges).toBe(true);
     expect(ASSETS_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
     expect(ASSETS_STATUS_RESIDUAL.maxBytes).toBe(DEFAULT_RESIDUAL_MAX_BYTES);
   });

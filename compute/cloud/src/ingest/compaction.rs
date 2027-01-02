@@ -387,6 +387,8 @@ pub struct Report {
     pub created_files: Vec<CompactedFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deleted_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_files: Vec<compact::DeletedOpsFile>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub read_backs: u32,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -2620,11 +2622,34 @@ impl<R: Runtime> Run<'_, '_, R> {
                 return Ok(());
             }
         };
+        let exact_at: BTreeMap<String, u64> = due
+            .iter()
+            .flat_map(|&index| {
+                let queued = &self.state.queue[index];
+                queued.keys.iter().cloned().map(|k| (k, queued.at))
+            })
+            .collect();
         self.report.deleted += result.deleted.len() as u64;
         self.report.failed += result.failed.len() as u64;
         self.report
             .deleted_keys
             .extend(result.deleted.iter().cloned());
+        for key in &result.deleted {
+            if let Some(&bytes) = exact.get(key) {
+                let fallback = exact_at.get(key).copied().unwrap_or(self.now);
+                let created_at = compact::parse_compact_name(key)
+                    .map(|c| c.a)
+                    .or_else(|| {
+                        parse_processed(key).and_then(|name| u64::try_from(name.start).ok())
+                    })
+                    .unwrap_or(fallback);
+                self.report.deleted_files.push(compact::DeletedOpsFile {
+                    key: key.clone(),
+                    bytes,
+                    created_at,
+                });
+            }
+        }
         if let (Some(usage), Some(first)) = (self.store.runtime.usage_agg(), result.deleted.first())
         {
             if result.failed.is_empty()
@@ -9601,5 +9626,99 @@ mod tests {
         assert_eq!(run.state.catalog_cursor.as_deref(), Some(cursor.as_str()));
         assert_eq!(run.request_recheck_at, Some(now + REQUEST_MIN_AGE_S));
         assert_eq!(rt.puts.get() - puts_before, 1);
+    }
+
+    #[test]
+    fn drain_records_deleted_files_with_sizes_and_created_at() {
+        let now = 1_796_200_000u64;
+        let rt = TestRt::new(now);
+        let svc = test_service();
+        let root = Dataset::Request.root(&svc);
+        let window_key = format!(
+            "{root}year=2026/month=12/day=01/hour=07/window=1796108400-1796108460-abc.parquet"
+        );
+        let compact_key = format!(
+            "{root}year=2026/month=12/day=01/hour=07/compact=1796108500-1796108620-c2-n10.parquet"
+        );
+        let unsized_key = format!(
+            "{root}year=2026/month=12/day=01/hour=07/window=1796108700-1796108760-ghi.parquet"
+        );
+        let target_compact = format!(
+            "{root}year=2026/month=12/day=01/hour=07/compact=1796108400-1796108760-c3-n12-jkl.parquet"
+        );
+        for key in [&window_key, &compact_key, &unsized_key] {
+            rt.fos.borrow_mut().insert(key.clone(), b"x".to_vec());
+        }
+        let store = Store {
+            runtime: &rt,
+            service: &svc,
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            started: std::time::Instant::now(),
+            vcpu_start: 0,
+        };
+        let mut run = Run {
+            store: &store,
+            cdn_key: "ck",
+            dataset: Dataset::Request,
+            root,
+            hour_keys: Vec::new(),
+            target: MAX_COMPACT_BYTES,
+            day_target: MAX_DAY_COMPACT_BYTES,
+            tail: 1,
+            now,
+            state: State {
+                state_epoch: STATE_EPOCH,
+                queue: vec![Queued {
+                    compact: target_compact,
+                    keys: vec![window_key.clone(), compact_key.clone(), unsized_key.clone()],
+                    at: now - DELETE_GRACE_S - 10,
+                    bytes: 345,
+                    sizes: vec![123, 222],
+                    compact_bytes: 300,
+                    ..Queued::default()
+                }],
+                ..State::default()
+            },
+            replaced: None,
+            generation: None,
+            saved: None,
+            lag_seen: false,
+            report: Report::default(),
+            changed: false,
+            bump: false,
+            restore_vcpu: 0,
+            rum_watermark_gen: None,
+            rum_watermark: None,
+            rum_uncommitted: None,
+            rum_revisit_hour: None,
+            watermark_gen: None,
+            watermark_days: BTreeSet::new(),
+            request_recheck_at: None,
+            session_seg_candidates: Vec::new(),
+            lease_held: true,
+            lease_secs: 70,
+        };
+        run.drain().unwrap();
+        assert_eq!(
+            run.report.deleted_keys,
+            vec![window_key.clone(), compact_key.clone(), unsized_key]
+        );
+        assert_eq!(
+            run.report.deleted_files,
+            vec![
+                compact::DeletedOpsFile {
+                    key: window_key,
+                    bytes: 123,
+                    created_at: 1_796_108_400,
+                },
+                compact::DeletedOpsFile {
+                    key: compact_key,
+                    bytes: 222,
+                    created_at: 1_796_108_500,
+                },
+            ]
+        );
+        assert!(run.state.queue.is_empty());
     }
 }

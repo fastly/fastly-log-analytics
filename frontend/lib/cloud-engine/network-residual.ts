@@ -641,6 +641,7 @@ export function createNetworkFilteredResidual(statusFilter: string): RollupResid
     id: `network-filtered-status-${statusFilter}-v1`,
     columns: FILTERED_NET_COLUMNS,
     maxBytes: DEFAULT_RESIDUAL_MAX_BYTES,
+    preferRanges: true,
     keys: FILTERED_NET_KEYS,
     accumulate(fromMs, toMs) {
       const filteredNet = new Map<string, Map<string, RollupAgg>>();
