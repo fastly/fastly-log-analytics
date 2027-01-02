@@ -72,6 +72,7 @@ const fmt = (n: number) => Math.round(n).toLocaleString('en-US')
 
 type StorageUsage = {
   billedGbHours: number | null
+  storageMeasurementUnavailableReason?: string | null
   classA: number | null
   classB: number | null
   operationsSource?: string
@@ -81,7 +82,7 @@ export function incurredStorageLines(input: StorageUsage, r: HighScaleRates): In
   const accountOps = input.operationsSource === 'fastly'
   return [
     input.billedGbHours == null
-      ? { id: 'storage', label: 'Object Storage', usd: null, detail: 'Storage measurement unavailable', source: 'none' }
+      ? { id: 'storage', label: 'Object Storage', usd: null, detail: input.storageMeasurementUnavailableReason ? `Storage measurement incomplete: ${input.storageMeasurementUnavailableReason}` : 'Storage measurement unavailable', source: 'none' }
       : {
           id: 'storage',
           label: 'Object Storage',

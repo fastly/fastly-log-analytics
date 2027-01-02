@@ -469,8 +469,14 @@ fn dataset_of(path: &str) -> &'static str {
         "pq_request"
     } else if path.contains("raw/rum/") {
         "raw_rum"
-    } else {
+    } else if path.contains("raw/") {
         "raw_request"
+    } else if path.contains("static/") {
+        "static"
+    } else if path.contains("ops/") {
+        "ops"
+    } else {
+        "unknown"
     }
 }
 
@@ -1587,6 +1593,8 @@ mod billing_tests {
         assert_eq!(dataset_of("processed/request/a.parquet"), "pq_request");
         assert_eq!(dataset_of("raw/rum/a.zst"), "raw_rum");
         assert_eq!(dataset_of("raw/request/a.zst"), "raw_request");
+        assert_eq!(dataset_of("static/index.html"), "static");
+        assert_eq!(dataset_of("ops/something"), "ops");
 
         let agg = UsageAgg::default();
         agg.set_caller("admin:dr_state");

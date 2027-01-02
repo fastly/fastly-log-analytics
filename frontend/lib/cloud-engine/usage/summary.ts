@@ -2488,6 +2488,7 @@ export interface IncurredInput {
   /** Selected period length in hours. */
   hours: number;
   billedGbHours: number | null;
+  storageMeasurementUnavailableReason?: string | null;
   classA: number;
   classB: number;
   /** Front-service requests and bytes this app logged reading through the CDN; used without Fastly figures. */

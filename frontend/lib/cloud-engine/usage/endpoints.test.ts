@@ -99,6 +99,32 @@ describe("buildCloudUsageEndpoints", () => {
     else expect(storageLine?.usd).toBeNull();
   });
 
+  it("propagates storageMeasurementUnavailableReason when incomplete", () => {
+    const summary = summarizeUsage(fixtureUsageInput);
+    const storage = buildCloudUsageEndpoints({
+      fromMs,
+      toMs,
+      by: "day",
+      input: fixtureUsageInput,
+      summary,
+      storageBilling: {
+        intervals: [],
+        summary: {
+          ...calculateStorageBilling([], fromMs, toMs),
+          complete: false,
+          provenance: ["cloud:inventory_incomplete", "cloud:fos_usage"],
+        },
+        observedAt: toMs,
+        deletedBytes: 0,
+        deletedBytesComplete: false,
+        deletedBytesProvenance: "fos_usage_incomplete",
+        impact: storageImpactBreakdown({ live: [], ingestDeleted: [], fosRows: [], window: { from: fromMs, to: toMs } }),
+      },
+    }).currentStorage();
+    const storageLine = storage.seven_line_table?.find((line) => line.id === "storage");
+    expect(storageLine?.detail).toBe("Storage measurement incomplete: inventory_incomplete,fos_usage_fallback");
+  });
+
   it("builds complete snake_case OpenAPI payloads without leaking internal compute requests as CDN traffic", () => {
     const summary = summarizeUsage(fixtureUsageInput);
     const intervals = [
