@@ -471,7 +471,8 @@ def test_rolling_1h_minute_fast_dims_parity_and_conn_requests_edges(
             watermark=_wm(),
             limit=3,
         )
-        assert not any("ph_seed" in sql for sql, _ in client.calls)
+        assert any("GROUPING SETS ((is_heavy, val_key), ())" in sql for sql, _ in client.calls)
+        assert not any("AND value IN (" in sql for sql, _ in client.calls)
         assert small_ip_resp.request_count == 490
         assert small_ip_resp.top_values == (("198.51.100.12", 170), ("198.51.100.11", 160), ("198.51.100.10", 150))
 
@@ -501,7 +502,7 @@ def test_rolling_1h_minute_fast_dims_parity_and_conn_requests_edges(
             limit=3,
         )
         pass1_sql = next(sql for sql, _ in client.calls if "ph_seed" in sql)
-        assert "PREWHERE " in pass1_sql and ">= {ph_seed:Float64} WHERE " in pass1_sql
+        assert "GROUPING SETS ((is_heavy, val_key), ())" in pass1_sql
         assert any("AND value IN (" in sql for sql, _ in client.calls)
         assert ip_resp.request_count == 2340
         assert ip_resp.top_values == (("198.51.100.21", 700), ("198.51.100.20", 600), ("198.51.100.22", 550))
