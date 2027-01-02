@@ -268,20 +268,6 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
       const staticAssets = staticFosUsage
         ? priceStaticFosUsage(staticFosUsage, input.settings, hours)
         : null;
-      const costLines = buildSevenLineCostTable({
-        hours,
-        settings: input.settings,
-        billedGbHours,
-        classA: summary.totals.classA,
-        classB: summary.totals.classB,
-        loggedCdnRequests: summary.cdnRequests,
-        loggedCdnBytes: summary.cdnBytes,
-        loggedComputeRequests: summary.computeRequests,
-        loggedComputeVcpuMs: summary.computeVcpuMs,
-        loggedComputeSegments: summary.computeSegments,
-        billing,
-      });
-
       const storageProvenance = sb?.summary.provenance ?? [];
       const storageComplete = sb?.summary.complete ?? false;
       const storageReasons: string[] = [];
@@ -308,6 +294,20 @@ export function buildCloudUsageEndpoints(args: BuildCloudUsageEndpointsArgs) {
             : null,
         provenance: storageProvenance,
         unavailable: sb === null,
+      });
+      const costLines = buildSevenLineCostTable({
+        storageMeasurementUnavailableReason: storageAvailability.reason,
+        hours,
+        settings: input.settings,
+        billedGbHours,
+        classA: summary.totals.classA,
+        classB: summary.totals.classB,
+        loggedCdnRequests: summary.cdnRequests,
+        loggedCdnBytes: summary.cdnBytes,
+        loggedComputeRequests: summary.computeRequests,
+        loggedComputeVcpuMs: summary.computeVcpuMs,
+        loggedComputeSegments: summary.computeSegments,
+        billing,
       });
 
       return {
