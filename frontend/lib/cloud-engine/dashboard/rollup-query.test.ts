@@ -4104,6 +4104,103 @@ describe("round 9 dual-read, minSampleProb forwarding, weightsExact, and epsilon
       expect(sortedRanges[i][0]).toBeGreaterThanOrEqual(sortedRanges[i - 1][1]);
     }
   });
+
+  it("skips fillMissingGroups raw patch reads when gapBytes exceeds patchMaxBytes even if maxBytes is larger", async () => {
+    clearRollupQueryCache();
+    const startMs = Date.parse("2026-12-31T00:00:00.000Z");
+    const h1End = startMs + 3_600_000;
+    const h2End = startMs + 7_200_000;
+    const rowCount = 4;
+    const rawKey = "processed/request/year=2026/month=12/day=31/compact=patch-cap.parquet";
+    const s1Key = "processed/summary_bundle/request/year=2026/month=12/day=31/hour_bundle=00-c1-n1-patch-cap-00.parquet";
+    const s2Key = "processed/summary_bundle/request/year=2026/month=12/day=31/hour_bundle=01-c1-n1-patch-cap-01.parquet";
+    const rawBuf = parquetWriteBuffer({
+      codec: "UNCOMPRESSED",
+      columnData: [
+        { name: "timestamp", type: "TIMESTAMP", data: Array.from({ length: rowCount }, (_, i) => new Date(startMs + i * 1_800_000)) },
+        { name: "status", type: "INT32", data: Array.from({ length: rowCount }, () => 200) },
+      ],
+    });
+    const makeSummaryBuf = (presentKeys: string[], marker: string) => {
+      const entries = ["ins_ip/base", ...presentKeys].map((k) => {
+        const [group, field] = k.split("/");
+        return { bundle: "dim_totals", field, value: group };
+      });
+      return parquetWriteBuffer({
+        kvMetadata: [{ key: "flp_summary", value: "3" }],
+        columnData: [
+          { name: "bundle", type: "STRING", data: ["dims", ...entries.map((e) => e.bundle)] },
+          { name: "bucket", type: "INT64", data: [BigInt(startMs), ...entries.map(() => null)] },
+          { name: "field", type: "STRING", data: ["proto", ...entries.map((e) => e.field)] },
+          { name: "value", type: "STRING", data: [marker, ...entries.map((e) => e.value)] },
+          { name: "truncated", type: "BOOLEAN", data: [false, ...entries.map(() => false)] },
+          { name: "requests", type: "INT64", data: [BigInt(1), ...entries.map(() => null)] },
+        ],
+      });
+    };
+    const s1Buf = makeSummaryBuf(["ins_ip/a", "ins_ip/b"], "s1");
+    const s2Buf = makeSummaryBuf(["ins_ip/a"], "s2");
+    const buffers = new Map<string, ArrayBuffer>([[rawKey, rawBuf], [s1Key, s1Buf], [s2Key, s2Buf]]);
+    const rawFile = { key: rawKey, start: new Date(startMs).toISOString(), end: new Date(h2End).toISOString(), size: rawBuf.byteLength, rows: rowCount, etag: '"e-raw-cap"' };
+    const s1File = { key: s1Key, kind: "hour" as const, sources: 1, start: new Date(startMs).toISOString(), end: new Date(h1End).toISOString(), size: s1Buf.byteLength, rows: 2, etag: '"e-s1-cap"' };
+    const s2File = { key: s2Key, kind: "hour" as const, sources: 1, start: new Date(h1End).toISOString(), end: new Date(h2End).toISOString(), size: s2Buf.byteLength, rows: 1, etag: '"e-s2-cap"' };
+    const rawFetches: string[] = [];
+    const makeResidual = (keys: ReadonlySet<string>): RollupResidual => ({
+      id: `patch-cap:${[...keys].sort().join(",")}`,
+      columns: ["timestamp", "status"],
+      maxBytes: 256 * 1024 * 1024,
+      patchMaxBytes: rawBuf.byteLength - 1,
+      keys,
+      forKeys: (requested) => {
+        const matched = [...requested].filter((k) => keys.has(k));
+        return matched.length ? makeResidual(new Set(matched)) : null;
+      },
+      accumulate: () => ({
+        add: async () => {},
+        finish: () => ({
+          dims: new Map(),
+          series: new Map(),
+          seriesStepMs: 300_000,
+          fields: new Map(),
+          truncated: new Set(),
+          present: new Set(keys),
+          weightsExact: true,
+          minSampleProb: 1,
+        }),
+      }),
+    });
+    const res = await queryRollup(
+      {
+        cacheScope: "patch-max-bytes-test",
+        fetchJson: async () => ({ files: [], complete: true }),
+        fetchFile: async (key: string) => {
+          if (key === rawKey) rawFetches.push(key);
+          return { bytes: buffers.get(key)!.slice(0), cached: false };
+        },
+        fetchRange: async (file: { key: string }, start: number, end: number) => {
+          if (file.key === rawKey) rawFetches.push(file.key);
+          return buffers.get(file.key)!.slice(start, end);
+        },
+      },
+      {
+        fromMs: startMs,
+        toMs: h2End,
+        signal: new AbortController().signal,
+        residual: makeResidual(new Set(["ins_ip/a", "ins_ip/b"])),
+        fillMissingGroups: "summary-disagreement",
+        manifest: {
+          raw: { files: [rawFile], complete: true },
+          summaries: { files: [s1File, s2File], complete: true },
+          summaryFirst: true,
+        },
+      },
+    );
+    expect(res).not.toBeNull();
+    expect(rawFetches).toEqual([]);
+    expect(res!.rollup.present?.has("ins_ip/a")).toBe(true);
+    expect(res!.rollup.present?.has("ins_ip/b")).toBe(false);
+    expect(res!.missingRanges?.has("ins_ip/b")).toBe(true);
+  });
 });
 
 describe("residual read pipelining", () => {

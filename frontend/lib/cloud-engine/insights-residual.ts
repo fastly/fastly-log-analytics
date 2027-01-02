@@ -25,6 +25,9 @@ const CONNECTION_MIX_EXACT_COVERAGE = "ins_source/!c_type_mix:exact_v1";
 const STALE_BROWSER_EXACT_COVERAGE = "ins_source/!stale_browser:exact_v1";
 
 /** The `all_fields` counts /insights reads (`insights-rollup.ts`); `ip` bounds content discovery. */
+/** Shared byte cap for Insights summary-disagreement patch reads and bounded follow-ups. */
+export const INSIGHTS_PATCH_MAX_BYTES = 16 * 1024 * 1024;
+
 export const INSIGHTS_RESIDUAL_FIELDS = [
   "country", "p_type", "method", "referer", "ua", "asn", "cache", "transport", "ip",
   "ost", "waf_sig_ind", "tls_ciphers_sha", "ja4", "ja3", "c_type", "metro", "fastly_error",
@@ -435,6 +438,7 @@ function createInsightsResidual(options: InsightsResidualOptions = {}): RollupRe
     id,
     columns,
     maxBytes: 256 * 1024 * 1024,
+    patchMaxBytes: INSIGHTS_PATCH_MAX_BYTES,
     preferRanges: true,
     keys: activeKeys,
     forKeys(requested) {

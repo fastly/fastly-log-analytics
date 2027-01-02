@@ -2312,6 +2312,8 @@ export type RollupResidual = {
   columns: readonly string[];
   /** Largest summed listed size of residual raw files worth reading; more answers null. */
   maxBytes: number;
+  /** Optional lower cap for summary-disagreement patch reads so missing keys defer to bounded follow-ups. */
+  patchMaxBytes?: number;
   /** Skip wide whole-first escalation so footer pruning and column ranges run first. */
   preferRanges?: boolean;
   keys: ReadonlySet<string>;
@@ -4064,7 +4066,8 @@ async function runRollup(
             }
             const gapRawFiles = [...rawByKey.values()];
             const gapBytes = gapRawFiles.reduce((sum, file) => sum + (file.size >= 0 ? file.size : Infinity), 0);
-            if (!gapRawFiles.length || gapBytes > partialResidual.maxBytes) continue;
+            const patchByteLimit = partialResidual.patchMaxBytes ?? partialResidual.maxBytes;
+            if (!gapRawFiles.length || gapBytes > patchByteLimit) continue;
             const groupIndex = activeGroups.length;
             activeGroups.push({ group, partialResidual, accumulators: new Map() });
             for (const file of gapRawFiles) {

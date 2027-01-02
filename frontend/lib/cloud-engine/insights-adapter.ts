@@ -25,7 +25,7 @@ import {
   queryCloudCacheCollapse,
   queryCloudInsights,
 } from "./insight-scans";
-import { UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
+import { INSIGHTS_PATCH_MAX_BYTES, UNSAMPLED_INSIGHT_COVERAGE } from "./insights-residual";
 import { insightsDeferredDetectors, insightsSchemaUnevaluatedDetectors, isExactWeightedRollup } from "./insights-rollup";
 import type { LoadingStage } from "./loading-progress";
 import { isCatalogHeadBehindError } from "./manifest-error";
@@ -43,7 +43,7 @@ import { productRoleMasksPii } from "@/types/product-role";
 
 /** Needed-column bytes a speculative Insights prefetch may load. */
 export const PREFETCH_PROJECTION_BYTES = 32 * 1024 * 1024;
-export const FOLLOWUP_PROJECTION_BYTES = 16 * 1024 * 1024;
+export const FOLLOWUP_PROJECTION_BYTES = INSIGHTS_PATCH_MAX_BYTES;
 export const FOLLOWUP_MAX_FILES = 256;
 
 /** What is left of one follow-up's byte budget while its detectors are read as several smaller scans. */

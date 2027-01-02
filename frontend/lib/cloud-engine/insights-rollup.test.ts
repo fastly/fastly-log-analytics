@@ -1994,6 +1994,8 @@ describe("INSIGHTS_SUMMARY_SPEC column scoping and exact live window bounds", ()
     expect([...(INSIGHTS_SUMMARY_SPEC.only.get("count") ?? [])].sort()).toEqual(["all_fields", "field_totals", "ins_asn", "ins_ip", "ins_url"]);
     expect(INSIGHTS_SUMMARY_SPEC.wholeBelowBytes).toBe(256 * 1024);
     expect(INSIGHTS_BASELINE_SUMMARY_SPEC.wholeBelowBytes).toBe(256 * 1024);
+    expect(INSIGHTS_RESIDUAL.patchMaxBytes).toBe(16 * 1024 * 1024);
+    expect(INSIGHTS_RESIDUAL.forKeys?.(new Set(["ins_ip/ip"]))?.patchMaxBytes).toBe(16 * 1024 * 1024);
   });
 
   it("reads 200 KiB bundles whole on /insights without a footer range probe and projects 512 KiB and 1.5 MiB bundles", async () => {
