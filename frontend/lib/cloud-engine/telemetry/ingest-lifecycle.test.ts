@@ -794,4 +794,125 @@ describe("readIngestLifecycle", () => {
     expect(omitted.outputs.map((o) => o.key)).toEqual(["processed/new.parquet"]);
     expect(omitted.billingSummary).toEqual(expectedSummary);
   });
+
+  it("bills deleted Parquet outputs with known creation size, offsets deletedBytesByDataset, and preserves ops dataset", () => {
+    const fold = createIngestLifecycleFold();
+    const createdAt = BASE_DAY + 1_000;
+    const deletedAt = BASE_DAY + 3_600_000;
+    const pqReqKey = "processed/request/year=2026/month=11/day=10/part-1.parquet";
+    const pqRumKey = "processed/rum/year=2026/month=11/day=10/part-1.parquet";
+    const pqOpsKey = "processed/ops/fos_usage/part-1.parquet";
+    const missingKey = "processed/request/year=2026/month=10/day=01/unseen.parquet";
+
+    foldIngestRows(fold, [
+      {
+        timestamp: createdAt,
+        dataset: "request",
+        status: "compacted",
+        output_keys_json: JSON.stringify([{ key: pqReqKey, bytes: 4096 }]),
+      },
+      {
+        timestamp: createdAt + 500,
+        dataset: "rum",
+        status: "compacted",
+        output_keys_json: JSON.stringify([{ key: pqRumKey, bytes: 2048 }]),
+      },
+      {
+        timestamp: createdAt + 1000,
+        dataset: "ops",
+        status: "compacted",
+        output_keys_json: JSON.stringify([{ key: pqOpsKey, bytes: 1024 }]),
+      },
+      {
+        timestamp: deletedAt,
+        dataset: "request",
+        status: "parquet_deleted",
+        output_keys_json: JSON.stringify([pqReqKey, missingKey]),
+      },
+      {
+        timestamp: deletedAt + 100,
+        dataset: "rum",
+        status: "parquet_deleted",
+        output_keys_json: JSON.stringify([pqRumKey]),
+      },
+      {
+        timestamp: deletedAt + 200,
+        dataset: "ops",
+        status: "parquet_deleted",
+        output_keys_json: JSON.stringify([pqOpsKey]),
+      },
+      {
+        timestamp: createdAt,
+        dataset: "ops",
+        raw_key: "ops/raw-1.gz",
+        raw_size: 512,
+        status: "converted",
+        state_version: 1,
+        raw_deleted: false,
+      },
+      {
+        timestamp: deletedAt,
+        dataset: "ops",
+        raw_key: "ops/raw-1.gz",
+        raw_size: 512,
+        status: "raw_deleted",
+        state_version: 2,
+        raw_deleted: true,
+        raw_deleted_at: deletedAt,
+      },
+    ]);
+
+    const roundTripped = deserializeIngestLifecycleFold(serializeIngestLifecycleFold(fold))!;
+    expect(roundTripped).not.toBeNull();
+    const billingWindow = { fromMs: BASE_DAY, toMs: BASE_DAY + DAY_MS };
+    const full = finalizeIngestLifecycle(roundTripped, {
+      minimumBilledDays: 30,
+      referenceMs: billingWindow.toMs,
+    });
+    expect(full.deletedBytesByDataset).toEqual({
+      pq_request: 4096,
+      pq_rum: 2048,
+      pq_ops: 1024,
+      ops: 512,
+    });
+    expect(full.recentDeletedBytesByDataset).toEqual({
+      pq_request: 4096,
+      pq_rum: 2048,
+      pq_ops: 1024,
+      ops: 512,
+    });
+    expect(full.currentDeletedBytesByDataset).toEqual({
+      pq_request: 4096,
+      pq_rum: 2048,
+      pq_ops: 1024,
+      ops: 512,
+    });
+    const pqInterval = full.intervals.find((iv) => iv.id === `pq_request:${pqReqKey}`);
+    expect(pqInterval).toEqual({
+      id: `pq_request:${pqReqKey}`,
+      dataset: "pq_request",
+      kind: "minimum_billed",
+      bytes: 4096,
+      createdAt,
+      deletedAt,
+      billedFrom: createdAt,
+      billedUntil: createdAt + 30 * DAY_MS,
+      complete: true,
+      provenance: "cloud:ingest_files",
+    });
+    const expectedSummary = calculateStorageBilling(full.intervals, billingWindow.fromMs, billingWindow.toMs);
+    const omitted = finalizeIngestLifecycle(roundTripped, {
+      minimumBilledDays: 30,
+      omitIntervals: true,
+      billingWindow,
+      referenceMs: billingWindow.toMs,
+      deletedSinceMs: deletedAt - 10,
+    });
+    expect(omitted.billingSummary).toEqual(expectedSummary);
+    expect(omitted.recentDeletedIds).toContain(`pq_request:${pqReqKey}`);
+    expect(omitted.recentDeletedIds).toContain(`pq_rum:${pqRumKey}`);
+    expect(omitted.recentDeletedIds).toContain(`pq_ops:${pqOpsKey}`);
+    expect(omitted.deletedBytesByDataset).toEqual(full.deletedBytesByDataset);
+    expect(omitted.intervalCount).toBe(full.intervals.length);
+  });
 });

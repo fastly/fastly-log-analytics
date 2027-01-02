@@ -42,7 +42,7 @@ export interface IngestOutput {
 }
 
 export interface RawLifecycleState {
-  dataset: "raw_request" | "raw_rum";
+  dataset: "raw_request" | "raw_rum" | "ops";
   earliestTs: number | null;
   sawNonDeleted: boolean;
   knownSize: number | undefined;
@@ -63,6 +63,7 @@ export interface IngestLifecycleFold {
   lifecycles: Map<string, RawLifecycleState>;
   outputs: Map<string, { createdAt: number; shares: Map<string, number> }>;
   deletedParquetKeys: Set<string>;
+  deletedParquetAt?: Map<string, number>;
   seenDeletedJson: Set<string>;
   convertedFiles: IngestConvertedEntry[];
 }
@@ -93,9 +94,29 @@ export function createIngestLifecycleFold(): IngestLifecycleFold {
     lifecycles: new Map(),
     outputs: new Map(),
     deletedParquetKeys: new Set(),
+    deletedParquetAt: new Map(),
     seenDeletedJson: new Set(),
     convertedFiles: [],
   };
+}
+
+function parquetDatasetOf(key: string): "pq_ops" | "pq_rum" | "pq_request" {
+  if (key.includes("processed/ops/") || key.includes("meta/")) return "pq_ops";
+  if (key.includes("processed/rum/")) return "pq_rum";
+  return "pq_request";
+}
+
+function recordDeletedParquetAt(fold: IngestLifecycleFold, key: string, ts: number | null): void {
+  if (ts === null) return;
+  if (!fold.deletedParquetAt) fold.deletedParquetAt = new Map();
+  const prev = fold.deletedParquetAt.get(key);
+  if (prev === undefined || ts < prev) fold.deletedParquetAt.set(key, ts);
+}
+
+function rawDatasetOf(datasetVal: unknown): "raw_request" | "raw_rum" | "ops" {
+  if (datasetVal === "rum") return "raw_rum";
+  if (datasetVal === "ops") return "ops";
+  return "raw_request";
 }
 
 function parseTimestampMsValue(raw: unknown): number | null {
@@ -227,7 +248,10 @@ function foldSingleRecord(
               : typeof entry?.key === "string"
                 ? entry.key
                 : "";
-          if (key) fold.deletedParquetKeys.add(key);
+          if (key) {
+            fold.deletedParquetKeys.add(key);
+            recordDeletedParquetAt(fold, key, ts);
+          }
         }
       }
     }
@@ -247,7 +271,7 @@ function foldSingleRecord(
   const existing = fold.lifecycles.get(rawKey);
   if (!existing) {
     fold.lifecycles.set(rawKey, {
-      dataset: datasetVal === "rum" ? "raw_rum" : "raw_request",
+      dataset: rawDatasetOf(datasetVal),
       earliestTs: ts,
       sawNonDeleted: !deleted,
       knownSize: validSize,
@@ -262,6 +286,7 @@ function foldSingleRecord(
   }
 
   if (datasetVal === "rum") existing.dataset = "raw_rum";
+  else if (datasetVal === "ops") existing.dataset = "ops";
   if (ts !== null && (existing.earliestTs === null || ts < existing.earliestTs)) {
     existing.earliestTs = ts;
   }
@@ -369,6 +394,11 @@ export function mergeIngestLifecycleFold(
   for (const key of source.deletedParquetKeys) {
     target.deletedParquetKeys.add(key);
   }
+  if (source.deletedParquetAt) {
+    for (const [key, deletedAt] of source.deletedParquetAt) {
+      recordDeletedParquetAt(target, key, deletedAt);
+    }
+  }
   for (let i = 0; i < source.convertedFiles.length; i++) {
     target.convertedFiles.push(source.convertedFiles[i]);
   }
@@ -385,7 +415,7 @@ export function mergeIngestLifecycleFold(
       });
       continue;
     }
-    if (src.dataset === "raw_rum") existing.dataset = src.dataset;
+    if (src.dataset === "raw_rum" || src.dataset === "ops") existing.dataset = src.dataset;
     if (
       src.earliestTs !== null &&
       (existing.earliestTs === null || src.earliestTs < existing.earliestTs)
@@ -523,6 +553,69 @@ export function finalizeIngestLifecycle(
     });
   }
 
+  for (const key of fold.deletedParquetKeys) {
+    const output = fold.outputs.get(key);
+    const deletedAt = fold.deletedParquetAt?.get(key);
+    if (!output || deletedAt === undefined) continue;
+    let outputBytes = 0;
+    for (const share of output.shares.values()) outputBytes += share;
+    if (!Number.isFinite(outputBytes) || outputBytes < 0) continue;
+    const dataset = parquetDatasetOf(key);
+    const createdAt = output.createdAt;
+    const minFloor = createdAt + minWindowMs;
+    const billedUntil = Math.max(deletedAt, minFloor);
+    const kind: StorageBillingIntervalKind =
+      billedUntil > deletedAt ? "minimum_billed" : "deleted";
+    const intervalComplete = options.liveTruncated !== true;
+    intervalCount += 1;
+    deletedBytesByDataset[dataset] = (deletedBytesByDataset[dataset] ?? 0) + outputBytes;
+    if (referenceMs !== undefined && deletedAt <= referenceMs) {
+      if (deletedAt > referenceMs - minWindowMs) {
+        recentDeletedBytesByDataset[dataset] = (recentDeletedBytesByDataset[dataset] ?? 0) + outputBytes;
+      }
+      if (billedUntil > referenceMs) {
+        currentDeletedBytesByDataset[dataset] = (currentDeletedBytesByDataset[dataset] ?? 0) + outputBytes;
+      }
+    }
+    const id = `${dataset}:${key}`;
+    if (omitIntervals) {
+      if (recentDeletedCutoff === null || deletedAt >= recentDeletedCutoff) {
+        recentDeletedIds.push(id);
+      }
+      if (billingWindow && billingWindow.toMs > billingWindow.fromMs) {
+        const overlapMs = Math.max(
+          0,
+          Math.min(billedUntil, billingWindow.toMs) - Math.max(createdAt, billingWindow.fromMs),
+        );
+        if (overlapMs > 0) {
+          const gbHours = (outputBytes / 1_000_000_000) * (overlapMs / 3_600_000);
+          if (kind === "deleted") {
+            deletedGbHours += gbHours;
+          } else {
+            minimumBilledGbHours += gbHours;
+          }
+          if (!intervalComplete) {
+            summaryComplete = false;
+          }
+          summaryProvenance.add("cloud:ingest_files");
+        }
+      }
+      continue;
+    }
+    intervals.push({
+      id,
+      dataset,
+      kind,
+      bytes: outputBytes,
+      createdAt,
+      deletedAt,
+      billedFrom: createdAt,
+      billedUntil,
+      complete: intervalComplete,
+      provenance: "cloud:ingest_files",
+    });
+  }
+
   const outputsFilterMs =
     omitIntervals && typeof options.outputsFromMs === "number" && Number.isFinite(options.outputsFromMs)
       ? options.outputsFromMs
@@ -574,13 +667,14 @@ export function finalizeIngestLifecycle(
 }
 
 type SerializedIngestFold = {
-  v: 4;
+  v: 5;
   r: number;
   min: number | null;
   max: number | null;
-  l: [string, number | null, 0 | 1, number | null, 0 | 1, number | null, number, number, 0 | 1, number | null][];
+  l: [string, number | null, 0 | 1, number | null, 0 | 1, number | null, number, number, 0 | 1 | 2, number | null][];
   o: [string, number, [string, number][]][];
   d: string[];
+  da: [string, number][];
   c: [number, 0 | 1, number, number | null, number, number | null, [number, number] | null][];
 };
 
@@ -594,7 +688,7 @@ type SerializedIngestDayFold = {
 
 function toSerializedIngestFold(fold: IngestLifecycleFold): SerializedIngestFold {
   return {
-    v: 4,
+    v: 5,
     r: fold.rowCount,
     min: Number.isFinite(fold.minTs) ? fold.minTs : null,
     max: Number.isFinite(fold.maxTs) ? fold.maxTs : null,
@@ -607,11 +701,12 @@ function toSerializedIngestFold(fold: IngestLifecycleFold): SerializedIngestFold
       state.latest.deletedAt,
       state.latest.rowAt,
       state.latest.version,
-      state.dataset === "raw_rum" ? 1 : 0,
+      state.dataset === "raw_rum" ? 1 : state.dataset === "ops" ? 2 : 0,
       state.count ?? null,
     ]),
     o: [...fold.outputs].map(([key, output]) => [key, output.createdAt, [...output.shares]]),
     d: [...fold.deletedParquetKeys],
+    da: fold.deletedParquetAt ? [...fold.deletedParquetAt] : [],
     c: fold.convertedFiles.map((f) => [
       f.timestamp,
       f.status === "split" ? 1 : 0,
@@ -636,11 +731,12 @@ export function serializeIngestLifecycleFold(fold: IngestLifecycleFold): ArrayBu
 function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFold | null {
   if (
     !raw ||
-    raw.v !== 4 ||
+    raw.v !== 5 ||
     typeof raw.r !== "number" ||
     !Array.isArray(raw.l) ||
     !Array.isArray(raw.o) ||
     !Array.isArray(raw.d) ||
+    !Array.isArray(raw.da) ||
     !Array.isArray(raw.c)
   ) {
     return null;
@@ -662,7 +758,7 @@ function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFol
       (item[5] !== null && typeof item[5] !== "number") ||
       typeof item[6] !== "number" ||
       typeof item[7] !== "number" ||
-      (item[8] !== 0 && item[8] !== 1) ||
+      (item[8] !== 0 && item[8] !== 1 && item[8] !== 2) ||
       (item[9] !== null && typeof item[9] !== "number")
     ) {
       return null;
@@ -670,7 +766,7 @@ function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFol
     const [key, earliestTs, sawNonDeleted, knownSize, deleted, deletedAt, rowAt, version] = item;
     const count = item[9];
     fold.lifecycles.set(key, {
-      dataset: item[8] === 1 ? "raw_rum" : "raw_request",
+      dataset: item[8] === 1 ? "raw_rum" : item[8] === 2 ? "ops" : "raw_request",
       earliestTs,
       sawNonDeleted: sawNonDeleted === 1,
       knownSize: knownSize === null ? undefined : knownSize,
@@ -702,6 +798,13 @@ function fromSerializedIngestFold(raw: SerializedIngestFold): IngestLifecycleFol
   for (let i = 0; i < raw.d.length; i++) {
     if (typeof raw.d[i] !== "string") return null;
     fold.deletedParquetKeys.add(raw.d[i]);
+  }
+  for (let i = 0; i < raw.da.length; i++) {
+    const entry = raw.da[i];
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string" || typeof entry[1] !== "number") {
+      return null;
+    }
+    recordDeletedParquetAt(fold, entry[0], entry[1]);
   }
   for (let i = 0; i < raw.c.length; i++) {
     const item = raw.c[i];
